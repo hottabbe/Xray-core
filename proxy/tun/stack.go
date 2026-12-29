@@ -16,6 +16,7 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/platform"
 )
 
 // Stack interface implement ip protocol stack, bridging raw network packets and data streams
@@ -89,6 +90,8 @@ type stack struct {
 	// goes to the others
 	fragments      reassembly
 	identification [64]atomic.Uint32
+	// rejectUdp443 answers Vision's unsupported QUIC target with ICMP immediately.
+	rejectUdp443 bool
 }
 
 // NewStack builds new ip stack. Without a handler it takes no connections, only opens them
@@ -103,6 +106,10 @@ func NewStack(ctx context.Context, options StackOptions, handler ConnectionHandl
 		stamps:    options.Remote,
 		conns:     make(map[flow]*tcpConn),
 		sockets:   make(map[netip.AddrPort]*udpSocket),
+	}
+	s.rejectUdp443 = platform.NewEnvFlag("hray.icmp.reject443").GetValue(func() string { return "" }) == "true"
+	if s.rejectUdp443 {
+		errors.LogDebug(ctx, "hray.icmp.reject443")
 	}
 	if t, ok := options.Tun.(segmenter); ok && t.Segments() {
 		s.segmenter = t
@@ -405,6 +412,10 @@ func (s *stack) handleUDP(p packet) {
 	if size < udpHeaderSize || size > len(u) {
 		return
 	}
+	if s.rejectUdp443 && s.handle != nil && p.proto == protoUDP && binary.BigEndian.Uint16(u[2:]) == 443 {
+		s.writeICMPPortUnreachable(p, u)
+		return
+	}
 	var socket *udpSocket
 	if s.handle == nil {
 		// only for a port that was opened from here
@@ -424,6 +435,31 @@ func (s *stack) handleUDP(p packet) {
 	} else if b.UDP = &src; !socket.queue.push(b) {
 		b.Release()
 	}
+}
+
+// writeICMPPortUnreachable tells the app that the QUIC target cannot work, so
+// it can move to TCP instead of retrying until its own timeout.
+func (s *stack) writeICMPPortUnreachable(p packet, u []byte) {
+	if !p.src.Is4() || !p.dst.Is4() {
+		return
+	}
+	quoted := make([]byte, ipv4HeaderSize+udpHeaderSize)
+	quoted[0] = 0x45
+	binary.BigEndian.PutUint16(quoted[2:], uint16(ipv4HeaderSize+len(u)))
+	quoted[8] = 64
+	quoted[9] = protoUDP
+	copy(quoted[12:16], p.src.AsSlice())
+	copy(quoted[16:20], p.dst.AsSlice())
+	binary.BigEndian.PutUint16(quoted[10:], checksum(sum(quoted[:ipv4HeaderSize], 0)))
+	copy(quoted[ipv4HeaderSize:], u[:udpHeaderSize])
+	msg := make([]byte, 8+len(quoted))
+	msg[0], msg[1] = 3, 3 // destination unreachable, port unreachable
+	copy(msg[8:], quoted)
+	binary.BigEndian.PutUint16(msg[2:], checksum(sum(msg, 0)))
+	var h [ipv4HeaderSize]byte
+	n := putIPHeader(h[:], protoICMPv4, p.dst, p.src)
+	_ = s.write(h[:n], msg)
+	errors.LogDebug(s.ctx, "hray.udp443.icmp")
 }
 
 // writeUDP writes a packet with the payload from src to dst to the tun

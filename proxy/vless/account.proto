@@ -36,4 +36,5 @@ message Multiplex {
   string xudpProxyUDP443 = 3;
   int32 maxReuseTimes = 4;
   int32 xudpMaxReuseTimes = 5;
+  bool hrayNoUdpMux = 6;
 }

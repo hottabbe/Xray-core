@@ -21,6 +21,8 @@ func (p TransportProtocol) Build() (string, error) {
 		return "raw", nil
 	case "xhttp", "splithttp":
 		return "xhttp", nil
+	case "chimera":
+		return "chimera", nil
 	case "kcp", "mkcp":
 		return "mkcp", nil
 	case "grpc":
@@ -60,6 +62,7 @@ type StreamConfig struct {
 	TCPSettings         *TCPConfig         `json:"tcpSettings"`
 	XHTTPSettings       *SplitHTTPConfig   `json:"xhttpSettings"`
 	SplitHTTPSettings   *SplitHTTPConfig   `json:"splithttpSettings"`
+	ChimeraSettings     *ChimeraConfig     `json:"chimeraSettings"`
 	KCPSettings         *KCPConfig         `json:"kcpSettings"`
 	GRPCSettings        *GRPCConfig        `json:"grpcSettings"`
 	WSSettings          *WebSocketConfig   `json:"wsSettings"`
@@ -98,7 +101,16 @@ func (c *StreamConfig) Build() (*internet.StreamConfig, error) {
 		if tlsSettings == nil {
 			tlsSettings = &TLSConfig{}
 		}
-		ts, err := tlsSettings.Build()
+		if tlsSettings.MinVersion == "1.2" && tlsSettings.MaxVersion == "1.2" &&
+			config.ProtocolName == "xhttp" && tlsSettings.ALPN != nil &&
+			slices.Equal(*tlsSettings.ALPN, StringList{"h3"}) {
+			return nil, errors.New("XHTTP over HTTP/3 requires TLS 1.3")
+		}
+		// Only Chimera validates the negotiated TLS version and ALPN itself
+		// before sending HTTP with this browser preset.
+		ts, err := tlsSettings.build(config.ProtocolName == "chimera" &&
+			strings.EqualFold(tlsSettings.Fingerprint, "yandex") && tlsSettings.ALPN != nil &&
+			slices.Equal(*tlsSettings.ALPN, StringList{"h2"}))
 		if err != nil {
 			return nil, errors.New("Failed to build TLS config.").Base(err)
 		}
@@ -158,6 +170,22 @@ func (c *StreamConfig) Build() (*internet.StreamConfig, error) {
 		config.TransportSettings = append(config.TransportSettings, &internet.TransportConfig{
 			ProtocolName: "xhttp",
 			Settings:     serial.ToTypedMessage(hs),
+		})
+	}
+	if c.ChimeraSettings != nil {
+		if config.ProtocolName != "chimera" {
+			return nil, errors.New(`"chimeraSettings" requires "network": "chimera"`)
+		}
+		if err := c.ChimeraSettings.validateTLS(c.Security, c.TLSSettings); err != nil {
+			return nil, err
+		}
+		cs, err := c.ChimeraSettings.Build()
+		if err != nil {
+			return nil, errors.New("Failed to build Chimera config.").Base(err)
+		}
+		config.TransportSettings = append(config.TransportSettings, &internet.TransportConfig{
+			ProtocolName: "chimera",
+			Settings:     serial.ToTypedMessage(cs),
 		})
 	}
 	if c.KCPSettings != nil {

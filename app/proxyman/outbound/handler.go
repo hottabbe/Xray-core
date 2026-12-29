@@ -269,6 +269,12 @@ func (h *Handler) WrapStatConn(conn stat.Connection) stat.Connection {
 
 // Start implements common.Runnable.
 func (h *Handler) Start() error {
+	// Hray only creates this outbound from verified per-app TCP rules.
+	if h.Tag() == "hray-telegram-warm" {
+		if warm, ok := h.Proxy.(interface{ StartHrayWarm() }); ok {
+			warm.StartHrayWarm()
+		}
+	}
 	return nil
 }
 

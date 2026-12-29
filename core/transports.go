@@ -2,6 +2,7 @@ package core
 
 import (
 	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/chimera"
 	"github.com/xtls/xray-core/transport/internet/grpc"
 	"github.com/xtls/xray-core/transport/internet/httpupgrade"
 	"github.com/xtls/xray-core/transport/internet/hysteria"
@@ -20,6 +21,7 @@ var Transports = map[string]internet.Transport{
 	"websocket":      {NewConfig: func() interface{} { return new(websocket.Config) }, NewDialer: internet.DialerFromFunc(websocket.Dial), Listen: websocket.ListenWS},
 	"httpupgrade":    {NewConfig: func() interface{} { return new(httpupgrade.Config) }, NewDialer: internet.DialerFromFunc(httpupgrade.Dial), Listen: httpupgrade.ListenHTTPUpgrade},
 	"xhttp":          {NewConfig: func() interface{} { return new(splithttp.Config) }, NewDialer: splithttp.NewDialer, Listen: splithttp.ListenXH},
+	"chimera":        {NewConfig: func() interface{} { return new(chimera.Config) }, NewDialer: internet.DialerFromFunc(chimera.Dial), Listen: chimera.Listen},
 	"grpc":           {NewConfig: func() interface{} { return new(grpc.Config) }, NewDialer: grpc.NewDialer, Listen: grpc.Listen},
 	kcp.ProtocolName: {NewConfig: kcp.NewConfig, NewDialer: internet.DialerFromFunc(kcp.DialKCP), Listen: kcp.ListenKCP},
 	"hysteria":       {NewConfig: hysteria.NewConfig, NewDialer: hysteria.NewDialer, Listen: hysteria.Listen},

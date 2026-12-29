@@ -193,6 +193,7 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 	}
 	handshake := tls.UConn{UConn: uConn.UConn}
 	if err := handshake.HandshakeContext(ctx); err != nil {
+		uConn.Close()
 		return nil, err
 	}
 	if config.Show {

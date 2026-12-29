@@ -321,6 +321,10 @@ type TLSConfig struct {
 
 // Build implements Buildable.
 func (c *TLSConfig) Build() (proto.Message, error) {
+	return c.build(false)
+}
+
+func (c *TLSConfig) build(preserveBrowserHello bool) (proto.Message, error) {
 	config := new(tls.Config)
 	config.Certificate = make([]*tls.Certificate, len(c.Certs))
 	for idx, certConf := range c.Certs {
@@ -355,6 +359,16 @@ func (c *TLSConfig) Build() (proto.Message, error) {
 	config.Fingerprint = strings.ToLower(c.Fingerprint)
 	if config.Fingerprint != "unsafe" && tls.GetFingerprint(config.Fingerprint) == nil {
 		return nil, errors.New(`unknown "fingerprint": `, config.Fingerprint)
+	}
+	if c.MinVersion == "1.2" && c.MaxVersion == "1.2" {
+		if c.ECHConfigList != "" {
+			return nil, errors.New("ECH requires TLS 1.3")
+		}
+		// Browser presets build their own ClientHello and can ignore the version
+		// bounds. Use the standard TLS dialer, with normal certificate verification.
+		if !preserveBrowserHello {
+			config.Fingerprint = "unsafe" // Xray's name for the standard Go TLS dialer.
+		}
 	}
 	config.RejectUnknownSni = c.RejectUnknownSNI
 	config.MasterKeyLog = c.MasterKeyLog

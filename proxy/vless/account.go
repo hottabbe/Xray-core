@@ -83,7 +83,10 @@ func (config *Multiplex) NormalizeConfig() (*Multiplex, error) {
 	default:
 		return nil, errors.New(`unknown "xudpProxyUDP443": `, config.XudpProxyUDP443)
 	}
-	if config.MaxInnerConns == 0 && config.XudpMaxInnerConns == 0 {
+	if config.HrayNoUdpMux && config.XudpMaxInnerConns != 0 {
+		return nil, errors.New(`"hrayNoUdpMux" cannot be combined with a nonzero "xudpMaxInnerConns"`)
+	}
+	if config.MaxInnerConns == 0 && config.XudpMaxInnerConns == 0 && !config.HrayNoUdpMux {
 		return nil, nil
 	}
 	if config.MaxReuseTimes == 0 {

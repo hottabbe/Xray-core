@@ -44,6 +44,7 @@ type Handler struct {
 	uplinkCounter   stats.Counter
 	downlinkCounter stats.Counter
 	flowAdmission   atomic.Pointer[FlowAdmission]
+	uplinkPacer     *hrayUplinkPacer
 }
 
 // SetFlowAdmission sets the admission callback for incoming flows on this TUN handler.
@@ -205,7 +206,11 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
 		return
 	}
 
-	ctx, cancel := context.WithCancel(t.ctx)
+	parent := t.ctx
+	if t.uplinkPacer != nil && destination.Network == net.Network_TCP {
+		parent = t.uplinkPacer.ctx
+	}
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	ctx = c.ContextWithID(ctx, session.NewID())
 
@@ -234,7 +239,11 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
 	errors.LogInfo(ctx, "processing from ", source, " to ", destination)
 
 	// both kinds of connection are buf.Reader and buf.Writer, what they carry is counted on the way
-	reader := &buf.TimeoutWrapperReader{Reader: buf.NewReader(conn), Counter: t.uplinkCounter}
+	uplink := buf.NewReader(conn)
+	if t.uplinkPacer != nil && destination.Network == net.Network_TCP {
+		uplink = &hrayPacedReader{ctx: ctx, conn: conn, pacer: t.uplinkPacer}
+	}
+	reader := &buf.TimeoutWrapperReader{Reader: uplink, Counter: t.uplinkCounter}
 	writer := buf.NewWriter(conn)
 	if destination.Network != net.Network_UDP {
 		writer = &TCPWriter{Writer: writer, Counter: t.downlinkCounter}
@@ -257,6 +266,9 @@ func (t *Handler) Close() error {
 	// and the tun
 	if t.cancel != nil {
 		t.cancel()
+	}
+	if t.uplinkPacer != nil {
+		t.uplinkPacer.cancel()
 	}
 	return errors.Combine(common.CloseIfExists(t.stack), common.CloseIfExists(t.tun))
 }
@@ -281,6 +293,7 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 	t.tag = parent.Tag
 	t.sniffingRequest = parent.SniffingRequest
 	t.ctx, t.cancel = context.WithCancel(ctx)
+	t.uplinkPacer = newHrayUplinkPacer(t.ctx)
 	t.policyManager = instance.Policy
 	t.dispatcher = instance.Dispatcher
 	t.uplinkCounter = parent.UplinkCounter

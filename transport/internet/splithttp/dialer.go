@@ -211,10 +211,6 @@ func createHTTPClient(parentCtx context.Context, dest net.Destination, streamSet
 		Browser:                browser,
 	}
 
-	if keepAlivePeriod == 0 {
-		httpConfig.ReadIdleTimeout = tls.BrowserKeepAlivePeriod(browser)
-	}
-
 	var transport http.RoundTripper
 
 	switch httpVersion {
@@ -240,12 +236,8 @@ func createHTTPClient(parentCtx context.Context, dest net.Destination, streamSet
 		if quicParams.MaxIdleTimeout == 0 {
 			quicConfig.MaxIdleTimeout = net.ConnIdleTimeout
 		}
-		if quicParams.KeepAlivePeriod == 0 {
-			if keepAlivePeriod == 0 {
-				quicConfig.KeepAlivePeriod = net.QuicgoH3KeepAlivePeriod
-			} else if keepAlivePeriod > 0 {
-				quicConfig.KeepAlivePeriod = keepAlivePeriod
-			}
+		if quicParams.KeepAlivePeriod == 0 && keepAlivePeriod > 0 {
+			quicConfig.KeepAlivePeriod = keepAlivePeriod
 		}
 		if quicParams.MaxIncomingStreams == 0 {
 			// these two are defaults of quic-go/http3. the default of quic-go (no

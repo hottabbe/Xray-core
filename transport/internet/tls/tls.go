@@ -176,6 +176,11 @@ func (c *UConn) ConnectionState() tls.ConnectionState {
 	return state
 }
 
+// uTLS uses its own session state type, so the standard library cache passed
+// through tls.Config cannot be reused by UClient. Keep one process-wide LRU
+// for ordinary uTLS profiles that explicitly enable session resumption.
+var globalUTLSSessionCache = utls.NewLRUClientSessionCache(128)
+
 func UClient(c net.Conn, config *tls.Config, fingerprint *utls.ClientHelloID) net.Conn {
 	utlsConn := utls.UClient(c, copyConfig(config), *fingerprint)
 	return &UConn{UConn: utlsConn}
@@ -202,6 +207,10 @@ func copyConfig(c *tls.Config) *utls.Config {
 		KeyLogWriter:                   c.KeyLogWriter,
 		EncryptedClientHelloConfigList: c.EncryptedClientHelloConfigList,
 		NextProtos:                     c.NextProtos,
+		SessionTicketsDisabled:         c.SessionTicketsDisabled,
+	}
+	if !c.SessionTicketsDisabled && c.ClientSessionCache != nil {
+		config.ClientSessionCache = globalUTLSSessionCache
 	}
 	if c.GetClientCertificate != nil {
 		config.GetClientCertificate = func(info *utls.CertificateRequestInfo) (*utls.Certificate, error) {
@@ -287,7 +296,9 @@ func GetFingerprint(name string) (fingerprint *utls.ClientHelloID) {
 
 var PresetFingerprints = map[string]*utls.ClientHelloID{
 	// Recommended preset options in GUI clients
-	"chrome":           &utls.HelloChrome_Auto,
+	"chrome": &utls.HelloChrome_Auto,
+	// Matches the measured Android Yandex Browser 26.12.1.118 TCP ClientHello.
+	"yandex":           &utls.HelloChrome_155,
 	"firefox":          &utls.HelloFirefox_Auto,
 	"safari":           &utls.HelloSafari_Auto,
 	"ios":              &utls.HelloIOS_Auto,

@@ -1,16 +1,15 @@
 package dns
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
+	"io"
 	"net/url"
 	"sync/atomic"
 	"time"
 
 	dns_feature "github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/app/routing"
-	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/net/cnc"
@@ -25,11 +24,15 @@ type TCPNameServer struct {
 	destination     *net.Destination
 	reqID           uint32
 	dial            func(context.Context) (net.Conn, error)
+	pool            *hrayDNSConnPool
 	clientIP        net.IP
 }
 
 // Close implements common.Closable.
 func (s *TCPNameServer) Close() error {
+	if s.pool != nil {
+		s.pool.Close()
+	}
 	return s.cacheController.Close()
 }
 
@@ -56,6 +59,7 @@ func NewTCPNameServer(
 			cnc.ConnectionOutputMulti(link.Reader),
 		), nil
 	}
+	s.pool = newHrayDNSConnPool(4, 30*time.Second, s.dial)
 
 	errors.LogInfo(context.Background(), "DNS: created TCP client initialized for ", url.String())
 	return s, nil
@@ -71,6 +75,7 @@ func NewTCPLocalNameServer(url *url.URL, disableCache bool, serveStale bool, ser
 	s.dial = func(ctx context.Context) (net.Conn, error) {
 		return internet.DialSystem(ctx, *s.destination, nil)
 	}
+	s.pool = newHrayDNSConnPool(4, 30*time.Second, s.dial)
 
 	errors.LogInfo(context.Background(), "DNS: created Local TCP client initialized for ", url.String())
 	return s, nil
@@ -122,11 +127,9 @@ func (s *TCPNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- er
 	if err != nil {
 		errors.LogErrorInner(ctx, err, "failed to build dns query for ", fqdn)
 		if noResponseErrCh != nil {
-			if option.IPv4Enable {
-				noResponseErrCh <- err
-			}
-			if option.IPv6Enable {
-				noResponseErrCh <- err
+			select {
+			case noResponseErrCh <- err:
+			default:
 			}
 		}
 		return
@@ -141,106 +144,93 @@ func (s *TCPNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- er
 
 	for _, req := range reqs {
 		go func(r *dnsRequest) {
+			report := func(err error) {
+				errors.LogErrorInner(ctx, err, "failed to query DNS over TCP")
+				if noResponseErrCh != nil {
+					select {
+					case noResponseErrCh <- err:
+					default:
+					}
+				}
+			}
 			dnsCtx := ctx
-
 			if inbound := session.InboundFromContext(ctx); inbound != nil {
 				dnsCtx = session.ContextWithInbound(dnsCtx, inbound)
 			}
-
 			dnsCtx = session.ContextWithContent(dnsCtx, &session.Content{
 				Protocol:       "dns",
 				SkipDNSResolve: true,
 			})
-
 			var cancel context.CancelFunc
 			dnsCtx, cancel = context.WithDeadline(dnsCtx, deadline)
 			defer cancel()
 
-			b, err := dns.PackMessage(r.msg)
+			packed, err := dns.PackMessage(r.msg)
 			if err != nil {
-				errors.LogErrorInner(ctx, err, "failed to pack dns query")
-				if noResponseErrCh != nil {
-					noResponseErrCh <- err
-				}
+				report(err)
 				return
+			}
+			length := int(packed.Len())
+			wire := make([]byte, 2+length)
+			binary.BigEndian.PutUint16(wire, uint16(length))
+			copy(wire[2:], packed.Bytes())
+			packed.Release()
+
+			var response []byte
+			for attempt := 0; attempt < 2; attempt++ {
+				conn, reused, acquireErr := s.pool.acquire(dnsCtx)
+				if acquireErr != nil {
+					report(acquireErr)
+					return
+				}
+				cancelIO := context.AfterFunc(dnsCtx, func() {
+					_ = conn.SetDeadline(time.Now())
+				})
+				err = conn.SetDeadline(deadline)
+				if err == nil {
+					if _, err = conn.Write(wire); err == nil {
+						var header [2]byte
+						if _, err = io.ReadFull(conn, header[:]); err == nil {
+							size := int(binary.BigEndian.Uint16(header[:]))
+							if size == 0 {
+								err = errors.New("empty DNS over TCP response")
+							} else {
+								response = make([]byte, size)
+								_, err = io.ReadFull(conn, response)
+							}
+						}
+					}
+				}
+				if !cancelIO() {
+					_ = conn.Close()
+					if dnsCtx.Err() != nil {
+						err = dnsCtx.Err()
+					}
+					report(err)
+					return
+				}
+				if err != nil {
+					_ = conn.Close()
+					if reused && attempt == 0 && dnsCtx.Err() == nil {
+						continue
+					}
+					report(err)
+					return
+				}
+				if err = conn.SetDeadline(time.Time{}); err != nil {
+					_ = conn.Close()
+					report(err)
+					return
+				}
+				s.pool.release(conn)
+				break
 			}
 
-			conn, err := s.dial(dnsCtx)
+			rec, err := parseResponse(response)
 			if err != nil {
-				errors.LogErrorInner(ctx, err, "failed to dial namesever")
-				if noResponseErrCh != nil {
-					noResponseErrCh <- err
-				}
+				report(err)
 				return
 			}
-			defer conn.Close()
-			dnsReqBuf := buf.New()
-			err = binary.Write(dnsReqBuf, binary.BigEndian, uint16(b.Len()))
-			if err != nil {
-				errors.LogErrorInner(ctx, err, "binary write failed")
-				if noResponseErrCh != nil {
-					noResponseErrCh <- err
-				}
-				return
-			}
-			_, err = dnsReqBuf.Write(b.Bytes())
-			if err != nil {
-				errors.LogErrorInner(ctx, err, "buffer write failed")
-				if noResponseErrCh != nil {
-					noResponseErrCh <- err
-				}
-				return
-			}
-			b.Release()
-
-			_, err = conn.Write(dnsReqBuf.Bytes())
-			if err != nil {
-				errors.LogErrorInner(ctx, err, "failed to send query")
-				if noResponseErrCh != nil {
-					noResponseErrCh <- err
-				}
-				return
-			}
-			dnsReqBuf.Release()
-
-			respBuf := buf.New()
-			defer respBuf.Release()
-			n, err := respBuf.ReadFullFrom(conn, 2)
-			if err != nil && n == 0 {
-				errors.LogErrorInner(ctx, err, "failed to read response length")
-				if noResponseErrCh != nil {
-					noResponseErrCh <- err
-				}
-				return
-			}
-			var length uint16
-			err = binary.Read(bytes.NewReader(respBuf.Bytes()), binary.BigEndian, &length)
-			if err != nil {
-				errors.LogErrorInner(ctx, err, "failed to parse response length")
-				if noResponseErrCh != nil {
-					noResponseErrCh <- err
-				}
-				return
-			}
-			respBuf.Clear()
-			n, err = respBuf.ReadFullFrom(conn, int32(length))
-			if err != nil && n == 0 {
-				errors.LogErrorInner(ctx, err, "failed to read response length")
-				if noResponseErrCh != nil {
-					noResponseErrCh <- err
-				}
-				return
-			}
-
-			rec, err := parseResponse(respBuf.Bytes())
-			if err != nil {
-				errors.LogErrorInner(ctx, err, "failed to parse DNS over TCP response")
-				if noResponseErrCh != nil {
-					noResponseErrCh <- err
-				}
-				return
-			}
-
 			s.cacheController.updateRecord(r, rec)
 		}(req)
 	}

@@ -8,10 +8,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/xtls/xray-core/app/dns/types"
-	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/platform"
 	"github.com/xtls/xray-core/common/session"
 )
 
@@ -27,8 +26,35 @@ type SystemDialer interface {
 }
 
 type DefaultSystemDialer struct {
-	dns dns.Client
-	obm outbound.Manager
+}
+
+// Hray uses a quieter default than upstream Xray's Chrome-like 45 s probes.
+// Ordinary streams close after 120 s idle, while pooled transports can remain
+// for 300 s; one initial probe at 120 s protects pooled NAT mappings without
+// waking the radio every 45 s. A negative value keeps keepalive disabled.
+func hrayTCPKeepAlive(sockopt *SocketConfig) (time.Duration, net.KeepAliveConfig, error) {
+	if sockopt == nil || sockopt.TcpKeepAliveIdle == 0 && sockopt.TcpKeepAliveInterval == 0 {
+		return 0, net.KeepAliveConfig{Enable: true, Idle: 120 * time.Second, Interval: 60 * time.Second, Count: -1}, nil
+	}
+	if sockopt.TcpKeepAliveIdle*sockopt.TcpKeepAliveInterval < 0 {
+		return 0, net.KeepAliveConfig{}, errors.New("invalid TcpKeepAliveIdle or TcpKeepAliveInterval value: ", sockopt.TcpKeepAliveIdle, " ", sockopt.TcpKeepAliveInterval)
+	}
+	if sockopt.TcpKeepAliveIdle < 0 || sockopt.TcpKeepAliveInterval < 0 {
+		return -1, net.KeepAliveConfig{}, nil
+	}
+	config := net.KeepAliveConfig{
+		Enable:   true,
+		Idle:     45 * time.Second,
+		Interval: 45 * time.Second,
+		Count:    -1,
+	}
+	if sockopt.TcpKeepAliveIdle > 0 {
+		config.Idle = time.Duration(sockopt.TcpKeepAliveIdle) * time.Second
+	}
+	if sockopt.TcpKeepAliveInterval > 0 {
+		config.Interval = time.Duration(sockopt.TcpKeepAliveInterval) * time.Second
+	}
+	return 0, config, nil
 }
 
 func resolveSrcAddr(network net.Network, src net.Address) net.Addr {
@@ -118,31 +144,16 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 			Dest:       destAddr,
 		}, nil
 	}
-	// Chrome defaults
-	keepAliveConfig := net.KeepAliveConfig{
-		Enable:   true,
-		Idle:     45 * time.Second,
-		Interval: 45 * time.Second,
-		Count:    -1,
+	keepAlive, keepAliveConfig, err := hrayTCPKeepAlive(sockopt)
+	if err != nil {
+		return nil, err
 	}
-	keepAlive := time.Duration(0)
-	if sockopt != nil {
-		if sockopt.TcpKeepAliveIdle*sockopt.TcpKeepAliveInterval < 0 {
-			return nil, errors.New("invalid TcpKeepAliveIdle or TcpKeepAliveInterval value: ", sockopt.TcpKeepAliveIdle, " ", sockopt.TcpKeepAliveInterval)
-		}
-		if sockopt.TcpKeepAliveIdle < 0 || sockopt.TcpKeepAliveInterval < 0 {
-			keepAlive = -1
-			keepAliveConfig.Enable = false
-		}
-		if sockopt.TcpKeepAliveIdle > 0 {
-			keepAliveConfig.Idle = time.Duration(sockopt.TcpKeepAliveIdle) * time.Second
-		}
-		if sockopt.TcpKeepAliveInterval > 0 {
-			keepAliveConfig.Interval = time.Duration(sockopt.TcpKeepAliveInterval) * time.Second
-		}
+	dialTimeout := time.Second * 16
+	if platform.NewEnvFlag("hray.dial.fast").GetValue(func() string { return "" }) == "true" {
+		dialTimeout = time.Second * 6
 	}
 	dialer := &net.Dialer{
-		Timeout:         time.Second * 16,
+		Timeout:         dialTimeout,
 		LocalAddr:       resolveSrcAddr(dest.Network, src),
 		KeepAlive:       keepAlive,
 		KeepAliveConfig: keepAliveConfig,

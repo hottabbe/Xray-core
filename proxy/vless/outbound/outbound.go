@@ -17,6 +17,7 @@ import (
 	xctx "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/platform"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/retry"
 	"github.com/xtls/xray-core/common/session"
@@ -45,6 +46,7 @@ type Handler struct {
 	ctx           context.Context
 	stop          context.CancelFunc
 	multiplex     *multiplex.Client
+	hrayWarm      hrayWarmPool
 
 	testpre  uint32
 	initpre  sync.Once
@@ -134,6 +136,7 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 // Close implements common.Closable.Close().
 func (h *Handler) Close() error {
 	h.stop()
+	h.hrayWarm.close()
 	if h.closeReverse != nil {
 		h.closeReverse()
 	}
@@ -179,16 +182,52 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
 	ob.Name = "vless"
 
 	rec := h.server
-	var conn stat.Connection
-
 	account := rec.User.Account.(*vless.MemoryAccount)
-
-	if !native && ob.Target.Network == net.Network_UDP && ob.Target.Port == 443 && account.Flow == vless.XRV {
+	if !native && account.Flow == vless.XRV && ob.Target.Network == net.Network_UDP && ob.Target.Port == 443 {
+		errors.LogDebug(ctx, "hray.udp443.predial")
 		proxy.DropUDP(ctx, link.Reader)
 		return nil, nil, errors.New("XTLS rejected UDP/443 traffic")
 	}
 
-	if h.testpre > 0 {
+	// A large share of app-opened TCP flows is closed without any payload.
+	// Peek briefly so such flows never pay for an outer TCP+TLS/REALITY dial.
+	// Client-first protocols (TLS, HTTP/2, MTProto) return instantly; silent
+	// flows wait at most hrayLazyPeek and then keep the regular server-first path.
+	var firstPayload buf.MultiBuffer
+	peeked := false
+	if !native && ob.Target.Network == net.Network_TCP && ctx.Err() == nil {
+		if reader, ok := link.Reader.(buf.TimeoutReader); ok {
+			mb, err := reader.ReadMultiBufferTimeout(hrayLazyPeek)
+			switch {
+			case err == nil:
+				firstPayload, peeked = mb, true
+				errors.LogDebug(ctx, "hray.lazy.hit")
+			case err == buf.ErrReadTimeout:
+				// Silent flow: dial normally and keep the existing 500 ms wait.
+			default:
+				errors.LogDebug(ctx, "hray.lazy.skip")
+				return nil, nil, err
+			}
+		}
+	}
+	if peeked {
+		defer func() {
+			if firstPayload != nil {
+				buf.ReleaseMulti(firstPayload)
+			}
+		}()
+	}
+
+	var conn stat.Connection
+	if !native && ob.Target.Network == net.Network_TCP && ctx.Err() == nil {
+		conn = h.hrayWarm.take()
+		if conn != nil {
+			conn = h.parent.WrapStatConn(conn)
+			errors.LogDebug(ctx, "hray.warm.hit")
+		}
+	}
+
+	if conn == nil && h.testpre > 0 {
 		h.initpre.Do(func() {
 			h.preConns = make(chan *ConnExpire)
 			for range h.testpre { // TODO: randomize
@@ -233,7 +272,12 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
 	}
 
 	if conn == nil {
-		if err := retry.ExponentialBackoff(5, 200).On(func() error {
+		attempts := 5
+		if platform.NewEnvFlag("hray.dial.fast").GetValue(func() string { return "" }) == "true" {
+			attempts = 3
+			errors.LogDebug(ctx, "hray.dial.fast")
+		}
+		if err := retry.ExponentialBackoff(attempts, 200).On(func() error {
 			var err error
 			conn, err = h.parent.Transport.Dial(ctx, rec.Destination)
 			if err != nil {
@@ -252,6 +296,13 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
 	}
 
 	iConn := stat.TryUnwrapStatsConn(conn)
+	flow := newHrayFlow(ctx, rec.Destination.NetAddr(), ob.Target.NetAddr())
+	conn = flow.wrap(conn)
+	if native {
+		context.AfterFunc(ctx, flow.finish)
+	} else {
+		defer flow.finish()
+	}
 	target := ob.Target
 	errors.LogInfo(ctx, "tunneling request to ", target, " via ", rec.Destination.NetAddr())
 
@@ -346,6 +397,7 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
 	if singleXUDP {
 		serverWriter = xudp.NewPacketWriter(serverWriter, target, xudp.GetGlobalID(ctx))
 	}
+	serverWriter = &hrayCountingWriter{writer: serverWriter, counter: flow.tx}
 
 	openResponse := func() (buf.Reader, error) {
 		responseAddons, err := encoding.DecodeResponseHeader(conn, request)
@@ -393,8 +445,21 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
 		clientReader := link.Reader
 		defer timer.SetTimeout(sessionPolicy.Timeouts.DownlinkOnly)
 
-		timeoutReader, ok := clientReader.(buf.TimeoutReader)
-		if ok {
+		if peeked {
+			peekedPayload := firstPayload
+			firstPayload = nil // ownership passes to the writer
+			if peekedPayload.IsEmpty() {
+				if requestAddons.Flow == vless.XRV {
+					mb := make(buf.MultiBuffer, 1)
+					errors.LogInfo(ctx, "Insert padding with empty content to camouflage VLESS header ", mb.Len())
+					if err := serverWriter.WriteMultiBuffer(mb); err != nil {
+						return err // ...
+					}
+				}
+			} else if err := serverWriter.WriteMultiBuffer(peekedPayload); err != nil {
+				return err // ...
+			}
+		} else if timeoutReader, ok := clientReader.(buf.TimeoutReader); ok {
 			multiBuffer, err1 := timeoutReader.ReadMultiBufferTimeout(time.Millisecond * 500)
 			if err1 == nil {
 				if err := serverWriter.WriteMultiBuffer(multiBuffer); err != nil {

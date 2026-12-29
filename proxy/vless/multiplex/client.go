@@ -51,7 +51,7 @@ func (c *Client) Dispatch(ctx context.Context, link *buf.Link) (bool, error) {
 	if target.Network == net.Network_UDP && c.udp != nil {
 		pool = c.udp
 	}
-	if pool == nil {
+	if pool == nil && !c.config.GetHrayNoUdpMux() {
 		return false, nil
 	}
 	if target.Network == net.Network_UDP && target.Port == 443 {
@@ -62,6 +62,9 @@ func (c *Client) Dispatch(ctx context.Context, link *buf.Link) (bool, error) {
 		case "skip":
 			return false, nil
 		}
+	}
+	if pool == nil || target.Network == net.Network_UDP && c.config.GetHrayNoUdpMux() {
+		return false, nil
 	}
 	return true, Dispatch(ctx, link, pool.Admit)
 }

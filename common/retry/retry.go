@@ -1,12 +1,17 @@
 package retry // import "github.com/xtls/xray-core/common/retry"
 
 import (
+	stderrors "errors"
 	"time"
 
 	"github.com/xtls/xray-core/common/errors"
 )
 
 var ErrRetryFailed = errors.New("all retry attempts failed")
+
+// ErrNoRetry marks a failure for which the transport owns the retry budget.
+// Return the original error to preserve the underlying authentication failure.
+var ErrNoRetry = stderrors.New("do not retry")
 
 // Strategy is a way to retry on a specific function.
 type Strategy interface {
@@ -25,8 +30,8 @@ func (r *retryer) On(method func() error) error {
 	accumulatedError := make([]error, 0, r.totalAttempt)
 	for attempt < r.totalAttempt {
 		err := method()
-		if err == nil {
-			return nil
+		if err == nil || stderrors.Is(err, ErrNoRetry) {
+			return err
 		}
 		numErrors := len(accumulatedError)
 		if numErrors == 0 || err.Error() != accumulatedError[numErrors-1].Error() {

@@ -190,14 +190,28 @@ func (s *Session) closeLocked(x *inboundFlow, failed, local bool) {
 
 var XUDPManager = struct {
 	sync.Mutex
-	Map map[[8]byte]*inboundFlow
+	Map            map[[8]byte]*inboundFlow
+	sweepScheduled bool
+	sweepTimer     *time.Timer
 }{Map: make(map[[8]byte]*inboundFlow)}
 
-func init() { time.AfterFunc(time.Minute, scheduleXUDPSweep) }
+// Start the minute cleanup timer only while an XUDP route exists. The manager
+// mutex must be held. Idle clients otherwise keep a Go timer alive forever.
+func ensureXUDPSweepLocked() {
+	if len(XUDPManager.Map) == 0 || XUDPManager.sweepScheduled {
+		return
+	}
+	XUDPManager.sweepScheduled = true
+	XUDPManager.sweepTimer = time.AfterFunc(time.Minute, scheduleXUDPSweep)
+}
 
 func scheduleXUDPSweep() {
 	sweepXUDP(time.Now())
-	time.AfterFunc(time.Minute, scheduleXUDPSweep)
+	XUDPManager.Lock()
+	XUDPManager.sweepTimer = nil
+	XUDPManager.sweepScheduled = false
+	ensureXUDPSweepLocked()
+	XUDPManager.Unlock()
 }
 
 func sweepXUDP(now time.Time) {

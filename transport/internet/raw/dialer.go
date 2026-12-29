@@ -5,9 +5,11 @@ import (
 	gotls "crypto/tls"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/platform"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/reality"
@@ -18,12 +20,19 @@ import (
 // Dial dials a new TCP connection to the given destination.
 func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (stat.Connection, error) {
 	errors.LogInfo(ctx, "dialing TCP to ", dest)
+	tlsSettings := tls.ConfigFromStreamSettings(streamSettings)
+	realitySettings := reality.ConfigFromStreamSettings(streamSettings)
+	if platform.NewEnvFlag("hray.dial.fast").GetValue(func() string { return "" }) == "true" &&
+		(tlsSettings != nil || realitySettings != nil) {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 6*time.Second)
+		defer cancel()
+	}
 	conn, err := streamSettings.FinalMask.DialTCP(ctx, dest)
 	if err != nil {
 		return nil, errors.New("failed to dial to dest").Base(err)
 	}
-
-	if config := tls.ConfigFromStreamSettings(streamSettings); config != nil {
+	if config := tlsSettings; config != nil {
 		mitmServerName := session.MitmServerNameFromContext(ctx)
 		mitmAlpn11 := session.MitmAlpn11FromContext(ctx)
 		var tlsConfig *gotls.Config
@@ -75,6 +84,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 			err = conn.(*tls.Conn).HandshakeContext(ctx)
 		}
 		if err != nil {
+			conn.Close()
 			if isFromMitmVerify {
 				return nil, errors.New("MITM freedom RAW TLS: failed to verify Domain Fronting certificate from " + mitmServerName).Base(err)
 			}
@@ -85,7 +95,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 			conn.Close()
 			return nil, errors.New("MITM freedom RAW TLS: unexpected Negotiated Protocol (" + negotiatedProtocol + ") with " + mitmServerName)
 		}
-	} else if config := reality.ConfigFromStreamSettings(streamSettings); config != nil {
+	} else if config := realitySettings; config != nil {
 		if conn, err = reality.UClient(conn, config, ctx, dest); err != nil {
 			return nil, err
 		}

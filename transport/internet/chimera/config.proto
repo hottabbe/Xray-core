@@ -1,0 +1,38 @@
+syntax = "proto3";
+
+package xray.transport.internet.chimera;
+option go_package = "github.com/xtls/xray-core/transport/internet/chimera";
+
+message Route12 {
+  int32 version = 1;
+  string sni = 2;
+  string key = 3;
+  repeated string spki_sha256 = 4;
+  string direct = 5;
+  string offer = 6;
+  uint32 bootstrap_port = 7;
+  uint32 ticket_max_uses = 8;
+  uint32 ticket_max_age_seconds = 9;
+  bool require_same_name = 10;
+}
+
+message Config {
+  string host = 1;
+  string path = 2;
+  map<string, string> headers = 3;
+  string token = 4;
+  int32 max_header_bytes = 5;
+  string mode = 6;
+  string web_root = 7;
+  string index_file = 8;
+  string not_found_file = 9;
+  string server_header = 10;
+  string redirect_url = 11;
+  Route12 route12 = 12;
+  uint32 open_timeout_ms = 13;
+  uint32 reuse_timeout_ms = 14;
+  uint32 tcp_not_sent_lowat = 15;
+  bool breaker_pipeline = 16;
+  string traffic_profile = 17;
+  bool tls13_tunnel = 18;
+}
