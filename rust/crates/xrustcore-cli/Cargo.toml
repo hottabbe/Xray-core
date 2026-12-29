@@ -12,6 +12,10 @@ path = "src/main.rs"
 
 [dependencies]
 xrustcore-core.workspace = true
+xrustcore-util.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
