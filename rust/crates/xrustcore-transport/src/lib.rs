@@ -2,6 +2,7 @@
 
 pub mod chimera;
 mod config;
+pub mod finalmask;
 mod grpc;
 mod http_common;
 mod hysteria;
@@ -45,6 +46,8 @@ pub enum TransportError {
     UnsupportedDialerProxy(String),
     #[error("unsupported transport setting: {0}")]
     UnsupportedSetting(&'static str),
+    #[error("invalid FinalMask: {0}")]
+    InvalidMask(&'static str),
     #[error("invalid stream configuration: {0}")]
     InvalidConfig(&'static str),
     #[error("invalid TLS certificate or key: {0}")]

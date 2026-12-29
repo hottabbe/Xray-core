@@ -95,14 +95,19 @@ fn token(value: &str) -> Result<HeaderValue, TransportError> {
 }
 
 impl Settings {
-    fn parse(memory: &MemoryStreamConfig) -> Result<(Self, TlsConfig), TransportError> {
+    fn parse(
+        memory: &MemoryStreamConfig,
+    ) -> Result<(Self, TlsConfig, crate::finalmask::UdpChain), TransportError> {
         use TransportError::{InvalidConfig, UnsupportedSetting};
         if memory.protocol_name != "hysteria" {
             return Err(TransportError::UnsupportedTransport(
                 memory.protocol_name.clone(),
             ));
         }
-        raw::validate_base(memory)?;
+        raw::validate_security(memory)?;
+        memory.finalmask.tcp_chain()?;
+        let masks = memory.finalmask.udp_chain_for(1452)?;
+        masks.validate_quic()?;
         let tls = tls::h3_settings(memory)?;
         let config: Config = match &memory.transport_settings {
             Some(TransportSettings::Typed(t)) => t.unpack()?,
@@ -115,6 +120,7 @@ impl Settings {
             _ => return Err(InvalidConfig("invalid Hysteria udpIdleTimeout")),
         };
         let mut q = memory.quic_params.clone().unwrap_or_default();
+        q.disable_gso |= !masks.is_empty();
         congestion::validate(&q)?;
         if q.disable_stateless_reset {
             return Err(UnsupportedSetting("QUIC disableStatelessReset"));
@@ -167,6 +173,7 @@ impl Settings {
                 quic: q,
             },
             tls,
+            masks,
         ))
     }
 

@@ -1,0 +1,650 @@
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UdpSocket},
+    time::timeout,
+};
+use xrustcore_proto::{
+    TypedMessage,
+    xray::{
+        common::geodata::{Cidr, CidrRule, IpRule, ip_rule},
+        transport::internet::finalmask::{
+            filter, fragment,
+            header::custom::{TcpConfig, TcpItem, TcpSequence, UdpConfig, UdpItem},
+            mkcp::header,
+            noise, proxyprotocol, salamander, sudoku, udphop,
+        },
+    },
+};
+use xrustcore_session::CancellationToken;
+use xrustcore_transport::{
+    DialContext, FinalMask, ListenContext, MemoryStreamConfig, StreamAddr, StreamConfig,
+    TransportError, TransportRegistry, raw,
+};
+
+const LIMIT: Duration = Duration::from_secs(5);
+
+fn memory(udp: bool, masks: Vec<TypedMessage>) -> Arc<MemoryStreamConfig> {
+    let mut cfg = StreamConfig::default();
+    if udp {
+        cfg.udpmasks = masks;
+    } else {
+        cfg.tcpmasks = masks;
+    }
+    Arc::new(cfg.try_into().unwrap())
+}
+
+fn listen(udp: bool, masks: Vec<TypedMessage>) -> ListenContext {
+    ListenContext::new(
+        if udp {
+            "udp:127.0.0.1:0"
+        } else {
+            "127.0.0.1:0"
+        }
+        .parse()
+        .unwrap(),
+        memory(udp, masks),
+        CancellationToken::new(),
+    )
+}
+
+fn dial(udp: bool, addr: SocketAddr, masks: Vec<TypedMessage>) -> DialContext {
+    let address = if udp {
+        format!("udp:{addr}")
+    } else {
+        addr.to_string()
+    };
+    DialContext::new(
+        address.parse().unwrap(),
+        memory(udp, masks),
+        CancellationToken::new(),
+    )
+}
+
+fn ip(addr: &StreamAddr) -> SocketAddr {
+    match addr {
+        StreamAddr::Ip(a) => *a,
+        #[cfg(unix)]
+        StreamAddr::Unix(_) => panic!("expected IP socket"),
+    }
+}
+
+fn proxy(version: u32) -> TypedMessage {
+    TypedMessage::pack(&proxyprotocol::Config { version })
+}
+
+fn fragment() -> TypedMessage {
+    TypedMessage::pack(&fragment::Config {
+        lengths_min: vec![1, 3],
+        lengths_max: vec![1, 3],
+        delays_min: vec![0],
+        delays_max: vec![0],
+        max_split_min: 4,
+        max_split_max: 4,
+        ..Default::default()
+    })
+}
+
+fn filter(allow: bool, octets: [u8; 4], prefix: u32) -> TypedMessage {
+    let rule = IpRule {
+        value: Some(ip_rule::Value::Custom(CidrRule {
+            cidr: Some(Cidr {
+                ip: octets.to_vec(),
+                prefix,
+            }),
+            reverse_match: false,
+        })),
+    };
+    let mut cfg = filter::Config::default();
+    if allow {
+        cfg.allowed_source_ips.push(rule);
+    } else {
+        cfg.blocked_source_ips.push(rule);
+    }
+    TypedMessage::pack(&cfg)
+}
+
+fn custom() -> TypedMessage {
+    let fixed = |bytes: &[u8]| TcpItem {
+        packet: bytes.to_vec(),
+        ..Default::default()
+    };
+    TypedMessage::pack(&TcpConfig {
+        clients: vec![
+            TcpSequence {
+                sequence: vec![
+                    fixed(b"HELLO"),
+                    TcpItem {
+                        rand: 3,
+                        rand_min: 1,
+                        rand_max: 255,
+                        save: "id".into(),
+                        ..Default::default()
+                    },
+                ],
+            },
+            TcpSequence {
+                sequence: vec![fixed(b"done")],
+            },
+        ],
+        servers: vec![TcpSequence {
+            sequence: vec![
+                fixed(b"OK"),
+                TcpItem {
+                    var: "id".into(),
+                    ..Default::default()
+                },
+            ],
+        }],
+        errors: vec![TcpSequence {
+            sequence: vec![fixed(b"bad")],
+        }],
+    })
+}
+
+#[tokio::test]
+async fn raw_tcp_chain_orders_proxy_filter_custom_and_fragment() {
+    timeout(LIMIT, async {
+        let registry = TransportRegistry::new();
+        for version in [0, 1, 2] {
+            // From the socket: filter physical peer, consume PROXY, filter
+            // logical source, split custom handshake, then application bytes.
+            let masks = vec![
+                custom(),
+                fragment(),
+                filter(true, [192, 0, 2, 0], 24),
+                proxy(version),
+                filter(true, [127, 0, 0, 0], 8),
+            ];
+            let mut listener = registry.listen(listen(false, masks.clone())).await.unwrap();
+            let addr = ip(listener.local_addr());
+            let mut ctx = dial(false, addr, masks);
+            let source = "192.0.2.17:12345".parse().unwrap();
+            ctx.proxy_source = Some(source);
+            let (client, mut server) =
+                tokio::try_join!(registry.dial(ctx), listener.accept()).unwrap();
+            assert_eq!(ip(&server.peer_addr().unwrap().unwrap()), source);
+            assert_eq!(ip(&server.local_addr().unwrap().unwrap()), addr);
+            let data: Vec<_> = (0..=255).cycle().take(262_257).collect();
+            let (mut rx, mut tx) = client.split();
+            let mut echo = Vec::new();
+            tokio::join!(
+                async {
+                    tx.write_all(&data).await.unwrap();
+                    tx.shutdown().await.unwrap();
+                },
+                async {
+                    let (mut r, mut w) = tokio::io::split(&mut server);
+                    tokio::io::copy(&mut r, &mut w).await.unwrap();
+                    w.shutdown().await.unwrap();
+                },
+                async {
+                    rx.read_to_end(&mut echo).await.unwrap();
+                }
+            );
+            assert_eq!(echo, data);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn rejected_source_is_closed_and_accept_continues() {
+    timeout(LIMIT, async {
+        let registry = TransportRegistry::new();
+        let mut listener = registry
+            .listen(listen(
+                false,
+                vec![filter(false, [192, 0, 2, 1], 32), proxy(2)],
+            ))
+            .await
+            .unwrap();
+        let addr = ip(listener.local_addr());
+        let mut bad = dial(false, addr, vec![proxy(1)]);
+        bad.proxy_source = Some("192.0.2.1:17".parse().unwrap());
+        let mut rejected = registry.dial(bad).await.unwrap();
+        let good = registry
+            .dial(dial(false, addr, vec![proxy(2)]))
+            .await
+            .unwrap();
+        let accepted = listener.accept().await.unwrap();
+        assert_eq!(
+            ip(&accepted.peer_addr().unwrap().unwrap()),
+            ip(&good.local_addr().unwrap().unwrap())
+        );
+        assert_eq!(rejected.read(&mut [0]).await.unwrap(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn tcp_filter_closes_silent_peer_before_custom_handshake() {
+    timeout(LIMIT, async {
+        let registry = TransportRegistry::new();
+        let block = filter(false, [127, 0, 0, 0], 8);
+        for masks in [vec![block.clone(), custom()], vec![custom(), block]] {
+            let mut listener = registry.listen(listen(false, masks)).await.unwrap();
+            let mut peer = TcpStream::connect(ip(listener.local_addr())).await.unwrap();
+            let mut buf = [0];
+            tokio::select! {
+                _ = listener.accept() => panic!("a filtered socket must not finish accept"),
+                n = peer.read(&mut buf) => assert_eq!(n.unwrap(), 0),
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn bad_handshake_and_silent_peer_do_not_poison_listener() {
+    timeout(LIMIT, async {
+        let registry = TransportRegistry::new();
+        let mut ctx = listen(false, vec![proxy(2)]);
+        ctx.handshake_timeout = Duration::from_millis(150);
+        let mut listener = registry.listen(ctx).await.unwrap();
+        let addr = ip(listener.local_addr());
+        let mut malformed = TcpStream::connect(addr).await.unwrap();
+        malformed.write_all(b"wrong").await.unwrap();
+        assert!(matches!(
+            listener.accept().await,
+            Err(TransportError::InvalidMask(_))
+        ));
+        let _silent = TcpStream::connect(addr).await.unwrap();
+        let _valid = registry
+            .dial(dial(false, addr, vec![proxy(1)]))
+            .await
+            .unwrap();
+        listener.accept().await.unwrap();
+        assert!(matches!(
+            listener.accept().await,
+            Err(TransportError::TimedOut(_))
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn custom_error_sequence_and_dial_deadline() {
+    timeout(LIMIT, async {
+        let registry = TransportRegistry::new();
+        let mut listener = registry
+            .listen(listen(false, vec![custom()]))
+            .await
+            .unwrap();
+        let mut bad = TcpStream::connect(ip(listener.local_addr())).await.unwrap();
+        bad.write_all(b"wrongXYZ").await.unwrap();
+        assert!(matches!(
+            listener.accept().await,
+            Err(TransportError::InvalidMask(_))
+        ));
+        let mut error = [0; 3];
+        bad.read_exact(&mut error).await.unwrap();
+        assert_eq!(&error, b"bad");
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut ctx = dial(false, silent.local_addr().unwrap(), vec![custom()]);
+        ctx.timeout = Duration::from_millis(100);
+        assert!(matches!(
+            registry.dial(ctx).await,
+            Err(TransportError::TimedOut(_))
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn raw_fragment_hello_wire_bytes_after_proxy_and_before_plain_tail() {
+    timeout(LIMIT, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut f: fragment::Config = fragment().unpack().unwrap();
+        f.packets_to = 1;
+        let mut ctx = dial(false, addr, vec![TypedMessage::pack(&f), proxy(1)]);
+        ctx.proxy_source = Some("192.0.2.2:111".parse().unwrap());
+        let mut client = TransportRegistry::new().dial(ctx).await.unwrap();
+        let mut peer = listener.accept().await.unwrap().0;
+        let input = b"\x16\x03\x03\0\x06abcdefmore";
+        client.write_all(input).await.unwrap();
+        client.write_all(input).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut actual = Vec::new();
+        peer.read_to_end(&mut actual).await.unwrap();
+        let mut expected =
+            format!("PROXY TCP4 192.0.2.2 127.0.0.1 111 {}\r\n", addr.port()).into_bytes();
+        expected.extend(b"\x16\x03\x03\0\x01a\x16\x03\x03\0\x03bcd\x16\x03\x03\0\x02efmore");
+        expected.extend(input);
+        assert_eq!(actual, expected);
+    })
+    .await
+    .unwrap();
+}
+
+fn prefix() -> TypedMessage {
+    TypedMessage::pack(&UdpConfig {
+        client: vec![
+            UdpItem {
+                packet: b"request".to_vec(),
+                ..Default::default()
+            },
+            UdpItem {
+                rand: 4,
+                rand_min: 42,
+                rand_max: 42,
+                save: "token".into(),
+                ..Default::default()
+            },
+        ],
+        server: vec![
+            UdpItem {
+                packet: b"response".to_vec(),
+                ..Default::default()
+            },
+            UdpItem {
+                var: "token".into(),
+                ..Default::default()
+            },
+        ],
+    })
+}
+
+fn salamander() -> TypedMessage {
+    TypedMessage::pack(&salamander::Config {
+        password: "test".into(),
+    })
+}
+
+fn noise() -> TypedMessage {
+    TypedMessage::pack(&noise::Config {
+        items: vec![noise::Item {
+            packet: b"noise".to_vec(),
+            delay_min: 1,
+            delay_max: 1,
+            ..Default::default()
+        }],
+        ..Default::default()
+    })
+}
+
+#[tokio::test]
+async fn udp_echo_noise_custom_salamander_and_remote_hop() {
+    timeout(LIMIT, async {
+        let mut masks = vec![
+            prefix(),
+            noise(),
+            salamander(),
+            filter(true, [127, 0, 0, 0], 8),
+        ];
+        let server = raw::listen_udp(listen(true, masks.clone())).await.unwrap();
+        let addr = server.local_addr().unwrap();
+        masks.push(TypedMessage::pack(&udphop::Config {
+            remote_once: true,
+            interval_min: 5,
+            interval_max: 5,
+            remote_i_ps: vec!["127.0.0.1/32".into()],
+            remote_ports: vec![addr.port().into()],
+            ..Default::default()
+        }));
+        let client = raw::dial_udp(dial(true, "127.0.0.2:9".parse().unwrap(), masks))
+            .await
+            .unwrap();
+        assert_eq!(client.peer_addr().unwrap(), addr);
+        let mut buf = [0; 4096];
+        for data in [&b"ok"[..], &vec![42; 4000]] {
+            client.send(data).await.unwrap();
+            let (n, peer) = server.recv_from(&mut buf).await.unwrap();
+            assert_eq!(peer, client.local_addr().unwrap());
+            assert_eq!(&buf[..n], data);
+            server.send_to(&buf[..n], peer).await.unwrap();
+            let (n, peer) = client.recv_from(&mut buf).await.unwrap();
+            assert_eq!(peer, addr);
+            assert_eq!(&buf[..n], data);
+        }
+        assert!(client.send(&buf).await.is_err());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn udp_noise_only_traverses_subsequent_masks_and_is_not_silently_removed() {
+    timeout(LIMIT, async {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let wireguard = TypedMessage::pack(&header::Config {
+            id: 5,
+            ..Default::default()
+        });
+        let client = raw::dial_udp(dial(
+            true,
+            socket.local_addr().unwrap(),
+            vec![prefix(), noise(), wireguard],
+        ))
+        .await
+        .unwrap();
+        client.send(b"one").await.unwrap();
+        client.send(b"two").await.unwrap();
+        let mut buf = [0; 256];
+        for body in [&b"noise"[..], b"request****one", b"request****two"] {
+            let (n, peer) = socket.recv_from(&mut buf).await.unwrap();
+            assert_eq!(peer, client.local_addr().unwrap());
+            assert_eq!(&buf[..n], [&[4, 0, 0, 0][..], body].concat());
+        }
+        socket
+            .send_to(b"\x04\0\0\0responseXXXXbad", client.local_addr().unwrap())
+            .await
+            .unwrap();
+        socket
+            .send_to(b"\x04\0\0\0response****valid", client.local_addr().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(client.recv_from(&mut buf).await.unwrap().0, 5);
+        assert_eq!(&buf[..5], b"valid");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn udp_local_hop_wakes_reader_and_keeps_previous_port_for_late_replies() {
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap();
+    let hop = TypedMessage::pack(&udphop::Config {
+        local: true,
+        interval_min: 5,
+        interval_max: 5,
+        ..Default::default()
+    });
+    let client = raw::dial_udp(dial(true, addr, vec![hop])).await.unwrap();
+    let old = client.local_addr().unwrap();
+    let mut buf = [0; 8];
+    timeout(Duration::from_secs(30), async {
+        let (reply, ()) = tokio::join!(
+            biased;
+            client.recv_from(&mut buf),
+            async {
+                tokio::time::advance(Duration::from_secs(5)).await;
+                client.send(b"ping").await.unwrap();
+                let (_, new) = server.recv_from(&mut [0; 4]).await.unwrap();
+                assert_ne!(old, new);
+                assert_eq!(new, client.local_addr().unwrap());
+                server.send_to(b"pong", new).await.unwrap();
+            }
+        );
+        assert_eq!(reply.unwrap(), (4, addr));
+        assert_eq!(&buf[..4], b"pong");
+        server.send_to(b"late", old).await.unwrap();
+        assert_eq!(client.recv_from(&mut buf).await.unwrap(), (4, addr));
+        assert_eq!(&buf[..4], b"late");
+    })
+    .await
+    .unwrap();
+    drop(client);
+    UdpSocket::bind(old).await.unwrap();
+}
+
+#[tokio::test]
+async fn udp_rejects_truncated_headers_and_oversized_wire_before_user_buffer_truncation() {
+    timeout(LIMIT, async {
+        let mask = TypedMessage::pack(&header::Config {
+            id: 5,
+            ..Default::default()
+        });
+        let server = raw::listen_udp(listen(true, vec![mask])).await.unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        peer.connect(server.local_addr().unwrap()).await.unwrap();
+        let mut wire = vec![0; 4097];
+        wire[0] = 4;
+        peer.send(&wire[..3]).await.unwrap();
+        peer.send(&wire).await.unwrap();
+        wire[4..7].copy_from_slice(b"ok!");
+        peer.send(&wire[..4096]).await.unwrap();
+        let mut out = [0; 2];
+        assert_eq!(
+            server.recv_from(&mut out).await.unwrap(),
+            (2, peer.local_addr().unwrap())
+        );
+        assert_eq!(&out, b"ok");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn udp_gecko_long_and_short_headers_roundtrip() {
+    timeout(LIMIT, async {
+        let masks = vec![
+            TypedMessage::pack(&salamander::GeckoConfig {
+                password: "password".into(),
+                ..Default::default()
+            }),
+            salamander(),
+        ];
+        let server = raw::listen_udp(listen(true, masks.clone())).await.unwrap();
+        let client = raw::dial_udp(dial(true, server.local_addr().unwrap(), masks))
+            .await
+            .unwrap();
+        let mut out = vec![0; 4096];
+        for payload in [
+            vec![0xc0; 1252],
+            vec![0x40; 1452],
+            vec![0x80],
+            vec![0xff; 4011],
+        ] {
+            client.send(&payload).await.unwrap();
+            let (n, peer) = server.recv_from(&mut out).await.unwrap();
+            assert_eq!(&out[..n], payload);
+            server.send_to(&out[..n], peer).await.unwrap();
+            let (n, _) = client.recv_from(&mut out).await.unwrap();
+            assert_eq!(&out[..n], payload);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn udp_filter_rejects_source_but_only_on_server() {
+    let masks = vec![filter(false, [127, 0, 0, 0], 8)];
+    let server = raw::listen_udp(listen(true, masks.clone())).await.unwrap();
+    let client = raw::dial_udp(dial(true, server.local_addr().unwrap(), masks))
+        .await
+        .unwrap();
+    let mut buf = [0; 8];
+    client.send(b"drop").await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(80), server.recv_from(&mut buf))
+            .await
+            .is_err()
+    );
+    server
+        .send_to(b"pass", client.local_addr().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        timeout(LIMIT, client.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap()
+            .0,
+        4
+    );
+    assert_eq!(&buf[..4], b"pass");
+}
+
+#[tokio::test]
+async fn unsupported_and_malformed_masks_fail_before_io() {
+    let registry = TransportRegistry::new();
+    let unsupported = TypedMessage::pack(&sudoku::Config::default());
+    for msg in [
+        unsupported.clone(),
+        proxy(3),
+        TypedMessage::pack(&fragment::Config::default()),
+        filter(true, [0; 4], 33),
+        TypedMessage {
+            value: vec![0xff],
+            ..proxy(2)
+        },
+    ] {
+        let ctx = dial(false, "127.0.0.1:0".parse().unwrap(), vec![msg.clone()]);
+        assert!(matches!(
+            registry.dial(ctx).await,
+            Err(TransportError::InvalidMask(_) | TransportError::UnsupportedSetting(_))
+        ));
+        assert!(registry.listen(listen(false, vec![msg])).await.is_err());
+    }
+    let hop = TypedMessage::pack(&udphop::Config {
+        remote: true,
+        interval_min: 5,
+        interval_max: 5,
+        ..Default::default()
+    });
+    assert!(
+        raw::listen_udp(listen(true, vec![hop.clone()]))
+            .await
+            .is_err()
+    );
+    for udp in [
+        vec![hop, salamander()],
+        vec![unsupported],
+        vec![salamander(); 17],
+        vec![
+            TypedMessage::pack(&noise::Config {
+                items: vec![noise::Item {
+                    packet: vec![42; 4096],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            salamander(),
+        ],
+        vec![TypedMessage::pack(&noise::Config {
+            script: "return {}".into(),
+            ..Default::default()
+        })],
+        vec![TypedMessage::pack(&noise::Config {
+            items: vec![noise::Item {
+                rand_max: i64::MAX,
+                ..Default::default()
+            }],
+            ..Default::default()
+        })],
+        vec![TypedMessage::pack(&salamander::GeckoConfig {
+            password: "abcd".into(),
+            max_packet_size: 2049,
+            ..Default::default()
+        })],
+    ] {
+        assert!(
+            FinalMask {
+                udp,
+                ..Default::default()
+            }
+            .udp_chain()
+            .is_err()
+        );
+    }
+}

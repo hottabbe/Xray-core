@@ -3,7 +3,6 @@
 
 mod arq;
 mod listener;
-mod mask;
 mod session;
 #[cfg(test)]
 mod tests;
@@ -18,16 +17,19 @@ use std::{
     },
 };
 
-use tokio::{net::UdpSocket, sync::Semaphore};
+use tokio::sync::Semaphore;
 use xrustcore_core::async_trait;
-use xrustcore_net::{Address, Destination, DialOptions, Network};
+use xrustcore_net::{Destination, Network};
 use xrustcore_proto::xray::transport::internet::kcp::Config;
 
 use crate::{
     BoxStream, DialContext, MemoryStreamConfig, SecurityType, StreamDialer, TransportError,
-    TransportSettings, raw, stream::with_budget, tls, unified_protocol_name,
+    TransportSettings,
+    finalmask::{PacketIo, UdpChain},
+    raw,
+    stream::with_budget,
+    tls, unified_protocol_name,
 };
-use mask::Masks;
 use session::Driver;
 use wire::Segment;
 
@@ -75,12 +77,10 @@ impl MemoryStreamConfig {
 }
 
 impl Settings {
-    fn parse(config: &MemoryStreamConfig) -> Result<(Self, Masks), TransportError> {
+    fn parse(config: &MemoryStreamConfig) -> Result<(Self, UdpChain), TransportError> {
         use TransportError::{InvalidConfig, UnsupportedSetting};
         raw::validate_security(config)?;
-        if !config.finalmask.tcp.is_empty() {
-            return Err(UnsupportedSetting("mKCP TCP masks"));
-        }
+        config.finalmask.tcp_chain()?;
         if config.quic_params.is_some() {
             return Err(UnsupportedSetting("mKCP quicParams"));
         }
@@ -125,7 +125,7 @@ impl Settings {
             multiplier: c.cwnd_multiplier as usize,
             send_buffer: (c.max_sending_window as usize / mtu).min(limit),
         };
-        Ok((settings, Masks::parse(&config.finalmask.udp, mtu)?))
+        Ok((settings, config.finalmask.udp_chain_for(mtu)?))
     }
 }
 
@@ -141,28 +141,19 @@ fn udp(dest: &Destination) -> Result<Destination, TransportError> {
 }
 
 struct Endpoint {
-    socket: UdpSocket,
+    socket: PacketIo,
     local: SocketAddr,
     settings: Settings,
-    masks: Masks,
     memory: Arc<Semaphore>,
-    connected: bool,
 }
 
 impl Endpoint {
-    fn new(
-        socket: UdpSocket,
-        settings: Settings,
-        masks: Masks,
-        connected: bool,
-    ) -> io::Result<Self> {
+    fn new(socket: PacketIo, settings: Settings) -> io::Result<Self> {
         Ok(Self {
             local: socket.local_addr()?,
             socket,
-            masks,
             settings,
             memory: Arc::new(Semaphore::new(RECEIVE_BUDGET)),
-            connected,
         })
     }
 
@@ -173,30 +164,23 @@ impl Endpoint {
         segment: &Segment,
         buf: &mut Vec<u8>,
     ) -> io::Result<()> {
-        self.masks.begin(buf);
+        buf.clear();
         segment.encode(conv, buf);
-        self.masks.seal(buf)?;
-        if self.connected {
-            self.socket.send(buf).await?;
-        } else {
-            self.socket.send_to(buf, peer).await?;
-        }
-        Ok(())
+        self.socket.send_buf(buf, peer).await
     }
 
     async fn receive(&self, buf: &mut [u8]) -> io::Result<(SocketAddr, u16, Vec<Segment>)> {
         loop {
             let (n, peer) = self.socket.recv_from(buf).await?;
             if n <= MAX_PACKET
-                && let Some(data) = self.masks.open(&mut buf[..n])
-                && let Some((conv, segments)) = wire::decode(data)
+                && let Some((conv, segments)) = wire::decode(&buf[..n])
             {
                 return Ok((peer, conv, segments));
             }
         }
     }
 
-    async fn client(&self, peer: SocketAddr, conv: u16, driver: Driver) {
+    async fn client(&self, conv: u16, driver: Driver) {
         let session = driver.session.clone();
         let mut buf = vec![0; READ_SIZE];
         tokio::select! {
@@ -204,7 +188,9 @@ impl Endpoint {
             () = async {
                 loop {
                     match self.receive(&mut buf).await {
-                        Ok((src, id, segments)) if src == peer && id == conv => session.input(segments),
+                        // The connected UDP socket enforces the current peer, which
+                        // may have changed since dial when udphop is configured.
+                        Ok((_, id, segments)) if id == conv => session.input(segments),
                         Ok(_) => {}
                         Err(error) => {
                             session.fail(error.kind());
@@ -222,39 +208,15 @@ impl StreamDialer for Mkcp {
     async fn dial(&self, ctx: DialContext) -> Result<BoxStream, TransportError> {
         with_budget(&ctx.cancel, ctx.timeout, async {
             let (settings, masks) = Settings::parse(&ctx.stream_config)?;
-            if let Some(tag) = ctx
-                .dialer_proxy
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or_else(|| ctx.stream_config.dialer_proxy())
-            {
-                return Err(TransportError::UnsupportedDialerProxy(tag.to_owned()));
-            }
-            raw::socket_options(ctx.stream_config.sockopt.as_ref(), false)?;
-            let mut dest = udp(&ctx.destination)?;
-            if let Some(ip) = ctx.resolved_addr {
-                if !matches!(dest.address, Address::Domain(_)) {
-                    return Err(TransportError::InvalidConfig(
-                        "resolved_addr requires a domain destination",
-                    ));
-                }
-                dest.address = ip.into();
-            }
+            let dest = udp(&ctx.destination)?;
             let client = if ctx.stream_config.security_type == SecurityType::Tls {
                 Some(tls::Client::prepare(&ctx).await?)
             } else {
                 None
             };
-            let socket = DialOptions {
-                connect_timeout: ctx.timeout,
-                address_family: ctx.address_family,
-                domain_strategy: ctx.resolve_strategy,
-                ..DialOptions::default()
-            }
-            .dial_udp(&dest)
-            .await?;
+            let socket = masks.dial(&ctx, dest).await?;
             let peer = socket.peer_addr()?;
-            let endpoint = Endpoint::new(socket, settings, masks, true)?;
+            let endpoint = Endpoint::new(socket, settings)?;
             let conv = self.0.fetch_add(1, Ordering::Relaxed);
             let (driver, stream) = Driver::open(&endpoint, peer, conv);
             // No separate handshake in mKCP. An initial PING also opens the
@@ -272,7 +234,7 @@ impl StreamDialer for Mkcp {
             tokio::spawn(async move {
                 tokio::select! {
                     () = cancel.cancelled() => {}
-                    () = endpoint.client(peer, conv, driver) => {}
+                    () = endpoint.client(conv, driver) => {}
                 }
             });
             let result = match client {

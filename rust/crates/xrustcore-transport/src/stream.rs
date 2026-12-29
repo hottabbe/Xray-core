@@ -102,6 +102,9 @@ pub struct DialContext {
     pub dialer_proxy: Option<String>,
     /// Use this IP instead of resolving a domain in the system resolver.
     pub resolved_addr: Option<IpAddr>,
+    /// Original inbound address for the PROXY protocol mask. Defaults to
+    /// the local endpoint of the connected socket.
+    pub proxy_source: Option<SocketAddr>,
     /// Resolution policy passed to xrustcore-net (currently the system resolver).
     pub resolve_strategy: DomainStrategy,
     pub address_family: AddressFamilyPreference,
@@ -122,6 +125,7 @@ impl DialContext {
             timeout: DialOptions::default().connect_timeout,
             dialer_proxy: None,
             resolved_addr: None,
+            proxy_source: None,
             resolve_strategy: DomainStrategy::AsIs,
             address_family: AddressFamilyPreference::System,
             hysteria_datagram: false,

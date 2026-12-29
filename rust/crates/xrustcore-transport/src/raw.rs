@@ -1,4 +1,4 @@
-//! RAW TCP and Unix stream sockets.
+//! RAW TCP and Unix streams, and packet-oriented RAW UDP sockets.
 
 use std::{sync::Arc, time::Duration};
 
@@ -17,7 +17,10 @@ use xrustcore_session::CancellationToken;
 
 use crate::{
     BoxStream, DialContext, ListenContext, Listener, MemoryStreamConfig, SecurityType, StreamAddr,
-    StreamDialer, StreamListener, TransportError, TransportSettings, stream::with_budget, tls,
+    StreamDialer, StreamListener, TransportError, TransportSettings,
+    finalmask::{PacketIo, TcpChain},
+    stream::with_budget,
+    tls,
 };
 
 // Do not let a silent ClientHello or HTTP request block the next accept, or create an
@@ -30,6 +33,45 @@ const MAX_HANDSHAKES: usize = 32;
 /// `xrustcore_net::listen_unix`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RawTransport;
+
+/// RAW UDP is packet-oriented; it does not use a `BoxStream` or start TLS.
+pub async fn dial_udp(ctx: DialContext) -> Result<PacketIo, TransportError> {
+    with_budget(&ctx.cancel, ctx.timeout, async {
+        validate_udp(&ctx.stream_config)?;
+        ctx.stream_config
+            .finalmask
+            .udp_chain()?
+            .dial(&ctx, ctx.destination.clone())
+            .await
+    })
+    .await
+}
+
+/// Bind an unconnected UDP socket. The caller owns the returned socket;
+/// cancellation applies until bind completes.
+pub async fn listen_udp(ctx: ListenContext) -> Result<PacketIo, TransportError> {
+    tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => Err(TransportError::Cancelled),
+        result = async {
+            validate_udp(&ctx.stream_config)?;
+            let masks = ctx.stream_config.finalmask.udp_chain()?;
+            masks.validate_server()?;
+            let options = socket_options(ctx.stream_config.sockopt.as_ref(),true)?;
+            masks.wrap_server(options.listen_udp(&ctx.bind).await?)
+        } => result,
+    }
+}
+
+fn validate_udp(config: &MemoryStreamConfig) -> Result<(), TransportError> {
+    validate_security(config)?;
+    if config.security_type != SecurityType::None {
+        return Err(TransportError::UnsupportedSecurity(config.security_type));
+    }
+    validate_raw(config)?;
+    config.finalmask.tcp_chain()?;
+    Ok(())
+}
 
 #[async_trait]
 impl StreamDialer for RawTransport {
@@ -66,6 +108,7 @@ pub(crate) async fn dial_raw(
     }
     let dest = &ctx.destination;
     socket_options(sockopt, dest.network == Network::Tcp)?;
+    let masks = ctx.stream_config.finalmask.tcp_chain()?;
 
     let resolved;
     let dest = match ctx.resolved_addr {
@@ -86,7 +129,7 @@ pub(crate) async fn dial_raw(
         None => dest,
     };
 
-    match dest.network {
+    let stream: BoxStream = match dest.network {
         Network::Tcp => {
             let options = DialOptions {
                 connect_timeout: ctx.timeout,
@@ -94,7 +137,7 @@ pub(crate) async fn dial_raw(
                 domain_strategy: ctx.resolve_strategy,
                 ..DialOptions::default()
             };
-            Ok(Box::new(options.dial_tcp(dest).await?))
+            Box::new(options.dial_tcp(dest).await?)
         }
         #[cfg(unix)]
         Network::Unix => {
@@ -110,10 +153,11 @@ pub(crate) async fn dial_raw(
                         error.into()
                     }
                 })?;
-            Ok(Box::new(stream))
+            Box::new(stream)
         }
-        other => Err(TransportError::UnsupportedNetwork(other)),
-    }
+        other => return Err(TransportError::UnsupportedNetwork(other)),
+    };
+    masks.wrap_client(stream, ctx.proxy_source).await
 }
 
 #[async_trait]
@@ -135,7 +179,7 @@ pub(crate) async fn listen(
     ctx: ListenContext,
     upgrade: Option<Arc<dyn Acceptor>>,
 ) -> Result<Box<dyn Listener>, TransportError> {
-    let (socket, server) = tokio::select! {
+    let (socket, masks, server) = tokio::select! {
         biased;
         () = ctx.cancel.cancelled() => return Err(TransportError::Cancelled),
         result = async {
@@ -143,15 +187,18 @@ pub(crate) async fn listen(
             if upgrade.is_none() {
                 validate_raw(&ctx.stream_config)?;
             }
+            let masks = ctx.stream_config.finalmask.tcp_chain()?;
             let server = if ctx.stream_config.security_type == SecurityType::Tls {
                 Some(tls::Server::prepare(&ctx).await?)
             } else {
                 None
             };
-            Ok::<_, TransportError>((bind_raw(&ctx).await?, server))
+            Ok::<_, TransportError>((bind_raw(&ctx).await?, masks, server))
         } => result?,
     };
-    Ok(Box::new(RawListener::new(socket, server, upgrade, ctx)?))
+    Ok(Box::new(RawListener::new(
+        socket, masks, server, upgrade, ctx,
+    )?))
 }
 
 async fn bind_raw(ctx: &ListenContext) -> Result<BoundSocket, TransportError> {
@@ -181,8 +228,8 @@ fn unix_path(dest: &Destination) -> Result<&str, TransportError> {
 
 pub(crate) fn validate_base(config: &MemoryStreamConfig) -> Result<(), TransportError> {
     validate_security(config)?;
-    if !config.finalmask.tcp.is_empty() || !config.finalmask.udp.is_empty() {
-        return Err(TransportError::UnsupportedSetting("finalmask"));
+    if !config.finalmask.udp.is_empty() {
+        config.finalmask.udp_chain()?;
     }
     Ok(())
 }
@@ -273,6 +320,7 @@ struct AcceptState {
 struct RawListener {
     socket: Arc<Mutex<Option<AcceptState>>>,
     address: StreamAddr,
+    masks: TcpChain,
     server: Option<tls::Server>,
     upgrade: Option<Arc<dyn Acceptor>>,
     handshake_timeout: Duration,
@@ -283,6 +331,7 @@ struct RawListener {
 impl RawListener {
     fn new(
         socket: BoundSocket,
+        masks: TcpChain,
         server: Option<tls::Server>,
         upgrade: Option<Arc<dyn Acceptor>>,
         ctx: ListenContext,
@@ -305,6 +354,7 @@ impl RawListener {
         Ok(Self {
             socket,
             address,
+            masks,
             server,
             upgrade,
             handshake_timeout: ctx.handshake_timeout,
@@ -345,9 +395,10 @@ impl Listener for RawListener {
                     }
                 }
                 stream = state.socket.accept(), if state.handshakes.len() < MAX_HANDSHAKES => {
-                    if self.server.is_none() && self.upgrade.is_none() {
+                    if self.masks.is_empty() && self.server.is_none() && self.upgrade.is_none() {
                         return stream;
                     }
+                    let masks = self.masks.clone();
                     let server = self.server.clone();
                     let upgrade = self.upgrade.clone();
                     let stream = stream?;
@@ -355,6 +406,9 @@ impl Listener for RawListener {
                     let timeout = self.handshake_timeout;
                     state.handshakes.spawn(async move {
                         with_budget(&cancel, timeout, async {
+                            let Some(stream) = masks.wrap_server(stream).await? else {
+                                return Ok(None); // filtered: keep accepting
+                            };
                             let stream = match server {
                                 Some(server) => server.accept(stream).await?,
                                 None => stream,

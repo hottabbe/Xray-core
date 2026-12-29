@@ -169,6 +169,36 @@ async fn tls_h3_streams_share_quic_and_allow_half_close() {
 }
 
 #[tokio::test]
+async fn quic_over_salamander_and_gecko() {
+    use xrustcore_proto::xray::transport::internet::finalmask::salamander;
+    timeout(LIMIT, async {
+        for mask in [
+            TypedMessage::pack(&salamander::Config {
+                password: "test".into(),
+            }),
+            TypedMessage::pack(&salamander::GeckoConfig {
+                password: "test".into(),
+                ..Default::default()
+            }),
+        ] {
+            let (mut server, mut client) = pair(settings("secret"));
+            client.finalmask.udp = vec![mask.clone()];
+            server.finalmask.udp = vec![mask];
+            let registry = TransportRegistry::new();
+            let mut listener = registry.listen(bind(server)).await.unwrap();
+            let addr = ip(listener.local_addr());
+            let a = registry.dial(dial(addr, client)).await.unwrap();
+            let b = listener.accept().await.unwrap();
+            echo(a, b, 100_003).await;
+            listener.close().await;
+            UdpSocket::bind(addr).await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn udp_interconn_preserves_messages_and_rewrites_only_session_id() {
     timeout(LIMIT, async {
         let (server, client) = pair(settings("secret"));

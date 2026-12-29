@@ -126,6 +126,7 @@ struct Entry<T> {
     config: Weak<MemoryStreamConfig>,
     destination: Destination,
     resolved: Option<IpAddr>,
+    proxy_source: Option<SocketAddr>,
     family: AddressFamilyPreference,
     strategy: DomainStrategy,
     slot: Arc<Mutex<T>>,
@@ -147,6 +148,7 @@ impl<T: Default> Endpoints<T> {
                 entry.config.ptr_eq(&config)
                     && entry.destination == ctx.destination
                     && entry.resolved == ctx.resolved_addr
+                    && entry.proxy_source == ctx.proxy_source
                     && entry.family == ctx.address_family
                     && entry.strategy == ctx.resolve_strategy
             })
@@ -158,6 +160,7 @@ impl<T: Default> Endpoints<T> {
             config,
             destination: ctx.destination.clone(),
             resolved: ctx.resolved_addr,
+            proxy_source: ctx.proxy_source,
             family: ctx.address_family,
             strategy: ctx.resolve_strategy,
             slot: Arc::default(),

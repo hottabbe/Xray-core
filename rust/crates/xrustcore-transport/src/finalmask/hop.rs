@@ -1,0 +1,273 @@
+//! The Go HandleDial mask is client-only and must be nearest the socket.
+//! Selection is random with replacement, including the first datagram.
+
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
+
+use tokio::{net::UdpSocket, sync::watch, time::Instant};
+use xrustcore_net::{Destination, DialOptions, Network, Port};
+use xrustcore_util::fill_random;
+
+use super::{InvalidMask, TransportError, proto::udphop::Config, range};
+
+struct Prefix {
+    ip: IpAddr,
+    bits: u32,
+}
+
+impl Prefix {
+    fn parse(s: &str) -> Result<Self, TransportError> {
+        const BAD: TransportError = InvalidMask("invalid udphop remote prefix");
+        let (ip, bits) = s.split_once('/').ok_or(BAD)?;
+        let ip: IpAddr = ip.parse().map_err(|_| BAD)?;
+        let bits = bits.parse().map_err(|_| BAD)?;
+        if bits > if ip.is_ipv4() { 32 } else { 128 } {
+            return Err(BAD);
+        }
+        Ok(Self { ip, bits })
+    }
+
+    fn sample(&self) -> io::Result<IpAddr> {
+        let mut bytes = [0; 16];
+        fill_random(&mut bytes)?;
+        let random = u128::from_be_bytes(bytes);
+        let mask = u128::MAX.checked_shr(self.bits).unwrap_or(0);
+        Ok(match self.ip {
+            IpAddr::V6(v) => Ipv6Addr::from_bits((v.to_bits() & !mask) | (random & mask)).into(),
+            IpAddr::V4(v) => {
+                let mask = (mask >> 96) as u32;
+                Ipv4Addr::from_bits((v.to_bits() & !mask) | (random as u32 & mask)).into()
+            }
+        })
+    }
+}
+
+pub(super) struct Hop {
+    ips: Vec<Prefix>,
+    ports: Vec<u16>,
+    min: u64,
+    max: u64,
+    remote: bool,
+    local: bool,
+}
+
+impl Hop {
+    pub(super) fn new(config: Config) -> Result<Self, TransportError> {
+        range(config.interval_min, config.interval_max, i32::MAX.into())?;
+        if config.interval_min < 5 || !(config.local || config.remote || config.remote_once) {
+            return Err(InvalidMask(
+                "invalid udphop mode or interval below 5 seconds",
+            ));
+        }
+        let ips: Vec<Prefix> = config
+            .remote_i_ps
+            .iter()
+            .map(|s| Prefix::parse(s))
+            .collect::<Result<_, _>>()?;
+        if config.remote
+            && !config.local
+            && ips
+                .windows(2)
+                .any(|p| p[0].ip.is_ipv4() != p[1].ip.is_ipv4())
+        {
+            return Err(InvalidMask("switching IP family requires intervalLocal"));
+        }
+        let ports = config
+            .remote_ports
+            .into_iter()
+            .map(|p| {
+                u16::try_from(p)
+                    .ok()
+                    .filter(|p| *p != 0)
+                    .ok_or(InvalidMask("invalid udphop port"))
+            })
+            .collect::<Result<_, _>>()?;
+        let select = config.remote || config.remote_once;
+        Ok(Self {
+            ips: if select { ips } else { Vec::new() },
+            ports: if select { ports } else { Vec::new() },
+            min: config.interval_min as u64,
+            max: config.interval_max as u64,
+            remote: config.remote,
+            local: config.local,
+        })
+    }
+
+    fn choose(&self) -> io::Result<(Option<IpAddr>, Option<u16>)> {
+        let ip = fastrand::choice(self.ips.iter())
+            .map(Prefix::sample)
+            .transpose()?;
+        Ok((ip, fastrand::choice(self.ports.iter()).copied()))
+    }
+
+    pub(super) fn initial(&self, dest: &mut Destination) -> io::Result<()> {
+        let (ip, port) = self.choose()?;
+        if let Some(ip) = ip {
+            dest.address = ip.into();
+        }
+        if let Some(port) = port {
+            dest.port = Port::new(port);
+        }
+        Ok(())
+    }
+
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        (self.remote || self.local)
+            .then(|| Instant::now() + Duration::from_secs(fastrand::u64(self.min..=self.max)))
+    }
+
+    // Apply an elapsed interval at the next write, so idle connections need
+    // no background tasks. Never discard an existing socket if rebind fails.
+    pub(super) async fn update(
+        &self,
+        socket: &Socket,
+        next: &mut Option<Instant>,
+    ) -> io::Result<()> {
+        if next.is_some_and(|t| t <= Instant::now()) {
+            let mut peer = match socket {
+                Socket::Fixed(s) => s.peer_addr()?,
+                Socket::Rotating(pair, _) => pair.borrow().0.peer_addr()?,
+            };
+            if self.remote {
+                let (ip, port) = self.choose()?;
+                if let Some(ip) = ip {
+                    peer.set_ip(ip);
+                }
+                if let Some(port) = port {
+                    peer.set_port(port);
+                }
+            }
+            match socket {
+                Socket::Fixed(s) => s.connect(peer).await?,
+                Socket::Rotating(pair, options) => {
+                    let dest =
+                        Destination::new(Network::Udp, peer.ip().into(), Port::new(peer.port()))
+                            .map_err(io::Error::other)?;
+                    let new = options.dial_udp(&dest).await.map_err(io::Error::other)?;
+                    pair.send_modify(|(cur, prev)| {
+                        *prev = Some(std::mem::replace(cur, Arc::new(new)))
+                    });
+                }
+            }
+            *next = self.deadline();
+        }
+        Ok(())
+    }
+}
+
+// A reader already waiting on the old port must also start polling the new
+// one. As in Go, keep the previous port until the next local rotation.
+type Pair = (Arc<UdpSocket>, Option<Arc<UdpSocket>>);
+
+pub(super) enum Socket {
+    Fixed(UdpSocket),
+    Rotating(watch::Sender<Pair>, DialOptions),
+}
+
+impl Socket {
+    pub(super) fn client(socket: UdpSocket, hop: Option<&Hop>, options: DialOptions) -> Self {
+        if hop.is_some_and(|h| h.local) {
+            Self::Rotating(watch::Sender::new((Arc::new(socket), None)), options)
+        } else {
+            Self::Fixed(socket)
+        }
+    }
+
+    pub(super) fn local_addr(&self) -> io::Result<SocketAddr> {
+        match self {
+            Self::Fixed(s) => s.local_addr(),
+            Self::Rotating(pair, _) => pair.borrow().0.local_addr(),
+        }
+    }
+
+    pub(super) async fn write(&self, data: &[u8], peer: Option<SocketAddr>) -> io::Result<usize> {
+        match (self, peer) {
+            (Self::Fixed(s), Some(addr)) => s.send_to(data, addr).await,
+            (Self::Fixed(s), None) => s.send(data).await,
+            (Self::Rotating(pair, _), _) => {
+                let s = pair.borrow().0.clone();
+                s.send(data).await
+            }
+        }
+    }
+
+    pub(super) async fn recv_from(&self, data: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        let mut sockets = match self {
+            Self::Fixed(s) => return s.recv_from(data).await,
+            Self::Rotating(pair, _) => pair.subscribe(),
+        };
+        loop {
+            let (cur, prev) = sockets.borrow_and_update().clone();
+            let result = tokio::select! {
+                _ = sockets.changed() => continue,
+                ready = cur.readable() => { ready?; cur.try_recv_from(data) }
+                ready = async {
+                    match prev {
+                        Some(s) => s.readable().await.map(|_| s),
+                        None => std::future::pending().await,
+                    }
+                } => ready?.try_recv_from(data),
+            };
+            if !matches!(&result,Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
+                return result;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_bounds() {
+        assert!(Prefix::parse("::1/129").is_err());
+        assert!(Prefix::parse("127.0.0.1/33").is_err());
+        assert!(Prefix::parse("example.org").is_err());
+        for s in ["127.0.0.1/32", "2001:db8::1/128"] {
+            let p = Prefix::parse(s).unwrap();
+            assert_eq!(p.sample().unwrap(), p.ip);
+        }
+        for _ in 0..64 {
+            let p = Prefix::parse("127.0.0.0/25").unwrap();
+            let IpAddr::V4(ip) = p.sample().unwrap() else {
+                panic!()
+            };
+            assert_eq!(ip.to_bits() & !127, 0x7f000000);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rotation_uses_interval_not_packet_count() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let a = first.local_addr().unwrap();
+        let b = second.local_addr().unwrap();
+        socket.connect(a).await.unwrap();
+        let socket = Socket::Fixed(socket);
+        let local = socket.local_addr().unwrap();
+        let hop = Hop::new(Config {
+            remote: true,
+            interval_min: 5,
+            interval_max: 5,
+            remote_ports: vec![b.port().into()],
+            ..Default::default()
+        })
+        .unwrap();
+        let mut next = hop.deadline();
+        tokio::time::advance(Duration::from_secs(4)).await;
+        hop.update(&socket, &mut next).await.unwrap();
+        socket.write(b"1", None).await.unwrap();
+        assert_eq!(first.recv_from(&mut [0]).await.unwrap().1, local);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        hop.update(&socket, &mut next).await.unwrap();
+        socket.write(b"2", None).await.unwrap();
+        assert_eq!(second.recv_from(&mut [0]).await.unwrap().1, local);
+        assert_eq!(socket.local_addr().unwrap(), local);
+    }
+}

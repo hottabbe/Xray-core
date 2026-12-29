@@ -66,7 +66,7 @@ impl Server {
         ctx: ListenContext,
         cancel: CancellationToken,
     ) -> Result<Box<dyn Listener>, TransportError> {
-        let (mut settings, tls) = Settings::parse(&ctx.stream_config)?;
+        let (mut settings, tls, masks) = Settings::parse(&ctx.stream_config)?;
         let options = raw::socket_options(ctx.stream_config.sockopt.as_ref(), true)?;
         let bind = udp(&ctx.bind)?;
         if matches!(bind.address, Address::Domain(_)) {
@@ -106,7 +106,7 @@ impl Server {
         config.migration(false).max_incoming(64);
         let socket = options.listen_udp(&bind).await?;
         let local = socket.local_addr()?;
-        let socket = Socket::new(socket.into_std()?)?;
+        let socket = Socket::new(super::socket::wrap(socket, masks, false)?);
         let endpoint = Endpoint::new_with_abstract_socket(
             Default::default(),
             Some(config.clone()),

@@ -1,4 +1,4 @@
-//! The three HeaderConn masks produced by `infra/conf.MkcpLegacy`. On write
+//! A contiguous group of Go HeaderConn masks. On write
 //! apply them in config order, each around the previous result. Go reverses
 //! the list in NewFinalMask, then walks it backwards in headerManagerConn.
 
@@ -17,15 +17,16 @@ use xrustcore_proto::{
 };
 use xrustcore_util::fill_random;
 
+use super::{UDP_SIZE, proto::salamander, salamander::Salamander, unpack};
 use crate::TransportError::{self, InvalidConfig, UnsupportedSetting};
 
 const NONCE: usize = 12;
 const TAG: usize = 16;
-const UDP_SIZE: usize = 4096;
 
-pub(super) struct Masks {
+pub(crate) struct Headers {
     layers: Vec<Layer>,
-    prefix: usize,
+    pub(super) prefix: usize,
+    pub(super) overhead: usize,
     sequence: AtomicU32,
 }
 
@@ -33,6 +34,7 @@ enum Layer {
     Original,
     Aes(Box<LessSafeKey>),
     Header(Header),
+    Salamander(Salamander),
 }
 
 impl Layer {
@@ -41,56 +43,59 @@ impl Layer {
             Self::Original => 6,
             Self::Aes(_) => NONCE,
             Self::Header(header) => header.size(),
+            Self::Salamander(_) => 8,
         }
     }
 }
 
-impl Masks {
-    pub(super) fn parse(messages: &[TypedMessage], mtu: usize) -> Result<Self, TransportError> {
-        if messages.len() > 16 {
-            return Err(InvalidConfig("too many mKCP UDP masks"));
-        }
+impl Headers {
+    pub(super) fn supports(m: &TypedMessage) -> bool {
+        m.r#type == original::Config::full_name()
+            || m.r#type == aes128gcm::Config::full_name()
+            || m.r#type == header::Config::full_name()
+            || m.r#type == salamander::Config::full_name()
+    }
+
+    pub(crate) fn parse(messages: &[TypedMessage]) -> Result<Self, TransportError> {
         let mut layers = Vec::new();
         let mut prefix = 0;
         let mut tags = 0;
         for msg in messages {
             let layer = if msg.r#type == original::Config::full_name() {
-                msg.unpack::<original::Config>()?;
+                unpack::<original::Config>(msg)?;
                 Layer::Original
             } else if msg.r#type == aes128gcm::Config::full_name() {
-                let cfg: aes128gcm::Config = msg.unpack()?;
+                let cfg: aes128gcm::Config = unpack(msg)?;
                 let hash = digest::digest(&digest::SHA256, cfg.password.as_bytes());
                 let key = UnboundKey::new(&aead::AES_128_GCM, &hash.as_ref()[..16])
                     .map_err(|_| InvalidConfig("invalid mKCP AES key"))?;
                 tags += TAG;
                 Layer::Aes(Box::new(LessSafeKey::new(key)))
             } else if msg.r#type == header::Config::full_name() {
-                Layer::Header(Header::parse(msg.unpack()?)?)
+                Layer::Header(Header::parse(unpack(msg)?)?)
+            } else if msg.r#type == salamander::Config::full_name() {
+                let cfg: salamander::Config = unpack(msg)?;
+                Layer::Salamander(Salamander::new(&cfg.password)?)
             } else {
                 return Err(UnsupportedSetting("mKCP UDP mask"));
             };
             prefix += layer.prefix();
-            if prefix + tags + mtu > UDP_SIZE {
-                return Err(InvalidConfig("masked mKCP datagram exceeds 4096 bytes"));
-            }
             layers.push(layer);
         }
         Ok(Self {
             layers,
             prefix,
+            overhead: prefix + tags,
             sequence: AtomicU32::new(0),
         })
     }
 
-    pub(super) fn begin(&self, packet: &mut Vec<u8>) {
-        packet.clear();
-        packet.resize(self.prefix, 0);
-    }
-
-    pub(super) fn seal(&self, packet: &mut Vec<u8>) -> io::Result<()> {
-        if self.layers.is_empty() {
-            return Ok(());
+    pub(crate) fn seal(&self, packet: &mut Vec<u8>) -> io::Result<()> {
+        if packet.len() + self.overhead > UDP_SIZE {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
+        packet.resize(packet.len() + self.prefix, 0);
+        packet.rotate_right(self.prefix);
         let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
         let mut offset = self.prefix;
         for layer in &self.layers {
@@ -121,13 +126,14 @@ impl Masks {
                     packet.extend_from_slice(tag.as_ref());
                 }
                 Layer::Header(header) => header.write(&mut packet[offset..end], sequence),
+                Layer::Salamander(s) => s.seal(&mut packet[offset..])?,
             }
         }
         Ok(())
     }
 
-    pub(super) fn open<'a>(&self, mut packet: &'a mut [u8]) -> Option<&'a [u8]> {
-        if !self.layers.is_empty() && packet.len() > UDP_SIZE {
+    pub(crate) fn open<'a>(&self, mut packet: &'a mut [u8]) -> Option<&'a [u8]> {
+        if packet.len() > UDP_SIZE {
             return None;
         }
         for layer in self.layers.iter().rev() {
@@ -158,6 +164,7 @@ impl Masks {
                     }
                     packet = body;
                 }
+                Layer::Salamander(s) => packet = s.open(packet)?,
             }
         }
         Some(packet)
@@ -202,7 +209,7 @@ impl Header {
     }
 
     fn write(&self, b: &mut [u8], sequence: u32) {
-        // begin() already zeroed the header, including uTP's four zero bytes.
+        // seal() already zeroed the header, including uTP's four zero bytes.
         match self {
             Self::Dns(bytes) => {
                 b.copy_from_slice(bytes);

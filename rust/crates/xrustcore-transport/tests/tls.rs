@@ -130,6 +130,36 @@ async fn pair(
     .unwrap()
 }
 
+#[tokio::test]
+async fn proxy_and_fragment_wrap_tcp_below_tls() {
+    use xrustcore_proto::xray::transport::internet::finalmask::{fragment, proxyprotocol};
+    let (identity, root) = self_signed(NAME);
+    let mut inbound = memory(&server(identity));
+    let mut outbound = memory(&client(vec![root]));
+    let masks = vec![
+        TypedMessage::pack(&fragment::Config {
+            packets_to: 1,
+            lengths_min: vec![31],
+            lengths_max: vec![31],
+            delays_min: vec![0],
+            delays_max: vec![0],
+            ..Default::default()
+        }),
+        TypedMessage::pack(&proxyprotocol::Config { version: 2 }),
+    ];
+    inbound.finalmask.tcp = masks.clone();
+    outbound.finalmask.tcp = masks;
+    let mut listener = TransportRegistry::new()
+        .listen(listen_ctx(inbound))
+        .await
+        .unwrap();
+    let (client, server) = pair(&mut *listener, Arc::new(outbound)).await;
+    let client = client.unwrap();
+    let server = server.unwrap();
+    assert!(client.tls_info().is_some() && server.tls_info().is_some());
+    exchange(client, server).await;
+}
+
 async fn handshake(listener: &mut dyn Listener, config: &Config) -> (BoxStream, BoxStream) {
     let (client, server) = pair(listener, Arc::new(memory(config))).await;
     (client.unwrap(), server.unwrap())

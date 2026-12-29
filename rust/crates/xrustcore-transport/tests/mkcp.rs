@@ -305,6 +305,36 @@ async fn legacy_header_chain_aes_and_original() {
 }
 
 #[tokio::test]
+async fn mixed_finalmask_chain_around_arq() {
+    use xrustcore_proto::xray::transport::internet::finalmask::{noise, salamander};
+    timeout(LIMIT, async {
+        let mut cfg = plain();
+        cfg.finalmask.udp = vec![
+            password("test"),
+            TypedMessage::pack(&noise::Config {
+                items: vec![noise::Item {
+                    packet: b"skip".to_vec(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            TypedMessage::pack(&salamander::Config {
+                password: "test".into(),
+            }),
+            header(5),
+        ];
+        let mut listener = listen(cfg.clone()).await;
+        let client = TransportRegistry::new()
+            .dial(dial(ip(listener.local_addr()), cfg))
+            .await
+            .unwrap();
+        echo(client, listener.accept().await.unwrap(), 65553).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn minimum_mtu_single_send_slot_and_zero_rates() {
     timeout(LIMIT, async {
         let cfg = config(Config {

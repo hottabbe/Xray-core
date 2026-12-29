@@ -31,7 +31,7 @@ pub enum TransportSettings {
     Typed(TypedMessage),
 }
 
-/// Preserved FinalMask configuration; masks are not applied by RAW yet.
+/// FinalMask messages in configuration order, compiled when opening a socket.
 #[derive(Clone, Debug, Default)]
 pub struct FinalMask {
     pub tcp: Vec<TypedMessage>,

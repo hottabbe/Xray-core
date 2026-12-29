@@ -37,6 +37,7 @@ impl StreamListener for Mkcp {
             () = cancel.cancelled() => return Err(TransportError::Cancelled),
             result = async {
                 let (settings, masks) = Settings::parse(&ctx.stream_config)?;
+                masks.validate_server()?;
                 let options = raw::socket_options(ctx.stream_config.sockopt.as_ref(), true)?;
                 let mut bind = udp(&ctx.bind)?;
                 if let Address::Domain(name) = &bind.address {
@@ -51,7 +52,7 @@ impl StreamListener for Mkcp {
                     None
                 };
                 let socket = options.listen_udp(&bind).await?;
-                Ok::<_, TransportError>((Endpoint::new(socket, settings, masks, false)?, server))
+                Ok::<_, TransportError>((Endpoint::new(masks.wrap_server(socket)?, settings)?, server))
             } => result?,
         };
         let address = StreamAddr::Ip(endpoint.local);

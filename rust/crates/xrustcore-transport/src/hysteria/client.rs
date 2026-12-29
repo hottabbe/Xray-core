@@ -69,7 +69,7 @@ impl StreamDialer for Hysteria {
 
 impl Client {
     async fn connect(ctx: &DialContext) -> Result<Self, TransportError> {
-        let (settings, tls) = Settings::parse(&ctx.stream_config)?;
+        let (settings, tls, masks) = Settings::parse(&ctx.stream_config)?;
         raw::socket_options(ctx.stream_config.sockopt.as_ref(), false)?;
         let mut dest = ctx.destination.clone();
         if let Some(ip) = ctx.resolved_addr {
@@ -101,10 +101,10 @@ impl Client {
         .await?;
         let peer = socket.peer_addr()?;
         let local = socket.local_addr()?;
-        let endpoint = Endpoint::new(
+        let endpoint = Endpoint::new_with_abstract_socket(
             endpoint_config,
             None,
-            socket.into_std()?,
+            super::socket::wrap(socket, masks, true)?,
             Arc::new(TokioRuntime),
         )?;
         let conn = endpoint
