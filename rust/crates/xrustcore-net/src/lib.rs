@@ -5,6 +5,7 @@
 
 mod codec;
 mod dial;
+mod keepalive;
 mod listen;
 mod socket;
 
@@ -18,7 +19,11 @@ use std::{
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 pub use codec::AddressCodec;
-pub use dial::{AddressFamilyPreference, DialOptions, DomainStrategy, dial_tcp, dial_udp};
+pub use dial::{
+    AddressFamilyPreference, DialOptions, DomainStrategy, default_dial_timeout,
+    default_dial_timeout_with_env, dial_tcp, dial_udp,
+};
+pub use keepalive::{TcpKeepAliveConfig, TcpKeepAliveError, hray_tcp_keepalive};
 pub use listen::{ListenOptions, listen_tcp, listen_udp};
 pub use socket::{AddressAttempt, AddressAttempts, SocketError};
 #[cfg(unix)]

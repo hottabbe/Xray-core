@@ -12,9 +12,11 @@ serde = { workspace = true, features = ["derive"] }
 socket2 = "0.6"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
+xrustcore-util.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+socket2 = { version = "0.6", features = ["all"] }
 tokio = { workspace = true, features = ["io-util", "test-util"] }
 
 [target.'cfg(unix)'.dev-dependencies]

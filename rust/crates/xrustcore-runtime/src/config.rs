@@ -122,7 +122,13 @@ impl RuntimeConfig {
             .transpose()?
             .flatten();
         Ok(Self {
-            dispatcher: Arc::new(Dispatcher::new(outbounds, outbound_tags, router, dns)),
+            dispatcher: Arc::new(Dispatcher::new(
+                outbounds,
+                outbound_tags,
+                router,
+                dns,
+                xrustcore_net::default_dial_timeout_with_env(env),
+            )),
             inbounds,
             log: apps.log.unwrap_or_default(),
             stats,

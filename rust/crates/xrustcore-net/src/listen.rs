@@ -1,10 +1,10 @@
 use std::{future::Future, io, net::SocketAddr};
 
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::net::{TcpListener, UdpSocket};
 
 use crate::{
-    Destination, Network, SocketError,
+    Destination, Network, SocketError, TcpKeepAliveConfig,
     socket::{resolve, try_addresses},
 };
 
@@ -32,8 +32,20 @@ pub async fn listen_udp(bind: &Destination) -> Result<UdpSocket, SocketError> {
 impl ListenOptions {
     /// Binds a TCP listener, using `SO_REUSEADDR` on Unix.
     pub async fn listen_tcp(&self, bind: &Destination) -> Result<TcpListener, SocketError> {
+        self.listen_tcp_with_keepalive(bind, TcpKeepAliveConfig::default())
+            .await
+    }
+
+    /// Sets the TCP keepalive policy on the listening socket for inheritance
+    /// by accepted connections on platforms that support it.
+    pub async fn listen_tcp_with_keepalive(
+        &self,
+        bind: &Destination,
+        keepalive: TcpKeepAliveConfig,
+    ) -> Result<TcpListener, SocketError> {
         self.listen(bind, Network::Tcp, |address| async move {
             let socket = self.socket(address, Type::STREAM, Protocol::TCP)?;
+            keepalive.apply(&SockRef::from(&socket))?;
             // Windows SO_REUSEADDR may allow another listener to take over the port.
             #[cfg(unix)]
             socket.set_reuse_address(true)?;

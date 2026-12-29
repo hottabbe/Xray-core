@@ -36,6 +36,42 @@ async fn tcp_ipv4_echo() -> TestResult {
     tcp_echo(listener, &dial).await
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn tcp_applies_keepalive_to_outbound_and_accepted_sockets() -> TestResult {
+    use socket2::SockRef;
+    use xrustcore_net::hray_tcp_keepalive;
+
+    let bind = "127.0.0.1:0".parse()?;
+    let listener = listen_tcp(&bind).await?;
+    let destination = listener.local_addr()?.to_string().parse()?;
+    let client = dial_tcp(&destination, LIMIT).await?;
+    let (server, _) = timeout(LIMIT, listener.accept()).await??;
+    for socket in [SockRef::from(&client), SockRef::from(&server)] {
+        assert!(socket.keepalive()?);
+        assert_eq!(socket.tcp_keepalive_time()?, Duration::from_secs(120));
+        assert_eq!(socket.tcp_keepalive_interval()?, Duration::from_secs(60));
+    }
+    let disabled = hray_tcp_keepalive(Some(-1), None)?;
+    let listener = ListenOptions::default()
+        .listen_tcp_with_keepalive(&bind, disabled)
+        .await?;
+    let destination = listener.local_addr()?.to_string().parse()?;
+    let client = DialOptions {
+        connect_timeout: LIMIT,
+        ..DialOptions::default()
+    }
+    .dial_tcp_with_keepalive(&destination, hray_tcp_keepalive(Some(90), Some(20))?)
+    .await?;
+    let (server, _) = timeout(LIMIT, listener.accept()).await??;
+    let client = SockRef::from(&client);
+    assert!(client.keepalive()?);
+    assert_eq!(client.tcp_keepalive_time()?, Duration::from_secs(90));
+    assert_eq!(client.tcp_keepalive_interval()?, Duration::from_secs(20));
+    assert!(!SockRef::from(&server).keepalive()?);
+    Ok(())
+}
+
 #[tokio::test]
 async fn tcp_ipv6_echo_and_v6only_setting() -> TestResult {
     match TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).await {

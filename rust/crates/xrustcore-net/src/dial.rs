@@ -6,19 +6,36 @@ use std::{
 };
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
+use socket2::SockRef;
 use tokio::{
-    net::{TcpStream, UdpSocket},
+    net::{TcpSocket, TcpStream, UdpSocket},
     time::{Instant, sleep_until, timeout},
 };
+use xrustcore_util::PlatformEnv;
 
 use crate::{
-    AddressAttempt, AddressAttempts, Destination, Network, SocketError,
+    AddressAttempt, AddressAttempts, Destination, Network, SocketError, TcpKeepAliveConfig,
     socket::{DEFAULT_CONNECT_TIMEOUT, resolve, try_addresses},
 };
 
 const FALLBACK_DELAY: Duration = Duration::from_millis(300);
 const MIN_ATTEMPT_BUDGET: Duration = Duration::from_secs(2);
 const MAX_PARALLEL_ATTEMPTS: usize = 2;
+
+/// Default TCP dial timeout using the process environment.
+pub fn default_dial_timeout() -> Duration {
+    default_dial_timeout_with_env(&PlatformEnv::from_process_env())
+}
+
+/// Six seconds for `xray.hray.dial.fast=true` (or `XRAY_HRAY_DIAL_FAST=true`),
+/// otherwise sixteen seconds. The dotted spelling takes precedence.
+pub fn default_dial_timeout_with_env(env: &PlatformEnv) -> Duration {
+    if env.get("xray.hray.dial.fast") == Some("true") {
+        Duration::from_secs(6)
+    } else {
+        DEFAULT_CONNECT_TIMEOUT
+    }
+}
 
 /// Policy for domain lookups. M2 uses the OS resolver for all three variants.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -63,7 +80,7 @@ impl Default for DialOptions {
     fn default() -> Self {
         Self {
             happy_eyeballs: true,
-            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            connect_timeout: default_dial_timeout(),
             domain_strategy: DomainStrategy::AsIs,
             address_family: AddressFamilyPreference::System,
         }
@@ -88,6 +105,16 @@ pub async fn dial_udp(dest: &Destination) -> Result<UdpSocket, SocketError> {
 impl DialOptions {
     /// Dials a TCP stream, returning the first successful attempt.
     pub async fn dial_tcp(&self, dest: &Destination) -> Result<TcpStream, SocketError> {
+        self.dial_tcp_with_keepalive(dest, TcpKeepAliveConfig::default())
+            .await
+    }
+
+    /// Dials a TCP stream with a caller-supplied keepalive policy.
+    pub async fn dial_tcp_with_keepalive(
+        &self,
+        dest: &Destination,
+        keepalive: TcpKeepAliveConfig,
+    ) -> Result<TcpStream, SocketError> {
         self.with_deadline(dest, async {
             let started = Instant::now();
             let mut addresses = self.addresses(dest, Network::Tcp).await?;
@@ -100,9 +127,11 @@ impl DialOptions {
             } else {
                 1
             };
-            tcp_attempts(addresses, concurrency, budget, TcpStream::connect)
-                .await
-                .map_err(|attempts| connect_error(dest, attempts))
+            tcp_attempts(addresses, concurrency, budget, move |address| {
+                connect_with_keepalive(address, keepalive)
+            })
+            .await
+            .map_err(|attempts| connect_error(dest, attempts))
         })
         .await
     }
@@ -164,6 +193,19 @@ impl DialOptions {
             .await
             .map_err(|_| timed_out())?
     }
+}
+
+async fn connect_with_keepalive(
+    address: SocketAddr,
+    keepalive: TcpKeepAliveConfig,
+) -> io::Result<TcpStream> {
+    let socket = if address.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    keepalive.apply(&SockRef::from(&socket))?;
+    socket.connect(address).await
 }
 
 fn connect_error(dest: &Destination, attempts: AddressAttempts) -> SocketError {
@@ -255,6 +297,30 @@ mod tests {
     impl Drop for CountDrop<'_> {
         fn drop(&mut self) {
             self.0.set(self.0.get() + 1);
+        }
+    }
+
+    #[test]
+    fn fast_dial_requires_exact_true_and_honors_flag_precedence() {
+        for (flags, seconds) in [
+            (vec![], 16),
+            (vec![("xray.hray.dial.fast", "true")], 6),
+            (vec![("XRAY_HRAY_DIAL_FAST", "true")], 6),
+            (vec![("xray.hray.dial.fast", "TRUE")], 16),
+            (vec![("xray.hray.dial.fast", "1")], 16),
+            (
+                vec![
+                    ("xray.hray.dial.fast", "false"),
+                    ("XRAY_HRAY_DIAL_FAST", "true"),
+                ],
+                16,
+            ),
+        ] {
+            let env = flags.into_iter().collect();
+            assert_eq!(
+                default_dial_timeout_with_env(&env),
+                Duration::from_secs(seconds)
+            );
         }
     }
 

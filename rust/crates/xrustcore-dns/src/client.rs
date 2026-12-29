@@ -8,16 +8,17 @@ use std::time::Duration;
 
 use futures_util::stream::{FuturesOrdered, FuturesUnordered, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio::time::{self, Instant};
 use xrustcore_geodata::{GeoIpMatcher, GeoSiteMatcher};
 use xrustcore_net::{Address, Destination, Network, SocketError, dial_tcp, dial_udp};
 use xrustcore_util::fill_random;
 
-use crate::DnsError;
 use crate::wire::{
     MAX_MESSAGE_SIZE, Message, Name, RCode, RecordClass, RecordData, RecordType, matching_header,
 };
+use crate::{DnsError, TcpPoolConfig, tcp_pool::TcpPool};
 
 const MAX_CNAME_HOPS: usize = 16;
 
@@ -151,10 +152,15 @@ impl NameServer {
         Ok(())
     }
 
-    async fn lookup(&self, name: &Name, qtype: RecordType) -> Result<CachedAddresses, DnsError> {
+    async fn lookup(
+        &self,
+        name: &Name,
+        qtype: RecordType,
+        pool: &TcpPool,
+    ) -> Result<CachedAddresses, DnsError> {
         let mut retries_left = self.retries;
         loop {
-            let result = time::timeout(self.timeout, self.lookup_once(name, qtype))
+            let result = time::timeout(self.timeout, self.lookup_once(name, qtype, pool))
                 .await
                 .map_err(|_| DnsError::Timeout)
                 .and_then(|result| result);
@@ -179,12 +185,13 @@ impl NameServer {
         &self,
         name: &Name,
         qtype: RecordType,
+        pool: &TcpPool,
     ) -> Result<CachedAddresses, DnsError> {
         let mut current = name.clone();
         let mut visited = HashSet::from([current.clone()]);
         let mut alias_expiry = None;
         loop {
-            let response = self.exchange(current.clone(), qtype).await?;
+            let response = self.exchange(current.clone(), qtype, pool).await?;
             let rcode = response.rcode();
             if rcode != RCode::NO_ERROR {
                 return Err(DnsError::ResponseCode(rcode));
@@ -245,7 +252,12 @@ impl NameServer {
         }
     }
 
-    async fn exchange(&self, name: Name, qtype: RecordType) -> Result<Message, DnsError> {
+    async fn exchange(
+        &self,
+        name: Name,
+        qtype: RecordType,
+        pool: &TcpPool,
+    ) -> Result<Message, DnsError> {
         let mut id = [0; 2];
         fill_random(&mut id)?;
         let mut query = Message::query_name(name, qtype);
@@ -273,24 +285,50 @@ impl NameServer {
         }
 
         destination.network = Network::Tcp;
+        if let Some(mut stream) = pool.acquire(&destination) {
+            // Only a failed exchange on a reused socket earns a fresh dial;
+            // both exchanges are covered by the same outer attempt deadline.
+            if let Ok(bytes) = exchange_tcp(&mut stream, &request).await {
+                let response = parse_tcp_response(&bytes, &query)?;
+                pool.release(destination, stream);
+                return Ok(response);
+            }
+        }
         let mut stream = dial_tcp(&destination, self.timeout)
             .await
             .map_err(|err| match err {
                 SocketError::TimedOut { .. } => DnsError::Timeout,
                 other => DnsError::Socket(other),
             })?;
-        // to_bytes enforces the maximum length representable in TCP framing.
-        stream.write_u16(request.len() as u16).await?;
-        stream.write_all(&request).await?;
-        let len = stream.read_u16().await?;
-        let mut bytes = vec![0; usize::from(len)];
-        stream.read_exact(&mut bytes).await?;
-        let header = matching_header(&bytes, &query)?.ok_or(DnsError::ResponseMismatch)?;
-        if header.is_truncated() {
-            return Err(DnsError::TruncatedTcpResponse);
-        }
-        Message::parse(&bytes)
+        let bytes = exchange_tcp(&mut stream, &request).await?;
+        let response = parse_tcp_response(&bytes, &query)?;
+        pool.release(destination, stream);
+        Ok(response)
     }
+}
+
+async fn exchange_tcp(stream: &mut TcpStream, request: &[u8]) -> io::Result<Vec<u8>> {
+    // to_bytes enforces the maximum length representable in TCP framing.
+    stream.write_u16(request.len() as u16).await?;
+    stream.write_all(request).await?;
+    let len = stream.read_u16().await?;
+    if len == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty DNS over TCP response",
+        ));
+    }
+    let mut bytes = vec![0; usize::from(len)];
+    stream.read_exact(&mut bytes).await?;
+    Ok(bytes)
+}
+
+fn parse_tcp_response(bytes: &[u8], query: &Message) -> Result<Message, DnsError> {
+    let header = matching_header(bytes, query)?.ok_or(DnsError::ResponseMismatch)?;
+    if header.is_truncated() {
+        return Err(DnsError::TruncatedTcpResponse);
+    }
+    Message::parse(bytes)
 }
 
 /// Settings independent of application and protobuf configuration.
@@ -359,10 +397,12 @@ fn min_expiry(previous: Option<Instant>, current: Instant) -> Instant {
     previous.map_or(current, |previous| previous.min(current))
 }
 
-/// An asynchronous resolver. Share it to share its DNS cache.
+/// An asynchronous resolver. Share it to share its DNS cache and TCP pools.
+/// Dropping the client closes its idle connections.
 #[derive(Debug)]
 pub struct DnsClient {
     name_servers: Vec<NameServer>,
+    tcp_pools: Vec<TcpPool>,
     hosts: HashMap<Name, Vec<IpAddr>>,
     strategy: DomainStrategy,
     cache: Mutex<HashMap<CacheKey, CachedAddresses>>,
@@ -381,6 +421,14 @@ impl DnsClient {
     /// Validates destinations and host names. An empty nameserver list supports
     /// hosts-only resolution. Equivalent hosts keys are merged.
     pub fn new(config: DnsClientConfig) -> Result<Self, DnsError> {
+        Self::with_tcp_pool_config(config, TcpPoolConfig::default())
+    }
+
+    /// Creates a client with custom idle TCP limits for each nameserver.
+    pub fn with_tcp_pool_config(
+        config: DnsClientConfig,
+        tcp_pool: TcpPoolConfig,
+    ) -> Result<Self, DnsError> {
         for server in &config.name_servers {
             server.validate()?;
         }
@@ -396,6 +444,11 @@ impl DnsClient {
             ips.retain(|ip| unique.insert(*ip));
         }
         Ok(Self {
+            tcp_pools: config
+                .name_servers
+                .iter()
+                .map(|_| TcpPool::new(tcp_pool))
+                .collect(),
             name_servers: config.name_servers,
             hosts,
             strategy: config.strategy,
@@ -654,7 +707,7 @@ impl DnsClient {
             }
         }
 
-        let entry = server.lookup(name, qtype).await?;
+        let entry = server.lookup(name, qtype, &self.tcp_pools[index]).await?;
         if !cache_enabled {
             return Ok(entry.ips);
         }

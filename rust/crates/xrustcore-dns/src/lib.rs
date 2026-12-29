@@ -1,6 +1,7 @@
 //! DNS messages and a direct UDP/TCP resolver.
 
 pub mod client;
+mod tcp_pool;
 pub mod wire;
 
 use std::io;
@@ -9,6 +10,7 @@ use thiserror::Error;
 use xrustcore_net::SocketError;
 
 pub use client::{DnsClient, DnsClientConfig, DomainStrategy, HostMapping, HostValue, NameServer};
+pub use tcp_pool::TcpPoolConfig;
 use wire::RCode;
 
 /// Wire, configuration, or resolution failure.

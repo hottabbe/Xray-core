@@ -3,6 +3,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     sync::Arc,
+    time::Duration,
 };
 
 use tokio::{net::UdpSocket, time::timeout};
@@ -87,6 +88,7 @@ pub(crate) struct Dispatcher {
     tags: HashMap<String, usize>,
     router: Option<(Router, RoutingStrategy)>,
     dns: DnsClient,
+    dial_timeout: Duration,
     pub(crate) transports: TransportRegistry,
 }
 
@@ -96,12 +98,14 @@ impl Dispatcher {
         tags: HashMap<String, usize>,
         router: Option<(Router, RoutingStrategy)>,
         dns: DnsClient,
+        dial_timeout: Duration,
     ) -> Self {
         Self {
             outbounds,
             tags,
             router,
             dns,
+            dial_timeout,
             transports: TransportRegistry::new(),
         }
     }
@@ -189,6 +193,7 @@ impl Dispatcher {
     ) -> Result<BoxStream, ProxyError> {
         let mut ctx = DialContext::new(destination, stream, cancel);
         ctx.resolved_addr = resolved_addr;
+        ctx.timeout = self.dial_timeout;
         Ok(self.transports.dial(ctx).await.map_err(io::Error::other)?)
     }
 
