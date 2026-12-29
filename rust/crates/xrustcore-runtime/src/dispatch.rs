@@ -1,15 +1,16 @@
-use std::{collections::HashMap, io, sync::Arc};
+use std::{collections::HashMap, io, net::IpAddr, sync::Arc};
 
 use xrustcore_apps::log::{AccessRecord, AccessStatus, Logger};
-use xrustcore_core::async_trait;
+use xrustcore_core::{CancellationToken, async_trait};
 use xrustcore_dns::{DnsClient, DomainStrategy as Query};
 use xrustcore_net::{Address, Destination, Port};
 use xrustcore_proto::xray::{
     app::router::config::DomainStrategy as RoutingStrategy, transport::internet::DomainStrategy,
 };
-use xrustcore_proxy::{BoxStream, Connector, DirectConnector, ProxyError};
+use xrustcore_proxy::{BoxStream, Connector, ProxyError};
 use xrustcore_router::{RouteContext, Router};
 use xrustcore_session::Inbound;
+use xrustcore_transport::{DialContext, MemoryStreamConfig, TransportRegistry};
 
 use crate::stats::Traffic;
 
@@ -18,6 +19,7 @@ pub(crate) enum OutboundHandler {
         address: Option<Address>,
         port: Port,
         strategy: DomainStrategy,
+        stream: Arc<MemoryStreamConfig>,
     },
     Blackhole,
 }
@@ -33,7 +35,7 @@ pub(crate) struct Dispatcher {
     tags: HashMap<String, usize>,
     router: Option<(Router, RoutingStrategy)>,
     dns: DnsClient,
-    direct: DirectConnector,
+    pub(crate) transports: TransportRegistry,
 }
 
 impl Dispatcher {
@@ -48,7 +50,7 @@ impl Dispatcher {
             tags,
             router,
             dns,
-            direct: DirectConnector::default(),
+            transports: TransportRegistry::new(),
         }
     }
 
@@ -89,15 +91,15 @@ impl Dispatcher {
 
     async fn resolve_freedom(
         &self,
-        target: &mut Destination,
+        target: &Destination,
         strategy: DomainStrategy,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<IpAddr>> {
         use DomainStrategy::*;
         let Address::Domain(name) = &target.address else {
-            return Ok(());
+            return Ok(None);
         };
         let (preferred, fallback) = match strategy {
-            AsIs => return Ok(()),
+            AsIs => return Ok(None),
             UseIp | ForceIp => (Query::UseIP, None),
             UseIp4 | ForceIp4 => (Query::UseIPv4, None),
             UseIp6 | ForceIp6 => (Query::UseIPv6, None),
@@ -111,22 +113,31 @@ impl Dispatcher {
             result = self.dns.resolve_ip_restricted(name, fallback).await;
         }
         match result {
-            Ok(ips) => {
-                if let Some(&ip) = ips.first() {
-                    target.address = Address::from(ip);
-                }
-            }
+            Ok(ips) => Ok(ips.first().copied()),
             Err(error)
                 if matches!(
                     strategy,
                     ForceIp | ForceIp4 | ForceIp6 | ForceIp46 | ForceIp64
                 ) =>
             {
-                return Err(io::Error::other(error));
+                Err(io::Error::other(error))
             }
-            Err(_) => {} // UseIP strategies fall back to the system dialer.
+            Err(_) => Ok(None), // UseIP strategies fall back to the system dialer.
         }
-        Ok(())
+    }
+
+    /// Dial a transport endpoint before exchanging proxy protocol messages.
+    /// A DNS override does not replace the logical destination used for TLS.
+    pub(crate) async fn connect_stream(
+        &self,
+        stream: Arc<MemoryStreamConfig>,
+        destination: Destination,
+        resolved_addr: Option<IpAddr>,
+        cancel: CancellationToken,
+    ) -> Result<BoxStream, ProxyError> {
+        let mut ctx = DialContext::new(destination, stream, cancel);
+        ctx.resolved_addr = resolved_addr;
+        Ok(self.transports.dial(ctx).await.map_err(io::Error::other)?)
     }
 }
 
@@ -134,6 +145,7 @@ pub(crate) struct RoutedConnector {
     pub(crate) dispatcher: Arc<Dispatcher>,
     pub(crate) inbound: Inbound,
     pub(crate) logger: Arc<Logger>,
+    pub(crate) cancel: CancellationToken,
 }
 
 #[async_trait]
@@ -162,6 +174,7 @@ impl Connector for RoutedConnector {
                 address,
                 port,
                 strategy,
+                stream,
             } => {
                 self.log(&target, outbound, AccessStatus::Accepted, None);
                 if let Some(address) = address {
@@ -170,10 +183,10 @@ impl Connector for RoutedConnector {
                 if port.get() != 0 {
                     target.port = *port;
                 }
+                let resolved_addr = self.dispatcher.resolve_freedom(&target, *strategy).await?;
                 self.dispatcher
-                    .resolve_freedom(&mut target, *strategy)
-                    .await?;
-                self.dispatcher.direct.connect(target).await?
+                    .connect_stream(stream.clone(), target, resolved_addr, self.cancel.clone())
+                    .await?
             }
         };
         Ok(outbound.traffic.wrap(result))

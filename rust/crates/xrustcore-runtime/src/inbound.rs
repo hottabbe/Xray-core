@@ -6,19 +6,21 @@ use std::{
 };
 
 use tokio::{
-    net::{TcpListener, TcpStream},
     sync::Mutex as AsyncMutex,
     task::JoinSet,
     time::{sleep, timeout},
 };
 use xrustcore_apps::log::{Level, LogConfig, Logger};
 use xrustcore_core::{CancellationToken, Component, ComponentResult, async_trait};
-use xrustcore_net::{Destination, ListenOptions, Network, Port};
+use xrustcore_net::{Destination, Network, Port};
 use xrustcore_proxy::{
     http::server::{HttpServerConfig, handle_http},
     socks::server::{SocksServerConfig, handle_socks5},
 };
 use xrustcore_session::Inbound;
+use xrustcore_transport::{
+    BoxStream, ListenContext, Listener, MemoryStreamConfig, StreamAddr, TransportError,
+};
 
 use crate::{
     BoundInbound,
@@ -36,11 +38,20 @@ pub(crate) enum Protocol {
     Http(HttpServerConfig),
 }
 
+impl Protocol {
+    fn handshake_timeout(&self) -> Duration {
+        match self {
+            Self::Socks(config) => config.handshake_timeout,
+            Self::Http(config) => config.handshake_timeout,
+        }
+    }
+}
+
 pub(crate) struct InboundConfig {
     pub(crate) tag: String,
     pub(crate) protocol: Protocol,
     pub(crate) endpoints: Vec<Destination>,
-    pub(crate) options: ListenOptions,
+    pub(crate) stream: Arc<MemoryStreamConfig>,
     pub(crate) traffic: Traffic,
 }
 
@@ -80,9 +91,16 @@ impl Component for Listeners {
         let mut addresses = Vec::new();
         for inbound in &self.inbounds {
             for endpoint in &inbound.endpoints {
-                let listener = inbound
-                    .options
-                    .listen_tcp(endpoint)
+                let mut ctx = ListenContext::new(
+                    endpoint.clone(),
+                    inbound.stream.clone(),
+                    self.cancel.clone(),
+                );
+                ctx.handshake_timeout = inbound.protocol.handshake_timeout();
+                let listener = self
+                    .dispatcher
+                    .transports
+                    .listen(ctx)
                     .await
                     .map_err(|error| {
                         format!(
@@ -90,9 +108,14 @@ impl Component for Listeners {
                             inbound.tag
                         )
                     })?;
+                let addr = match listener.local_addr() {
+                    StreamAddr::Ip(addr) => *addr,
+                    #[cfg(unix)]
+                    StreamAddr::Unix(_) => return Err("expected a TCP listen address".into()),
+                };
                 addresses.push(BoundInbound {
                     tag: inbound.tag.clone(),
-                    addr: listener.local_addr()?,
+                    addr,
                 });
                 listeners.push((listener, inbound.clone()));
             }
@@ -140,7 +163,7 @@ impl Component for Listeners {
 }
 
 async fn accept_loop(
-    listener: TcpListener,
+    mut listener: Box<dyn Listener>,
     inbound: Arc<InboundConfig>,
     dispatcher: Arc<Dispatcher>,
     logger: Arc<Logger>,
@@ -158,8 +181,12 @@ async fn accept_loop(
             }
             result = listener.accept(), if connections.len() < MAX_CONNECTIONS_PER_LISTENER => {
                 match result {
-                    Ok((stream, peer)) => {
-                        connections.spawn(serve(stream, peer, inbound.clone(), dispatcher.clone(), logger.clone(), cancel.clone()));
+                    Ok(stream) => {
+                        connections.spawn(serve(stream, inbound.clone(), dispatcher.clone(), logger.clone(), cancel.clone()));
+                    }
+                    Err(TransportError::Cancelled) => break,
+                    Err(error @ (TransportError::TlsHandshake(_) | TransportError::TimedOut(_))) => {
+                        let _ = logger.log(Level::Debug, format_args!("inbound {:?} accept: {error}", inbound.tag));
                     }
                     Err(error) => {
                         let _ = logger.log(Level::Warning, format_args!("inbound {:?} accept: {error}", inbound.tag));
@@ -190,14 +217,26 @@ async fn accept_loop(
 }
 
 async fn serve(
-    stream: TcpStream,
-    peer: SocketAddr,
+    stream: BoxStream,
     inbound: Arc<InboundConfig>,
     dispatcher: Arc<Dispatcher>,
     logger: Arc<Logger>,
     cancel: CancellationToken,
 ) {
-    let local = stream.local_addr().ok().map(endpoint);
+    let peer = match stream.peer_addr() {
+        Ok(Some(StreamAddr::Ip(addr))) => addr,
+        _ => {
+            let _ = logger.log(
+                Level::Debug,
+                format_args!("inbound {:?}: missing TCP peer address", inbound.tag),
+            );
+            return;
+        }
+    };
+    let local = match stream.local_addr() {
+        Ok(Some(StreamAddr::Ip(addr))) => Some(endpoint(addr)),
+        _ => None,
+    };
     let connector = Arc::new(RoutedConnector {
         dispatcher,
         inbound: Inbound {
@@ -213,8 +252,9 @@ async fn serve(
             ..Inbound::default()
         },
         logger: logger.clone(),
+        cancel: cancel.clone(),
     });
-    let stream = inbound.traffic.wrap(Box::new(stream));
+    let stream = inbound.traffic.wrap(stream);
     let result = tokio::select! {
         biased;
         () = cancel.cancelled() => return,

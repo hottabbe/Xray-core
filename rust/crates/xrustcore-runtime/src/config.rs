@@ -9,7 +9,7 @@ use xrustcore_apps::{
     log::{DnsOutput, Level, LogConfig, LogOutput},
     stats::StatsRegistry,
 };
-use xrustcore_net::{Address, Destination, ListenOptions, Network, Port};
+use xrustcore_net::{Address, Destination, Network, Port};
 use xrustcore_proto::{
     Name, TypedMessage,
     xray::{
@@ -24,7 +24,8 @@ use xrustcore_proto::{
         core::{Config, InboundHandlerConfig, OutboundHandlerConfig},
         proxy::{freedom, http, socks},
         transport::internet::{
-            DomainStrategy, SocketConfig, StreamConfig, headers::noop::ConnectionConfig,
+            DomainStrategy, HappyEyeballsConfig, SocketConfig, StreamConfig,
+            headers::noop::ConnectionConfig, tls,
         },
     },
 };
@@ -32,7 +33,9 @@ use xrustcore_proxy::{
     http::server::HttpServerConfig,
     socks::server::{SocksAuth, SocksServerConfig},
 };
-use xrustcore_transport::{MemoryStreamConfig, TransportSettings, unified_protocol_name};
+use xrustcore_transport::{
+    MemoryStreamConfig, SecurityType, TransportError, TransportSettings, unified_protocol_name,
+};
 use xrustcore_util::PlatformEnv;
 
 use crate::{
@@ -310,7 +313,7 @@ fn parse_inbound(
         tag: inbound.tag.clone(),
         protocol,
         endpoints,
-        options: parse_stream(receiver.stream_settings, true)?,
+        stream: Arc::new(parse_stream(receiver.stream_settings, true)?),
         traffic: Traffic::inbound(stats, &inbound.tag, system),
     })
 }
@@ -326,6 +329,7 @@ fn parse_outbound(
     system: &Stats,
 ) -> SettingsResult<Outbound> {
     let mut socket_strategy = None;
+    let mut stream = None;
     if let Some(sender) = &outbound.sender_settings {
         let mut sender = sender.unpack::<SenderConfig>()?;
         if let Some(socket) = sender
@@ -335,11 +339,12 @@ fn parse_outbound(
         {
             socket_strategy = Some(std::mem::take(&mut socket.domain_strategy));
         }
-        parse_stream(sender.stream_settings, false)?;
+        stream = sender.stream_settings;
         if sender.via.is_some() || !sender.via_cidr.is_empty() || sender.target_strategy != 0 {
             return Err("unsupported outbound sendThrough or targetStrategy".into());
         }
     }
+    let stream = parse_stream(stream, false)?;
     let settings = outbound
         .proxy_settings
         .as_ref()
@@ -374,6 +379,7 @@ fn parse_outbound(
                 address,
                 port,
                 strategy,
+                stream: Arc::new(stream),
             }
         }
         [rule]
@@ -404,44 +410,62 @@ fn parse_outbound(
     })
 }
 
-fn parse_stream(config: Option<StreamConfig>, inbound: bool) -> SettingsResult<ListenOptions> {
+fn parse_stream(config: Option<StreamConfig>, inbound: bool) -> SettingsResult<MemoryStreamConfig> {
     let config = config.unwrap_or_default();
-    if !matches!(config.security_type.as_str(), "" | "none") {
-        return Err(format!("unsupported security {:?}", config.security_type).into());
-    }
     let protocol = unified_protocol_name(&config.protocol_name);
     if protocol != "raw" {
-        return Err(format!("unsupported transport {protocol:?}").into());
+        return Err(TransportError::UnsupportedTransport(protocol.to_owned()).into());
     }
-    let stream = MemoryStreamConfig::try_from(config)?;
+    let mut stream = MemoryStreamConfig::try_from(config)?;
+    match stream.security_type {
+        SecurityType::None => {}
+        SecurityType::Tls => {
+            stream
+                .security_settings
+                .as_ref()
+                .ok_or("missing TLS security settings (xray.transport.internet.tls.Config)")?
+                .unpack::<tls::Config>()?;
+        }
+        other => return Err(TransportError::UnsupportedSecurity(other).into()),
+    }
     if stream.address.is_some() || stream.port.get() != 0 || stream.quic_params.is_some() {
         return Err("unsupported RAW stream endpoint or QUIC settings".into());
     }
     if !stream.finalmask.tcp.is_empty() || !stream.finalmask.udp.is_empty() {
         return Err("unsupported RAW FinalMask".into());
     }
-    if let Some(TransportSettings::Raw(raw)) = stream.transport_settings {
+    if let Some(TransportSettings::Raw(raw)) = &stream.transport_settings {
         if raw.accept_proxy_protocol {
             return Err("unsupported RAW acceptProxyProtocol".into());
         }
-        if let Some(header) = raw.header_settings {
+        if let Some(header) = &raw.header_settings {
             if header.r#type != ConnectionConfig::full_name() {
                 return Err("unsupported RAW header".into());
             }
             header.unpack::<ConnectionConfig>()?;
         }
     }
-    let socket = stream.sockopt.unwrap_or_default();
-    let ipv6_only = inbound && socket.v6only;
-    if socket
-        != (SocketConfig {
-            v6only: ipv6_only,
-            ..SocketConfig::default()
-        })
-    {
-        return Err("unsupported RAW sockopt".into());
+    if let Some(socket) = &mut stream.sockopt {
+        // Build emits this default whenever a text config has sockopt.
+        if socket.happy_eyeballs
+            == Some(HappyEyeballsConfig {
+                interleave: 1,
+                max_concurrent_try: 4,
+                ..HappyEyeballsConfig::default()
+            })
+        {
+            socket.happy_eyeballs = None;
+        }
+        if *socket
+            != (SocketConfig {
+                v6only: inbound && socket.v6only,
+                ..SocketConfig::default()
+            })
+        {
+            return Err("unsupported RAW sockopt".into());
+        }
     }
-    Ok(ListenOptions { ipv6_only })
+    Ok(stream)
 }
 
 pub(crate) fn parse_ip(bytes: &[u8]) -> SettingsResult<IpAddr> {
