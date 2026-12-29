@@ -11,17 +11,29 @@ name = "xrustcore"
 path = "src/main.rs"
 
 [dependencies]
+blake3.workspace = true
+ml-dsa.workspace = true
+ml-kem.workspace = true
+rcgen.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+time.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
+x25519-dalek.workspace = true
+x509-parser.workspace = true
 xrustcore-config.workspace = true
 xrustcore-core.workspace = true
+xrustcore-proto.workspace = true
 xrustcore-runtime.workspace = true
 xrustcore-util.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "process", "time"] }
+x509-parser = { workspace = true, features = ["verify"] }
+xrustcore-proxy.workspace = true
 
 [lints]
 workspace = true

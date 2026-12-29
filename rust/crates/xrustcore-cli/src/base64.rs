@@ -1,12 +1,12 @@
 use std::{
     ffi::{OsStr, OsString},
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Write},
 };
 
 use xrustcore_util::base64::{decode_xray, encode_xray};
 
-use super::{CliError, CliResult, bad_flag, next_flag, write_line};
+use super::{CliError, CliResult, Flag, read_limited, write_line};
 
 const USAGE: &str = "Usage: xrustcore base64 <encode|decode> [arguments]\n\
                      Run 'xrustcore help base64 <command>' for details.";
@@ -41,20 +41,11 @@ pub(super) fn run(args: &[OsString]) -> CliResult {
         _ => return Err(CliError::Usage(USAGE.into())),
     };
     let mut gzip = false;
-    while let Some(flag) = next_flag(&mut args) {
-        gzip = match flag {
-            b"gzip" => true,
-            _ => match flag.strip_prefix(b"gzip=") {
-                Some(b"1" | b"t" | b"T" | b"true" | b"TRUE" | b"True") => true,
-                Some(b"0" | b"f" | b"F" | b"false" | b"FALSE" | b"False") => false,
-                Some(_) => {
-                    return Err(CliError::Usage(format!(
-                        "invalid boolean value for -gzip\n{usage}"
-                    )));
-                }
-                None => return Err(bad_flag(flag, usage)),
-            },
-        };
+    while let Some(flag) = Flag::next(&mut args, usage)? {
+        if flag.name != "gzip" {
+            return Err(flag.unknown());
+        }
+        gzip = flag.boolean()?;
     }
     match args {
         [input] if cmd == "encode" => encode(input, gzip),
@@ -67,15 +58,6 @@ pub(super) fn run(args: &[OsString]) -> CliResult {
 
 fn is_stdin(input: &OsStr) -> bool {
     input == "-" || input == "stdin:"
-}
-
-fn read_limited(reader: impl Read, limit: usize) -> io::Result<Vec<u8>> {
-    let mut data = Vec::new();
-    reader.take(limit as u64 + 1).read_to_end(&mut data)?;
-    if data.len() > limit {
-        return Err(io::Error::other(format!("input exceeds {limit} bytes")));
-    }
-    Ok(data)
 }
 
 fn encode(input: &OsStr, gzip: bool) -> CliResult {

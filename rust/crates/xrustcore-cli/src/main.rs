@@ -1,20 +1,37 @@
 //! XRustCore command-line entry point.
 
 mod base64;
+mod convert;
+mod keys;
 mod run;
+mod tls;
 
 use std::{
     env,
     ffi::OsString,
     fmt::Display,
-    io::{self, Write},
+    io::{self, Read, Write},
     process::ExitCode,
 };
 
 use xrustcore_util::Uuid;
 
-const USAGE: &str = "Usage: xrustcore run | --version | version | uuid | base64 | help [command]\n\
-                     Run 'xrustcore help <command>' for details.";
+const USAGE: &str = "Usage: xrustcore <command> [arguments]
+
+    run                 Run, test or dump configuration
+    version, --version  Print version
+    convert             Convert configs to protobuf or inspect messages as JSON
+    tls                 Generate certificates and calculate certificate hashes
+    uuid                Generate UUIDv4 or UUIDv5
+    x25519, wg          Generate X25519 or WireGuard keys
+    mlkem768, mldsa65   Generate ML-KEM-768 or ML-DSA-65 keys
+    vlessenc            Generate VLESS decryption/encryption pairs
+    base64              Encode and decode Base64
+    api                 gRPC management client (unsupported)
+
+Run 'xrustcore help <command>' for details.";
+const API: &str = "Usage: xrustcore api <command> [arguments]\n\
+                   api is unsupported: the gRPC management client is not implemented yet.";
 const UUID_USAGE: &str = "Usage: xrustcore uuid [-i \"example\"]\n\
                           Generate UUIDv4 (random) or UUIDv5 from a name of up to 30 bytes.";
 
@@ -60,9 +77,13 @@ fn run(argv: &[OsString]) -> CliResult {
         Some("-h" | "-help" | "--help") => write_line(USAGE),
         Some("uuid") => uuid(args),
         Some("base64") => base64::run(args),
+        Some("convert") => convert::run(args),
+        Some("tls") => tls::run(args),
+        Some("api") if args.first().is_some_and(|arg| arg == "help") => write_line(API),
+        Some("api") => Err(CliError::Failure(API.into())),
         Some("run") => run::execute(args),
         Some(flag) if flag.starts_with('-') => run::execute(argv),
-        _ => Err(CliError::Usage(USAGE.into())),
+        _ => keys::Command::parse(command)?.run(args),
     }
 }
 
@@ -73,6 +94,10 @@ fn help(args: &[OsString]) -> CliResult {
         [cmd] if cmd == "uuid" => write_line(UUID_USAGE),
         [cmd] if cmd == "run" => write_line(run::USAGE),
         [cmd, rest @ ..] if cmd == "base64" => base64::help(rest),
+        [cmd, rest @ ..] if cmd == "convert" => convert::help(rest),
+        [cmd, rest @ ..] if cmd == "tls" => tls::help(rest),
+        [cmd, ..] if cmd == "api" => write_line(API),
+        [cmd] => write_line(keys::Command::parse(cmd)?.usage()),
         _ => Err(CliError::Usage(USAGE.into())),
     }
 }
@@ -80,6 +105,34 @@ fn help(args: &[OsString]) -> CliResult {
 fn write_line(value: impl Display) -> CliResult {
     writeln!(io::stdout().lock(), "{value}")
         .map_err(|err| CliError::Failure(format!("failed to write output: {err}")))
+}
+
+fn read_limited(reader: impl Read, limit: usize) -> io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    reader.take(limit as u64 + 1).read_to_end(&mut data)?;
+    if data.len() > limit {
+        return Err(io::Error::other(format!("input exceeds {limit} bytes")));
+    }
+    Ok(data)
+}
+
+fn file_error(path: &str, error: &io::Error) -> String {
+    let reason = match error.kind() {
+        io::ErrorKind::NotFound => "no such file or directory".into(),
+        io::ErrorKind::PermissionDenied => "permission denied".into(),
+        io::ErrorKind::IsADirectory => "is a directory".into(),
+        io::ErrorKind::NotADirectory => "not a directory".into(),
+        _ => error.to_string(),
+    };
+    format!("open {path}: {reason}")
+}
+
+fn read_error(path: &str, error: &io::Error) -> String {
+    if error.kind() == io::ErrorKind::IsADirectory {
+        format!("read {path}: is a directory")
+    } else {
+        file_error(path, error)
+    }
 }
 
 // Go's flag.FlagSet accepts one or two hyphens, stops at the first positional
@@ -104,6 +157,51 @@ fn bad_flag(flag: &[u8], usage: &str) -> CliError {
     let name = flag.split(|&b| b == b'=').next().unwrap_or_default();
     let name = String::from_utf8_lossy(name);
     CliError::Usage(format!("flag provided but not defined: -{name}\n{usage}"))
+}
+
+struct Flag<'a> {
+    name: &'a str,
+    value: Option<&'a str>,
+    usage: &'static str,
+}
+
+impl<'a> Flag<'a> {
+    fn next(args: &mut &'a [OsString], usage: &'static str) -> Result<Option<Self>, CliError> {
+        let Some(flag) = next_flag(args) else {
+            return Ok(None);
+        };
+        let text = str::from_utf8(flag).map_err(|_| bad_flag(flag, usage))?;
+        let (name, value) = text
+            .split_once('=')
+            .map_or((text, None), |(k, v)| (k, Some(v)));
+        Ok(Some(Self { name, value, usage }))
+    }
+
+    fn string(&self, args: &mut &'a [OsString]) -> Result<&'a str, CliError> {
+        self.value
+            .or_else(|| args.split_off_first()?.to_str())
+            .ok_or_else(|| {
+                CliError::Usage(format!(
+                    "flag needs an argument: -{}\n{}",
+                    self.name, self.usage
+                ))
+            })
+    }
+
+    fn boolean(&self) -> Result<bool, CliError> {
+        match self.value {
+            None | Some("1" | "t" | "T" | "true" | "True" | "TRUE") => Ok(true),
+            Some("0" | "f" | "F" | "false" | "False" | "FALSE") => Ok(false),
+            Some(s) => Err(CliError::Usage(format!(
+                "invalid boolean value {s:?} for -{}\n{}",
+                self.name, self.usage
+            ))),
+        }
+    }
+
+    fn unknown(&self) -> CliError {
+        bad_flag(self.name.as_bytes(), self.usage)
+    }
 }
 
 fn uuid(mut args: &[OsString]) -> CliResult {

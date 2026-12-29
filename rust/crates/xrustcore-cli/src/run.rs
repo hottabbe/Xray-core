@@ -9,7 +9,7 @@ use xrustcore_config::{
 };
 use xrustcore_runtime::Runtime;
 
-use super::{CliError, CliResult, bad_flag, next_flag, write_line};
+use super::{CliError, CliResult, Flag, file_error, write_line};
 
 pub(super) const USAGE: &str = "Usage: xrustcore run [-test | -dump] [-c file] [-confdir dir] [-format auto|json|yaml|toml|protobuf]\n\
     Repeat -c or -config to merge files; use stdin: for standard input.\n\
@@ -20,41 +20,14 @@ pub(super) fn execute(mut args: &[OsString]) -> CliResult {
     let mut dir = None;
     let mut format = FormatArg::Auto;
     let (mut test, mut dump) = (false, false);
-    while let Some(flag) = next_flag(&mut args) {
-        let text = str::from_utf8(flag).map_err(|_| bad_flag(flag, USAGE))?;
-        let (key, value) = text
-            .split_once('=')
-            .map_or((text, None), |(k, v)| (k, Some(v)));
-        match key {
-            "test" | "dump" => {
-                let enabled = match value {
-                    None | Some("1" | "t" | "T" | "true" | "True" | "TRUE") => true,
-                    Some("0" | "f" | "F" | "false" | "False" | "FALSE") => false,
-                    Some(s) => {
-                        return Err(CliError::Usage(format!(
-                            "invalid boolean value {s:?} for -{key}\n{USAGE}"
-                        )));
-                    }
-                };
-                if key == "test" {
-                    test = enabled;
-                } else {
-                    dump = enabled;
-                }
-            }
-            "c" | "config" | "format" | "confdir" => {
-                let value = value
-                    .or_else(|| args.split_off_first()?.to_str())
-                    .ok_or_else(|| {
-                        CliError::Usage(format!("flag needs an argument: -{key}\n{USAGE}"))
-                    })?;
-                match key {
-                    "format" => format = FormatArg::parse_flag(value),
-                    "confdir" => dir = Some(value.into()),
-                    _ => files.push(value.to_string()),
-                }
-            }
-            _ => return Err(bad_flag(flag, USAGE)),
+    while let Some(flag) = Flag::next(&mut args, USAGE)? {
+        match flag.name {
+            "test" => test = flag.boolean()?,
+            "dump" => dump = flag.boolean()?,
+            "format" => format = FormatArg::parse_flag(flag.string(&mut args)?),
+            "confdir" => dir = Some(flag.string(&mut args)?.into()),
+            "c" | "config" => files.push(flag.string(&mut args)?.to_string()),
+            _ => return Err(flag.unknown()),
         }
     }
     if let Some(extra) = args.first() {
@@ -142,6 +115,16 @@ async fn serve(runtime: Runtime) -> CliResult {
 }
 
 fn config_error(err: ConfigError, paths: &str, sources: &[ConfigSource], dump: bool) -> CliError {
+    let message = config_message(err, sources, dump);
+    let message = if dump {
+        message
+    } else {
+        format!("Failed to start: main: failed to load config files: [{paths}] > {message}")
+    };
+    CliError::Config { message, dump }
+}
+
+pub(super) fn config_message(err: ConfigError, sources: &[ConfigSource], dump: bool) -> String {
     let origin = err.origin().unwrap_or_default();
     let format = sources.iter().find(|s| s.name == origin).map(|s| s.format);
     let file = format!(
@@ -151,7 +134,7 @@ fn config_error(err: ConfigError, paths: &str, sources: &[ConfigSource], dump: b
     let decode = |reason: &str| {
         format!("infra/conf/serial: failed to decode config: {file} > infra/conf/serial: {reason}")
     };
-    let message = match &err {
+    match &err {
         ConfigError::UnknownFormat { .. } if !dump => {
             format!("core: Failed to get format of {origin}")
         }
@@ -162,17 +145,11 @@ fn config_error(err: ConfigError, paths: &str, sources: &[ConfigSource], dump: b
             "core: Only one protobuf config file is allowed".into()
         }
         ConfigError::Read { error, .. } => {
-            let reason = match error.kind() {
-                io::ErrorKind::NotFound => "no such file or directory".into(),
-                io::ErrorKind::PermissionDenied => "permission denied".into(),
-                _ => error.to_string(),
-            };
+            let reason = file_error(origin, error);
             if format == Some(ConfigFormat::Protobuf) {
-                format!("open {origin}: {reason}")
+                reason
             } else {
-                format!(
-                    "infra/conf/serial: failed to read config: {file} > open {origin}: {reason}"
-                )
+                format!("infra/conf/serial: failed to read config: {file} > {reason}")
             }
         }
         ConfigError::UnsupportedFileExtension { .. } => {
@@ -213,11 +190,5 @@ fn config_error(err: ConfigError, paths: &str, sources: &[ConfigSource], dump: b
             }
         }
         _ => err.to_string(),
-    };
-    let message = if dump {
-        message
-    } else {
-        format!("Failed to start: main: failed to load config files: [{paths}] > {message}")
-    };
-    CliError::Config { message, dump }
+    }
 }
