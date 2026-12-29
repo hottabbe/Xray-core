@@ -1,8 +1,9 @@
-//! Configuration-driven TCP proxy runtime over RAW, WebSocket, HTTPUpgrade and gRPC, with optional TLS.
+//! Configuration-driven TCP and UDP proxy runtime.
 
 mod config;
 mod dispatch;
 mod dns;
+mod dokodemo;
 mod geo;
 mod inbound;
 mod routing;
@@ -13,6 +14,7 @@ use std::{net::SocketAddr, sync::Arc};
 use xrustcore_apps::stats::StatsRegistry;
 use xrustcore_config::{BuiltConfig, ConfigError, ConfigValue, build_config_with_env};
 use xrustcore_core::{CoreError, Instance};
+use xrustcore_net::Network;
 use xrustcore_proto::xray;
 use xrustcore_util::PlatformEnv;
 
@@ -34,6 +36,7 @@ pub enum RuntimeError {
 pub struct BoundInbound {
     pub tag: String,
     pub addr: SocketAddr,
+    pub network: Network,
 }
 
 /// One proxy instance. Construction validates configuration without opening

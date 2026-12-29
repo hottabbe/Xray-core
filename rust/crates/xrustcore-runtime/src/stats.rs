@@ -49,6 +49,18 @@ impl Traffic {
             traffic: self.clone(),
         })
     }
+
+    pub(crate) fn read(&self, n: usize) {
+        if let Some(counter) = &self.read {
+            counter.add(n as i64);
+        }
+    }
+
+    pub(crate) fn written(&self, n: usize) {
+        if let Some(counter) = &self.written {
+            counter.add(n as i64);
+        }
+    }
 }
 
 fn counter(
@@ -74,10 +86,8 @@ impl AsyncRead for Counted {
     ) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
         let result = Pin::new(&mut self.stream).poll_read(cx, buf);
-        if let Poll::Ready(Ok(())) = result
-            && let Some(counter) = &self.traffic.read
-        {
-            counter.add((buf.filled().len() - before) as i64);
+        if let Poll::Ready(Ok(())) = result {
+            self.traffic.read(buf.filled().len() - before);
         }
         result
     }
@@ -90,10 +100,8 @@ impl AsyncWrite for Counted {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let result = Pin::new(&mut self.stream).poll_write(cx, buf);
-        if let Poll::Ready(Ok(n)) = result
-            && let Some(counter) = &self.traffic.written
-        {
-            counter.add(n as i64);
+        if let Poll::Ready(Ok(n)) = result {
+            self.traffic.written(n);
         }
         result
     }

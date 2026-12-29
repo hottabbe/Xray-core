@@ -19,11 +19,11 @@ use xrustcore_proto::{
         },
         common::{
             log::Severity,
-            net::{IpOrDomain, PortRange, ip_or_domain},
+            net::{IpOrDomain, Network as ProtoNetwork, PortRange, ip_or_domain},
             protocol::User,
         },
         core::{Config, InboundHandlerConfig, OutboundHandlerConfig},
-        proxy::{freedom, http, socks, vless},
+        proxy::{dokodemo, freedom, http, socks, vless},
         transport::internet::{
             DomainStrategy, HappyEyeballsConfig, SocketConfig, StreamConfig,
             headers::noop::ConnectionConfig, tls,
@@ -44,8 +44,9 @@ use crate::{
     RuntimeError, SettingsResult,
     dispatch::{Dispatcher, Outbound, OutboundHandler},
     dns,
+    dokodemo::Dokodemo,
     geo::GeoAssets,
-    inbound::{InboundConfig, Protocol},
+    inbound::{InboundConfig, Protocol, SocksUdpSettings},
     routing,
     stats::Traffic,
 };
@@ -230,9 +231,6 @@ fn parse_inbound(
     let protocol = match settings.r#type.as_str() {
         "xray.proxy.socks.ServerConfig" => {
             let config = settings.unpack::<socks::ServerConfig>()?;
-            if config.udp_enabled {
-                return Err("unsupported SOCKS UDP listener".into());
-            }
             let mut server = SocksServerConfig {
                 auth: match socks::AuthType::try_from(config.auth_type)? {
                     socks::AuthType::NoAuth => SocksAuth::None,
@@ -243,7 +241,26 @@ fn parse_inbound(
             if let Some(timeout) = handshake(policy, config.user_level) {
                 server.handshake_timeout = timeout;
             }
-            Protocol::Socks(server)
+            let udp = if config.udp_enabled {
+                let bind_ip = config
+                    .address
+                    .map(parse_address)
+                    .transpose()?
+                    .map(|address| match address {
+                        Address::Ipv4(ip) => Ok(IpAddr::from(ip)),
+                        Address::Ipv6(ip) => Ok(IpAddr::from(ip)),
+                        _ => Err("expected an IP literal for SOCKS UDP bind"),
+                    })
+                    .transpose()?
+                    .filter(|ip| !ip.is_unspecified());
+                Some(SocksUdpSettings {
+                    bind_ip,
+                    idle_timeout: connection_idle(policy, config.user_level),
+                })
+            } else {
+                None
+            };
+            Protocol::Socks { server, udp }
         }
         "xray.proxy.http.ServerConfig" => {
             let config = settings.unpack::<http::ServerConfig>()?;
@@ -259,6 +276,9 @@ fn parse_inbound(
         }
         "xray.proxy.vless.inbound.Config" => {
             Protocol::Vless(parse_vless_inbound(settings.unpack()?, policy)?)
+        }
+        "xray.proxy.dokodemo.Config" => {
+            Protocol::Dokodemo(parse_dokodemo(settings.unpack()?, policy)?)
         }
         other => return Err(format!("unsupported inbound protocol {other:?}").into()),
     };
@@ -291,7 +311,7 @@ fn parse_inbound(
             return Err("unsupported listen address: expected an IP literal or localhost".into());
         }
     };
-    let mut ports = receiver.port_list.ok_or("missing TCP listen ports")?;
+    let mut ports = receiver.port_list.ok_or("missing listen ports")?;
     if ports.range.is_empty() {
         // The text schema encodes numeric port 0 as a present, empty list.
         ports.range.push(PortRange::default());
@@ -302,7 +322,7 @@ fn parse_inbound(
         let from = Port::try_from(range.from)?.get();
         let to = Port::try_from(range.to)?.get();
         if from > to {
-            return Err(format!("invalid TCP port range {from}-{to}").into());
+            return Err(format!("invalid listen port range {from}-{to}").into());
         }
         for port in from..=to {
             if seen.insert(port) {
@@ -321,6 +341,52 @@ fn parse_inbound(
         stream: Arc::new(parse_stream(receiver.stream_settings, true)?),
         traffic: Traffic::inbound(stats, &inbound.tag, system),
     })
+}
+
+fn parse_dokodemo(
+    config: dokodemo::Config,
+    policy: Option<&app::policy::Config>,
+) -> SettingsResult<Dokodemo> {
+    if config.follow_redirect || !config.port_map.is_empty() {
+        return Err("unsupported dokodemo followRedirect or portMap".into());
+    }
+    let (mut tcp, mut udp) = (false, false);
+    for network in config.allowed_networks {
+        match ProtoNetwork::try_from(network)? {
+            ProtoNetwork::Tcp => tcp = true,
+            ProtoNetwork::Udp => udp = true,
+            _ => return Err(format!("unsupported dokodemo network {network}").into()),
+        }
+    }
+    if !tcp && !udp {
+        return Err("dokodemo requires at least one network (tcp or udp)".into());
+    }
+    let address = parse_address(
+        config
+            .rewrite_address
+            .ok_or("missing dokodemo destination address")?,
+    )?;
+    let port = Port::try_from(config.rewrite_port)?;
+    if port.get() == 0 {
+        return Err("dokodemo destination port must be nonzero".into());
+    }
+    Ok(Dokodemo {
+        tcp,
+        udp,
+        address,
+        port,
+        dial_timeout: handshake(policy, config.user_level).unwrap_or(Duration::from_secs(20)),
+        idle_timeout: connection_idle(policy, config.user_level),
+    })
+}
+
+fn connection_idle(policy: Option<&app::policy::Config>, level: u32) -> Duration {
+    let idle = policy
+        .and_then(|policy| policy.level.get(&level))
+        .and_then(|policy| policy.timeout.as_ref())
+        .and_then(|timeout| timeout.connection_idle)
+        .map_or(300, |timeout| timeout.value);
+    Duration::from_secs(idle.into())
 }
 
 fn handshake(policy: Option<&app::policy::Config>, level: u32) -> Option<Duration> {

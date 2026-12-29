@@ -16,6 +16,7 @@ pub mod shadowsocks;
 pub mod shadowsocks_2022;
 pub mod socks;
 pub mod trojan;
+pub mod udp;
 pub mod vless;
 pub mod vmess;
 

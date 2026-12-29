@@ -1873,6 +1873,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "xrustcore-apps",
+ "xrustcore-buf",
  "xrustcore-config",
  "xrustcore-core",
  "xrustcore-dns",
