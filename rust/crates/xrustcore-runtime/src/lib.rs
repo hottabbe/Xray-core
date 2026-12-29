@@ -3,6 +3,7 @@
 mod config;
 mod dispatch;
 mod dns;
+mod dns_outbound;
 mod dokodemo;
 mod geo;
 mod inbound;

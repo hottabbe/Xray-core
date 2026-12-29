@@ -21,6 +21,8 @@ use crate::wire::{
 use crate::{DnsError, TcpPoolConfig, tcp_pool::TcpPool};
 
 const MAX_CNAME_HOPS: usize = 16;
+const HOSTS_TTL: u32 = 10;
+const SYSTEM_TTL: u32 = 300;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum DomainStrategy {
@@ -379,10 +381,24 @@ impl Default for DnsClientConfig {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct CachedAddresses {
     ips: Vec<IpAddr>,
     expires_at: Instant,
+}
+
+impl CachedAddresses {
+    fn new(ips: Vec<IpAddr>, ttl: u32) -> Result<Self, DnsError> {
+        Ok(Self {
+            ips: nonempty(ips)?,
+            expires_at: expiry(Instant::now(), ttl),
+        })
+    }
+
+    fn remaining_ttl(&self) -> u32 {
+        let remaining = self.expires_at.saturating_duration_since(Instant::now());
+        (remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0)) as u32
+    }
 }
 
 fn expiry(received_at: Instant, ttl: u32) -> Instant {
@@ -475,7 +491,7 @@ impl DnsClient {
         name: &str,
         strategy: DomainStrategy,
     ) -> Result<Vec<IpAddr>, DnsError> {
-        self.resolve(name, |ip| strategy.allows(ip)).await
+        Ok(self.resolve(name, |ip| strategy.allows(ip)).await?.ips)
     }
 
     /// Apply a caller's family restriction in addition to the configured strategy.
@@ -484,22 +500,51 @@ impl DnsClient {
         name: &str,
         strategy: DomainStrategy,
     ) -> Result<Vec<IpAddr>, DnsError> {
-        self.resolve(name, |ip| strategy.allows(ip) && self.strategy.allows(ip))
-            .await
+        Ok(self
+            .resolve(name, |ip| strategy.allows(ip) && self.strategy.allows(ip))
+            .await?
+            .ips)
+    }
+
+    /// Resolve one address family, respecting the configured query strategy,
+    /// and return the remaining TTL in seconds for the address set.
+    pub async fn resolve_record(
+        &self,
+        name: &Name,
+        qtype: RecordType,
+    ) -> Result<(Vec<IpAddr>, u32), DnsError> {
+        let strategy = match qtype {
+            RecordType::A => DomainStrategy::UseIPv4,
+            RecordType::AAAA => DomainStrategy::UseIPv6,
+            _ => return Err(DnsError::NoRecords),
+        };
+        let records = self
+            .resolve(name.as_str(), |ip| {
+                strategy.allows(ip) && self.strategy.allows(ip)
+            })
+            .await?;
+        let ttl = records.remaining_ttl();
+        Ok((records.ips, ttl))
     }
 
     async fn resolve(
         &self,
         name: &str,
         allows: impl Fn(IpAddr) -> bool + Copy,
-    ) -> Result<Vec<IpAddr>, DnsError> {
+    ) -> Result<CachedAddresses, DnsError> {
         if let Ok(ip) = name.parse::<IpAddr>() {
-            return nonempty(vec![ip].into_iter().filter(|&ip| allows(ip)).collect());
+            return CachedAddresses::new(
+                vec![ip].into_iter().filter(|&ip| allows(ip)).collect(),
+                0,
+            );
         }
         let mut name = Name::new(name)?;
         for _ in 0..=MAX_CNAME_HOPS {
             if let Some(ips) = self.hosts.get(&name) {
-                return nonempty(ips.iter().copied().filter(|&ip| allows(ip)).collect());
+                return CachedAddresses::new(
+                    ips.iter().copied().filter(|&ip| allows(ip)).collect(),
+                    HOSTS_TTL,
+                );
             }
             let mut ips = Vec::new();
             let mut alias = None;
@@ -523,7 +568,7 @@ impl DnsClient {
             } else if found {
                 let mut unique = HashSet::new();
                 ips.retain(|&ip| allows(ip) && unique.insert(ip));
-                return nonempty(ips);
+                return CachedAddresses::new(ips, HOSTS_TTL);
             } else {
                 return self.lookup(&name, allows).await;
             }
@@ -566,7 +611,7 @@ impl DnsClient {
         &self,
         name: &Name,
         allows: impl Fn(IpAddr) -> bool + Copy,
-    ) -> Result<Vec<IpAddr>, DnsError> {
+    ) -> Result<CachedAddresses, DnsError> {
         let candidates = self.candidates(name);
         let mut error = DnsError::NoNameServers;
         if self.parallel_query {
@@ -597,7 +642,7 @@ impl DnsClient {
         candidates: &[usize],
         name: &Name,
         allows: impl Fn(IpAddr) -> bool + Copy,
-    ) -> Result<Vec<IpAddr>, DnsError> {
+    ) -> Result<CachedAddresses, DnsError> {
         let mut error = DnsError::NoNameServers;
         if !allows(std::net::Ipv4Addr::UNSPECIFIED.into())
             && !allows(std::net::Ipv6Addr::UNSPECIFIED.into())
@@ -618,7 +663,7 @@ impl DnsClient {
         group: &[usize],
         name: &Name,
         allows: impl Fn(IpAddr) -> bool + Copy,
-    ) -> Result<Vec<IpAddr>, DnsError> {
+    ) -> Result<CachedAddresses, DnsError> {
         let mut queries: FuturesUnordered<_> = group
             .iter()
             .map(|&index| self.lookup_server(index, name, allows))
@@ -638,10 +683,10 @@ impl DnsClient {
         index: usize,
         name: &Name,
         allows: impl Fn(IpAddr) -> bool,
-    ) -> Result<Vec<IpAddr>, DnsError> {
+    ) -> Result<CachedAddresses, DnsError> {
         let server = &self.name_servers[index];
         let allows = |ip| allows(ip) && server.strategy.allows(ip);
-        let ips = if server.system {
+        let mut records = if server.system {
             if !allows(std::net::Ipv4Addr::UNSPECIFIED.into())
                 && !allows(std::net::Ipv6Addr::UNSPECIFIED.into())
             {
@@ -654,14 +699,18 @@ impl DnsClient {
             .await
             .map_err(|_| DnsError::Timeout)??;
             let mut unique = HashSet::new();
-            addresses
-                .map(|addr| addr.ip())
-                .filter(|&ip| allows(ip) && unique.insert(ip))
-                .collect()
+            CachedAddresses::new(
+                addresses
+                    .map(|addr| addr.ip())
+                    .filter(|&ip| allows(ip) && unique.insert(ip))
+                    .collect(),
+                SYSTEM_TTL,
+            )?
         } else {
             self.lookup_families(index, name, allows).await?
         };
-        server.filter_ips(ips)
+        records.ips = server.filter_ips(records.ips)?;
+        Ok(records)
     }
 
     async fn lookup_families(
@@ -669,7 +718,7 @@ impl DnsClient {
         index: usize,
         name: &Name,
         allows: impl Fn(IpAddr) -> bool,
-    ) -> Result<Vec<IpAddr>, DnsError> {
+    ) -> Result<CachedAddresses, DnsError> {
         match (
             allows(std::net::Ipv4Addr::UNSPECIFIED.into()),
             allows(std::net::Ipv6Addr::UNSPECIFIED.into()),
@@ -692,7 +741,7 @@ impl DnsClient {
         index: usize,
         name: &Name,
         qtype: RecordType,
-    ) -> Result<Vec<IpAddr>, DnsError> {
+    ) -> Result<CachedAddresses, DnsError> {
         let server = &self.name_servers[index];
         let cache_enabled =
             self.cache_capacity != 0 && !server.disable_cache.unwrap_or(self.disable_cache);
@@ -701,19 +750,17 @@ impl DnsClient {
             let mut cache = self.cache.lock().await;
             if let Some(entry) = cache.get(&key) {
                 if entry.expires_at > Instant::now() {
-                    return Ok(entry.ips.clone());
+                    return Ok(entry.clone());
                 }
                 cache.remove(&key);
             }
         }
 
         let entry = server.lookup(name, qtype, &self.tcp_pools[index]).await?;
-        if !cache_enabled {
-            return Ok(entry.ips);
+        if cache_enabled {
+            self.cache_addresses(key, entry.clone()).await;
         }
-        let ips = entry.ips.clone();
-        self.cache_addresses(key, entry).await;
-        Ok(ips)
+        Ok(entry)
     }
 
     async fn cache_addresses(&self, key: CacheKey, entry: CachedAddresses) {
@@ -743,12 +790,13 @@ fn nonempty(ips: Vec<IpAddr>) -> Result<Vec<IpAddr>, DnsError> {
 }
 
 fn merge_families(
-    ipv4: Result<Vec<IpAddr>, DnsError>,
-    ipv6: Result<Vec<IpAddr>, DnsError>,
-) -> Result<Vec<IpAddr>, DnsError> {
+    ipv4: Result<CachedAddresses, DnsError>,
+    ipv6: Result<CachedAddresses, DnsError>,
+) -> Result<CachedAddresses, DnsError> {
     match (ipv4, ipv6) {
         (Ok(mut ipv4), Ok(ipv6)) => {
-            ipv4.extend(ipv6);
+            ipv4.ips.extend(ipv6.ips);
+            ipv4.expires_at = ipv4.expires_at.min(ipv6.expires_at);
             Ok(ipv4)
         }
         (Ok(ips), Err(_)) | (Err(_), Ok(ips)) => Ok(ips),

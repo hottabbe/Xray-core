@@ -57,6 +57,7 @@ use xrustcore_transport::{
 };
 
 use crate::{
+    dns_outbound::DnsOutbound,
     mux_pool::Multiplex,
     sniff::{Sniffed, Sniffing, inspect_tcp, sniff_udp},
     stats::Traffic,
@@ -75,6 +76,7 @@ pub(crate) enum OutboundHandler {
     Trojan(Box<TrojanOutbound>),
     Hysteria(Box<HysteriaOutbound>),
     Shadowsocks(Box<ShadowsocksOutbound>),
+    Dns(Arc<DnsOutbound>),
     Blackhole,
 }
 
@@ -413,7 +415,7 @@ pub(crate) struct Dispatcher {
     outbounds: Vec<Outbound>,
     tags: HashMap<String, usize>,
     router: Option<(Router, RoutingStrategy)>,
-    dns: DnsClient,
+    pub(crate) dns: DnsClient,
     dial_timeout: Duration,
     pub(crate) transports: TransportRegistry,
 }
@@ -532,6 +534,7 @@ impl Dispatcher {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct RoutedConnector {
     pub(crate) dispatcher: Arc<Dispatcher>,
     pub(crate) sniffing: Arc<Sniffing>,
@@ -543,7 +546,7 @@ pub(crate) struct RoutedConnector {
 
 impl RoutedConnector {
     /// Keep the logical destination for SNI/Host and the original source for PROXY.
-    async fn connect_stream(
+    pub(crate) async fn connect_stream(
         &self,
         stream: Arc<MemoryStreamConfig>,
         destination: Destination,
@@ -572,6 +575,26 @@ impl RoutedConnector {
             });
         }
         self.dispatcher.dial_transport(ctx).await
+    }
+
+    // UDP uses the system packet socket under FinalMask, independently of
+    // the stream carrier configured for TCP.
+    pub(crate) async fn connect_packet(
+        &self,
+        stream: Arc<MemoryStreamConfig>,
+        target: Destination,
+        strategy: DomainStrategy,
+    ) -> Result<PacketIo, ProxyError> {
+        let resolved = self.dispatcher.resolve_endpoint(&target, strategy).await?;
+        let mut ctx = DialContext::new(target, stream.clone(), self.cancel.clone());
+        ctx.resolved_addr = resolved;
+        Ok(stream
+            .finalmask
+            .udp_chain()
+            .map_err(io::Error::other)?
+            .dial(&ctx, ctx.destination.clone())
+            .await
+            .map_err(io::Error::other)?)
     }
 }
 
@@ -687,6 +710,10 @@ impl RoutedConnector {
                 }
                 self.connect_stream(stream.clone(), target, *strategy)
                     .await?
+            }
+            OutboundHandler::Dns(dns) => {
+                self.log(&original, outbound, AccessStatus::Accepted, None);
+                dns.tcp(self.clone(), target)
             }
             OutboundHandler::Vless(vless) => {
                 self.log(&original, outbound, AccessStatus::Accepted, None);
@@ -887,23 +914,26 @@ impl RoutedConnector {
                     if port.get() != 0 {
                         target.port = *port;
                     }
-                    // Go Freedom UDP uses the system packet socket under FinalMask,
-                    // independently of the stream carrier configured for TCP.
-                    let resolved = self.dispatcher.resolve_endpoint(&target, *strategy).await?;
-                    let mut ctx = DialContext::new(target, stream.clone(), self.cancel.clone());
-                    ctx.resolved_addr = resolved;
-                    let socket = stream
-                        .finalmask
-                        .udp_chain()
-                        .map_err(io::Error::other)?
-                        .dial(&ctx, ctx.destination.clone())
-                        .await
-                        .map_err(io::Error::other)?;
+                    let socket = self
+                        .connect_packet(stream.clone(), target, *strategy)
+                        .await?;
                     let session: Box<dyn UdpSession> = Box::new(FreedomUdp {
                         socket,
                         traffic: outbound.traffic.clone(),
                     });
                     Ok(Some(session))
+                }
+                OutboundHandler::Dns(dns) => {
+                    self.log_from(&inbound, &original, outbound, AccessStatus::Accepted, None);
+                    Ok(Some(dns.udp(
+                        Self {
+                            inbound,
+                            ..self.clone()
+                        },
+                        target,
+                        original,
+                        outbound.traffic.clone(),
+                    )))
                 }
                 OutboundHandler::Vless(vless) => {
                     let pool = match &vless.mux {

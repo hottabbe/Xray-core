@@ -176,7 +176,7 @@ fn authority_endpoint(authority: &str) -> SettingsResult<(Address, Option<Port>)
     Ok((Address::parse_host(authority)?, None))
 }
 
-fn domain(
+pub(crate) fn domain(
     rule: DomainRule,
     geo: &mut GeoAssets<'_>,
 ) -> SettingsResult<(Arc<GeoSiteMatcher>, bool)> {

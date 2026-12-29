@@ -59,6 +59,7 @@ use crate::{
         ShadowsocksOutbound, TrojanOutbound, VlessOutbound, VmessOutbound,
     },
     dns,
+    dns_outbound::DnsOutbound,
     dokodemo::Dokodemo,
     geo::GeoAssets,
     inbound::{HysteriaInbound, InboundConfig, Protocol, ShadowsocksInbound, SocksUdpSettings},
@@ -122,7 +123,13 @@ impl RuntimeConfig {
                 ordered_tags.push(outbound.tag.clone());
             }
             let parsed = scoped("outbound", &outbound.tag, || {
-                parse_outbound(outbound, apps.policy.as_ref(), stats.as_deref(), &system)
+                parse_outbound(
+                    outbound,
+                    apps.policy.as_ref(),
+                    stats.as_deref(),
+                    &system,
+                    &mut geo,
+                )
             })?;
             outbounds.push(parsed);
         }
@@ -557,6 +564,7 @@ fn parse_outbound(
     policy: Option<&app::policy::Config>,
     stats: Option<&StatsRegistry>,
     system: &Stats,
+    geo: &mut GeoAssets<'_>,
 ) -> SettingsResult<Outbound> {
     let mut socket_strategy = None;
     let mut stream = None;
@@ -586,6 +594,17 @@ fn parse_outbound(
     let stream = parse_stream(stream, false, hysteria)?;
     let handler = match settings.r#type.as_str() {
         "xray.proxy.freedom.Config" => parse_freedom(settings.unpack()?, socket_strategy, stream)?,
+        "xray.proxy.dns.Config" => {
+            let config: xrustcore_proto::xray::proxy::dns::Config = settings.unpack()?;
+            let idle = connection_idle(policy, config.user_level);
+            OutboundHandler::Dns(Arc::new(DnsOutbound::new(
+                config,
+                idle,
+                stream,
+                DomainStrategy::try_from(socket_strategy.unwrap_or_default())?,
+                geo,
+            )?))
+        }
         "xray.proxy.vless.outbound.Config" => {
             parse_vless_outbound(settings.unpack()?, socket_strategy, stream, policy)?
         }
@@ -1001,7 +1020,7 @@ pub(crate) fn parse_ip(bytes: &[u8]) -> SettingsResult<IpAddr> {
     }
 }
 
-fn parse_address(address: IpOrDomain) -> SettingsResult<Address> {
+pub(crate) fn parse_address(address: IpOrDomain) -> SettingsResult<Address> {
     match address.address.ok_or("missing IP or domain")? {
         ip_or_domain::Address::Ip(ip) => Ok(Address::from(parse_ip(&ip)?)),
         ip_or_domain::Address::Domain(domain) => Ok(Address::parse_host(&domain)?),
