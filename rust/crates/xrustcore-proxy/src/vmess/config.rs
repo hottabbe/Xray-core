@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 
+use xrustcore_mux::{MuxOptions, UdpConnector as MuxUdpConnector};
 use xrustcore_net::{Address, AddressError, Destination, Network, Port};
 use xrustcore_proto::{
     TypedMessageError,
@@ -151,7 +152,7 @@ impl VmessReplay {
 ///
 /// Cloning the configuration shares its AuthID and session replay caches, like
 /// a runtime inbound shared between accepted connections.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct VmessServerConfig {
     /// Accepted users. Duplicate command keys resolve to the last entry,
     /// matching Go's map-backed `AuthIDDecoderHolder`.
@@ -163,6 +164,34 @@ pub struct VmessServerConfig {
     pub relay_timeout: Duration,
     /// Shared AuthID and session replay filters.
     pub replay: VmessReplay,
+    /// Options for mux.cool carriers accepted with the Mux command (`0x03`).
+    ///
+    /// Defaults to [`MuxOptions::server_default`] (`idle_timeout` 60 s, no
+    /// keepalive). Supports stream limits, queue budgets, keepalive,
+    /// cancellation and UDP/XUDP policies (`hray_no_udp_mux`,
+    /// `xudp_proxy_udp_443`).
+    pub mux: MuxOptions,
+    /// Optional UDP connector used for VMess Mux UDP/XUDP `New` frames.
+    ///
+    /// When `None`, UDP `New` frames inside a Mux carrier are rejected with
+    /// `End(Error)` while TCP mux streams continue. Standalone VMess UDP
+    /// (`0x02`) always opens a direct wildcard UDP socket to the request
+    /// destination. Set this to [`crate::DirectUdpConnector`] (or a
+    /// runtime connector) to enable datagram proxying through mux.
+    pub udp_connector: Option<Arc<dyn MuxUdpConnector>>,
+}
+
+impl std::fmt::Debug for VmessServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VmessServerConfig")
+            .field("users", &self.users)
+            .field("handshake_timeout", &self.handshake_timeout)
+            .field("relay_timeout", &self.relay_timeout)
+            .field("replay", &self.replay)
+            .field("mux", &self.mux)
+            .field("udp_connector", &self.udp_connector.is_some())
+            .finish()
+    }
 }
 
 impl Default for VmessServerConfig {
@@ -172,6 +201,8 @@ impl Default for VmessServerConfig {
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             relay_timeout: DEFAULT_RELAY_TIMEOUT,
             replay: VmessReplay::default(),
+            mux: MuxOptions::server_default(),
+            udp_connector: None,
         }
     }
 }
@@ -194,6 +225,18 @@ impl VmessServerConfig {
     /// Sets the total relay budget.
     pub fn with_relay_timeout(mut self, timeout: Duration) -> Self {
         self.relay_timeout = timeout;
+        self
+    }
+
+    /// Sets the mux.cool server options used by the Mux command (`0x03`).
+    pub fn with_mux_options(mut self, mux: MuxOptions) -> Self {
+        self.mux = mux;
+        self
+    }
+
+    /// Configures the UDP connector used for Mux UDP/XUDP sessions.
+    pub fn with_udp_connector(mut self, connector: Arc<dyn MuxUdpConnector>) -> Self {
+        self.udp_connector = Some(connector);
         self
     }
 

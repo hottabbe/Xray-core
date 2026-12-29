@@ -1,4 +1,4 @@
-//! Asynchronous VMess TCP client handshake helpers.
+//! Asynchronous VMess client handshake helpers.
 //!
 //! [`connect_vmess`] builds and seals the AEAD request header (AuthID,
 //! connection nonce, plaintext header with FNV-1a checksum), writes it over an
@@ -10,9 +10,15 @@
 //! from the OS RNG / system clock by default. [`VmessHandshakeInputs`] allows
 //! deterministic tests to inject every value.
 
-use std::{io, time::Duration};
+use std::{
+    future::Future,
+    io,
+    pin::Pin,
+    task::{Context, Poll, ready},
+    time::Duration,
+};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, join, split};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, join, split};
 use xrustcore_net::{Destination, Network};
 
 use super::aead::CONNECTION_NONCE_LEN;
@@ -25,10 +31,10 @@ use super::header::{
 pub use super::stream::VmessStream;
 use super::stream::{VmessReadHalf, VmessWriteHalf};
 use super::{
-    MAX_RESPONSE_PLAINTEXT_HEADER_LEN, RequestCommand, RequestHeader, VMESS_VERSION, VmessError,
-    cmd_key_from_bytes, create_auth_id, unix_timestamp_secs,
+    MAX_RESPONSE_PLAINTEXT_HEADER_LEN, RequestCommand, RequestHeader, ResponseHeader,
+    VMESS_VERSION, VmessError, cmd_key_from_bytes, create_auth_id, unix_timestamp_secs,
 };
-use crate::{ProxyError, connector::ResponseReader, timed};
+use crate::{ProxyError, timed};
 
 const AEAD_LENGTH_CIPHERTEXT_LEN: usize = 2 + super::AEAD_TAG_LEN;
 
@@ -72,72 +78,6 @@ where
         &VmessHandshakeInputs::default(),
     )
     .await
-}
-
-/// Sends the VMess TCP request and allows writes before the response arrives.
-///
-/// Go servers can delay the response header until the target writes. The
-/// first read waits up to `response_start_timeout` for a byte, then verifies
-/// the header within `config.handshake_timeout` before exposing any payload.
-/// A rejected request or invalid response is reported on the read side.
-pub async fn connect_vmess_optimistic<S>(
-    mut stream: S,
-    config: &VmessClientConfig,
-    target: Destination,
-    response_start_timeout: Duration,
-) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<S>, ProxyError>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let handshake = write_request(
-        &mut stream,
-        config,
-        target,
-        &[],
-        &VmessHandshakeInputs::default(),
-    )
-    .await?;
-    let (mut reader, writer) = split(stream);
-    let handshake_timeout = config.handshake_timeout;
-    let response = ResponseReader::Pending(Box::pin(async move {
-        let mut length_cipher = [0; AEAD_LENGTH_CIPHERTEXT_LEN];
-        timed(
-            response_start_timeout,
-            "VMess response start",
-            read_exact_response(&mut reader, &mut length_cipher[..1]),
-        )
-        .await
-        .map_err(response_error)?;
-        timed(
-            handshake_timeout,
-            "VMess response",
-            read_response_header(
-                &mut reader,
-                &handshake.response_keys,
-                handshake.expected_response,
-                &mut length_cipher,
-                1,
-            ),
-        )
-        .await
-        .map_err(response_error)?;
-        Ok(VmessReadHalf::new(reader, handshake.decoder))
-    }));
-    Ok(join(
-        response,
-        VmessWriteHalf::new(writer, handshake.writer, !config.no_termination_signal),
-    ))
-}
-
-fn response_error(error: ProxyError) -> io::Error {
-    let kind = match error {
-        ProxyError::Timeout(_) => io::ErrorKind::TimedOut,
-        ProxyError::Vmess(VmessError::Truncated) => io::ErrorKind::UnexpectedEof,
-        ProxyError::Vmess(_) => io::ErrorKind::InvalidData,
-        ProxyError::Io(error) => return error,
-        _ => io::ErrorKind::Other,
-    };
-    io::Error::new(kind, error)
 }
 
 /// Like [`connect_vmess`], but encrypts `early_data` into body chunks in the
@@ -187,49 +127,157 @@ pub async fn connect_vmess_with_inputs_and_early_data<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let handshake = write_request(&mut stream, config, target, early_data, inputs).await?;
-    timed(
-        config.handshake_timeout,
-        "VMess response",
-        read_response_header(
-            &mut stream,
-            &handshake.response_keys,
-            handshake.expected_response,
-            &mut [0; AEAD_LENGTH_CIPHERTEXT_LEN],
-            0,
-        ),
-    )
-    .await?;
-
-    let (read_inner, write_inner) = split(stream);
-    Ok(VmessStream::from_halves(
-        VmessReadHalf::new(read_inner, handshake.decoder),
-        VmessWriteHalf::new(write_inner, handshake.writer, !config.no_termination_signal),
-    ))
-}
-
-struct ClientHandshake {
-    response_keys: VmessBodyKeys,
-    expected_response: u8,
-    decoder: VmessBodyReader,
-    writer: VmessBodyWriter,
-}
-
-async fn write_request<S>(
-    stream: &mut S,
-    config: &VmessClientConfig,
-    target: Destination,
-    early_data: &[u8],
-    inputs: &VmessHandshakeInputs,
-) -> Result<ClientHandshake, ProxyError>
-where
-    S: AsyncWrite + Unpin,
-{
     match target.network {
         Network::Tcp => {}
         Network::Udp => return Err(ProxyError::Unsupported("VMess UDP")),
         Network::Unix => return Err(ProxyError::Unsupported("VMess Unix destination")),
     }
+
+    let prepared = prepare_request(
+        config,
+        RequestCommand::Tcp,
+        target,
+        inputs,
+        |writer, wire| {
+            if !early_data.is_empty() {
+                let max_payload = writer.max_payload_len();
+                if max_payload == 0 {
+                    return Err(VmessError::ChunkTooLarge(super::MAX_CHUNK_SIZE).into());
+                }
+                for chunk in early_data.chunks(max_payload) {
+                    writer.write_chunk(chunk, wire)?;
+                }
+            }
+            Ok(())
+        },
+    )?;
+
+    write_request_wire(&mut stream, config.handshake_timeout, &prepared.wire).await?;
+
+    let _response = timed(
+        config.handshake_timeout,
+        "VMess response",
+        read_response_header(
+            &mut stream,
+            &prepared.response_keys,
+            prepared.response_header,
+        ),
+    )
+    .await?;
+
+    let decoder = VmessBodyReader::new(prepared.security, config.option, &prepared.response_keys)?;
+    let (read_inner, write_inner) = split(stream);
+    Ok(VmessStream::from_halves(
+        VmessReadHalf::new(read_inner, decoder),
+        VmessWriteHalf::new(write_inner, prepared.writer, !config.no_termination_signal),
+    ))
+}
+
+/// Sends the VMess TCP request and allows writes before the response arrives.
+///
+/// Go servers can delay the response header until the target writes. The
+/// first read waits up to `response_start_timeout` for a byte, then verifies
+/// the header within `config.handshake_timeout` before exposing any payload.
+/// A rejected request or invalid response is reported on the read side.
+pub async fn connect_vmess_optimistic<S>(
+    mut stream: S,
+    config: &VmessClientConfig,
+    target: Destination,
+    response_start_timeout: Duration,
+) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<S>, ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let prepared = prepare_request(
+        config,
+        RequestCommand::Tcp,
+        target,
+        &VmessHandshakeInputs::default(),
+        |_, _| Ok(()),
+    )?;
+    write_request_wire(&mut stream, config.handshake_timeout, &prepared.wire).await?;
+    let keys = prepared.response_keys;
+    let expected = prepared.response_header;
+    let decoder = VmessBodyReader::new(prepared.security, config.option, &keys)?;
+    let (mut reader, writer) = split(stream);
+    let handshake_timeout = config.handshake_timeout;
+    let response = ResponseReader::Pending(Box::pin(async move {
+        let mut length_cipher = [0u8; AEAD_LENGTH_CIPHERTEXT_LEN];
+        timed(
+            response_start_timeout,
+            "VMess response start",
+            read_exact_response(&mut reader, &mut length_cipher[..1]),
+        )
+        .await
+        .map_err(response_error)?;
+        timed(handshake_timeout, "VMess response", async {
+            read_exact_response(&mut reader, &mut length_cipher[1..]).await?;
+            let length = open_response_header_length(
+                keys.payload_key(),
+                keys.payload_iv(),
+                &length_cipher,
+            )?;
+            if length > MAX_RESPONSE_PLAINTEXT_HEADER_LEN {
+                return Err(VmessError::HeaderTooLarge(length).into());
+            }
+            let mut payload_cipher = vec![0u8; length + super::AEAD_TAG_LEN];
+            read_exact_response(&mut reader, &mut payload_cipher).await?;
+            let payload = open_response_header_payload(
+                keys.payload_key(),
+                keys.payload_iv(),
+                &payload_cipher,
+            )?;
+            decode_response_header_plain(&payload, expected)?;
+            Ok::<(), ProxyError>(())
+        })
+        .await
+        .map_err(response_error)?;
+        Ok(VmessReadHalf::new(reader, decoder))
+    }));
+    Ok(join(
+        response,
+        VmessWriteHalf::new(writer, prepared.writer, !config.no_termination_signal),
+    ))
+}
+
+fn response_error(error: ProxyError) -> io::Error {
+    let kind = match error {
+        ProxyError::Timeout(_) => io::ErrorKind::TimedOut,
+        ProxyError::Vmess(VmessError::Truncated) => io::ErrorKind::UnexpectedEof,
+        ProxyError::Vmess(_) => io::ErrorKind::InvalidData,
+        ProxyError::Io(error) => return error,
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, error)
+}
+
+/// Handshake material shared by the TCP, UDP and Mux client helpers.
+pub(super) struct PreparedRequest {
+    pub(super) security: super::SecurityType,
+    pub(super) body_key: [u8; 16],
+    pub(super) body_iv: [u8; 16],
+    pub(super) response_header: u8,
+    pub(super) response_keys: VmessBodyKeys,
+    pub(super) writer: VmessBodyWriter,
+    pub(super) wire: Vec<u8>,
+}
+
+/// Builds the sealed VMess request header and any optional initial body chunks.
+///
+/// The body chunks are appended to the same buffer as the request header so
+/// they are written in one transport write, matching Go's buffered writer with
+/// `SetBuffered(false)`/early data behaviour. Nothing touches the transport
+/// here, so validation errors leave the stream untouched.
+pub(super) fn prepare_request<F>(
+    config: &VmessClientConfig,
+    command: RequestCommand,
+    destination: Destination,
+    inputs: &VmessHandshakeInputs,
+    encode_body: F,
+) -> Result<PreparedRequest, ProxyError>
+where
+    F: FnOnce(&mut VmessBodyWriter, &mut Vec<u8>) -> Result<(), ProxyError>,
+{
     let security = config.security.resolve()?;
 
     let body_key = random_or_input(inputs.body_key)?;
@@ -270,8 +318,8 @@ where
         response_header,
         option: config.option,
         security,
-        command: RequestCommand::Tcp,
-        destination: target,
+        command,
+        destination,
     };
     let cmd_key = cmd_key_from_bytes(&config.user.id);
     let auth_id = create_auth_id(&cmd_key, timestamp, auth_id_random);
@@ -285,45 +333,49 @@ where
         &mut wire,
     )?;
 
-    if !early_data.is_empty() {
-        let max_payload = writer.max_payload_len();
-        if max_payload == 0 {
-            return Err(VmessError::ChunkTooLarge(super::MAX_CHUNK_SIZE).into());
-        }
-        for chunk in early_data.chunks(max_payload) {
-            writer.write_chunk(chunk, &mut wire)?;
-        }
-    }
-
-    timed(config.handshake_timeout, "VMess request", async {
-        stream.write_all(&wire).await?;
-        stream.flush().await?;
-        Ok::<(), ProxyError>(())
-    })
-    .await?;
+    encode_body(&mut writer, &mut wire)?;
 
     let response_keys = VmessBodyKeys::response(body_key, body_iv);
-    let decoder = VmessBodyReader::new(security, config.option, &response_keys)?;
-    Ok(ClientHandshake {
+    Ok(PreparedRequest {
+        security,
+        body_key,
+        body_iv,
+        response_header,
         response_keys,
-        expected_response: response_header,
-        decoder,
         writer,
+        wire,
     })
 }
 
-async fn read_response_header<S>(
+pub(super) async fn write_request_wire<S>(
+    stream: &mut S,
+    timeout: Duration,
+    wire: &[u8],
+) -> Result<(), ProxyError>
+where
+    S: AsyncWrite + Unpin,
+{
+    timed(timeout, "VMess request", async {
+        stream.write_all(wire).await?;
+        stream.flush().await?;
+        Ok::<(), ProxyError>(())
+    })
+    .await
+}
+
+/// Reads and validates the AEAD response header from `stream`.
+pub(super) async fn read_response_header<S>(
     stream: &mut S,
     keys: &VmessBodyKeys,
     expected_response_header: u8,
-    length_cipher: &mut [u8; AEAD_LENGTH_CIPHERTEXT_LEN],
-    bytes_read: usize,
-) -> Result<(), ProxyError>
+) -> Result<ResponseHeader, ProxyError>
 where
     S: AsyncRead + Unpin,
 {
-    read_exact_response(stream, &mut length_cipher[bytes_read..]).await?;
-    let length = open_response_header_length(keys.payload_key(), keys.payload_iv(), length_cipher)?;
+    let mut length_cipher = [0u8; AEAD_LENGTH_CIPHERTEXT_LEN];
+    read_exact_response(stream, &mut length_cipher).await?;
+    let length =
+        open_response_header_length(keys.payload_key(), keys.payload_iv(), &length_cipher)?;
     if length > MAX_RESPONSE_PLAINTEXT_HEADER_LEN {
         return Err(VmessError::HeaderTooLarge(length).into());
     }
@@ -331,8 +383,69 @@ where
     read_exact_response(stream, &mut payload_cipher).await?;
     let payload =
         open_response_header_payload(keys.payload_key(), keys.payload_iv(), &payload_cipher)?;
-    decode_response_header_plain(&payload, expected_response_header)?;
-    Ok(())
+    let (header, _) = decode_response_header_plain(&payload, expected_response_header)?;
+    Ok(header)
+}
+
+/// Wraps `stream` so the response header is validated lazily on the first read.
+///
+/// This mirrors the optimistic handshake used by the VLESS helpers: some
+/// servers (including Go Xray) queue the response header until the first
+/// response body frame is written, so waiting for it before sending any body
+/// frame would deadlock. Writes pass through immediately; the first read
+/// consumes and verifies the response header under `budget` before yielding
+/// any body bytes to the body decoder.
+pub(super) fn with_pending_response<S>(
+    stream: S,
+    keys: VmessBodyKeys,
+    expected_response_header: u8,
+    budget: Duration,
+) -> impl AsyncRead + AsyncWrite + Unpin + Send
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut reader, writer) = split(stream);
+    let response = ResponseReader::Pending(Box::pin(async move {
+        timed(
+            budget,
+            "VMess response",
+            read_response_header(&mut reader, &keys, expected_response_header),
+        )
+        .await
+        .map_err(io::Error::other)?;
+        Ok(reader)
+    }));
+    join(response, writer)
+}
+
+enum ResponseReader<R> {
+    Pending(Pin<Box<dyn Future<Output = io::Result<R>> + Send>>),
+    Ready(R),
+    Failed,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for ResponseReader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        if let Self::Pending(response) = this {
+            match ready!(response.as_mut().poll(cx)) {
+                Ok(reader) => *this = Self::Ready(reader),
+                Err(error) => {
+                    *this = Self::Failed;
+                    return Poll::Ready(Err(error));
+                }
+            }
+        }
+        match this {
+            Self::Ready(reader) => Pin::new(reader).poll_read(cx, buf),
+            Self::Failed => Poll::Ready(Err(io::Error::other("VMess response failed"))),
+            Self::Pending(_) => Poll::Ready(Err(io::Error::other("VMess response pending"))),
+        }
+    }
 }
 
 async fn read_exact_response<S>(stream: &mut S, buffer: &mut [u8]) -> Result<(), ProxyError>

@@ -1,4 +1,4 @@
-//! Asynchronous VMess TCP server handler.
+//! Asynchronous VMess TCP, UDP and Mux server handler.
 //!
 //! Handles one accepted stream (plain TCP, or a stream wrapped in TLS/REALITY
 //! outside this crate) following Go `proxy/vmess/inbound` and
@@ -10,19 +10,33 @@
 //! 2. Stream the AEAD request header length, connection nonce and payload,
 //!    decode the plaintext header with FNV-1a validation and reject replayed
 //!    `(user, bodyKey, bodyIV)` session triples.
-//! 3. Decode the TCP uplink for routing, dial the destination and write the
-//!    AEAD response header.
-//! 4. Relay both directions with half-close support under `relay_timeout`.
+//! 3. Dispatch by command:
+//!    - TCP (`0x01`): dial the destination (optionally after payload
+//!      inspection), write the AEAD response header and relay both directions
+//!      as a [`VmessStream`] with half-close support.
+//!    - UDP (`0x02`): open a wildcard UDP socket to the destination, write the
+//!      AEAD response header and relay one UDP datagram per VMess body chunk.
+//!    - Mux (`0x03`): write the AEAD response header and serve the decrypted
+//!      body stream as a `mux.cool` carrier (`VmessStream`), optionally with
+//!      UDP/XUDP sessions via the configured connector.
 //!
-//! UDP and mux commands are rejected after header authentication; legacy
-//! MD5 authentication and the deterministic drainer are out of scope.
+//! Legacy MD5 authentication, the deterministic drainer, reverse mux and
+//! runtime integration are out of scope for this slice.
 
-use std::sync::Arc;
-
-use tokio::io::{
-    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional, join, split,
+use std::{
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
 };
-use tokio::net::TcpListener;
+
+use tokio::{
+    io::{
+        AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional, join, split,
+    },
+    net::{TcpListener, UdpSocket, lookup_host},
+};
+use xrustcore_mux::{serve_mux, serve_mux_with_udp};
+use xrustcore_net::{Address, Destination, Network, SocketError};
 use xrustcore_transport::PrefixedStream;
 
 use super::aead::{
@@ -33,12 +47,14 @@ use super::body::{VmessBodyKeys, VmessBodyReader, VmessBodyWriter};
 use super::config::{VmessServerConfig, VmessUser};
 use super::header::decode_request_header_plain;
 use super::replay::VmessSessionId;
-use super::stream::{VmessReadHalf, VmessWriteHalf};
+use super::stream::{VmessReadHalf, VmessStream, VmessWriteHalf};
+use super::udp::{VmessPacketReader, VmessPacketWriter};
 use super::{
     MAX_REQUEST_PLAINTEXT_HEADER_LEN, RequestCommand, RequestHeader, ResponseHeader,
     ResponseOption, VmessError, decode_auth_id, encode_response_header, unix_timestamp_secs,
     validate_auth_id_time,
 };
+use crate::connector::ProxyMuxConnector;
 use crate::{Connector, ProxyError, timed};
 
 const AEAD_LENGTH_CIPHERTEXT_LEN: usize = 2 + super::AEAD_TAG_LEN;
@@ -46,11 +62,20 @@ const AEAD_LENGTH_CIPHERTEXT_LEN: usize = 2 + super::AEAD_TAG_LEN;
 /// Handles one VMess client connection.
 ///
 /// The request header is read incrementally under `handshake_timeout`. After
-/// user authentication, replay checks, option validation and TCP command
-/// validation, the target is dialed through `connector`, the AEAD response
-/// header is written and both directions are relayed. If the connector
-/// inspects payload, the response is sent before dialing so clients that
-/// wait for it can begin sending target traffic.
+/// user authentication, replay checks and option validation:
+///
+/// - TCP dials the target through `connector`, writes the AEAD response
+///   header and relays both directions as a [`VmessStream`]. If the connector
+///   inspects payload, the response is sent before dialing so clients that
+///   wait for it can begin sending target traffic.
+/// - UDP resolves/binds a wildcard UDP socket to the request destination,
+///   writes the AEAD response header and relays datagrams one per VMess body
+///   chunk (Go `TransferTypePacket`). Datagram boundaries are preserved; empty
+///   and oversized replies are skipped like Go's packet writer.
+/// - Mux writes the AEAD response header and serves the decrypted body stream
+///   with `xrustcore-mux`. TCP logical streams use `connector`; UDP/XUDP
+///   sessions use `config.udp_connector` when configured, otherwise receive
+///   `End(Error)`.
 ///
 /// Bytes following the request header (early data) are not buffered by the
 /// header reader and are consumed by the body decoder. Dropping the returned
@@ -83,12 +108,6 @@ where
         ..
     } = parsed.header;
 
-    match command {
-        RequestCommand::Tcp => {}
-        RequestCommand::Udp => return Err(ProxyError::Unsupported("VMess UDP")),
-        RequestCommand::Mux => return Err(ProxyError::Unsupported("VMess mux")),
-    }
-
     // Validate the body option combination and prepare state machines before
     // dialing so malformed options fail without touching the target.
     let request_keys = VmessBodyKeys::request(body_key, body_iv);
@@ -96,42 +115,106 @@ where
     let decoder = VmessBodyReader::new(security, option, &request_keys)?;
     let writer = VmessBodyWriter::new(security, option, &response_keys)?;
 
-    let response = ResponseHeader {
-        response_header,
-        option: ResponseOption::NONE,
-    };
-    let mut response_wire = Vec::with_capacity(AEAD_LENGTH_CIPHERTEXT_LEN + 4 + 16);
-    encode_response_header(
-        &response,
-        response_keys.payload_key(),
-        response_keys.payload_iv(),
-        &mut response_wire,
-    )?;
-    let (read_inner, mut write_inner) = split(stream);
-    let mut reader = VmessReadHalf::new(read_inner, decoder);
-    let mut prefix = Vec::new();
-    let early_response = connector.inspects_payload();
-    if early_response {
-        write_response(&mut write_inner, &response_wire, config).await?;
-    }
+    match command {
+        RequestCommand::Tcp => {
+            let response = ResponseHeader {
+                response_header,
+                option: ResponseOption::NONE,
+            };
+            let mut response_wire = Vec::with_capacity(AEAD_LENGTH_CIPHERTEXT_LEN + 4 + 16);
+            encode_response_header(
+                &response,
+                response_keys.payload_key(),
+                response_keys.payload_iv(),
+                &mut response_wire,
+            )?;
+            let (read_inner, mut write_inner) = split(stream);
+            let mut reader = VmessReadHalf::new(read_inner, decoder);
+            let mut prefix = Vec::new();
+            let early_response = connector.inspects_payload();
+            if early_response {
+                write_response(&mut write_inner, &response_wire, config).await?;
+            }
 
-    let mut target = timed(
-        config.handshake_timeout,
-        "dial",
-        connector.connect_with_payload(destination, &mut reader, &mut prefix),
-    )
-    .await?;
-    if !early_response {
-        write_response(&mut write_inner, &response_wire, config).await?;
-    }
-    let writer = VmessWriteHalf::new(write_inner, writer, true);
-    let mut vmess = PrefixedStream::new(prefix, join(reader, writer));
+            let mut target = timed(
+                config.handshake_timeout,
+                "dial",
+                connector.connect_with_payload(destination, &mut reader, &mut prefix),
+            )
+            .await?;
+            if !early_response {
+                write_response(&mut write_inner, &response_wire, config).await?;
+            }
+            let writer = VmessWriteHalf::new(write_inner, writer, true);
+            let mut vmess = PrefixedStream::new(prefix, join(reader, writer));
 
-    timed(config.relay_timeout, "relay", async {
-        copy_bidirectional(&mut vmess, &mut target).await?;
-        Ok::<(), ProxyError>(())
-    })
-    .await
+            timed(config.relay_timeout, "relay", async {
+                copy_bidirectional(&mut vmess, &mut target).await?;
+                Ok::<(), ProxyError>(())
+            })
+            .await
+        }
+        RequestCommand::Udp => {
+            if destination.network != Network::Udp {
+                return Err(ProxyError::Unsupported("VMess UDP destination"));
+            }
+            let (socket, peer) = timed(
+                config.handshake_timeout,
+                "dial",
+                open_udp_socket(&destination),
+            )
+            .await?;
+
+            write_response_header(
+                &mut stream,
+                config.handshake_timeout,
+                &response_keys,
+                response_header,
+            )
+            .await?;
+
+            let (read_inner, write_inner) = split(stream);
+            let packet_reader = VmessPacketReader::new(read_inner, decoder);
+            let packet_writer = VmessPacketWriter::new(write_inner, writer, true);
+            timed(
+                config.relay_timeout,
+                "relay",
+                relay_udp(packet_reader, packet_writer, socket, peer),
+            )
+            .await
+        }
+        RequestCommand::Mux => {
+            write_response_header(
+                &mut stream,
+                config.handshake_timeout,
+                &response_keys,
+                response_header,
+            )
+            .await?;
+
+            let (read_inner, write_inner) = split(stream);
+            let vmess = VmessStream::from_halves(
+                VmessReadHalf::new(read_inner, decoder),
+                VmessWriteHalf::new(write_inner, writer, true),
+            );
+            let mux_connector = Arc::new(ProxyMuxConnector::new(Arc::clone(&connector)));
+            match &config.udp_connector {
+                Some(udp_connector) => {
+                    serve_mux_with_udp(
+                        vmess,
+                        mux_connector,
+                        Arc::clone(udp_connector),
+                        config.mux.clone(),
+                    )
+                    .await?;
+                }
+                None => {
+                    serve_mux(vmess, mux_connector, config.mux.clone()).await?;
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 async fn write_response(
@@ -175,6 +258,127 @@ where
                 // Handlers report errors by closing the connection.
             }
         }
+    }
+}
+
+async fn write_response_header<S>(
+    stream: &mut S,
+    timeout: Duration,
+    response_keys: &VmessBodyKeys,
+    response_header: u8,
+) -> Result<(), ProxyError>
+where
+    S: AsyncWrite + Unpin,
+{
+    let response = ResponseHeader {
+        response_header,
+        option: ResponseOption::NONE,
+    };
+    let mut response_wire = Vec::with_capacity(AEAD_LENGTH_CIPHERTEXT_LEN + 4 + 16);
+    encode_response_header(
+        &response,
+        response_keys.payload_key(),
+        response_keys.payload_iv(),
+        &mut response_wire,
+    )?;
+    timed(timeout, "VMess response", async {
+        stream.write_all(&response_wire).await?;
+        stream.flush().await?;
+        Ok::<(), ProxyError>(())
+    })
+    .await
+}
+
+/// Relays VMess UDP packets between the body stream and one fixed UDP peer.
+///
+/// Each received chunk is one datagram sent to `peer`; each socket datagram is
+/// encoded as one VMess chunk back to the client. Empty and oversized replies
+/// are skipped like Go's packet writer. A final empty chunk or clean EOF ends
+/// the session; errors close both directions.
+async fn relay_udp<R, W>(
+    mut reader: VmessPacketReader<R>,
+    mut writer: VmessPacketWriter<W>,
+    socket: UdpSocket,
+    peer: SocketAddr,
+) -> Result<(), ProxyError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let max_payload = writer.max_payload_len();
+    // One extra byte distinguishes an oversized datagram (truncated to the
+    // buffer length) from the largest payload the VMess packet writer accepts.
+    let mut recv_buf = vec![0u8; max_payload.saturating_add(1).max(1)];
+    loop {
+        tokio::select! {
+            packet = reader.recv_packet() => {
+                match packet? {
+                    Some(payload) => {
+                        if !payload.is_empty() {
+                            socket.send_to(&payload, peer).await?;
+                        }
+                    }
+                    None => return Ok(()),
+                }
+            }
+            received = socket.recv_from(&mut recv_buf) => {
+                let (length, _source) = received?;
+                if length == 0 || length > max_payload {
+                    continue;
+                }
+                let Some(payload) = recv_buf.get(..length) else {
+                    return Err(VmessError::Truncated.into());
+                };
+                writer.send_packet(payload).await?;
+            }
+        }
+    }
+}
+
+async fn open_udp_socket(dest: &Destination) -> Result<(UdpSocket, SocketAddr), ProxyError> {
+    if dest.network != Network::Udp {
+        return Err(ProxyError::Unsupported("VMess UDP destination"));
+    }
+    let peer = resolve_udp_peer(dest).await?;
+    let local = match peer {
+        SocketAddr::V4(_) => SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0),
+        SocketAddr::V6(_) => SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0),
+    };
+    let socket = UdpSocket::bind(local).await?;
+    Ok((socket, peer))
+}
+
+async fn resolve_udp_peer(dest: &Destination) -> Result<SocketAddr, ProxyError> {
+    let port = dest.port.get();
+    match &dest.address {
+        Address::Ipv4(ip) => Ok(SocketAddr::new((*ip).into(), port)),
+        Address::Ipv6(ip) => Ok(normalize_socket_addr(SocketAddr::new((*ip).into(), port))),
+        Address::Domain(host) => {
+            let mut addresses = lookup_host((host.as_str(), port)).await.map_err(|source| {
+                ProxyError::Socket(SocketError::Resolve {
+                    destination: dest.clone(),
+                    source,
+                })
+            })?;
+            addresses
+                .next()
+                .map(normalize_socket_addr)
+                .ok_or_else(|| ProxyError::Socket(SocketError::NoAddresses(dest.clone())))
+        }
+        Address::Unix(_) => Err(ProxyError::Socket(SocketError::InvalidEndpoint {
+            destination: dest.clone(),
+            reason: "expected a UDP IP address or domain",
+        })),
+    }
+}
+
+fn normalize_socket_addr(address: SocketAddr) -> SocketAddr {
+    match address {
+        SocketAddr::V6(v6) => v6
+            .ip()
+            .to_ipv4_mapped()
+            .map_or(address, |ip| SocketAddr::new(ip.into(), v6.port())),
+        SocketAddr::V4(_) => address,
     }
 }
 

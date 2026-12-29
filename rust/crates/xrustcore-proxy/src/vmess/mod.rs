@@ -14,9 +14,10 @@
 //! Stateful body chunk streaming ([`VmessBodyReader`], [`VmessBodyWriter`],
 //! [`VmessStream`]), bounded AuthID/session replay tracking ([`ReplayCache`],
 //! [`VmessServerConfig`]), request/response handshake sessions and
-//! asynchronous TCP server/client handlers ([`handle_vmess`], [`serve_vmess`],
-//! [`connect_vmess`]) are included as well. UDP packet framing, mux/XUDP, the
-//! legacy drainer and runtime integration are left for later slices.
+//! asynchronous TCP/UDP/Mux server/client handlers ([`handle_vmess`],
+//! [`serve_vmess`], [`connect_vmess`], [`connect_vmess_udp`],
+//! [`connect_vmess_mux`]) are included as well. The legacy drainer, runtime
+//! integration and reverse mux are left for later slices.
 
 mod aead;
 pub mod body;
@@ -25,9 +26,11 @@ pub mod client;
 pub mod config;
 mod header;
 mod kdf;
+pub mod mux;
 pub mod replay;
 pub mod server;
 pub mod stream;
+pub mod udp;
 
 use std::ops::BitOr;
 
@@ -69,12 +72,21 @@ pub use kdf::{
     KDF_SALT_CONST_VMESS_HEADER_PAYLOAD_LENGTH_AEAD_KEY, VMESS_CMD_KEY_SALT, chacha20_poly1305_key,
     cmd_key, cmd_key_from_bytes, kdf, kdf16, response_body_iv, response_body_key,
 };
+pub use mux::{
+    OptimisticVmessMuxClient, VmessMuxClient, connect_vmess_mux, connect_vmess_mux_optimistic,
+    connect_vmess_mux_with_options,
+};
 pub use replay::{
     AUTH_ID_REPLAY_TTL_SECS, DEFAULT_REPLAY_CAPACITY, ReplayCache, SESSION_HISTORY_TTL_SECS,
     VmessSessionId,
 };
 pub use server::{handle_vmess, serve_vmess};
 pub use stream::{VmessReadHalf, VmessStream, VmessWriteHalf};
+pub use udp::{
+    VmessPacketReader, VmessPacketWriter, VmessUdpStream, connect_vmess_udp,
+    connect_vmess_udp_optimistic, connect_vmess_udp_with_early_data,
+    connect_vmess_udp_with_early_packets,
+};
 
 pub(crate) fn unix_timestamp_secs() -> Result<i64, VmessError> {
     let duration = std::time::SystemTime::now()
@@ -411,6 +423,12 @@ pub enum VmessError {
     /// An address field is invalid or cannot be represented on the wire.
     #[error(transparent)]
     Address(AddressError),
+    /// An empty UDP payload cannot be encoded as a VMess packet chunk.
+    #[error("empty VMess UDP packet cannot be encoded")]
+    EmptyUdpPacket,
+    /// A UDP datagram exceeds the maximum payload of one VMess chunk.
+    #[error("VMess UDP packet of {0} bytes exceeds the chunk payload limit")]
+    UdpPacketTooLarge(usize),
 }
 
 impl From<AddressError> for VmessError {

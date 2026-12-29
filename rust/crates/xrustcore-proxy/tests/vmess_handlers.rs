@@ -951,35 +951,8 @@ async fn rejects_bad_headers_commands_and_options() {
         assert_eq!(calls, 0, "prefix {prefix_len}");
     }
 
-    // UDP and Mux commands are rejected after header authentication.
-    let udp = RawRequest {
-        command: RequestCommand::Udp,
-        destination: udp_destination("127.0.0.1:53".parse().unwrap()),
-        ..RawRequest::new(
-            uuid1(),
-            udp_destination("127.0.0.1:53".parse().unwrap()),
-            SecurityType::Aes128Gcm,
-            option(false, false, false),
-        )
-    }
-    .encode();
-    let (_, result, calls) = run_rejected(&udp, server_config(user())).await;
-    assert!(matches!(result, Err(ProxyError::Unsupported("VMess UDP"))));
-    assert_eq!(calls, 0);
-
-    let mux = RawRequest {
-        command: RequestCommand::Mux,
-        ..RawRequest::new(
-            uuid1(),
-            destination.clone(),
-            SecurityType::Aes128Gcm,
-            option(false, false, false),
-        )
-    }
-    .encode();
-    let (_, result, calls) = run_rejected(&mux, server_config(user())).await;
-    assert!(matches!(result, Err(ProxyError::Unsupported("VMess mux"))));
-    assert_eq!(calls, 0);
+    // UDP and Mux commands are supported and covered by `vmess_udp.rs` and
+    // `vmess_mux.rs`; this test only checks rejected TCP headers/options.
 
     // Global padding without chunk masking is rejected before dialing.
     let bad_option = RequestOption::from_bits(RequestOption::GLOBAL_PADDING.bits());
