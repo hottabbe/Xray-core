@@ -3,7 +3,8 @@
 use std::net::SocketAddr;
 
 use async_trait::async_trait;
-use xrustcore_net::{Destination, Network, Port};
+use tokio::net::UdpSocket;
+use xrustcore_net::{Address, Destination, Network, Port, dial_udp};
 
 use crate::ProxyError;
 
@@ -47,5 +48,110 @@ pub trait UdpSession: Send + Sync {
                 port: Port::new(source.port()),
             },
         ))
+    }
+}
+
+/// Direct (local OS socket) implementation of [`UdpConnector`] for loopback
+/// and standalone handlers.
+///
+/// Each session is a connected UDP socket opened by
+/// [`xrustcore_net::dial_udp`]: it resolves domains with the system resolver,
+/// binds a wildcard socket matching the chosen IPv4/IPv6 family and sends
+/// datagrams to exactly one target. Use a runtime connector when routing,
+/// firewall or sniffing policy is needed.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DirectUdpConnector;
+
+impl DirectUdpConnector {
+    /// Creates a direct UDP connector.
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+struct DirectUdpSession {
+    socket: UdpSocket,
+}
+
+#[async_trait]
+impl UdpConnector for DirectUdpConnector {
+    async fn connect_udp(
+        &self,
+        _source: SocketAddr,
+        target: Destination,
+    ) -> Result<Option<Box<dyn UdpSession>>, ProxyError> {
+        if target.network != Network::Udp {
+            return Err(ProxyError::Unsupported(
+                "UDP connector requires a UDP destination",
+            ));
+        }
+        let socket = dial_udp(&target).await?;
+        Ok(Some(Box::new(DirectUdpSession { socket })))
+    }
+}
+
+#[async_trait]
+impl UdpSession for DirectUdpSession {
+    async fn send(&self, payload: &[u8]) -> Result<(), ProxyError> {
+        self.socket.send(payload).await?;
+        Ok(())
+    }
+
+    async fn recv(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr), ProxyError> {
+        Ok(self.socket.recv_from(buffer).await?)
+    }
+}
+
+struct MuxDirectSession {
+    inner: xrustcore_mux::BoxUdpSession,
+    target: Destination,
+}
+
+#[async_trait]
+impl UdpSession for MuxDirectSession {
+    async fn send(&self, payload: &[u8]) -> Result<(), ProxyError> {
+        self.inner
+            .send_to(&self.target, payload)
+            .await
+            .map_err(ProxyError::Mux)
+    }
+
+    async fn recv(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr), ProxyError> {
+        let (size, source) = self.inner.recv_from(buffer).await?;
+        let ip = match source.address {
+            Address::Ipv4(ip) => ip.into(),
+            Address::Ipv6(ip) => ip.into(),
+            _ => {
+                return Err(ProxyError::Unsupported(
+                    "UDP source address is not an IP address",
+                ));
+            }
+        };
+        Ok((size, SocketAddr::new(ip, source.port.get())))
+    }
+
+    async fn recv_from(&self, buffer: &mut [u8]) -> Result<(usize, Destination), ProxyError> {
+        self.inner.recv_from(buffer).await.map_err(ProxyError::Mux)
+    }
+}
+
+/// Adapts the existing VLESS/XUDP direct UDP connector to the proxy
+/// [`UdpConnector`] trait so handlers can use the same `DirectUdpConnector`
+/// type as XUDP/Hysteria.
+#[async_trait]
+impl UdpConnector for crate::vless::DirectUdpConnector {
+    async fn connect_udp(
+        &self,
+        _source: SocketAddr,
+        target: Destination,
+    ) -> Result<Option<Box<dyn UdpSession>>, ProxyError> {
+        if target.network != Network::Udp {
+            return Err(ProxyError::Unsupported(
+                "UDP connector requires a UDP destination",
+            ));
+        }
+        let inner =
+            <Self as xrustcore_mux::UdpConnector>::connect_udp(self, target.clone()).await?;
+        Ok(Some(Box::new(MuxDirectSession { inner, target })))
     }
 }

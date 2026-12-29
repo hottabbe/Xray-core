@@ -18,8 +18,10 @@
 //! salts and keys explicitly). [`handle_shadowsocks`]/[`serve_shadowsocks`] and
 //! [`connect_shadowsocks`] add asynchronous TCP handlers and a transparent
 //! encrypting/decrypting stream wrapper with random salt generation, multi-user
-//! method/password selection, timeouts and half-close support. UDP relay and
-//! runtime integration remain deferred.
+//! method/password selection, timeouts and half-close support.
+//! [`serve_shadowsocks_udp`] and [`ShadowsocksUdpClient`]/[`connect_shadowsocks_udp`]
+//! implement the legacy AEAD UDP server loop and client helper over UDP sockets
+//! and [`crate::udp::UdpConnector`].
 
 mod aead;
 mod async_io;
@@ -28,6 +30,7 @@ mod config;
 mod packet;
 mod server;
 mod stream;
+pub mod udp;
 
 use md5::{Digest, Md5};
 use sha1::Sha1;
@@ -45,6 +48,12 @@ pub use server::{MAX_REQUEST_HEADER_LEN, handle_shadowsocks, serve_shadowsocks};
 pub use stream::{
     AeadStreamReader, AeadStreamWriter, DecodedChunk, DecodedTcpRequest, decode_tcp_request_header,
     encode_tcp_request_header,
+};
+pub use udp::{
+    MAX_UDP_FLOWS, MAX_UDP_FLOWS_PER_CLIENT, MAX_UDP_PACKET_SIZE, ShadowsocksUdpClient,
+    connect_shadowsocks_udp, connect_shadowsocks_udp_with_config,
+    connect_shadowsocks_udp_with_socket, decode_shadowsocks_udp_request,
+    encode_shadowsocks_udp_response, serve_shadowsocks_udp,
 };
 
 /// AEAD authentication tag length in bytes.
@@ -170,6 +179,14 @@ pub enum ShadowsocksError {
         /// Supplied payload length.
         length: usize,
         /// Maximum accepted payload length.
+        max: usize,
+    },
+    /// An encoded UDP datagram exceeds the protocol datagram limit.
+    #[error("UDP packet of {length} bytes exceeds maximum {max}")]
+    PacketTooLarge {
+        /// Encoded datagram length.
+        length: usize,
+        /// Maximum accepted datagram length.
         max: usize,
     },
     /// An address field is malformed or cannot be represented on the wire.

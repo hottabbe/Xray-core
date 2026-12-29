@@ -16,8 +16,12 @@
 //! [`serve_shadowsocks_2022`]) and client helpers ([`connect_shadowsocks_2022`])
 //! cover single-user and multi-user identity-PSK (EIH) streams with timestamp
 //! validation, a shared salt replay filter, lazy server responses and
-//! half-close. UDP session management, relay inbound forwarding, RST/SO_LINGER
-//! signalling and runtime integration remain deferred to later slices.
+//! half-close. UDP handlers ([`serve_shadowsocks_2022_udp`],
+//! [`Shadowsocks2022UdpClient`], [`connect_shadowsocks_udp_2022`]) implement
+//! per-session datagram decoding/encoding with sliding-window replay
+//! protection, idle expiry, multi-user EIH lookup and server-session
+//! transitions. Relay inbound forwarding, RST/SO_LINGER signalling and
+//! runtime integration remain deferred to later slices.
 
 mod aead;
 mod async_io;
@@ -28,6 +32,7 @@ mod packet;
 mod replay;
 mod server;
 mod stream;
+pub mod udp;
 
 use xrustcore_net::{AddressCodec, AddressError, Destination, Network};
 
@@ -55,6 +60,11 @@ pub use stream::{
     DecodedServerResponse, decode_client_fixed_header, decode_client_request,
     decode_client_request_with_user_psk, decode_server_fixed_header, decode_server_response,
     encode_client_request, encode_server_response,
+};
+pub use udp::{
+    MAX_UDP_FLOWS_TOTAL, MAX_UDP_SESSIONS, MAX_UDP_TARGETS_PER_SESSION, Shadowsocks2022UdpClient,
+    connect_shadowsocks_udp_2022, connect_shadowsocks_udp_2022_with_config,
+    connect_shadowsocks_udp_2022_with_socket, serve_shadowsocks_2022_udp,
 };
 
 /// Cipher method name for AES-128-GCM.
@@ -230,6 +240,15 @@ pub enum Shadowsocks2022Error {
     /// Server response carries a different client session ID.
     #[error("client session ID mismatch")]
     ClientSessionMismatch,
+    /// A UDP packet ID was already seen in its session (replay).
+    #[error("Shadowsocks 2022 UDP packet ID is not unique")]
+    PacketIdNotUnique,
+    /// An old server UDP session is no longer accepted after its grace period.
+    #[error("Shadowsocks 2022 old server UDP session expired")]
+    ServerSessionExpired,
+    /// A new server UDP session is rejected while the old one is still fresh.
+    #[error("Shadowsocks 2022 server UDP session changed too recently")]
+    ServerSessionTooNew,
     /// Malformed address field.
     #[error("invalid Shadowsocks 2022 address: {0}")]
     Address(AddressError),

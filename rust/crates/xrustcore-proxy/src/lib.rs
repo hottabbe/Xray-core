@@ -3,9 +3,10 @@
 //! This crate contains framing and header codecs for VLESS, VMess, Trojan,
 //! Shadowsocks legacy AEAD, Shadowsocks 2022 (SIP022), SOCKS4/4a/5 and
 //! HTTP/1.x proxy messages, plus asynchronous SOCKS5/HTTP/VLESS/VMess/Trojan
-//! and Shadowsocks (legacy AEAD and SIP022) TCP handlers, Hysteria v2 TCP/UDP
-//! (including VMess with UDP and Mux),
-//! VLESS Encryption, pure XTLS Vision primitives and the connector abstraction.
+//! and Shadowsocks (legacy AEAD and SIP022) TCP handlers, legacy/SS2022 UDP
+//! server loops and client helpers, Hysteria v2 TCP/UDP (including VMess with
+//! UDP and Mux), VLESS Encryption, pure XTLS Vision primitives and the
+//! connector abstraction.
 
 #![cfg_attr(
     not(test),
@@ -31,21 +32,26 @@ pub use hysteria::{
 };
 pub use shadowsocks::{
     ShadowsocksClientConfig, ShadowsocksConfigError, ShadowsocksServerConfig, ShadowsocksStream,
-    ShadowsocksUser, connect_shadowsocks, connect_shadowsocks_with_config,
-    connect_shadowsocks_with_config_and_early_data, connect_shadowsocks_with_early_data,
-    handle_shadowsocks, serve_shadowsocks,
+    ShadowsocksUdpClient, ShadowsocksUser, connect_shadowsocks, connect_shadowsocks_udp,
+    connect_shadowsocks_udp_with_config, connect_shadowsocks_udp_with_socket,
+    connect_shadowsocks_with_config, connect_shadowsocks_with_config_and_early_data,
+    connect_shadowsocks_with_early_data, decode_shadowsocks_udp_request,
+    encode_shadowsocks_udp_response, handle_shadowsocks, serve_shadowsocks, serve_shadowsocks_udp,
 };
 pub use shadowsocks_2022::{
     Shadowsocks2022ClientConfig, Shadowsocks2022ConfigError, Shadowsocks2022ServerConfig,
-    Shadowsocks2022Stream, Shadowsocks2022User, connect_shadowsocks_2022,
+    Shadowsocks2022Stream, Shadowsocks2022UdpClient, Shadowsocks2022User, connect_shadowsocks_2022,
     connect_shadowsocks_2022_with_config, connect_shadowsocks_2022_with_config_and_early_data,
-    connect_shadowsocks_2022_with_early_data, handle_shadowsocks_2022, serve_shadowsocks_2022,
+    connect_shadowsocks_2022_with_early_data, connect_shadowsocks_udp_2022,
+    connect_shadowsocks_udp_2022_with_config, connect_shadowsocks_udp_2022_with_socket,
+    handle_shadowsocks_2022, serve_shadowsocks_2022, serve_shadowsocks_2022_udp,
 };
 pub use trojan::{
     MAX_REQUEST_HEADER_LEN, TrojanClientConfig, TrojanConfigError, TrojanServerConfig, TrojanUser,
     connect_trojan, connect_trojan_with_early_data, handle_trojan, handle_trojan_with_fallback,
     handle_trojan_with_fallback_connector,
 };
+pub use udp::{UdpConnector, UdpSession};
 pub use vless::{
     DirectFallbackConnector, DirectUdpConnector, FallbackConfig, FallbackConnector, FallbackError,
     FallbackMetadata, FallbackRequest, FallbackTable, FallbackTarget, ProxyMuxConnector,
