@@ -6,19 +6,11 @@
 //! carries `mux.cool` frames. The helpers here connect that stream to the
 //! asynchronous mux layer in `xrustcore-mux`.
 
-use std::{
-    future::Future,
-    io,
-    net::SocketAddr,
-    pin::Pin,
-    sync::Arc,
-    task::{Context, Poll},
-    time::Duration,
-};
+use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, join, split},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, join, split},
     net::{UdpSocket, lookup_host},
 };
 use xrustcore_mux::{
@@ -32,7 +24,7 @@ use super::{
     client::{VlessClientConfig, read_response_header},
     encode_request_header,
 };
-use crate::{Connector, ProxyError, timed};
+use crate::{Connector, ProxyError, connector::ResponseReader, timed};
 
 /// Client type for a multiplexed plain VLESS session.
 ///
@@ -369,33 +361,4 @@ where
         Ok::<(), ProxyError>(())
     })
     .await
-}
-
-enum ResponseReader<R> {
-    Pending(Pin<Box<dyn Future<Output = io::Result<R>> + Send>>),
-    Ready(R),
-    Failed,
-}
-
-impl<R: AsyncRead + Unpin> AsyncRead for ResponseReader<R> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if let Self::Pending(response) = this {
-            match std::task::ready!(response.as_mut().poll(cx)) {
-                Ok(reader) => *this = Self::Ready(reader),
-                Err(error) => {
-                    *this = Self::Failed;
-                    return Poll::Ready(Err(error));
-                }
-            }
-        }
-        match this {
-            Self::Ready(reader) => Pin::new(reader).poll_read(cx, buf),
-            _ => Poll::Ready(Err(io::Error::other("VLESS response failed"))),
-        }
-    }
 }

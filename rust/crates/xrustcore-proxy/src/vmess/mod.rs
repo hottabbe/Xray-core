@@ -46,8 +46,8 @@ pub use chunk::{
     PlainChunkSizeParser, ShakeSizeParser,
 };
 pub use client::{
-    VmessHandshakeInputs, connect_vmess, connect_vmess_with_early_data, connect_vmess_with_inputs,
-    connect_vmess_with_inputs_and_early_data,
+    VmessHandshakeInputs, connect_vmess, connect_vmess_optimistic, connect_vmess_with_early_data,
+    connect_vmess_with_inputs, connect_vmess_with_inputs_and_early_data,
 };
 pub use config::{
     VmessClientConfig, VmessConfigError, VmessReplay, VmessServerConfig, VmessUser,

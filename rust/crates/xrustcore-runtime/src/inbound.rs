@@ -27,6 +27,7 @@ use xrustcore_proxy::{
         fallback::{DirectFallbackConnector, FallbackMetadata, FallbackTable},
         server::{handle_vless_with_udp, handle_vless_with_udp_and_fallback},
     },
+    vmess::{VmessServerConfig, handle_vmess},
 };
 use xrustcore_session::Inbound;
 use xrustcore_transport::{
@@ -59,6 +60,7 @@ pub(crate) enum Protocol {
         fallbacks: FallbackTable,
         udp_idle: Duration,
     },
+    Vmess(VmessServerConfig),
     Trojan(TrojanServerConfig),
     Shadowsocks(ShadowsocksServerConfig),
     Shadowsocks2022(Shadowsocks2022ServerConfig),
@@ -76,6 +78,7 @@ impl Protocol {
             Self::Socks { server, .. } => server.handshake_timeout,
             Self::Http(config) => config.handshake_timeout,
             Self::Vless { server, .. } => server.handshake_timeout,
+            Self::Vmess(server) => server.handshake_timeout,
             Self::Trojan(server) => server.handshake_timeout,
             Self::Shadowsocks(server) => server.handshake_timeout,
             Self::Shadowsocks2022(server) => server.handshake_timeout,
@@ -116,6 +119,7 @@ impl InboundConfig {
                     Protocol::Socks { .. } => "socks",
                     Protocol::Http(_) => "http",
                     Protocol::Vless { .. } => "vless",
+                    Protocol::Vmess(_) => "vmess",
                     Protocol::Trojan(_) => "trojan",
                     Protocol::Shadowsocks(_) | Protocol::Shadowsocks2022(_) => "shadowsocks",
                     Protocol::Dokodemo(_) => "dokodemo-door",
@@ -419,6 +423,7 @@ async fn serve(
                     }
                 }
                 Protocol::Http(config) => handle_http(stream, connector, config).await,
+                Protocol::Vmess(server) => handle_vmess(stream, connector, server).await,
                 Protocol::Shadowsocks(server) => handle_shadowsocks(stream, connector, server).await,
                 Protocol::Shadowsocks2022(server) => handle_shadowsocks_2022(stream, connector, server).await,
                 Protocol::Trojan(server) => {

@@ -10,19 +10,20 @@
 //! 2. Stream the AEAD request header length, connection nonce and payload,
 //!    decode the plaintext header with FNV-1a validation and reject replayed
 //!    `(user, bodyKey, bodyIV)` session triples.
-//! 3. Dial the TCP destination, write the AEAD response header and wrap the
-//!    stream into a [`VmessStream`] configured with the request/response body
-//!    keys and request options.
+//! 3. Decode the TCP uplink for routing, dial the destination and write the
+//!    AEAD response header.
 //! 4. Relay both directions with half-close support under `relay_timeout`.
 //!
 //! UDP and mux commands are rejected after header authentication; legacy
-//! MD5 authentication, the deterministic drainer and runtime integration are
-//! out of scope for this slice.
+//! MD5 authentication and the deterministic drainer are out of scope.
 
 use std::sync::Arc;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional};
+use tokio::io::{
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional, join, split,
+};
 use tokio::net::TcpListener;
+use xrustcore_transport::PrefixedStream;
 
 use super::aead::{
     AUTH_ID_LEN, AuthIdData, CONNECTION_NONCE_LEN, open_aead_request_header_length,
@@ -32,7 +33,7 @@ use super::body::{VmessBodyKeys, VmessBodyReader, VmessBodyWriter};
 use super::config::{VmessServerConfig, VmessUser};
 use super::header::decode_request_header_plain;
 use super::replay::VmessSessionId;
-use super::stream::{VmessReadHalf, VmessStream, VmessWriteHalf};
+use super::stream::{VmessReadHalf, VmessWriteHalf};
 use super::{
     MAX_REQUEST_PLAINTEXT_HEADER_LEN, RequestCommand, RequestHeader, ResponseHeader,
     ResponseOption, VmessError, decode_auth_id, encode_response_header, unix_timestamp_secs,
@@ -47,7 +48,9 @@ const AEAD_LENGTH_CIPHERTEXT_LEN: usize = 2 + super::AEAD_TAG_LEN;
 /// The request header is read incrementally under `handshake_timeout`. After
 /// user authentication, replay checks, option validation and TCP command
 /// validation, the target is dialed through `connector`, the AEAD response
-/// header is written and both directions are relayed as a [`VmessStream`].
+/// header is written and both directions are relayed. If the connector
+/// inspects payload, the response is sent before dialing so clients that
+/// wait for it can begin sending target traffic.
 ///
 /// Bytes following the request header (early data) are not buffered by the
 /// header reader and are consumed by the body decoder. Dropping the returned
@@ -93,13 +96,6 @@ where
     let decoder = VmessBodyReader::new(security, option, &request_keys)?;
     let writer = VmessBodyWriter::new(security, option, &response_keys)?;
 
-    let mut target = timed(
-        config.handshake_timeout,
-        "dial",
-        connector.connect(destination),
-    )
-    .await?;
-
     let response = ResponseHeader {
         response_header,
         option: ResponseOption::NONE,
@@ -111,22 +107,42 @@ where
         response_keys.payload_iv(),
         &mut response_wire,
     )?;
-    timed(config.handshake_timeout, "VMess response", async {
-        stream.write_all(&response_wire).await?;
-        stream.flush().await?;
-        Ok::<(), ProxyError>(())
-    })
-    .await?;
+    let (read_inner, mut write_inner) = split(stream);
+    let mut reader = VmessReadHalf::new(read_inner, decoder);
+    let mut prefix = Vec::new();
+    let early_response = connector.inspects_payload();
+    if early_response {
+        write_response(&mut write_inner, &response_wire, config).await?;
+    }
 
-    let (read_inner, write_inner) = tokio::io::split(stream);
-    let mut vmess = VmessStream::from_halves(
-        VmessReadHalf::new(read_inner, decoder),
-        VmessWriteHalf::new(write_inner, writer, true),
-    );
+    let mut target = timed(
+        config.handshake_timeout,
+        "dial",
+        connector.connect_with_payload(destination, &mut reader, &mut prefix),
+    )
+    .await?;
+    if !early_response {
+        write_response(&mut write_inner, &response_wire, config).await?;
+    }
+    let writer = VmessWriteHalf::new(write_inner, writer, true);
+    let mut vmess = PrefixedStream::new(prefix, join(reader, writer));
 
     timed(config.relay_timeout, "relay", async {
         copy_bidirectional(&mut vmess, &mut target).await?;
         Ok::<(), ProxyError>(())
+    })
+    .await
+}
+
+async fn write_response(
+    stream: &mut (impl AsyncWrite + Unpin),
+    wire: &[u8],
+    config: &VmessServerConfig,
+) -> Result<(), ProxyError> {
+    timed(config.handshake_timeout, "VMess response", async {
+        stream.write_all(wire).await?;
+        stream.flush().await?;
+        Ok(())
     })
     .await
 }

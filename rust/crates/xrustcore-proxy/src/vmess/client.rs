@@ -10,9 +10,9 @@
 //! from the OS RNG / system clock by default. [`VmessHandshakeInputs`] allows
 //! deterministic tests to inject every value.
 
-use std::io;
+use std::{io, time::Duration};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, join, split};
 use xrustcore_net::{Destination, Network};
 
 use super::aead::CONNECTION_NONCE_LEN;
@@ -25,10 +25,10 @@ use super::header::{
 pub use super::stream::VmessStream;
 use super::stream::{VmessReadHalf, VmessWriteHalf};
 use super::{
-    MAX_RESPONSE_PLAINTEXT_HEADER_LEN, RequestCommand, RequestHeader, ResponseHeader,
-    VMESS_VERSION, VmessError, cmd_key_from_bytes, create_auth_id, unix_timestamp_secs,
+    MAX_RESPONSE_PLAINTEXT_HEADER_LEN, RequestCommand, RequestHeader, VMESS_VERSION, VmessError,
+    cmd_key_from_bytes, create_auth_id, unix_timestamp_secs,
 };
-use crate::{ProxyError, timed};
+use crate::{ProxyError, connector::ResponseReader, timed};
 
 const AEAD_LENGTH_CIPHERTEXT_LEN: usize = 2 + super::AEAD_TAG_LEN;
 
@@ -72,6 +72,72 @@ where
         &VmessHandshakeInputs::default(),
     )
     .await
+}
+
+/// Sends the VMess TCP request and allows writes before the response arrives.
+///
+/// Go servers can delay the response header until the target writes. The
+/// first read waits up to `response_start_timeout` for a byte, then verifies
+/// the header within `config.handshake_timeout` before exposing any payload.
+/// A rejected request or invalid response is reported on the read side.
+pub async fn connect_vmess_optimistic<S>(
+    mut stream: S,
+    config: &VmessClientConfig,
+    target: Destination,
+    response_start_timeout: Duration,
+) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<S>, ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let handshake = write_request(
+        &mut stream,
+        config,
+        target,
+        &[],
+        &VmessHandshakeInputs::default(),
+    )
+    .await?;
+    let (mut reader, writer) = split(stream);
+    let handshake_timeout = config.handshake_timeout;
+    let response = ResponseReader::Pending(Box::pin(async move {
+        let mut length_cipher = [0; AEAD_LENGTH_CIPHERTEXT_LEN];
+        timed(
+            response_start_timeout,
+            "VMess response start",
+            read_exact_response(&mut reader, &mut length_cipher[..1]),
+        )
+        .await
+        .map_err(response_error)?;
+        timed(
+            handshake_timeout,
+            "VMess response",
+            read_response_header(
+                &mut reader,
+                &handshake.response_keys,
+                handshake.expected_response,
+                &mut length_cipher,
+                1,
+            ),
+        )
+        .await
+        .map_err(response_error)?;
+        Ok(VmessReadHalf::new(reader, handshake.decoder))
+    }));
+    Ok(join(
+        response,
+        VmessWriteHalf::new(writer, handshake.writer, !config.no_termination_signal),
+    ))
+}
+
+fn response_error(error: ProxyError) -> io::Error {
+    let kind = match error {
+        ProxyError::Timeout(_) => io::ErrorKind::TimedOut,
+        ProxyError::Vmess(VmessError::Truncated) => io::ErrorKind::UnexpectedEof,
+        ProxyError::Vmess(_) => io::ErrorKind::InvalidData,
+        ProxyError::Io(error) => return error,
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, error)
 }
 
 /// Like [`connect_vmess`], but encrypts `early_data` into body chunks in the
@@ -120,6 +186,44 @@ pub async fn connect_vmess_with_inputs_and_early_data<S>(
 ) -> Result<VmessStream<S>, ProxyError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
+{
+    let handshake = write_request(&mut stream, config, target, early_data, inputs).await?;
+    timed(
+        config.handshake_timeout,
+        "VMess response",
+        read_response_header(
+            &mut stream,
+            &handshake.response_keys,
+            handshake.expected_response,
+            &mut [0; AEAD_LENGTH_CIPHERTEXT_LEN],
+            0,
+        ),
+    )
+    .await?;
+
+    let (read_inner, write_inner) = split(stream);
+    Ok(VmessStream::from_halves(
+        VmessReadHalf::new(read_inner, handshake.decoder),
+        VmessWriteHalf::new(write_inner, handshake.writer, !config.no_termination_signal),
+    ))
+}
+
+struct ClientHandshake {
+    response_keys: VmessBodyKeys,
+    expected_response: u8,
+    decoder: VmessBodyReader,
+    writer: VmessBodyWriter,
+}
+
+async fn write_request<S>(
+    stream: &mut S,
+    config: &VmessClientConfig,
+    target: Destination,
+    early_data: &[u8],
+    inputs: &VmessHandshakeInputs,
+) -> Result<ClientHandshake, ProxyError>
+where
+    S: AsyncWrite + Unpin,
 {
     match target.network {
         Network::Tcp => {}
@@ -199,33 +303,27 @@ where
     .await?;
 
     let response_keys = VmessBodyKeys::response(body_key, body_iv);
-    let _response = timed(
-        config.handshake_timeout,
-        "VMess response",
-        read_response_header(&mut stream, &response_keys, response_header),
-    )
-    .await?;
-
     let decoder = VmessBodyReader::new(security, config.option, &response_keys)?;
-    let (read_inner, write_inner) = tokio::io::split(stream);
-    Ok(VmessStream::from_halves(
-        VmessReadHalf::new(read_inner, decoder),
-        VmessWriteHalf::new(write_inner, writer, !config.no_termination_signal),
-    ))
+    Ok(ClientHandshake {
+        response_keys,
+        expected_response: response_header,
+        decoder,
+        writer,
+    })
 }
 
 async fn read_response_header<S>(
     stream: &mut S,
     keys: &VmessBodyKeys,
     expected_response_header: u8,
-) -> Result<ResponseHeader, ProxyError>
+    length_cipher: &mut [u8; AEAD_LENGTH_CIPHERTEXT_LEN],
+    bytes_read: usize,
+) -> Result<(), ProxyError>
 where
     S: AsyncRead + Unpin,
 {
-    let mut length_cipher = [0u8; AEAD_LENGTH_CIPHERTEXT_LEN];
-    read_exact_response(stream, &mut length_cipher).await?;
-    let length =
-        open_response_header_length(keys.payload_key(), keys.payload_iv(), &length_cipher)?;
+    read_exact_response(stream, &mut length_cipher[bytes_read..]).await?;
+    let length = open_response_header_length(keys.payload_key(), keys.payload_iv(), length_cipher)?;
     if length > MAX_RESPONSE_PLAINTEXT_HEADER_LEN {
         return Err(VmessError::HeaderTooLarge(length).into());
     }
@@ -233,8 +331,8 @@ where
     read_exact_response(stream, &mut payload_cipher).await?;
     let payload =
         open_response_header_payload(keys.payload_key(), keys.payload_iv(), &payload_cipher)?;
-    let (header, _) = decode_response_header_plain(&payload, expected_response_header)?;
-    Ok(header)
+    decode_response_header_plain(&payload, expected_response_header)?;
+    Ok(())
 }
 
 async fn read_exact_response<S>(stream: &mut S, buffer: &mut [u8]) -> Result<(), ProxyError>

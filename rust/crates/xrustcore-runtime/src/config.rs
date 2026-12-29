@@ -23,7 +23,9 @@ use xrustcore_proto::{
             protocol::User,
         },
         core::{Config, InboundHandlerConfig, OutboundHandlerConfig},
-        proxy::{dokodemo, freedom, http, shadowsocks, shadowsocks_2022, socks, trojan, vless},
+        proxy::{
+            dokodemo, freedom, http, shadowsocks, shadowsocks_2022, socks, trojan, vless, vmess,
+        },
         transport::internet::{
             DomainStrategy, HappyEyeballsConfig, SocketConfig, StreamConfig,
             headers::noop::ConnectionConfig, hysteria, tls,
@@ -41,6 +43,7 @@ use xrustcore_proxy::{
         encryption::{Client, EncryptionConfig, Server},
         fallback::FallbackTable,
     },
+    vmess::{VmessClientConfig, VmessServerConfig},
 };
 use xrustcore_transport::{
     MemoryStreamConfig, SecurityType, TransportError, TransportSettings, unified_protocol_name,
@@ -51,7 +54,7 @@ use crate::{
     RuntimeError, SettingsResult,
     dispatch::{
         Dispatcher, Outbound, OutboundHandler, ShadowsocksClient, ShadowsocksOutbound,
-        TrojanOutbound, VlessOutbound,
+        TrojanOutbound, VlessOutbound, VmessOutbound,
     },
     dns,
     dokodemo::Dokodemo,
@@ -299,6 +302,17 @@ fn parse_inbound(
             Protocol::Http(server)
         }
         "xray.proxy.vless.inbound.Config" => parse_vless_inbound(settings.unpack()?, policy)?,
+        "xray.proxy.vmess.inbound.Config" => {
+            let mut server =
+                VmessServerConfig::try_from(settings.unpack::<vmess::inbound::Config>()?)?;
+            if server.users.is_empty() {
+                return Err("VMess inbound requires at least one user".into());
+            }
+            if let Some(timeout) = handshake(policy, 0) {
+                server.handshake_timeout = timeout;
+            }
+            Protocol::Vmess(server)
+        }
         "xray.proxy.trojan.ServerConfig" => {
             let mut server =
                 TrojanServerConfig::try_from(settings.unpack::<trojan::ServerConfig>()?)?;
@@ -521,6 +535,32 @@ fn parse_outbound(
         "xray.proxy.freedom.Config" => parse_freedom(settings.unpack()?, socket_strategy, stream)?,
         "xray.proxy.vless.outbound.Config" => {
             parse_vless_outbound(settings.unpack()?, socket_strategy, stream, policy)?
+        }
+        "xray.proxy.vmess.outbound.Config" => {
+            let config = settings.unpack::<vmess::outbound::Config>()?;
+            if config
+                .multiplex
+                .as_ref()
+                .is_some_and(|mux| mux.max_inner_conns > 0 || mux.xudp_max_inner_conns > 0)
+            {
+                return Err("unsupported VMess outbound multiplex".into());
+            }
+            let mut client = VmessClientConfig::try_from(config)?;
+            client.resolved_security()?;
+            let server = client
+                .server
+                .take()
+                .ok_or("missing VMess server endpoint")?;
+            if let Some(timeout) = handshake(policy, client.user.level) {
+                client.handshake_timeout = timeout;
+            }
+            OutboundHandler::Vmess(Box::new(VmessOutbound {
+                server,
+                response_start_timeout: connection_idle(policy, client.user.level),
+                client,
+                strategy: DomainStrategy::try_from(socket_strategy.unwrap_or_default())?,
+                stream: Arc::new(stream),
+            }))
         }
         "xray.proxy.trojan.ClientConfig" => {
             let mut client =

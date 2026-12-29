@@ -1,14 +1,53 @@
 //! Outbound byte-stream interface and basic Freedom TCP connector.
 
-use std::{io, time::Duration};
+use std::{
+    future::Future,
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use async_trait::async_trait;
-use tokio::io::AsyncRead;
+use tokio::io::{AsyncRead, ReadBuf};
 use xrustcore_net::{Destination, DialOptions, SocketError, dial_tcp};
 
 pub use xrustcore_transport::{AsyncStream, BoxStream};
 
 pub use crate::vless::mux::ProxyMuxConnector;
+
+/// Resolves a response handshake before exposing the first downlink bytes.
+pub(crate) enum ResponseReader<R> {
+    Pending(Pin<Box<dyn Future<Output = io::Result<R>> + Send>>),
+    Ready(R),
+    Failed,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for ResponseReader<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if let Self::Pending(response) = this {
+            match std::task::ready!(response.as_mut().poll(cx)) {
+                Ok(reader) => *this = Self::Ready(reader),
+                Err(error) => {
+                    *this = Self::Failed;
+                    return Poll::Ready(Err(error));
+                }
+            }
+        }
+        match this {
+            Self::Ready(reader) => Pin::new(reader).poll_read(cx, buf),
+            _ => Poll::Ready(Err(io::Error::other("proxy response handshake failed"))),
+        }
+    }
+}
 
 /// Opens a stream to a logical destination. Dropping the future cancels the dial.
 #[async_trait]

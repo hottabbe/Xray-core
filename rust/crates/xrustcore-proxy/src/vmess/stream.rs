@@ -37,6 +37,7 @@ pub struct VmessReadHalf<R> {
     plain: Vec<u8>,
     plain_pos: usize,
     done: bool,
+    failed: bool,
 }
 
 impl<R> VmessReadHalf<R> {
@@ -52,6 +53,7 @@ impl<R> VmessReadHalf<R> {
             plain: Vec::new(),
             plain_pos: 0,
             done: false,
+            failed: false,
         }
     }
 }
@@ -66,6 +68,25 @@ impl<R: AsyncRead + Unpin> AsyncRead for VmessReadHalf<R> {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
+        if this.failed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "VMess body read previously failed",
+            )));
+        }
+        let result = this.poll_chunk(cx, buf);
+        // A payload inspector can stop reading on error and hand the stream
+        // to the relay. The decoder must not resume with advanced counters.
+        if matches!(result, Poll::Ready(Err(_))) {
+            this.failed = true;
+        }
+        result
+    }
+}
+
+impl<R: AsyncRead + Unpin> VmessReadHalf<R> {
+    fn poll_chunk(&mut self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let this = self;
         loop {
             if this.plain_pos < this.plain.len() {
                 let available = this.plain.len() - this.plain_pos;

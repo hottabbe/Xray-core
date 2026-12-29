@@ -55,7 +55,7 @@ pub use vless::{
 pub use vmess::{
     VmessBodyKeys, VmessBodyReader, VmessBodyWriter, VmessClientConfig, VmessConfigError,
     VmessHandshakeInputs, VmessReplay, VmessServerConfig, VmessStream, VmessUser, connect_vmess,
-    connect_vmess_with_early_data, connect_vmess_with_inputs,
+    connect_vmess_optimistic, connect_vmess_with_early_data, connect_vmess_with_inputs,
     connect_vmess_with_inputs_and_early_data, default_client_option, handle_vmess, serve_vmess,
 };
 

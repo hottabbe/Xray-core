@@ -33,6 +33,7 @@ use xrustcore_proxy::{
         encryption::{Client, EncryptionError},
         mux::connect_vless_mux_optimistic,
     },
+    vmess::{VmessClientConfig, connect_vmess_optimistic},
 };
 use xrustcore_router::{RouteContext, Router};
 use xrustcore_session::{Content, Inbound, Outbound as SessionOutbound};
@@ -53,6 +54,7 @@ pub(crate) enum OutboundHandler {
         stream: Arc<MemoryStreamConfig>,
     },
     Vless(Box<VlessOutbound>),
+    Vmess(Box<VmessOutbound>),
     Trojan(Box<TrojanOutbound>),
     Shadowsocks(Box<ShadowsocksOutbound>),
     Blackhole,
@@ -63,6 +65,14 @@ pub(crate) struct TrojanOutbound {
     pub(crate) client: TrojanClientConfig,
     pub(crate) strategy: DomainStrategy,
     pub(crate) stream: Arc<MemoryStreamConfig>,
+}
+
+pub(crate) struct VmessOutbound {
+    pub(crate) server: Destination,
+    pub(crate) client: VmessClientConfig,
+    pub(crate) strategy: DomainStrategy,
+    pub(crate) stream: Arc<MemoryStreamConfig>,
+    pub(crate) response_start_timeout: Duration,
 }
 
 pub(crate) enum ShadowsocksClient {
@@ -100,12 +110,12 @@ impl ShadowsocksOutbound {
         // The proxy helpers validate the server response lazily on the
         // first read, allowing the caller to send client-first payload.
         match &self.client {
-            ShadowsocksClient::Legacy(client) => Ok(Box::new(ShadowsocksOutboundStream {
+            ShadowsocksClient::Legacy(client) => Ok(Box::new(ProxyOutboundStream {
                 inner: connect_shadowsocks_with_config(stream, client, target).await?,
                 peer,
                 local,
             })),
-            ShadowsocksClient::Modern(client) => Ok(Box::new(ShadowsocksOutboundStream {
+            ShadowsocksClient::Modern(client) => Ok(Box::new(ProxyOutboundStream {
                 inner: connect_shadowsocks_2022_with_config(stream, client, target).await?,
                 peer,
                 local,
@@ -122,13 +132,13 @@ impl ShadowsocksOutbound {
 }
 
 /// Exposes the carrier addresses after the proxy helper takes ownership of it.
-struct ShadowsocksOutboundStream<S> {
+struct ProxyOutboundStream<S> {
     inner: S,
     peer: Option<StreamAddr>,
     local: Option<StreamAddr>,
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for ShadowsocksOutboundStream<S> {
+impl<S: AsyncRead + Unpin> AsyncRead for ProxyOutboundStream<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -138,7 +148,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for ShadowsocksOutboundStream<S> {
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for ShadowsocksOutboundStream<S> {
+impl<S: AsyncWrite + Unpin> AsyncWrite for ProxyOutboundStream<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -156,7 +166,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ShadowsocksOutboundStream<S> {
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for ShadowsocksOutboundStream<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for ProxyOutboundStream<S> {
     fn peer_addr(&self) -> io::Result<Option<StreamAddr>> {
         Ok(self.peer.clone())
     }
@@ -502,6 +512,35 @@ impl RoutedConnector {
                     .await?;
                 connect_trojan(stream, &trojan.client, target).await?
             }
+            OutboundHandler::Vmess(vmess) => {
+                self.log(&original, outbound, AccessStatus::Accepted, None);
+                let resolved = self
+                    .dispatcher
+                    .resolve_endpoint(&vmess.server, vmess.strategy)
+                    .await?;
+                let stream = self
+                    .dispatcher
+                    .connect_stream(
+                        vmess.stream.clone(),
+                        vmess.server.clone(),
+                        resolved,
+                        self.cancel.clone(),
+                    )
+                    .await?;
+                let peer = stream.peer_addr().ok().flatten();
+                let local = stream.local_addr().ok().flatten();
+                Box::new(ProxyOutboundStream {
+                    inner: connect_vmess_optimistic(
+                        stream,
+                        &vmess.client,
+                        target,
+                        vmess.response_start_timeout,
+                    )
+                    .await?,
+                    peer,
+                    local,
+                })
+            }
             OutboundHandler::Shadowsocks(shadowsocks) => {
                 self.log(&original, outbound, AccessStatus::Accepted, None);
                 shadowsocks.connect(self, target).await?
@@ -681,6 +720,7 @@ impl RoutedConnector {
                     Ok(Some(Box::new(session) as Box<dyn UdpSession>))
                 }
                 OutboundHandler::Trojan(_) => Err(ProxyError::Unsupported("Trojan UDP")),
+                OutboundHandler::Vmess(_) => Err(ProxyError::Unsupported("VMess UDP")),
                 OutboundHandler::Shadowsocks(shadowsocks) => Err(shadowsocks.udp_error()),
             }
         };
