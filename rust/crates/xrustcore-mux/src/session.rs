@@ -46,6 +46,17 @@ pub type BoxStream = Box<dyn AsyncStream>;
 pub trait MuxConnector: Send + Sync {
     /// Opens a stream to `dest`. Dropping the future cancels the dial.
     async fn connect(&self, dest: Destination) -> Result<BoxStream, MuxSessionError>;
+
+    /// Dial with access to one logical TCP uplink. Append any bytes read
+    /// from it to `prefix` so the mux relay can replay them in order.
+    async fn connect_with_payload(
+        &self,
+        dest: Destination,
+        _uplink: &mut (dyn AsyncRead + Unpin + Send),
+        _prefix: &mut Vec<u8>,
+    ) -> Result<BoxStream, MuxSessionError> {
+        self.connect(dest).await
+    }
 }
 
 /// Policy for UDP/443 when routed through mux/XUDP (`xudpProxyUDP443` in Go).

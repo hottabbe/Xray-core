@@ -36,6 +36,7 @@ use crate::{
     config::RuntimeConfig,
     dispatch::{Dispatcher, RoutedConnector},
     dokodemo::{self, Dokodemo},
+    sniff::Sniffing,
     stats::Traffic,
     vless_udp::RoutedMuxUdp,
 };
@@ -83,6 +84,7 @@ pub(crate) struct InboundConfig {
     pub(crate) endpoints: Vec<Destination>,
     pub(crate) stream: Arc<MemoryStreamConfig>,
     pub(crate) traffic: Traffic,
+    pub(crate) sniffing: Arc<Sniffing>,
 }
 
 impl InboundConfig {
@@ -98,6 +100,7 @@ impl InboundConfig {
         let local = local.map(|addr| endpoint(network, addr));
         RoutedConnector {
             dispatcher,
+            sniffing: self.sniffing.clone(),
             inbound: Inbound {
                 source: Some(endpoint(network, peer)),
                 local: local.clone(),

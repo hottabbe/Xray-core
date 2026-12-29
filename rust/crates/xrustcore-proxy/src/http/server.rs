@@ -13,6 +13,7 @@ use tokio::io::{
     copy_bidirectional, split,
 };
 use xrustcore_net::Destination;
+use xrustcore_transport::PrefixedStream;
 
 use super::{
     HTTP_DEFAULT_PORT, Headers, HttpError, HttpRequest, HttpResponse, HttpVersion,
@@ -92,8 +93,29 @@ where
             return Err(error);
         }
     };
-    let mut target = match timed(config.handshake_timeout, "dial", connector.connect(dest)).await {
+    let early_reply = forward.is_none() && connector.inspects_payload();
+    if early_reply {
+        timed(
+            config.handshake_timeout,
+            "HTTP reply",
+            write_response(&mut client, &HttpResponse::connect_established()),
+        )
+        .await?;
+    }
+    let mut prefix = Vec::new();
+    let dial = timed(config.handshake_timeout, "dial", async {
+        if forward.is_some() {
+            connector.connect_http(dest).await
+        } else {
+            connector
+                .connect_with_payload(dest, &mut client, &mut prefix)
+                .await
+        }
+    })
+    .await;
+    let mut target = match dial {
         Ok(target) => target,
+        Err(error) if early_reply => return Err(error),
         Err(error) => {
             let response = HttpResponse::new(HttpVersion::Http11, 502, "Bad Gateway");
             timed(
@@ -114,12 +136,15 @@ where
         )
         .await
     } else {
-        timed(
-            config.handshake_timeout,
-            "HTTP reply",
-            write_response(&mut client, &HttpResponse::connect_established()),
-        )
-        .await?;
+        if !early_reply {
+            timed(
+                config.handshake_timeout,
+                "HTTP reply",
+                write_response(&mut client, &HttpResponse::connect_established()),
+            )
+            .await?;
+        }
+        let mut client = PrefixedStream::new(prefix, client);
         timed(config.relay_timeout, "relay", async {
             copy_bidirectional(&mut client, &mut target).await?;
             Ok(())

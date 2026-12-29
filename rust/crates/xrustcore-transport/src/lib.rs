@@ -19,8 +19,8 @@ pub use config::{
 };
 pub use registry::{Transport, TransportRegistry};
 pub use stream::{
-    AsyncStream, BoxStream, DialContext, ListenContext, Listener, StreamAddr, StreamDialer,
-    StreamListener,
+    AsyncStream, BoxStream, DialContext, ListenContext, Listener, PrefixedStream, StreamAddr,
+    StreamDialer, StreamListener,
 };
 pub use tls::SecurityType;
 use xrustcore_core::DuplicateName;

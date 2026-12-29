@@ -15,6 +15,17 @@ pub trait UdpConnector: Send + Sync {
         source: SocketAddr,
         target: Destination,
     ) -> Result<Option<Box<dyn UdpSession>>, ProxyError>;
+
+    /// Open a session with access to the first datagram for routing. The
+    /// caller still sends the datagram after the session is established.
+    async fn connect_udp_with_payload(
+        &self,
+        source: SocketAddr,
+        target: Destination,
+        _payload: &[u8],
+    ) -> Result<Option<Box<dyn UdpSession>>, ProxyError> {
+        self.connect_udp(source, target).await
+    }
 }
 
 #[async_trait]

@@ -6,6 +6,7 @@ use xrustcore_buf::IdleTimeout;
 use xrustcore_core::{CancellationToken, ComponentResult};
 use xrustcore_net::{Address, Destination, Network, Port};
 use xrustcore_proxy::{BoxStream, Connector, ProxyError, udp::UdpConnector};
+use xrustcore_transport::PrefixedStream;
 
 use crate::{
     dispatch::{Dispatcher, RoutedConnector},
@@ -36,17 +37,22 @@ impl Dokodemo {
 
     pub(crate) async fn serve_tcp(
         &self,
-        stream: BoxStream,
+        mut stream: BoxStream,
         connector: &RoutedConnector,
     ) -> Result<(), ProxyError> {
+        let mut prefix = Vec::new();
         let mut target = timeout(
             self.dial_timeout,
-            connector.connect(self.destination(Network::Tcp)),
+            connector.connect_with_payload(
+                self.destination(Network::Tcp),
+                &mut stream,
+                &mut prefix,
+            ),
         )
         .await
         .map_err(|_| ProxyError::Timeout("dokodemo TCP dial"))??;
         copy_bidirectional(
-            &mut IdleTimeout::new(stream, self.idle_timeout),
+            &mut IdleTimeout::new(PrefixedStream::new(prefix, stream), self.idle_timeout),
             &mut target,
         )
         .await?;
@@ -128,12 +134,22 @@ async fn relay(
     mut packets: mpsc::Receiver<Vec<u8>>,
     traffic: crate::stats::Traffic,
 ) -> Result<(), ProxyError> {
-    let Some(session) = timeout(idle, connector.connect_udp(source, target))
-        .await
-        .map_err(|_| ProxyError::Timeout("dokodemo UDP dial"))??
+    // The listener has already enqueued the first datagram.
+    let Some(first) = packets.recv().await else {
+        return Ok(());
+    };
+    let Some(session) = timeout(
+        idle,
+        connector.connect_udp_with_payload(source, target, &first),
+    )
+    .await
+    .map_err(|_| ProxyError::Timeout("dokodemo UDP dial"))??
     else {
         return Ok(());
     };
+    timeout(idle, session.send(&first))
+        .await
+        .map_err(|_| ProxyError::Timeout("dokodemo UDP send"))??;
     let mut reply = vec![0; PACKET_BUFFER];
     loop {
         let packet = async {

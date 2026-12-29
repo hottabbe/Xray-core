@@ -42,7 +42,7 @@ pub type VlessMuxClient<S> = MuxClient<S>;
 
 /// Adapts an [`xrustcore_proxy::Connector`] to [`MuxConnector`].
 ///
-/// The mux server calls [`Connector::connect`] for every accepted logical
+/// The mux server calls [`Connector::connect_with_payload`] for every accepted logical
 /// `New` frame and wraps the returned stream as a mux target stream. Only TCP
 /// destinations are accepted; UDP/XUDP targets are rejected before dialing.
 pub struct ProxyMuxConnector<C: Connector + ?Sized> {
@@ -74,6 +74,23 @@ impl<C: Connector + ?Sized> MuxConnector for ProxyMuxConnector<C> {
             .map_err(|error| MuxSessionError::Connect(error.to_string()))?;
         let boxed: MuxBoxStream = Box::new(stream);
         Ok(boxed)
+    }
+
+    async fn connect_with_payload(
+        &self,
+        dest: Destination,
+        uplink: &mut (dyn AsyncRead + Unpin + Send),
+        prefix: &mut Vec<u8>,
+    ) -> Result<MuxBoxStream, MuxSessionError> {
+        if dest.network != Network::Tcp {
+            return Err(MuxSessionError::UnsupportedNetwork(dest.network));
+        }
+        let stream = self
+            .connector
+            .connect_with_payload(dest, uplink, prefix)
+            .await
+            .map_err(|error| MuxSessionError::Connect(error.to_string()))?;
+        Ok(Box::new(stream))
     }
 }
 
@@ -380,78 +397,5 @@ impl<R: AsyncRead + Unpin> AsyncRead for ResponseReader<R> {
             Self::Ready(reader) => Pin::new(reader).poll_read(cx, buf),
             _ => Poll::Ready(Err(io::Error::other("VLESS response failed"))),
         }
-    }
-}
-
-/// Stream wrapper that serves bytes retained from the VLESS request read
-/// before delegating to the inner stream.
-///
-/// The VLESS request header parser reads ahead; for a Mux connection those
-/// bytes are the first `mux.cool` frames and must be fed to the mux server
-/// before anything else.
-pub(super) struct PrefixedStream<S> {
-    prefix: Vec<u8>,
-    offset: usize,
-    inner: S,
-}
-
-impl<S> PrefixedStream<S> {
-    pub(super) fn new(prefix: Vec<u8>, inner: S) -> Self {
-        Self {
-            prefix,
-            offset: 0,
-            inner,
-        }
-    }
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if this.offset < this.prefix.len() {
-            if buf.remaining() == 0 {
-                return Poll::Ready(Ok(()));
-            }
-            let remaining = &this.prefix[this.offset..];
-            let count = remaining.len().min(buf.remaining());
-            buf.put_slice(&remaining[..count]);
-            this.offset += count;
-            return Poll::Ready(Ok(()));
-        }
-        Pin::new(&mut this.inner).poll_read(cx, buf)
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
-    }
-
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored()
     }
 }

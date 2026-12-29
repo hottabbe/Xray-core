@@ -113,9 +113,15 @@ async fn encrypted_inbound_survives_bad_sessions_and_resumes_for_both_users() {
 async fn encrypted_inbound_accepts_udp_and_tcp_mux() {
     timeout(LIMIT, async {
         let decryption = settings("native", "0s", PRIVATE_KEY);
+        let mut encrypted = encrypted_inbound(&decryption, json!({}));
+        encrypted["sniffing"] = json!({"enabled":true,"routeOnly":true,"destOverride":["http"]});
         let runtime = runtime(json!({
-            "inbounds": [encrypted_inbound(&decryption, json!({}))],
-            "outbounds": [{"protocol": "freedom"}]
+            "inbounds": [encrypted],
+            "outbounds": [{"tag":"direct","protocol": "freedom"},{"tag":"deny","protocol":"blackhole"}],
+            "routing":{"rules":[
+                {"domain":["full:mux.test"],"protocol":["http1"],"outboundTag":"direct"},
+                {"network":"tcp","outboundTag":"deny"}
+            ]}
         }));
         runtime.start().await.unwrap();
         let proxy = runtime.local_addrs()[0].addr;
@@ -151,8 +157,18 @@ async fn encrypted_inbound_accepts_udp_and_tcp_mux() {
                 .unwrap();
             let carrier = connect_vless_mux(stream, &user).await.unwrap();
             let first = carrier.open_stream(target.clone()).await.unwrap();
-            let second = carrier.open_stream(target).await.unwrap();
-            tokio::join!(round_trip(first, b"first"), round_trip(second, b"second"));
+            let second = carrier.open_stream(target.clone()).await.unwrap();
+            let mut denied = carrier.open_stream(target).await.unwrap();
+            let mut payload = b"POST / HTTP/1.1\r\nHost: mux.test\r\n\r\n".to_vec();
+            payload.resize(10_000, b'A');
+            tokio::join!(
+                round_trip(first, &payload),
+                round_trip(second, b"GET / HTTP/1.1\r\nHost: mux.test\r\n\r\n"),
+                async {
+                    denied.write_all(b"GET / HTTP/1.1\r\nHost: other.test\r\n\r\n").await.unwrap();
+                    assert!(denied.read_u8().await.is_err());
+                },
+            );
             carrier.shutdown().await;
         };
         tokio::join!(echo(origin, 2), udp, mux);

@@ -38,6 +38,8 @@ mod fallback;
 mod mkcp;
 #[path = "vless/mux.rs"]
 mod mux;
+#[path = "vless/sniffing.rs"]
+mod sniffing;
 #[path = "vless/xhttp.rs"]
 mod xhttp;
 #[path = "vless/xudp.rs"]

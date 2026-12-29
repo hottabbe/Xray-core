@@ -39,6 +39,7 @@ async fn http_path_routes_fragmented_requests_directly_and_preserves_valid_vless
             {"dest": default_addr.to_string()},
             {"path": "/this-is-a-fragmented-path", "dest": path_addr.port()}
         ]));
+        settings["inbounds"][0]["sniffing"] = json!({"enabled":true, "destOverride":["http"]});
         settings["outbounds"] = json!([
             {"tag": "direct", "protocol": "freedom"},
             {"tag": "block", "protocol": "blackhole"}
@@ -328,6 +329,7 @@ async fn fallback_keeps_standalone_udp_and_xudp_routed() {
     timeout(LIMIT, async {
         let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut settings = config(json!([{"dest": "127.0.0.1:9"}]));
+        settings["inbounds"][0]["sniffing"] = json!({"enabled":true, "destOverride":["quic","http"]});
         settings["outbounds"] = json!([
             {"tag": "deny", "protocol": "blackhole"},
             {"tag": "udp", "protocol": "freedom", "settings": {"redirect": echo.local_addr().unwrap().to_string()}}

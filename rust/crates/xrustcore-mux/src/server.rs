@@ -1,10 +1,15 @@
 //! Server-side mux.cool carrier: frame dispatch, target connector and
 //! bidirectional stream forwarding.
 
-use std::{io, sync::Arc};
+use std::{
+    io,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll, ready},
+};
 
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     sync::mpsc,
 };
 use xrustcore_net::{Destination, Network};
@@ -385,7 +390,12 @@ async fn run_server_session<C>(
     C: MuxConnector + ?Sized + 'static,
 {
     let id = entry.id;
-    let connect = connector.connect(target);
+    let mut prefix = Vec::new();
+    let mut uplink = SniffUplink {
+        rx: &mut rx,
+        partial: None,
+    };
+    let connect = connector.connect_with_payload(target, &mut uplink, &mut prefix);
     let session_cancel = entry.cancel.clone();
     let carrier_cancel = carrier.cancel_token();
     let connect_result = if let Some(timeout) = carrier.limits.connect_timeout {
@@ -431,7 +441,24 @@ async fn run_server_session<C>(
     };
 
     let (mut target_read, mut target_write) = tokio::io::split(stream);
+    let partial = uplink.partial;
     let upstream = async {
+        if !prefix.is_empty() {
+            target_write
+                .write_all(&prefix)
+                .await
+                .map_err(|error| error.to_string())?;
+            if let Some((chunk, read)) = partial {
+                target_write
+                    .write_all(&chunk.data[read..])
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            target_write
+                .flush()
+                .await
+                .map_err(|error| error.to_string())?;
+        }
         loop {
             match rx.recv().await {
                 Some(chunk) => {
@@ -513,4 +540,39 @@ async fn run_server_session<C>(
     }
     carrier.remove_session(id, &entry);
     entry.cancel.cancel();
+}
+
+// Borrow the stream's queue only during dial. A read may end inside a frame;
+// retain that chunk (and its queue permit) for the normal relay.
+struct SniffUplink<'a> {
+    rx: &'a mut mpsc::Receiver<InboundChunk>,
+    partial: Option<(InboundChunk, usize)>,
+}
+
+impl AsyncRead for SniffUplink<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let (chunk, offset) = match self.partial.take() {
+            Some(partial) => partial,
+            None => loop {
+                match ready!(self.rx.poll_recv(cx)) {
+                    Some(chunk) if !chunk.data.is_empty() => break (chunk, 0),
+                    Some(_) => {}
+                    None => return Poll::Ready(Ok(())),
+                }
+            },
+        };
+        let end = offset + (chunk.data.len() - offset).min(buf.remaining());
+        buf.put_slice(&chunk.data[offset..end]);
+        if end < chunk.data.len() {
+            self.partial = Some((chunk, end));
+        }
+        Poll::Ready(Ok(()))
+    }
 }

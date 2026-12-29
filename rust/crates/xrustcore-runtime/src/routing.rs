@@ -91,7 +91,6 @@ pub(crate) fn compile(
 
 fn parse_rule(rule: router::RoutingRule, geo: &mut GeoAssets<'_>) -> SettingsResult<RuleConfig> {
     if !rule.user_email.is_empty()
-        || !rule.protocol.is_empty()
         || !rule.attributes.is_empty()
         || rule.vless_route_list.is_some()
         || !rule.process.is_empty()
@@ -120,6 +119,7 @@ fn parse_rule(rule: router::RoutingRule, geo: &mut GeoAssets<'_>) -> SettingsRes
     Ok(RuleConfig {
         conditions: Conditions {
             inbound_tag: rule.inbound_tag,
+            protocol: rule.protocol,
             domain: rule
                 .domain
                 .into_iter()

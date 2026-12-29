@@ -74,6 +74,7 @@ impl RuntimeConfig {
             .and_then(|policy| policy.system.as_ref())
             .and_then(|system| system.stats)
             .unwrap_or_default();
+        let mut geo = GeoAssets::new(env);
         let mut inbounds = Vec::new();
         let mut inbound_tags = HashSet::new();
         for inbound in &config.inbound {
@@ -84,7 +85,13 @@ impl RuntimeConfig {
                 )));
             }
             let config = scoped("inbound", &inbound.tag, || {
-                parse_inbound(inbound, apps.policy.as_ref(), stats.as_deref(), &system)
+                parse_inbound(
+                    inbound,
+                    apps.policy.as_ref(),
+                    stats.as_deref(),
+                    &system,
+                    &mut geo,
+                )
             })?;
             inbounds.push(Arc::new(config));
         }
@@ -114,7 +121,6 @@ impl RuntimeConfig {
                 "proxy inbounds require at least one outbound".into(),
             ));
         }
-        let mut geo = GeoAssets::new(env);
         let dns = scoped("application", "xray.app.dns.Config", || {
             dns::build(apps.dns.unwrap_or_default(), &mut geo)
         })?;
@@ -235,6 +241,7 @@ fn parse_inbound(
     policy: Option<&app::policy::Config>,
     stats: Option<&StatsRegistry>,
     system: &Stats,
+    geo: &mut GeoAssets<'_>,
 ) -> SettingsResult<InboundConfig> {
     let settings = inbound
         .proxy_settings
@@ -309,12 +316,8 @@ fn parse_inbound(
     if receiver.receive_original_destination {
         return Err("unsupported original destination capture".into());
     }
-    if receiver
-        .sniffing_settings
-        .is_some_and(|settings| settings.enabled)
-    {
-        return Err("unsupported inbound sniffing".into());
-    }
+    let sniffing =
+        crate::sniff::Sniffing::build(receiver.sniffing_settings.unwrap_or_default(), geo)?;
     let address = match receiver.listen {
         None => Address::Ipv4(Ipv4Addr::UNSPECIFIED),
         Some(IpOrDomain {
@@ -362,6 +365,7 @@ fn parse_inbound(
         protocol,
         endpoints,
         stream: Arc::new(stream),
+        sniffing: Arc::new(sniffing),
         traffic: Traffic::inbound(stats, &inbound.tag, system),
     })
 }

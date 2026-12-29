@@ -29,7 +29,8 @@ use crate::{
     },
 };
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, copy_bidirectional};
+use xrustcore_transport::PrefixedStream;
 
 /// Maximum encoded size of a Trojan request header.
 ///
@@ -110,7 +111,7 @@ where
     })
     .await?;
 
-    let (header, user_index, early_data) = match outcome {
+    let (header, user_index, mut early_data) = match outcome {
         HeaderOutcome::Trojan {
             header,
             user_index,
@@ -147,15 +148,12 @@ where
     let mut target = timed(
         config.handshake_timeout,
         "dial",
-        connector.connect(header.destination),
+        connector.connect_with_payload(header.destination, &mut stream, &mut early_data),
     )
     .await?;
 
+    let mut stream = PrefixedStream::new(early_data, stream);
     timed(config.relay_timeout, "relay", async {
-        if !early_data.is_empty() {
-            target.write_all(&early_data).await?;
-            target.flush().await?;
-        }
         copy_bidirectional(&mut stream, &mut target).await?;
         Ok::<(), ProxyError>(())
     })

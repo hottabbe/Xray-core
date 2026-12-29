@@ -17,6 +17,7 @@ use tokio::{
 };
 use xrustcore_mux::{MuxOptions, UdpConnector, serve_mux, serve_mux_with_udp};
 use xrustcore_net::{Address, AddressError, Destination, Network, SocketError};
+use xrustcore_transport::PrefixedStream;
 
 use super::{
     Addons, MAX_ADDONS_LEN, MAX_UDP_PAYLOAD, RequestCommand, RequestHeader, ResponseHeader,
@@ -25,7 +26,7 @@ use super::{
         DirectFallbackConnector, FallbackConnector, FallbackMetadata, FallbackRequest,
         FallbackTable, http_request_path_incomplete, relay_fallback,
     },
-    mux::{PrefixedStream, ProxyMuxConnector},
+    mux::ProxyMuxConnector,
     uuid::Uuid,
 };
 use crate::{
@@ -375,20 +376,24 @@ where
     }
     match request.command {
         RequestCommand::Tcp => {
+            let early_reply = connector.inspects_payload();
+            if early_reply {
+                write_response_header(&mut stream, config).await?;
+            }
+            let mut early_data = early_data;
             let mut target = timed(
                 config.handshake_timeout,
                 "dial",
-                connector.connect(request.destination),
+                connector.connect_with_payload(request.destination, &mut stream, &mut early_data),
             )
             .await?;
 
-            write_response_header(&mut stream, config).await?;
+            if !early_reply {
+                write_response_header(&mut stream, config).await?;
+            }
 
+            let mut stream = PrefixedStream::new(early_data, stream);
             timed(config.relay_timeout, "relay", async {
-                if !early_data.is_empty() {
-                    target.write_all(&early_data).await?;
-                    target.flush().await?;
-                }
                 copy_bidirectional(&mut stream, &mut target).await?;
                 Ok::<(), ProxyError>(())
             })

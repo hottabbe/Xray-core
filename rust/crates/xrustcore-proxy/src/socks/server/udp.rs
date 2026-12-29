@@ -132,11 +132,24 @@ async fn flow(
     replies: mpsc::Sender<Vec<u8>>,
     idle_timeout: Duration,
 ) {
-    let Ok(Ok(Some(session))) =
-        tokio::time::timeout(idle_timeout, connector.connect_udp(source, target)).await
+    // The association queues the first datagram before spawning this flow.
+    let Some(first) = packets.recv().await else {
+        return;
+    };
+    let Ok(Ok(Some(session))) = tokio::time::timeout(
+        idle_timeout,
+        connector.connect_udp_with_payload(source, target, &first),
+    )
+    .await
     else {
         return;
     };
+    if !matches!(
+        tokio::time::timeout(idle_timeout, session.send(&first)).await,
+        Ok(Ok(()))
+    ) {
+        return;
+    }
     let mut reply = vec![0; MAX_UDP_PACKET_SIZE + 1];
     loop {
         let activity = async {

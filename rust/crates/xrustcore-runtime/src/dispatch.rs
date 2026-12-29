@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use tokio::{net::UdpSocket, time::timeout};
+use tokio::{io::AsyncRead, net::UdpSocket, time::timeout};
 use xrustcore_apps::log::{AccessRecord, AccessStatus, Logger};
 use xrustcore_core::{CancellationToken, async_trait};
 use xrustcore_dns::{DnsClient, DomainStrategy as Query};
@@ -27,10 +27,15 @@ use xrustcore_proxy::{
     },
 };
 use xrustcore_router::{RouteContext, Router};
-use xrustcore_session::Inbound;
+use xrustcore_session::{Content, Inbound, Outbound as SessionOutbound};
 use xrustcore_transport::{DialContext, MemoryStreamConfig, TransportRegistry};
 
-use crate::{mux_pool::VlessMux, stats::Traffic, vless_udp::VlessUdp};
+use crate::{
+    mux_pool::VlessMux,
+    sniff::{Sniffed, Sniffing, inspect_tcp, sniff_udp},
+    stats::Traffic,
+    vless_udp::VlessUdp,
+};
 
 pub(crate) enum OutboundHandler {
     Freedom {
@@ -219,6 +224,7 @@ impl Dispatcher {
 
 pub(crate) struct RoutedConnector {
     pub(crate) dispatcher: Arc<Dispatcher>,
+    pub(crate) sniffing: Arc<Sniffing>,
     pub(crate) inbound: Inbound,
     pub(crate) logger: Arc<Logger>,
     pub(crate) cancel: CancellationToken,
@@ -226,9 +232,77 @@ pub(crate) struct RoutedConnector {
 
 #[async_trait]
 impl Connector for RoutedConnector {
-    async fn connect(&self, mut target: Destination) -> Result<BoxStream, ProxyError> {
+    async fn connect(&self, target: Destination) -> Result<BoxStream, ProxyError> {
+        self.connect_routed(target, None, "").await
+    }
+
+    fn inspects_payload(&self) -> bool {
+        self.sniffing.inspects_payload()
+    }
+
+    async fn connect_with_payload(
+        &self,
+        target: Destination,
+        uplink: &mut (dyn AsyncRead + Unpin + Send),
+        prefix: &mut Vec<u8>,
+    ) -> Result<BoxStream, ProxyError> {
+        let sniffed = if self.inspects_payload() {
+            inspect_tcp(uplink, prefix).await
+        } else {
+            None
+        };
+        self.connect_routed(target, sniffed, "").await
+    }
+
+    async fn connect_http(&self, target: Destination) -> Result<BoxStream, ProxyError> {
+        self.connect_routed(target, None, "http/1.1").await
+    }
+}
+
+impl RoutedConnector {
+    fn route_targets(
+        &self,
+        original: &Destination,
+        sniffed: Option<&Sniffed>,
+    ) -> (Destination, SessionOutbound) {
+        let mut session = SessionOutbound {
+            original_target: Some(original.clone()),
+            ..SessionOutbound::default()
+        };
+        let mut target = original.clone();
+        if let Some(address) =
+            sniffed.and_then(|result| self.sniffing.override_address(result, original))
+        {
+            let detected = Destination {
+                address,
+                ..original.clone()
+            };
+            if self.sniffing.request.route_only {
+                session.route_target = Some(detected);
+            } else {
+                target = detected;
+            }
+        }
+        (target, session)
+    }
+
+    async fn connect_routed(
+        &self,
+        original: Destination,
+        sniffed: Option<Sniffed>,
+        protocol: &str,
+    ) -> Result<BoxStream, ProxyError> {
+        let (mut target, session) = self.route_targets(&original, sniffed.as_ref());
+        let content = Content {
+            protocol: protocol.to_owned(),
+            sniffed_protocol: sniffed.map(|result| result.protocol.to_owned()),
+            sniffing_request: self.sniffing.request.clone(),
+            ..Content::default()
+        };
         let context = RouteContext {
             inbound: Some(&self.inbound),
+            outbound: Some(&session),
+            content: Some(&content),
             ..RouteContext::default()
         }
         .with_target(&target);
@@ -239,7 +313,12 @@ impl Connector for RoutedConnector {
             .ok_or_else(|| io::Error::other("no outbound selected"))?;
         let result = match &outbound.handler {
             OutboundHandler::Blackhole => {
-                self.log(&target, outbound, AccessStatus::Rejected, Some("blackhole"));
+                self.log(
+                    &original,
+                    outbound,
+                    AccessStatus::Rejected,
+                    Some("blackhole"),
+                );
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "rejected by blackhole outbound",
@@ -253,7 +332,7 @@ impl Connector for RoutedConnector {
                 stream,
             } => {
                 // Go Freedom TCP uses the configured transport to dial the target itself.
-                self.log(&target, outbound, AccessStatus::Accepted, None);
+                self.log(&original, outbound, AccessStatus::Accepted, None);
                 if let Some(address) = address {
                     target.address = address.clone();
                 }
@@ -266,7 +345,7 @@ impl Connector for RoutedConnector {
                     .await?
             }
             OutboundHandler::Vless(vless) => {
-                self.log(&target, outbound, AccessStatus::Accepted, None);
+                self.log(&original, outbound, AccessStatus::Accepted, None);
                 if let Some(pool) = vless.mux.as_ref().and_then(|mux| mux.tcp.as_ref()) {
                     let stream = pool
                         .open_tcp(target, &self.cancel, |options| async {
@@ -297,7 +376,7 @@ impl Connector for RoutedConnector {
                 }
             }
             OutboundHandler::Trojan(trojan) => {
-                self.log(&target, outbound, AccessStatus::Accepted, None);
+                self.log(&original, outbound, AccessStatus::Accepted, None);
                 let resolved = self
                     .dispatcher
                     .resolve_endpoint(&trojan.server, trojan.strategy)
@@ -358,9 +437,34 @@ impl UdpConnector for RoutedConnector {
     async fn connect_udp(
         &self,
         source: SocketAddr,
-        mut target: Destination,
+        target: Destination,
     ) -> Result<Option<Box<dyn UdpSession>>, ProxyError> {
-        if target.network != Network::Udp {
+        self.connect_udp_routed(source, target, None).await
+    }
+
+    async fn connect_udp_with_payload(
+        &self,
+        source: SocketAddr,
+        target: Destination,
+        payload: &[u8],
+    ) -> Result<Option<Box<dyn UdpSession>>, ProxyError> {
+        let sniffed = if self.sniffing.inspects_payload() {
+            sniff_udp(payload)
+        } else {
+            None
+        };
+        self.connect_udp_routed(source, target, sniffed).await
+    }
+}
+
+impl RoutedConnector {
+    async fn connect_udp_routed(
+        &self,
+        source: SocketAddr,
+        original: Destination,
+        sniffed: Option<Sniffed>,
+    ) -> Result<Option<Box<dyn UdpSession>>, ProxyError> {
+        if original.network != Network::Udp {
             return Err(ProxyError::Unsupported(
                 "UDP connector requires a UDP destination",
             ));
@@ -368,8 +472,16 @@ impl UdpConnector for RoutedConnector {
         let mut inbound = self.inbound.clone();
         inbound.source = Some(crate::inbound::endpoint(Network::Udp, source));
         let operation = async {
+            let (mut target, session) = self.route_targets(&original, sniffed.as_ref());
+            let content = Content {
+                sniffed_protocol: sniffed.map(|result| result.protocol.to_owned()),
+                sniffing_request: self.sniffing.request.clone(),
+                ..Content::default()
+            };
             let context = RouteContext {
                 inbound: Some(&inbound),
+                outbound: Some(&session),
+                content: Some(&content),
                 ..RouteContext::default()
             }
             .with_target(&target);
@@ -382,7 +494,7 @@ impl UdpConnector for RoutedConnector {
                 OutboundHandler::Blackhole => {
                     self.log_from(
                         &inbound,
-                        &target,
+                        &original,
                         outbound,
                         AccessStatus::Rejected,
                         Some("blackhole"),
@@ -395,7 +507,7 @@ impl UdpConnector for RoutedConnector {
                     strategy,
                     ..
                 } => {
-                    self.log_from(&inbound, &target, outbound, AccessStatus::Accepted, None);
+                    self.log_from(&inbound, &original, outbound, AccessStatus::Accepted, None);
                     if let Some(address) = address {
                         target.address = address.clone();
                     }
@@ -420,13 +532,13 @@ impl UdpConnector for RoutedConnector {
                     let pool = pool.inspect_err(|error| {
                         self.log_from(
                             &inbound,
-                            &target,
+                            &original,
                             outbound,
                             AccessStatus::Rejected,
                             Some(&error.to_string()),
                         );
                     })?;
-                    self.log_from(&inbound, &target, outbound, AccessStatus::Accepted, None);
+                    self.log_from(&inbound, &original, outbound, AccessStatus::Accepted, None);
                     let traffic = outbound.traffic.clone();
                     let session = if let Some(pool) = pool {
                         let socket = pool

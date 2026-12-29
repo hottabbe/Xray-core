@@ -8,6 +8,7 @@ mod geo;
 mod inbound;
 mod mux_pool;
 mod routing;
+pub mod sniff;
 mod stats;
 mod vless_udp;
 

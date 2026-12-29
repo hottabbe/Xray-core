@@ -10,7 +10,7 @@ use std::{
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional};
 use xrustcore_net::{Address, AddressError, Port, SocketError};
-use xrustcore_transport::StreamAddr;
+use xrustcore_transport::{PrefixedStream, StreamAddr};
 
 use super::{
     AUTH_METHOD_NO_ACCEPTABLE, AUTH_VERSION, MAX_CREDENTIAL_LEN, MAX_DOMAIN_LEN, SOCKS5_VERSION,
@@ -137,24 +137,37 @@ where
         .await;
     }
 
+    let early_reply = connector.inspects_payload();
+    if early_reply {
+        timed(
+            config.handshake_timeout,
+            "SOCKS reply",
+            send_reply(&mut stream, Socks5ReplyCode::Success, None),
+        )
+        .await?;
+    }
+    let mut prefix = Vec::new();
     let dial = timed(
         config.handshake_timeout,
         "dial",
-        connector.connect(request.destination),
+        connector.connect_with_payload(request.destination, &mut stream, &mut prefix),
     )
     .await;
-    let (code, bound) = match &dial {
-        Ok(target) => (Socks5ReplyCode::Success, target.local_addr().ok().flatten()),
-        Err(error) => (dial_reply(error), None),
-    };
-    timed(
-        config.handshake_timeout,
-        "SOCKS reply",
-        send_reply(&mut stream, code, bound),
-    )
-    .await?;
+    if !early_reply {
+        let (code, bound) = match &dial {
+            Ok(target) => (Socks5ReplyCode::Success, target.local_addr().ok().flatten()),
+            Err(error) => (dial_reply(error), None),
+        };
+        timed(
+            config.handshake_timeout,
+            "SOCKS reply",
+            send_reply(&mut stream, code, bound),
+        )
+        .await?;
+    }
 
     let mut target = dial?;
+    let mut stream = PrefixedStream::new(prefix, stream);
     timed(config.relay_timeout, "relay", async {
         copy_bidirectional(&mut stream, &mut target).await?;
         Ok(())

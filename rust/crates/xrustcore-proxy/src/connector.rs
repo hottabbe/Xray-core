@@ -3,6 +3,7 @@
 use std::{io, time::Duration};
 
 use async_trait::async_trait;
+use tokio::io::AsyncRead;
 use xrustcore_net::{Destination, DialOptions, SocketError, dial_tcp};
 
 pub use xrustcore_transport::{AsyncStream, BoxStream};
@@ -13,6 +14,29 @@ pub use crate::vless::mux::ProxyMuxConnector;
 #[async_trait]
 pub trait Connector: Send + Sync {
     async fn connect(&self, dest: Destination) -> Result<BoxStream, ProxyError>;
+
+    /// Whether a tunnel must acknowledge the proxy handshake before dialing,
+    /// so that a client waiting for the reply can send target traffic.
+    fn inspects_payload(&self) -> bool {
+        false
+    }
+
+    /// Dial with access to the decoded TCP uplink. A connector that reads any
+    /// bytes must append them to `prefix`, which already contains read-ahead
+    /// data from the handler. The caller replays the prefix during relay.
+    async fn connect_with_payload(
+        &self,
+        dest: Destination,
+        _uplink: &mut (dyn AsyncRead + Unpin + Send),
+        _prefix: &mut Vec<u8>,
+    ) -> Result<BoxStream, ProxyError> {
+        self.connect(dest).await
+    }
+
+    /// Dial for a plain HTTP request whose protocol is known by the handler.
+    async fn connect_http(&self, dest: Destination) -> Result<BoxStream, ProxyError> {
+        self.connect(dest).await
+    }
 }
 
 /// Direct TCP dial via the system resolver and xrustcore-net.
