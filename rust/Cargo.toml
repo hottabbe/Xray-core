@@ -5,6 +5,7 @@ members = [
     "crates/xrustcore-buf",
     "crates/xrustcore-net",
     "crates/xrustcore-session",
+    "crates/xrustcore-util",
     "crates/xrustcore-config",
     "crates/xrustcore-core",
     "crates/xrustcore-apps",
@@ -22,11 +23,15 @@ publish = false
 xrustcore-core = { path = "crates/xrustcore-core" }
 xrustcore-net = { path = "crates/xrustcore-net" }
 xrustcore-session = { path = "crates/xrustcore-session" }
+xrustcore-util = { path = "crates/xrustcore-util" }
 
 # Reserved for M1. Members opt in to dependencies and features as needed.
 async-trait = "0.1"
+base64 = { version = "0.23", default-features = false, features = ["std"] }
 bytes = "1"
 clap = "4"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+getrandom = { version = "0.4", features = ["std"] }
 prost = "0.14"
 prost-build = { version = "0.14", default-features = false }
 prost-reflect = "0.16"
@@ -34,7 +39,9 @@ protox = "0.10"
 serde = "1"
 serde_json = "1"
 serde_yaml_ng = "0.10"
+sha1 = { version = "0.11", default-features = false }
 smallvec = "1"
+tempfile = { version = "3", default-features = false }
 thiserror = "2"
 tokio = "1"
 tokio-util = "0.7"
