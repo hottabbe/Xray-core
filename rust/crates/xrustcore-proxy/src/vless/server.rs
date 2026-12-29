@@ -1,18 +1,26 @@
-//! Asynchronous plain VLESS TCP server handler.
+//! Asynchronous plain VLESS TCP and UDP server handler.
 //!
-//! This handler implements the non-Vision, non-encrypted VLESS TCP path over
-//! an already accepted stream. TLS/REALITY transports wrap the stream outside
+//! This handler implements the non-Vision, non-encrypted VLESS paths over an
+//! already accepted stream. TLS/REALITY transports wrap the stream outside
 //! this module, matching the Go inbound where the stream transport is layered
 //! below the proxy protocol.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional};
-use xrustcore_net::AddressError;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional, split},
+    net::{UdpSocket, lookup_host},
+};
+use xrustcore_net::{Address, AddressError, Destination, Network, SocketError};
 
 use super::{
-    Addons, MAX_ADDONS_LEN, RequestCommand, RequestHeader, ResponseHeader, VLESS_VERSION,
-    VlessError, decode_request_header, encode_response_header, uuid::Uuid,
+    Addons, MAX_ADDONS_LEN, MAX_UDP_PAYLOAD, RequestCommand, RequestHeader, ResponseHeader,
+    VLESS_VERSION, VlessError, decode_request_header, encode_response_header, encode_udp_packet,
+    uuid::Uuid,
 };
 use crate::{Connector, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_RELAY_TIMEOUT, ProxyError, timed};
 
@@ -110,17 +118,22 @@ impl VlessServerConfig {
     }
 }
 
-/// Handles one plain VLESS TCP client connection.
+/// Handles one plain VLESS client connection.
 ///
 /// The request header is parsed incrementally under `handshake_timeout`,
 /// including any payload arriving in the same read. After user, flow and
-/// command validation the target is dialed through `connector`, the VLESS
-/// response header is sent, and the remaining bytes plus the bidirectional
-/// stream are relayed under `relay_timeout`.
+/// command validation:
 ///
-/// Only the TCP command with an empty flow is implemented. UDP, Mux, Rvs and
-/// all non-empty flows are rejected before dialing. Drop the future to cancel
-/// the session; both streams are then closed and no background tasks remain.
+/// - TCP dials `request.destination` through `connector`, sends the VLESS
+///   response header, and relays the bidirectional byte stream.
+/// - UDP resolves and opens one local UDP socket to `request.destination`,
+///   sends the VLESS response header, and relays length-prefixed packets
+///   between the stream and that socket. Client stream EOF, errors and the
+///   total `relay_timeout` close both directions; UDP has no half-close.
+///
+/// Mux, Rvs and all non-empty flows are rejected before dialing. Drop the
+/// future to cancel the session; both streams are then closed and no
+/// background tasks remain.
 pub async fn handle_vless<S, C>(
     mut stream: S,
     connector: Arc<C>,
@@ -141,19 +154,55 @@ where
         return Err(ProxyError::Unsupported("VLESS flow"));
     }
     match request.command {
-        RequestCommand::Tcp => {}
-        RequestCommand::Udp => return Err(ProxyError::Unsupported("VLESS UDP")),
-        RequestCommand::Mux => return Err(ProxyError::Unsupported("VLESS mux")),
-        RequestCommand::Rvs => return Err(ProxyError::Unsupported("VLESS reverse")),
+        RequestCommand::Tcp => {
+            let mut target = timed(
+                config.handshake_timeout,
+                "dial",
+                connector.connect(request.destination),
+            )
+            .await?;
+
+            write_response_header(&mut stream, config).await?;
+
+            timed(config.relay_timeout, "relay", async {
+                if !early_data.is_empty() {
+                    target.write_all(&early_data).await?;
+                    target.flush().await?;
+                }
+                copy_bidirectional(&mut stream, &mut target).await?;
+                Ok::<(), ProxyError>(())
+            })
+            .await
+        }
+        RequestCommand::Udp => {
+            let (socket, peer) = timed(
+                config.handshake_timeout,
+                "dial",
+                open_udp_socket(&request.destination),
+            )
+            .await?;
+
+            write_response_header(&mut stream, config).await?;
+
+            timed(
+                config.relay_timeout,
+                "relay",
+                relay_udp(stream, socket, peer, early_data),
+            )
+            .await
+        }
+        RequestCommand::Mux => Err(ProxyError::Unsupported("VLESS mux")),
+        RequestCommand::Rvs => Err(ProxyError::Unsupported("VLESS reverse")),
     }
+}
 
-    let mut target = timed(
-        config.handshake_timeout,
-        "dial",
-        connector.connect(request.destination),
-    )
-    .await?;
-
+async fn write_response_header<S>(
+    stream: &mut S,
+    config: &VlessServerConfig,
+) -> Result<(), ProxyError>
+where
+    S: AsyncWrite + Unpin,
+{
     let mut response_wire = Vec::with_capacity(2);
     encode_response_header(
         &ResponseHeader {
@@ -167,17 +216,123 @@ where
         stream.flush().await?;
         Ok::<(), ProxyError>(())
     })
-    .await?;
-
-    timed(config.relay_timeout, "relay", async {
-        if !early_data.is_empty() {
-            target.write_all(&early_data).await?;
-            target.flush().await?;
-        }
-        copy_bidirectional(&mut stream, &mut target).await?;
-        Ok::<(), ProxyError>(())
-    })
     .await
+}
+
+async fn open_udp_socket(dest: &Destination) -> Result<(UdpSocket, SocketAddr), ProxyError> {
+    if dest.network != Network::Udp {
+        return Err(ProxyError::Unsupported("VLESS UDP destination"));
+    }
+    let peer = resolve_udp_peer(dest).await?;
+    let local = match peer {
+        SocketAddr::V4(_) => SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0),
+        SocketAddr::V6(_) => SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0),
+    };
+    let socket = UdpSocket::bind(local).await?;
+    Ok((socket, peer))
+}
+
+async fn resolve_udp_peer(dest: &Destination) -> Result<SocketAddr, ProxyError> {
+    let port = dest.port.get();
+    match &dest.address {
+        Address::Ipv4(ip) => Ok(SocketAddr::new((*ip).into(), port)),
+        Address::Ipv6(ip) => Ok(normalize_socket_addr(SocketAddr::new((*ip).into(), port))),
+        Address::Domain(host) => {
+            let mut addresses = lookup_host((host.as_str(), port)).await.map_err(|source| {
+                ProxyError::Socket(SocketError::Resolve {
+                    destination: dest.clone(),
+                    source,
+                })
+            })?;
+            addresses
+                .next()
+                .map(normalize_socket_addr)
+                .ok_or_else(|| ProxyError::Socket(SocketError::NoAddresses(dest.clone())))
+        }
+        Address::Unix(_) => Err(ProxyError::Socket(SocketError::InvalidEndpoint {
+            destination: dest.clone(),
+            reason: "expected a UDP IP address or domain",
+        })),
+    }
+}
+
+fn normalize_socket_addr(address: SocketAddr) -> SocketAddr {
+    match address {
+        SocketAddr::V6(v6) => v6
+            .ip()
+            .to_ipv4_mapped()
+            .map_or(address, |ip| SocketAddr::new(ip.into(), v6.port())),
+        SocketAddr::V4(_) => address,
+    }
+}
+
+/// Relays VLESS length-prefixed packets between the client stream and one
+/// connected destination UDP peer.
+///
+/// Client packets are read incrementally from the stream (including any bytes
+/// that arrived with the request header). Empty frames are skipped like Go's
+/// `LengthPacketReader` plus copy loop. Replies larger than the VLESS UDP
+/// writer limit (`MAX_UDP_PAYLOAD`) or empty replies are dropped like Go's
+/// `MultiLengthPacketWriter`. The first stream EOF or I/O error closes both
+/// directions and drops the UDP socket.
+async fn relay_udp<S>(
+    stream: S,
+    socket: UdpSocket,
+    peer: SocketAddr,
+    early_data: Vec<u8>,
+) -> Result<(), ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let (mut reader, mut writer) = split(stream);
+    let mut pending = early_data;
+    let mut read_buf = [0u8; 4096];
+    // One extra byte distinguishes an oversized datagram (truncated to this
+    // buffer) from the largest payload the VLESS writer accepts.
+    let mut reply_buf = vec![0u8; MAX_UDP_PAYLOAD + 1];
+    let mut reply_wire = Vec::with_capacity(MAX_UDP_PAYLOAD + 2);
+
+    loop {
+        // Forward every complete length-prefixed packet already buffered.
+        while let Some(header) = pending.get(..2) {
+            let length = usize::from(u16::from_be_bytes([header[0], header[1]]));
+            let total = 2 + length;
+            let Some(frame) = pending.get(..total) else {
+                break;
+            };
+            let payload = frame.get(2..).ok_or(VlessError::Truncated)?;
+            if !payload.is_empty() {
+                socket.send_to(payload, peer).await?;
+            }
+            pending.drain(..total);
+        }
+
+        tokio::select! {
+            result = reader.read(&mut read_buf) => {
+                let read = result?;
+                if read == 0 {
+                    if pending.is_empty() {
+                        return Ok(());
+                    }
+                    return Err(VlessError::Truncated.into());
+                }
+                pending.extend_from_slice(&read_buf[..read]);
+            }
+            result = socket.recv_from(&mut reply_buf) => {
+                let (length, _source) = result?;
+                if length == 0 || length > MAX_UDP_PAYLOAD {
+                    // Go's MultiLengthPacketWriter skips empty and oversized
+                    // buffers (payload + 2-byte prefix must fit buf.Size).
+                    continue;
+                }
+                let payload = reply_buf.get(..length).ok_or(VlessError::Truncated)?;
+                reply_wire.clear();
+                encode_udp_packet(payload, &mut reply_wire)?;
+                writer.write_all(&reply_wire).await?;
+                writer.flush().await?;
+            }
+        }
+    }
 }
 
 async fn read_request_header<'a, S>(

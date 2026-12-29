@@ -1,9 +1,10 @@
-//! Asynchronous plain VLESS client handshake helper.
+//! Asynchronous plain VLESS client handshake helpers.
 //!
-//! [`connect_vless`] works on an already connected stream (plain TCP, or TCP
-//! wrapped in TLS/REALITY outside this crate). It writes one plain VLESS TCP
-//! request header, verifies the server response header and returns the same
-//! stream ready for application payload.
+//! [`connect_vless`] handles a TCP stream and [`connect_vless_udp`] wraps a
+//! VLESS UDP session in [`VlessUdpStream`]. Both work on an already connected
+//! stream (plain TCP, or TCP wrapped in TLS/REALITY outside this crate), write
+//! one plain VLESS request header, verify the server response header and keep
+//! any bytes following that header in the underlying stream.
 
 use std::{io, time::Duration};
 
@@ -12,7 +13,7 @@ use xrustcore_net::{Destination, Network};
 
 use super::{
     Addons, RequestCommand, RequestHeader, VLESS_VERSION, VlessError, decode_response_header,
-    encode_request_header, server::VlessUser, uuid::Uuid,
+    encode_request_header, encode_udp_packet, server::VlessUser, uuid::Uuid,
 };
 use crate::{DEFAULT_HANDSHAKE_TIMEOUT, ProxyError, timed};
 
@@ -106,6 +107,133 @@ where
     )
     .await?;
     Ok(stream)
+}
+
+/// A VLESS UDP session over an already connected stream.
+///
+/// Created by [`connect_vless_udp`]. UDP payloads are exchanged as
+/// length-prefixed packets (`u16` big-endian length followed by payload), one
+/// packet per datagram. The wrapper deliberately does not implement
+/// `AsyncRead`/`AsyncWrite`, because raw byte-stream semantics differ from
+/// datagram framing.
+#[derive(Debug)]
+pub struct VlessUdpStream<S> {
+    stream: S,
+}
+
+impl<S> VlessUdpStream<S> {
+    /// Returns a reference to the underlying stream.
+    pub fn get_ref(&self) -> &S {
+        &self.stream
+    }
+
+    /// Consumes the wrapper and returns the underlying stream.
+    ///
+    /// Remaining buffered bytes in the stream are preserved; any partial UDP
+    /// framing must be handled by the caller.
+    pub fn into_inner(self) -> S {
+        self.stream
+    }
+}
+
+impl<S> VlessUdpStream<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    /// Encodes and sends one UDP payload as a VLESS length-prefixed packet.
+    ///
+    /// Matching [`encode_udp_packet`], empty payloads and payloads larger than
+    /// 8190 bytes are rejected before writing anything to the stream.
+    pub async fn send_packet(&mut self, payload: &[u8]) -> Result<(), ProxyError> {
+        let mut wire = Vec::with_capacity(payload.len() + 2);
+        encode_udp_packet(payload, &mut wire)?;
+        self.stream.write_all(&wire).await?;
+        self.stream.flush().await?;
+        Ok(())
+    }
+
+    /// Reads one VLESS length-prefixed UDP payload from the stream.
+    ///
+    /// The two-byte length header bounds the allocation. A zero-length frame
+    /// (which cannot be produced by `send_packet`) returns an empty vector.
+    /// Any bytes following the packet stay in the underlying stream.
+    pub async fn recv_packet(&mut self) -> Result<Vec<u8>, ProxyError> {
+        let mut length_wire = [0u8; 2];
+        read_exact_vless(&mut self.stream, &mut length_wire).await?;
+        let length = usize::from(u16::from_be_bytes(length_wire));
+        let mut payload = vec![0u8; length];
+        if length > 0 {
+            read_exact_vless(&mut self.stream, &mut payload).await?;
+        }
+        Ok(payload)
+    }
+
+    /// Shuts down the write half of the underlying stream.
+    ///
+    /// VLESS UDP itself has no half-close: the server closes both relay
+    /// directions when it observes stream EOF.
+    pub async fn shutdown(&mut self) -> Result<(), ProxyError> {
+        self.stream.shutdown().await?;
+        Ok(())
+    }
+}
+
+/// Performs the plain VLESS UDP handshake over an already connected stream.
+///
+/// Sends a UDP (`0x02`) request header for `target` with the configured UUID
+/// and no flow, then reads and validates the VLESS response header. Bytes that
+/// arrive after the response header remain in the stream and are read by the
+/// returned [`VlessUdpStream`].
+///
+/// Only a UDP destination with an empty user flow is supported. Unsupported
+/// targets or flows return an error before any bytes are written. The
+/// handshake budget comes from [`VlessClientConfig::handshake_timeout`];
+/// individual packet operations can be bounded by the caller with
+/// `tokio::time::timeout`.
+pub async fn connect_vless_udp<S>(
+    mut stream: S,
+    config: &VlessClientConfig,
+    target: Destination,
+) -> Result<VlessUdpStream<S>, ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    if config
+        .user
+        .flow
+        .as_deref()
+        .is_some_and(|flow| !flow.is_empty())
+    {
+        return Err(ProxyError::Unsupported("VLESS flow"));
+    }
+    if target.network != Network::Udp {
+        return Err(ProxyError::Unsupported("VLESS UDP destination"));
+    }
+
+    let header = RequestHeader {
+        version: VLESS_VERSION,
+        uuid: config.user.id,
+        addons: Addons::default(),
+        command: RequestCommand::Udp,
+        destination: target,
+    };
+    let mut request_wire = Vec::new();
+    encode_request_header(&header, &mut request_wire)?;
+
+    timed(config.handshake_timeout, "VLESS request", async {
+        stream.write_all(&request_wire).await?;
+        stream.flush().await?;
+        Ok::<(), ProxyError>(())
+    })
+    .await?;
+
+    timed(
+        config.handshake_timeout,
+        "VLESS response",
+        read_response_header(&mut stream),
+    )
+    .await?;
+    Ok(VlessUdpStream { stream })
 }
 
 async fn read_response_header<S>(stream: &mut S) -> Result<(), ProxyError>

@@ -2,8 +2,8 @@
 //!
 //! This crate contains framing and header codecs for VLESS, VMess, Trojan,
 //! Shadowsocks legacy AEAD, Shadowsocks 2022 (SIP022), SOCKS4/4a/5 and
-//! HTTP/1.x proxy messages, plus asynchronous SOCKS5/HTTP/VLESS handlers and
-//! the connector abstraction.
+//! HTTP/1.x proxy messages, plus asynchronous SOCKS5/HTTP/VLESS/Trojan proxy
+//! handlers and the connector abstraction.
 
 #![cfg_attr(
     not(test),
@@ -20,6 +20,7 @@ pub mod vless;
 pub mod vmess;
 
 pub use connector::{AsyncStream, BoxStream, Connector, DirectConnector, ProxyError};
+pub use vless::{VlessUdpStream, connect_vless_udp};
 
 use std::{future::Future, time::Duration};
 
