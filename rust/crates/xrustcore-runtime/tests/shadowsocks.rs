@@ -316,21 +316,24 @@ async fn routed_carrier(
     timeout(WAIT, async {
         let mut server_stream = stream.clone();
         let mut client_stream = stream;
+        let network = client_stream["network"].as_str().unwrap_or_default();
+        let udp_carrier = matches!(network, "kcp" | "hysteria");
+        let version = if network == "hysteria" { "1.3" } else { "1.2" };
         if tls {
             let key = generate_simple_self_signed(vec![NAME.into()]).unwrap();
             let cert: Vec<_> = key.cert.pem().lines().map(str::to_owned).collect();
             server_stream["security"] = json!("tls");
-            server_stream["tlsSettings"] = json!({"minVersion":"1.2","maxVersion":"1.2",
+            server_stream["tlsSettings"] = json!({"minVersion":version,"maxVersion":version,
                 "certificates":[{"certificate":cert,"key":key.signing_key.serialize_pem().lines().collect::<Vec<_>>()}]});
             client_stream["security"] = json!("tls");
             client_stream["tlsSettings"] = json!({"serverName":NAME,"disableSystemRoot":true,
-                "minVersion":"1.2","maxVersion":"1.2","certificates":[{"usage":"verify","certificate":cert}]});
+                "minVersion":version,"maxVersion":version,"certificates":[{"usage":"verify","certificate":cert}]});
         }
         let remote = runtime(server(inbound_settings, server_stream));
         remote.start().await.unwrap();
         let bound = remote.local_addrs().remove(0);
         assert_eq!(bound.tag, "ss");
-        assert_eq!(bound.network, if client_stream["network"] == "kcp" { Network::Udp } else { Network::Tcp });
+        assert_eq!(bound.network, if udp_carrier { Network::Udp } else { Network::Tcp });
         let mut tunnel = outgoing(bound.addr, credentials, client_stream.clone());
         if credentials.0.starts_with("2022-") {
             tunnel["protocol"] = json!("shadowsocks-2022");
@@ -444,6 +447,20 @@ async fn modern_raw_httpupgrade_grpc_and_mkcp() {
             json!({"method":AES128,"password":KEY16,"users":[{"password":OTHER16}]}),
             (AES128, &keys),
             tls,
+            true,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn shadowsocks_and_shadowsocks_2022_over_hysteria() {
+    for (method, password) in [LEGACY, (AES128, KEY16)] {
+        routed_carrier(
+            json!({"network":"hysteria","hysteriaSettings":{"version":2,"auth":"ss test token"}}),
+            json!({"method":method,"password":password}),
+            (method, password),
+            true,
             true,
         )
         .await;

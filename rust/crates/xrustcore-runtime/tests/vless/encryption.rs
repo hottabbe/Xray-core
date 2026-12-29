@@ -233,11 +233,22 @@ async fn encrypted_tcp_mux_and_xudp_over_mkcp_tls() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn encrypted_tcp_mux_and_xudp_over_hysteria() {
+    timeout(
+        LIMIT,
+        encrypted_transport_round_trip("hysteria", true, "native", true),
+    )
+    .await
+    .unwrap();
+}
+
 async fn encrypted_transport_round_trip(network: &str, secure: bool, mode: &str, mux: bool) {
     let key = identity();
     let mut server_stream = match network {
         "raw" => json!({"network": "raw"}),
         "grpc" => grpc_json("encrypted/tunnel", true),
+        "hysteria" => super::hysteria::stream_json(),
         "mkcp" => super::mkcp::stream_json("kcp", "srtp", "encrypted test"),
         "xhttp" => super::xhttp::stream_json("stream-up"),
         _ => upgrade_json(network, "/encrypted", NAME),
@@ -253,13 +264,18 @@ async fn encrypted_transport_round_trip(network: &str, secure: bool, mode: &str,
         if network == "grpc" {
             security["tlsSettings"]["alpn"] = json!(["h2"]);
         }
+        if network == "hysteria" {
+            security["tlsSettings"]["minVersion"] = json!("1.3");
+            security["tlsSettings"]["maxVersion"] = json!("1.3");
+        }
         server_stream
             .as_object_mut()
             .unwrap()
             .extend(security.as_object().unwrap().clone());
         client_stream["security"] = json!("tls");
         client_stream["tlsSettings"] = json!({
-            "serverName": NAME, "disableSystemRoot": true, "alpn": ["h2"],
+            "serverName": NAME, "disableSystemRoot": true,
+            "alpn": [if network == "hysteria" { "h3" } else { "h2" }],
             "certificates": [{"usage": "verify",
                 "certificate": key.cert.pem().lines().collect::<Vec<_>>()}]
         });
@@ -353,7 +369,7 @@ async fn encrypted_transport_round_trip(network: &str, secure: bool, mode: &str,
     local.shutdown().await.unwrap();
     remote.shutdown().await.unwrap();
     TcpListener::bind(socks).await.unwrap();
-    if network == "mkcp" {
+    if matches!(network, "mkcp" | "hysteria") {
         UdpSocket::bind(proxy).await.unwrap();
     } else {
         TcpListener::bind(proxy).await.unwrap();

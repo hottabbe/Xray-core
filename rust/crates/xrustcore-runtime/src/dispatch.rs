@@ -619,8 +619,11 @@ impl RoutedConnector {
                     address,
                     port,
                     strategy,
-                    ..
+                    stream,
                 } => {
+                    if stream.protocol_name == "hysteria" {
+                        return Err(ProxyError::Unsupported("Freedom UDP over Hysteria"));
+                    }
                     self.log_from(&inbound, &original, outbound, AccessStatus::Accepted, None);
                     if let Some(address) = address {
                         target.address = address.clone();

@@ -26,7 +26,7 @@ use xrustcore_proto::{
         proxy::{dokodemo, freedom, http, shadowsocks, shadowsocks_2022, socks, trojan, vless},
         transport::internet::{
             DomainStrategy, HappyEyeballsConfig, SocketConfig, StreamConfig,
-            headers::noop::ConnectionConfig, tls,
+            headers::noop::ConnectionConfig, hysteria, tls,
         },
     },
 };
@@ -359,9 +359,17 @@ fn parse_inbound(
         }
     };
     let stream = parse_stream(receiver.stream_settings, true)?;
-    let network = if stream.protocol_name == "mkcp" {
+    let network = if matches!(stream.protocol_name.as_str(), "mkcp" | "hysteria") {
         if matches!(&protocol, Protocol::Dokodemo(config) if config.udp) {
-            return Err("unsupported dokodemo UDP listener with mKCP transport".into());
+            return Err(format!(
+                "unsupported dokodemo UDP listener with {} transport",
+                if stream.protocol_name == "mkcp" {
+                    "mKCP"
+                } else {
+                    "Hysteria"
+                }
+            )
+            .into());
         }
         Network::Udp
     } else {
@@ -767,25 +775,26 @@ fn parse_stream(config: Option<StreamConfig>, inbound: bool) -> SettingsResult<M
     let protocol = unified_protocol_name(&config.protocol_name);
     if !matches!(
         protocol,
-        "raw" | "websocket" | "httpupgrade" | "grpc" | "xhttp" | "mkcp"
+        "raw" | "websocket" | "httpupgrade" | "grpc" | "xhttp" | "mkcp" | "hysteria"
     ) {
         return Err(TransportError::UnsupportedTransport(protocol.to_owned()).into());
     }
     let mut stream = MemoryStreamConfig::try_from(config)?;
-    match stream.security_type {
-        SecurityType::None => {}
-        SecurityType::Tls => {
+    let tls = match stream.security_type {
+        SecurityType::None => None,
+        SecurityType::Tls => Some(
             stream
                 .security_settings
                 .as_ref()
                 .ok_or("missing TLS security settings (xray.transport.internet.tls.Config)")?
-                .unpack::<tls::Config>()?;
-        }
+                .unpack::<tls::Config>()?,
+        ),
         other => return Err(TransportError::UnsupportedSecurity(other).into()),
-    }
+    };
     if stream.address.is_some()
         || stream.port.get() != 0
-        || (stream.quic_params.is_some() && stream.protocol_name != "xhttp")
+        || (stream.quic_params.is_some()
+            && !matches!(stream.protocol_name.as_str(), "xhttp" | "hysteria"))
     {
         return Err("unsupported stream endpoint or QUIC settings".into());
     }
@@ -799,6 +808,28 @@ fn parse_stream(config: Option<StreamConfig>, inbound: bool) -> SettingsResult<M
         "grpc" => stream.validate_grpc_settings()?,
         "xhttp" => stream.validate_xhttp_settings()?,
         "mkcp" => stream.validate_kcp_settings()?,
+        "hysteria" => {
+            let tls = tls.ok_or("Hysteria transport requires security: tls")?;
+            stream.validate_hysteria_settings()?;
+            // The stream handlers use a shared transport token. Per-user
+            // authorization and native datagrams belong to the Hysteria proxy.
+            match &stream.transport_settings {
+                Some(TransportSettings::Typed(settings))
+                    if !settings.unpack::<hysteria::Config>()?.auth.is_empty() => {}
+                _ => {
+                    return Err("Hysteria transport requires nonempty hysteriaSettings.auth".into());
+                }
+            }
+            if inbound
+                && !tls.certificate.iter().any(|cert| {
+                    cert.usage == i32::from(tls::certificate::Usage::Encipherment)
+                        && (!cert.certificate.is_empty() || !cert.certificate_path.is_empty())
+                        && (!cert.key.is_empty() || !cert.key_path.is_empty())
+                })
+            {
+                return Err("Hysteria inbound requires a TLS certificate and private key".into());
+            }
+        }
         _ => {}
     }
     if let Some(TransportSettings::Raw(raw)) = &stream.transport_settings {

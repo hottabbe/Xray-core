@@ -186,6 +186,13 @@ async fn carrier_round_trip(stream: Value, secure: bool, half_close: bool) {
             let key = identity();
             server_tls(&mut server_stream, &key);
             client_tls(&mut client_stream, &key);
+            if network == "hysteria" {
+                for stream in [&mut server_stream, &mut client_stream] {
+                    stream["tlsSettings"]["minVersion"] = json!("1.3");
+                    stream["tlsSettings"]["maxVersion"] = json!("1.3");
+                    stream["tlsSettings"]["alpn"] = json!(["h3"]);
+                }
+            }
         }
         let remote = runtime(server(server_stream));
         remote.start().await.unwrap();
@@ -193,7 +200,7 @@ async fn carrier_round_trip(stream: Value, secure: bool, half_close: bool) {
         assert_eq!(bound.tag, "trojan");
         assert_eq!(
             bound.network,
-            if network == "kcp" {
+            if matches!(network, "kcp" | "hysteria") {
                 Network::Udp
             } else {
                 Network::Tcp
@@ -324,6 +331,16 @@ async fn mkcp_plain_and_tls() {
     for secure in [false, true] {
         carrier_round_trip(json!({"network":"kcp"}), secure, true).await;
     }
+}
+
+#[tokio::test]
+async fn trojan_over_hysteria() {
+    carrier_round_trip(
+        json!({"network":"hysteria","hysteriaSettings":{"version":2,"auth":"trojan test token"}}),
+        true,
+        true,
+    )
+    .await;
 }
 
 #[tokio::test]

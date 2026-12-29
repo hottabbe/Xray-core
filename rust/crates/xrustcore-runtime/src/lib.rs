@@ -39,7 +39,7 @@ pub enum RuntimeError {
 pub struct BoundInbound {
     pub tag: String,
     pub addr: SocketAddr,
-    /// Network of the listening socket (UDP for mKCP streams).
+    /// Network of the listening socket (UDP for mKCP and Hysteria streams).
     pub network: Network,
 }
 
