@@ -8,6 +8,11 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+aes.workspace = true
+aes-gcm.workspace = true
+md-5.workspace = true
+sha2.workspace = true
+sha3.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "time"] }
 xrustcore-net.workspace = true
