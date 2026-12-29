@@ -197,11 +197,22 @@ async fn encrypted_mux_outbound_over_tls_ws_httpupgrade_and_grpc() {
     }
 }
 
+#[tokio::test]
+async fn encrypted_tcp_mux_and_xudp_over_xhttp_tls() {
+    timeout(
+        LIMIT,
+        encrypted_transport_round_trip("xhttp", true, "native", true),
+    )
+    .await
+    .unwrap();
+}
+
 async fn encrypted_transport_round_trip(network: &str, secure: bool, mode: &str, mux: bool) {
     let key = identity();
     let mut server_stream = match network {
         "raw" => json!({"network": "raw"}),
         "grpc" => grpc_json("encrypted/tunnel", true),
+        "xhttp" => super::xhttp::stream_json("stream-up"),
         _ => upgrade_json(network, "/encrypted", NAME),
     };
     let mut client_stream = server_stream.clone();

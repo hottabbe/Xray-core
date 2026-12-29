@@ -34,6 +34,8 @@ use xrustcore_transport::{
 mod encryption;
 #[path = "vless/mux.rs"]
 mod mux;
+#[path = "vless/xhttp.rs"]
+mod xhttp;
 #[path = "vless/xudp.rs"]
 mod xudp;
 

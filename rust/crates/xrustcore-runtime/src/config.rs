@@ -627,7 +627,10 @@ fn parse_vless_user(user: User, account: &vless::Account) -> SettingsResult<Vles
 fn parse_stream(config: Option<StreamConfig>, inbound: bool) -> SettingsResult<MemoryStreamConfig> {
     let config = config.unwrap_or_default();
     let protocol = unified_protocol_name(&config.protocol_name);
-    if !matches!(protocol, "raw" | "websocket" | "httpupgrade" | "grpc") {
+    if !matches!(
+        protocol,
+        "raw" | "websocket" | "httpupgrade" | "grpc" | "xhttp"
+    ) {
         return Err(TransportError::UnsupportedTransport(protocol.to_owned()).into());
     }
     let mut stream = MemoryStreamConfig::try_from(config)?;
@@ -642,7 +645,10 @@ fn parse_stream(config: Option<StreamConfig>, inbound: bool) -> SettingsResult<M
         }
         other => return Err(TransportError::UnsupportedSecurity(other).into()),
     }
-    if stream.address.is_some() || stream.port.get() != 0 || stream.quic_params.is_some() {
+    if stream.address.is_some()
+        || stream.port.get() != 0
+        || (stream.quic_params.is_some() && stream.protocol_name != "xhttp")
+    {
         return Err("unsupported stream endpoint or QUIC settings".into());
     }
     if !stream.finalmask.tcp.is_empty() || !stream.finalmask.udp.is_empty() {
@@ -651,6 +657,7 @@ fn parse_stream(config: Option<StreamConfig>, inbound: bool) -> SettingsResult<M
     match stream.protocol_name.as_str() {
         "websocket" | "httpupgrade" => stream.validate_upgrade_settings()?,
         "grpc" => stream.validate_grpc_settings()?,
+        "xhttp" => stream.validate_xhttp_settings()?,
         _ => {}
     }
     if let Some(TransportSettings::Raw(raw)) = &stream.transport_settings {
