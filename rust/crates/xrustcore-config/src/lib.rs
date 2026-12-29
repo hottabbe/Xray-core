@@ -1,53 +1,44 @@
-//! Configuration format selection. Loading, merging and validation belong here.
+//! XRustCore configuration format loading, detection, and raw-tree merging.
+//!
+//! This crate implements the M1 `config-loading` layer:
+//! - Go-compatible JSONC comment stripping (`//`, `/* ... */`, `#`) with
+//!   string/escape awareness and errors on unterminated comments/strings;
+//! - JSON/JSONC, single-document YAML, single-document TOML, and raw protobuf
+//!   loading into [`ConfigValue`];
+//! - extension detection, `-format` selection, `-confdir` scanning, default
+//!   config discovery, and stdin/reader/file sources;
+//! - Go `Config.Override` semantics for merging multiple raw configuration
+//!   trees.
+//!
+//! Full schema conversion to protobuf (`conf.Config.Build`) and protobuf
+//! decoding belong to the next config/schema track. The [`RawProtobuf`] type
+//! and [`ProtobufDecoder`] trait keep that extension point decoupled.
 
-/// Configuration loader families registered in `core/config.go`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ConfigFormat {
-    /// JSON and JSON with comments use the same loader.
-    Json,
-    /// TOML document.
-    Toml,
-    /// YAML document.
-    Yaml,
-    /// Binary `xray.core.Config`.
-    Protobuf,
-}
+mod error;
+mod format;
+mod jsonc;
+mod load;
+mod merge;
+mod parse;
+mod platform;
+mod source;
+mod value;
 
-impl ConfigFormat {
-    /// Looks up an extension without its leading dot, like `GetFormatByExtension`.
-    pub fn from_extension(extension: &str) -> Option<Self> {
-        match extension.to_ascii_lowercase().as_str() {
-            "json" | "jsonc" => Some(Self::Json),
-            "toml" => Some(Self::Toml),
-            "yaml" | "yml" => Some(Self::Yaml),
-            "pb" | "protobuf" => Some(Self::Protobuf),
-            _ => None,
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::ConfigFormat;
-
-    #[test]
-    fn recognizes_aliases_case_insensitively() {
-        for (ext, format) in [
-            ("json", ConfigFormat::Json),
-            ("JsOnC", ConfigFormat::Json),
-            ("TOML", ConfigFormat::Toml),
-            ("yaml", ConfigFormat::Yaml),
-            ("YML", ConfigFormat::Yaml),
-            ("pb", ConfigFormat::Protobuf),
-            ("Protobuf", ConfigFormat::Protobuf),
-        ] {
-            assert_eq!(ConfigFormat::from_extension(ext), Some(format), "{ext}");
-        }
-    }
-
-    #[test]
-    fn unknown_extensions_do_not_fall_back_to_json() {
-        assert_eq!(ConfigFormat::from_extension(""), None);
-        assert_eq!(ConfigFormat::from_extension("txt"), None);
-    }
-}
+pub use error::{ConfigError, JsoncError, JsoncErrorKind, TextLocation};
+pub use format::{ConfigFormat, FormatArg, STDIN_SOURCE};
+pub use jsonc::strip_comments;
+pub use load::{
+    LoadOptions, load_bytes, load_file, load_reader, load_source, load_sources, load_stdin,
+    merge_sources,
+};
+pub use merge::merge_config_values;
+pub use parse::{parse_json, parse_toml, parse_yaml};
+pub use platform::{
+    CONFDIR_LOCATION, CONFIG_LOCATION, USE_STRICT_JSON, configuration_path, env_conf_dir_path,
+    env_flag_value, executable_dir, normalize_env_name, strict_json_from_env,
+};
+pub use source::{
+    ConfigSource, DEFAULT_CONFIG_FILENAMES, Discovery, confdir_sources, config_sources,
+    discover_sources, validate_run_file_extension,
+};
+pub use value::{ConfigValue, LoadedConfig, ProtobufDecoder, RawProtobuf};

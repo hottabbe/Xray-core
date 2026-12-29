@@ -26,9 +26,11 @@ clap = "4"
 prost = "0.14"
 serde = "1"
 serde_json = "1"
+serde_yaml_ng = "0.10"
 smallvec = "1"
 thiserror = "2"
 tokio = "1"
+toml = "1"
 tracing = "0.1"
 
 [workspace.lints.cargo]
