@@ -35,6 +35,8 @@ xrustcore-session = { path = "crates/xrustcore-session" }
 xrustcore-util = { path = "crates/xrustcore-util" }
 
 # Reserved for M1. Members opt in to dependencies and features as needed.
+aes = { version = "0.9", default-features = false }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
 async-trait = "0.1"
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 bytes = "1"
@@ -42,6 +44,7 @@ clap = "4"
 fastrand = "2"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 getrandom = { version = "0.4", features = ["std"] }
+md-5 = { version = "0.11", default-features = false }
 prost = "0.14"
 prost-build = { version = "0.14", default-features = false }
 prost-reflect = "0.16"
@@ -51,6 +54,8 @@ serde = "1"
 serde_json = "1"
 serde_yaml_ng = "0.10"
 sha1 = { version = "0.11", default-features = false }
+sha2 = { version = "0.11", default-features = false }
+sha3 = { version = "0.11", default-features = false }
 smallvec = "1"
 tempfile = { version = "3", default-features = false }
 thiserror = "2"
