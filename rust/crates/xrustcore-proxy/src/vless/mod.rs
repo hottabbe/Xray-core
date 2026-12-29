@@ -1,7 +1,8 @@
-//! VLESS wire codecs, UUID helpers, and plain TCP/UDP/Mux handlers.
+//! VLESS wire codecs, encryption, UUID helpers, and TCP/UDP/Mux handlers.
 
 pub mod client;
 mod encoding;
+pub mod encryption;
 pub mod mux;
 pub mod server;
 mod uuid;
