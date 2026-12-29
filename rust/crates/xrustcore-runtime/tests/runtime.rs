@@ -317,11 +317,11 @@ async fn dropping_runtime_closes_active_handshakes_and_releases_port() {
 fn unsupported_settings_fail_before_start() {
     for (outbound, expected) in [
         (
-            json!({"protocol":"freedom","streamSettings":{"network":"ws"}}),
+            json!({"protocol":"freedom","streamSettings":{"network":"grpc"}}),
             "unsupported transport",
         ),
         (
-            json!({"protocol":"freedom","streamSettings":{"network":"httpupgrade"}}),
+            json!({"protocol":"freedom","streamSettings":{"network":"xhttp"}}),
             "unsupported transport",
         ),
         (

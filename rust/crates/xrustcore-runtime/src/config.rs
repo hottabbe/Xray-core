@@ -513,9 +513,10 @@ fn plain_vless_encryption(value: &str) -> SettingsResult<()> {
 fn parse_stream(config: Option<StreamConfig>, inbound: bool) -> SettingsResult<MemoryStreamConfig> {
     let config = config.unwrap_or_default();
     let protocol = unified_protocol_name(&config.protocol_name);
-    if protocol != "raw" {
+    if !matches!(protocol, "raw" | "websocket" | "httpupgrade") {
         return Err(TransportError::UnsupportedTransport(protocol.to_owned()).into());
     }
+    let upgrade = protocol != "raw";
     let mut stream = MemoryStreamConfig::try_from(config)?;
     match stream.security_type {
         SecurityType::None => {}
@@ -529,10 +530,13 @@ fn parse_stream(config: Option<StreamConfig>, inbound: bool) -> SettingsResult<M
         other => return Err(TransportError::UnsupportedSecurity(other).into()),
     }
     if stream.address.is_some() || stream.port.get() != 0 || stream.quic_params.is_some() {
-        return Err("unsupported RAW stream endpoint or QUIC settings".into());
+        return Err("unsupported stream endpoint or QUIC settings".into());
     }
     if !stream.finalmask.tcp.is_empty() || !stream.finalmask.udp.is_empty() {
-        return Err("unsupported RAW FinalMask".into());
+        return Err("unsupported stream FinalMask".into());
+    }
+    if upgrade {
+        stream.validate_upgrade_settings()?;
     }
     if let Some(TransportSettings::Raw(raw)) = &stream.transport_settings {
         if raw.accept_proxy_protocol {
@@ -556,13 +560,15 @@ fn parse_stream(config: Option<StreamConfig>, inbound: bool) -> SettingsResult<M
         {
             socket.happy_eyeballs = None;
         }
-        if *socket
-            != (SocketConfig {
-                v6only: inbound && socket.v6only,
-                ..SocketConfig::default()
-            })
-        {
-            return Err("unsupported RAW sockopt".into());
+        let mut supported = SocketConfig {
+            v6only: inbound && socket.v6only,
+            ..SocketConfig::default()
+        };
+        if upgrade {
+            supported.trusted_x_forwarded_for = socket.trusted_x_forwarded_for.clone();
+        }
+        if *socket != supported {
+            return Err("unsupported stream sockopt".into());
         }
     }
     Ok(stream)

@@ -188,7 +188,10 @@ async fn accept_loop(
                         connections.spawn(serve(stream, inbound.clone(), dispatcher.clone(), logger.clone(), cancel.clone()));
                     }
                     Err(TransportError::Cancelled) => break,
-                    Err(error @ (TransportError::TlsHandshake(_) | TransportError::TimedOut(_))) => {
+                    Err(error @ (TransportError::TlsHandshake(_)
+                        | TransportError::TimedOut(_)
+                        | TransportError::Upgrade(_)
+                        | TransportError::HttpStatus(_))) => {
                         let _ = logger.log(Level::Debug, format_args!("inbound {:?} accept: {error}", inbound.tag));
                     }
                     Err(error) => {

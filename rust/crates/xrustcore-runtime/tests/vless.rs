@@ -8,16 +8,24 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
-use xrustcore_config::ConfigValue;
+use xrustcore_config::{ConfigValue, build_config_with_env};
 use xrustcore_net::Destination;
-use xrustcore_proto::{TypedMessage, xray::transport::internet::tls};
+use xrustcore_proto::{
+    TypedMessage,
+    xray::{
+        app::proxyman::ReceiverConfig,
+        transport::internet::{TransportConfig, httpupgrade, tls, websocket},
+    },
+};
 use xrustcore_proxy::{
     socks::{Socks5ReplyCode, SocksCommand, SocksRequest, decode_reply, encode_request},
     vless::{VlessClientConfig, connect_vless},
 };
 use xrustcore_runtime::Runtime;
 use xrustcore_session::CancellationToken;
-use xrustcore_transport::{DialContext, StreamConfig, TransportError, TransportRegistry};
+use xrustcore_transport::{
+    BoxStream, DialContext, ListenContext, StreamConfig, TransportError, TransportRegistry,
+};
 
 const ID: &str = "66ad4540-b58c-4ad2-9926-ea63445a9b57";
 const OTHER_ID: &str = "892b967b-7207-453d-8a3c-efdab9f50bcf";
@@ -94,7 +102,16 @@ async fn vless_dial<S: AsyncRead + AsyncWrite + Unpin + Send>(
 
 async fn socks_dial(proxy: SocketAddr, target: Destination) -> (TcpStream, Socks5ReplyCode) {
     let mut client = TcpStream::connect(proxy).await.unwrap();
+    let reply = socks_handshake(&mut client, target).await;
+    (client, reply)
+}
+
+async fn socks_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut S,
+    target: Destination,
+) -> Socks5ReplyCode {
     client.write_all(&[5, 1, 0]).await.unwrap();
+    client.flush().await.unwrap();
     assert_eq!(client.read_u16().await.unwrap(), 0x0500);
     let mut request = Vec::new();
     encode_request(
@@ -106,9 +123,10 @@ async fn socks_dial(proxy: SocketAddr, target: Destination) -> (TcpStream, Socks
     )
     .unwrap();
     client.write_all(&request).await.unwrap();
+    client.flush().await.unwrap();
     let mut reply = [0; 10];
     client.read_exact(&mut reply).await.unwrap();
-    (client, decode_reply(&reply).unwrap().0.code)
+    decode_reply(&reply).unwrap().0.code
 }
 
 #[tokio::test]
@@ -173,11 +191,8 @@ fn tls_server(identity: &CertifiedKey<KeyPair>) -> Value {
     })
 }
 
-async fn tls_dial(
-    addr: SocketAddr,
-    identity: &CertifiedKey<KeyPair>,
-) -> Result<xrustcore_transport::BoxStream, TransportError> {
-    let config = TypedMessage::pack(&tls::Config {
+fn tls_client(identity: &CertifiedKey<KeyPair>) -> TypedMessage {
+    TypedMessage::pack(&tls::Config {
         server_name: NAME.into(),
         disable_system_root: true,
         certificate: vec![tls::Certificate {
@@ -186,21 +201,364 @@ async fn tls_dial(
             ..Default::default()
         }],
         ..Default::default()
-    });
-    let stream = StreamConfig {
-        security_type: config.r#type.clone(),
-        security_settings: vec![config],
-        ..Default::default()
-    }
-    .try_into()
-    .unwrap();
+    })
+}
+
+async fn tls_dial(
+    addr: SocketAddr,
+    identity: &CertifiedKey<KeyPair>,
+) -> Result<BoxStream, TransportError> {
+    let config = tls_client(identity);
+    transport_dial(
+        addr,
+        StreamConfig {
+            security_type: config.r#type.clone(),
+            security_settings: vec![config],
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+async fn transport_dial(
+    addr: SocketAddr,
+    config: StreamConfig,
+) -> Result<BoxStream, TransportError> {
     TransportRegistry::new()
         .dial(DialContext::new(
             addr.to_string().parse().unwrap(),
-            Arc::new(stream),
+            Arc::new(config.try_into().unwrap()),
             CancellationToken::new(),
         ))
         .await
+}
+
+fn upgrade_json(network: &str, path: &str, host: &str) -> Value {
+    let field = if network == "httpupgrade" {
+        "httpupgradeSettings"
+    } else {
+        "wsSettings"
+    };
+    json!({
+        "network": network,
+        "security": "none",
+        field: {"path": path, "host": host, "headers": {"X-Route": "vless"}}
+    })
+}
+
+fn upgrade_proto(network: &str, path: &str, host: &str, header: &str) -> StreamConfig {
+    let headers = [("X-Route".into(), header.into())].into();
+    let settings = if network == "httpupgrade" {
+        TypedMessage::pack(&httpupgrade::Config {
+            host: host.into(),
+            path: path.into(),
+            header: headers,
+            ..Default::default()
+        })
+    } else {
+        TypedMessage::pack(&websocket::Config {
+            host: host.into(),
+            path: path.into(),
+            header: headers,
+            ..Default::default()
+        })
+    };
+    StreamConfig {
+        protocol_name: network.into(),
+        transport_settings: vec![TransportConfig {
+            protocol_name: network.into(),
+            settings: Some(settings),
+        }],
+        ..Default::default()
+    }
+}
+
+async fn upgrade_round_trip(mut stream: impl AsyncRead + AsyncWrite + Unpin, network: &str) {
+    if network == "httpupgrade" {
+        // The raw tunnel retains TCP half-close, including through TLS.
+        round_trip(stream, b"upgrade payload").await;
+    } else {
+        // WebSocket shutdown sends a Close frame for the whole connection.
+        stream.write_all(b"ws payload").await.unwrap();
+        stream.flush().await.unwrap();
+        let mut response = [0; 10];
+        stream.read_exact(&mut response).await.unwrap();
+        assert_eq!(&response, b"ws payload");
+        stream.shutdown().await.unwrap();
+        assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+    }
+}
+
+async fn vless_upgrade_inbound(network: &str, secure: bool) {
+    let key = identity();
+    let mut inbound = inbound("upgrade", "vless");
+    let mut stream = upgrade_json(network, "tunnel", NAME);
+    if secure {
+        stream["security"] = json!("tls");
+        stream["tlsSettings"] = tls_server(&key)["tlsSettings"].clone();
+    }
+    inbound["streamSettings"] = stream;
+    let runtime = runtime(json!({
+        "inbounds": [inbound], "outbounds": [{"protocol": "freedom"}]
+    }));
+    runtime.start().await.unwrap();
+    let proxy = runtime.local_addrs()[0].addr;
+    let make_config = |path, host, header, trust: &CertifiedKey<KeyPair>| {
+        let mut stream = upgrade_proto(network, path, host, header);
+        if secure {
+            let tls = tls_client(trust);
+            stream.security_type.clone_from(&tls.r#type);
+            stream.security_settings.push(tls);
+        }
+        stream
+    };
+    let success = make_config("tunnel", NAME, "vless", &key);
+
+    // Each failure must leave the listener usable. Leave another peer paused
+    // before completing TLS (or before sending the HTTP request for plain TCP).
+    let mut pending = TcpStream::connect(proxy).await.unwrap();
+    for (path, host, header) in [
+        ("wrong", NAME, "vless"),
+        ("tunnel", "wrong.test", "vless"),
+        ("tunnel", NAME, "wrong"),
+    ] {
+        assert!(matches!(
+            transport_dial(proxy, make_config(path, host, header, &key)).await,
+            Err(TransportError::HttpStatus(404))
+        ));
+    }
+    if secure {
+        assert!(matches!(
+            transport_dial(proxy, make_config("tunnel", NAME, "vless", &identity())).await,
+            Err(TransportError::TlsHandshake(_))
+        ));
+    }
+
+    let origin = listener().await;
+    let target: Destination = origin.local_addr().unwrap().to_string().parse().unwrap();
+    let client = || async {
+        let stream = transport_dial(proxy, success.clone()).await.unwrap();
+        if secure {
+            let tls = stream.tls_info().unwrap();
+            assert_eq!(tls.alpn, Some(b"http/1.1".as_slice()));
+        }
+        upgrade_round_trip(vless_dial(stream, ID, target.clone()).await, network).await;
+    };
+    tokio::join!(echo(origin, 2), client(), client());
+
+    let mut pending_vless = transport_dial(proxy, success.clone()).await.unwrap();
+    let origin = listener().await;
+    let mut active = vless_dial(
+        transport_dial(proxy, success).await.unwrap(),
+        ID,
+        origin.local_addr().unwrap().to_string().parse().unwrap(),
+    )
+    .await;
+    let (mut target, _) = origin.accept().await.unwrap();
+    runtime.shutdown().await.unwrap();
+    for result in [
+        pending.read(&mut [0]).await,
+        pending_vless.read(&mut [0]).await,
+        active.read(&mut [0]).await,
+    ] {
+        assert!(result.is_err() || matches!(result, Ok(0)), "{result:?}");
+    }
+    assert_eq!(target.read(&mut [0]).await.unwrap(), 0);
+    TcpListener::bind(proxy).await.unwrap();
+}
+
+#[tokio::test]
+async fn vless_websocket_inbound_plain_and_tls() {
+    timeout(LIMIT, async {
+        vless_upgrade_inbound("ws", false).await;
+        vless_upgrade_inbound("websocket", true).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn vless_httpupgrade_inbound_plain_and_tls() {
+    timeout(LIMIT, async {
+        vless_upgrade_inbound("httpupgrade", false).await;
+        vless_upgrade_inbound("httpupgrade", true).await;
+    })
+    .await
+    .unwrap();
+}
+
+async fn vless_upgrade_outbound(network: &str, tls: bool) {
+    let key = identity();
+    let mut remote_inbound = inbound("vless", "vless");
+    let mut remote_stream = upgrade_json(network, "tunnel", NAME);
+    if tls {
+        remote_stream["security"] = json!("tls");
+        remote_stream["tlsSettings"] = tls_server(&key)["tlsSettings"].clone();
+    }
+    remote_inbound["streamSettings"] = remote_stream;
+    let remote = runtime(json!({
+        "inbounds": [remote_inbound], "outbounds": [{"protocol": "freedom"}]
+    }));
+    remote.start().await.unwrap();
+    let mut outbound = outbound(remote.local_addrs()[0].addr);
+    let mut socks = inbound("socks", "socks");
+    let origin = listener().await;
+    let target: Destination = origin.local_addr().unwrap().to_string().parse().unwrap();
+    let mut outbound_stream = upgrade_json(network, "tunnel", NAME);
+    if tls {
+        // Exercise the configured server name after DNS resolution, and use it
+        // as the default HTTP Host. The SOCKS connection independently uses TLS.
+        outbound["settings"]["address"] = json!("endpoint.test");
+        outbound_stream = upgrade_json(network, "tunnel?ed=128", "");
+        outbound_stream["security"] = json!("tls");
+        outbound_stream["sockopt"] = json!({"domainStrategy": "ForceIP"});
+        outbound_stream["tlsSettings"] = json!({
+            "serverName": NAME, "disableSystemRoot": true, "alpn": ["h2"],
+            "certificates": [{"usage": "verify",
+                "certificate": key.cert.pem().lines().collect::<Vec<_>>()}]
+        });
+        socks["streamSettings"] = tls_server(&key);
+    }
+    outbound["streamSettings"] = outbound_stream;
+    let local = runtime(json!({
+        "inbounds": [socks], "outbounds": [outbound],
+        "dns": {"hosts": {"endpoint.test": "127.0.0.1"}}
+    }));
+    local.start().await.unwrap();
+    let proxy = local.local_addrs()[0].addr;
+    let client = async {
+        let mut stream: BoxStream = if tls {
+            tls_dial(proxy, &key).await.unwrap()
+        } else {
+            Box::new(TcpStream::connect(proxy).await.unwrap())
+        };
+        assert_eq!(
+            socks_handshake(&mut stream, target).await,
+            Socks5ReplyCode::Success
+        );
+        upgrade_round_trip(stream, network).await;
+    };
+    tokio::join!(echo(origin, 1), client);
+    local.shutdown().await.unwrap();
+    remote.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn vless_websocket_outbound_from_socks_plain_and_tls() {
+    timeout(LIMIT, async {
+        vless_upgrade_outbound("ws", false).await;
+        vless_upgrade_outbound("ws", true).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn vless_httpupgrade_outbound_from_socks_plain_and_tls() {
+    timeout(LIMIT, async {
+        vless_upgrade_outbound("httpupgrade", false).await;
+        vless_upgrade_outbound("httpupgrade", true).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn socks_inbound_over_websocket_and_freedom_over_httpupgrade() {
+    timeout(LIMIT, async {
+        let mut socks = inbound("socks", "socks");
+        socks["streamSettings"] = upgrade_json("ws", "socks", NAME);
+        let runtime = runtime(json!({
+            "inbounds": [socks],
+            "outbounds": [{
+                "protocol": "freedom",
+                "streamSettings": upgrade_json("httpupgrade", "origin", NAME)
+            }]
+        }));
+        let mut origin = TransportRegistry::new()
+            .listen(ListenContext::new(
+                "127.0.0.1:0".parse().unwrap(),
+                Arc::new(
+                    upgrade_proto("httpupgrade", "origin", NAME, "vless")
+                        .try_into()
+                        .unwrap(),
+                ),
+                CancellationToken::new(),
+            ))
+            .await
+            .unwrap();
+        let xrustcore_transport::StreamAddr::Ip(addr) = origin.local_addr() else {
+            panic!("expected TCP listener");
+        };
+        let target = addr.to_string().parse().unwrap();
+        runtime.start().await.unwrap();
+        let client = async {
+            let mut stream = transport_dial(
+                runtime.local_addrs()[0].addr,
+                upgrade_proto("ws", "socks", NAME, "vless"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                socks_handshake(&mut stream, target).await,
+                Socks5ReplyCode::Success
+            );
+            upgrade_round_trip(stream, "ws").await;
+        };
+        let server = async {
+            let stream = origin.accept().await.unwrap();
+            let (mut read, mut write) = stream.split();
+            tokio::io::copy(&mut read, &mut write).await.unwrap();
+        };
+        tokio::join!(client, server);
+        runtime.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn malformed_upgrade_settings_fail_before_start() {
+    for network in ["ws", "httpupgrade"] {
+        let mut inbound = inbound("bad", "vless");
+        inbound["streamSettings"] = upgrade_json(network, "tunnel", NAME);
+        let built = build_config_with_env(&ConfigValue::Json(json!({
+            "inbounds": [inbound], "outbounds": [{"protocol": "freedom"}]
+        })))
+        .unwrap();
+        let mut config = built.config;
+        let mut receiver: ReceiverConfig = config.inbound[0]
+            .receiver_settings
+            .as_ref()
+            .unwrap()
+            .unpack()
+            .unwrap();
+        let stream = receiver.stream_settings.as_mut().unwrap();
+        stream.protocol_name = network.into();
+        let settings = stream.transport_settings[0].settings.as_mut().unwrap();
+        settings.value = vec![0x80];
+        config.inbound[0].receiver_settings = Some(TypedMessage::pack(&receiver));
+        let error = Runtime::from_proto(&config).err().unwrap().to_string();
+        assert!(
+            error.contains("inbound \"bad\"") && error.contains("decode"),
+            "{error}"
+        );
+    }
+
+    for (network, expected) in [
+        ("websocket", "invalid HTTP Host"),
+        ("kcp", "unsupported transport"),
+    ] {
+        let mut inbound = inbound("bad", "vless");
+        inbound["streamSettings"] = upgrade_json(network, "tunnel", "invalid/host");
+        let error = Runtime::from_config_value(&ConfigValue::Json(json!({
+            "inbounds": [inbound], "outbounds": [{"protocol": "freedom"}]
+        })))
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(error.contains(expected), "{error}");
+    }
 }
 
 #[tokio::test]
