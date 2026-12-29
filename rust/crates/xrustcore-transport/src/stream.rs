@@ -1,0 +1,138 @@
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
+
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf},
+    net::TcpStream,
+};
+use xrustcore_core::async_trait;
+use xrustcore_net::{AddressFamilyPreference, Destination, DialOptions, DomainStrategy};
+use xrustcore_session::CancellationToken;
+
+use crate::{MemoryStreamConfig, TransportError};
+
+#[derive(Clone)]
+pub struct DialContext {
+    /// Logical remote endpoint, retained for consumers such as TLS name verification.
+    pub destination: Destination,
+    pub stream_config: Arc<MemoryStreamConfig>,
+    pub cancel: CancellationToken,
+    /// Connection budget including resolution. Zero expires immediately.
+    pub timeout: Duration,
+    /// Optional outbound tag, in addition to the tag stored in sockopt.
+    pub dialer_proxy: Option<String>,
+    /// Use this IP instead of resolving a TCP domain in the system resolver.
+    pub resolved_addr: Option<IpAddr>,
+    /// Resolution policy passed to xrustcore-net (currently the system resolver).
+    pub resolve_strategy: DomainStrategy,
+    pub address_family: AddressFamilyPreference,
+}
+
+impl DialContext {
+    pub fn new(
+        destination: Destination,
+        stream_config: Arc<MemoryStreamConfig>,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            destination,
+            stream_config,
+            cancel,
+            timeout: DialOptions::default().connect_timeout,
+            dialer_proxy: None,
+            resolved_addr: None,
+            resolve_strategy: DomainStrategy::AsIs,
+            address_family: AddressFamilyPreference::System,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ListenContext {
+    pub bind: Destination,
+    pub stream_config: Arc<MemoryStreamConfig>,
+    pub cancel: CancellationToken,
+}
+
+impl ListenContext {
+    pub fn new(
+        bind: Destination,
+        stream_config: Arc<MemoryStreamConfig>,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            bind,
+            stream_config,
+            cancel,
+        }
+    }
+}
+
+/// An actual socket address, including unnamed and abstract Unix addresses.
+#[derive(Clone, Debug)]
+pub enum StreamAddr {
+    Ip(SocketAddr),
+    #[cfg(unix)]
+    Unix(tokio::net::unix::SocketAddr),
+}
+
+/// A connected byte stream with optional underlying address metadata.
+pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {
+    fn peer_addr(&self) -> io::Result<Option<StreamAddr>>;
+    fn local_addr(&self) -> io::Result<Option<StreamAddr>>;
+}
+
+pub type BoxStream = Box<dyn AsyncStream>;
+
+impl dyn AsyncStream {
+    /// Splits the stream into Tokio read/write halves.
+    pub fn split(self: Box<Self>) -> (ReadHalf<BoxStream>, WriteHalf<BoxStream>) {
+        tokio::io::split(self)
+    }
+}
+
+impl AsyncStream for TcpStream {
+    fn peer_addr(&self) -> io::Result<Option<StreamAddr>> {
+        self.peer_addr().map(StreamAddr::Ip).map(Some)
+    }
+
+    fn local_addr(&self) -> io::Result<Option<StreamAddr>> {
+        self.local_addr().map(StreamAddr::Ip).map(Some)
+    }
+}
+
+#[cfg(unix)]
+impl AsyncStream for tokio::net::UnixStream {
+    fn peer_addr(&self) -> io::Result<Option<StreamAddr>> {
+        self.peer_addr().map(StreamAddr::Unix).map(Some)
+    }
+
+    fn local_addr(&self) -> io::Result<Option<StreamAddr>> {
+        self.local_addr().map(StreamAddr::Unix).map(Some)
+    }
+}
+
+#[async_trait]
+pub trait StreamDialer: Send + Sync {
+    /// Opens a stream, respecting the supplied cancellation token and deadline.
+    async fn dial(&self, ctx: DialContext) -> Result<BoxStream, TransportError>;
+}
+
+#[async_trait]
+pub trait StreamListener: Send + Sync {
+    /// Binds a listener whose lifetime is scoped to the supplied cancellation token.
+    async fn listen(&self, ctx: ListenContext) -> Result<Box<dyn Listener>, TransportError>;
+}
+
+#[async_trait]
+pub trait Listener: Send {
+    fn local_addr(&self) -> &StreamAddr;
+
+    /// Accepts one connection. Dropping this future leaves the listener usable.
+    /// Connections already returned are owned independently of the listener.
+    async fn accept(&mut self) -> Result<BoxStream, TransportError>;
+}

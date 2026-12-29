@@ -1,0 +1,63 @@
+//! Byte-stream transports built on Tokio. RAW supports TCP and Unix sockets.
+
+mod config;
+pub mod raw;
+mod registry;
+mod stream;
+pub mod tls;
+
+use std::{io, time::Duration};
+
+pub use config::{
+    FinalMask, MemoryStreamConfig, StreamConfig, TransportSettings, unified_protocol_name,
+};
+pub use registry::{Transport, TransportRegistry};
+pub use stream::{
+    AsyncStream, BoxStream, DialContext, ListenContext, Listener, StreamAddr, StreamDialer,
+    StreamListener,
+};
+pub use tls::SecurityType;
+use xrustcore_core::DuplicateName;
+use xrustcore_net::{AddressError, Network, SocketError};
+use xrustcore_proto::typed_message::TypedMessageError;
+
+#[derive(Debug, thiserror::Error)]
+pub enum TransportError {
+    #[error("unsupported transport {0:?}")]
+    UnsupportedTransport(String),
+    #[error("transport {0}")]
+    DuplicateTransport(#[from] DuplicateName),
+    #[error("unsupported stream security {0}")]
+    UnsupportedSecurity(SecurityType),
+    #[error("unknown stream security {0:?}")]
+    UnknownSecurity(String),
+    #[error("unsupported stream network {0}")]
+    UnsupportedNetwork(Network),
+    #[error("dialerProxy {0:?} requires outbound redirection, which is not supported")]
+    UnsupportedDialerProxy(String),
+    #[error("unsupported RAW setting: {0}")]
+    UnsupportedSetting(&'static str),
+    #[error("invalid stream configuration: {0}")]
+    InvalidConfig(&'static str),
+    #[error("invalid stream address: {0}")]
+    InvalidAddress(#[from] AddressError),
+    #[error(transparent)]
+    TypedMessage(#[from] TypedMessageError),
+    #[error("transport operation cancelled")]
+    Cancelled,
+    #[error("dial timed out after {0:?}")]
+    TimedOut(Duration),
+    #[error(transparent)]
+    Socket(SocketError),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+impl From<SocketError> for TransportError {
+    fn from(error: SocketError) -> Self {
+        match error {
+            SocketError::TimedOut { timeout, .. } => Self::TimedOut(timeout),
+            other => Self::Socket(other),
+        }
+    }
+}

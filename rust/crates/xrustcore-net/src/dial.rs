@@ -112,7 +112,7 @@ impl DialOptions {
     pub async fn dial_udp(&self, dest: &Destination) -> Result<UdpSocket, SocketError> {
         self.with_deadline(dest, async {
             let addresses = self.addresses(dest, Network::Udp).await?;
-            try_addresses(addresses, async |peer| {
+            try_addresses(addresses, |peer| async move {
                 let local = match peer {
                     SocketAddr::V4(_) => SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0),
                     SocketAddr::V6(_) => SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0),

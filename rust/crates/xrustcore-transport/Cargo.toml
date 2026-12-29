@@ -1,0 +1,21 @@
+[package]
+name = "xrustcore-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+xrustcore-core.workspace = true
+xrustcore-net.workspace = true
+xrustcore-proto.workspace = true
+xrustcore-session.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+tempfile = { workspace = true, features = ["getrandom"] }
+
+[lints]
+workspace = true

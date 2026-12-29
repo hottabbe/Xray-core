@@ -1,4 +1,4 @@
-use std::{collections::HashSet, fmt, io, net::SocketAddr, time::Duration};
+use std::{collections::HashSet, fmt, future::Future, io, net::SocketAddr, time::Duration};
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::{ffi::OsString, os::unix::ffi::OsStringExt};
@@ -125,9 +125,9 @@ fn unmap(address: SocketAddr) -> SocketAddr {
     }
 }
 
-pub(super) async fn try_addresses<T>(
+pub(super) async fn try_addresses<T, F: Future<Output = io::Result<T>>>(
     addresses: Vec<SocketAddr>,
-    mut attempt: impl AsyncFnMut(SocketAddr) -> io::Result<T>,
+    mut attempt: impl FnMut(SocketAddr) -> F,
 ) -> Result<T, AddressAttempts> {
     let mut failures = Vec::new();
     for address in addresses {
