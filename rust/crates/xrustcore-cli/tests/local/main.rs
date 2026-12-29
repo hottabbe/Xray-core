@@ -80,6 +80,7 @@ fn local_help_topics_and_usage_statuses() {
         ("convert", "json"),
         ("tls", "cert"),
         ("tls", "hash"),
+        ("api", "stats"),
     ] {
         assert!(root.contains(group));
         assert!(cli.ok(&["help", group]).contains(sub));
@@ -94,11 +95,7 @@ fn local_help_topics_and_usage_statuses() {
 #[test]
 fn unsupported_commands_explain_the_missing_functionality() {
     let cli = Cli::new();
-    for args in [
-        &["api", "stats"][..],
-        &["tls", "ping", "example.org"],
-        &["tls", "ech"],
-    ] {
+    for args in [&["tls", "ping", "example.org"][..], &["tls", "ech"]] {
         cli.error(args, 1, "unsupported");
     }
     assert!(cli.ok(&["help", "api"]).contains("gRPC"));

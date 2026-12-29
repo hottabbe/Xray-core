@@ -2,9 +2,13 @@
 //! In particular, it unpacks TypedMessage, prints bytes and int64 as numbers,
 //! and gives real oneofs an extra object named after the Go interface field.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::{
+    io::{self, Write},
+    net::{Ipv4Addr, Ipv6Addr},
+};
 
-use serde_json::{Map, Value as Json};
+use serde::Serialize;
+use serde_json::{Map, Value as Json, ser::PrettyFormatter};
 use xrustcore_proto::{
     Message, TypedMessage,
     prost_reflect::{DynamicMessage, Kind, MapKey, ReflectMessage, Value},
@@ -12,7 +16,29 @@ use xrustcore_proto::{
     xray::common::net::{IpOrDomain, PortList, ip_or_domain::Address},
 };
 
-pub(super) fn render(message: &TypedMessage, types: bool, typed_root: bool) -> Option<Json> {
+use crate::{CliError, CliResult};
+
+pub(super) fn print(
+    message: &TypedMessage,
+    types: bool,
+    typed_root: bool,
+    error: &str,
+) -> CliResult {
+    let mut json =
+        render(message, types, typed_root).ok_or_else(|| CliError::Failure(error.into()))?;
+    json.sort_all_objects();
+    let mut stdout = io::stdout().lock();
+    let mut serializer =
+        serde_json::Serializer::with_formatter(&mut stdout, PrettyFormatter::with_indent(b"    "));
+    json.serialize(&mut serializer)
+        .map_err(|e| CliError::Failure(format!("writing output: {e}")))?;
+    // Go's JSON encoder appends a newline and printJSON adds another.
+    stdout
+        .write_all(b"\n\n")
+        .map_err(|e| CliError::Failure(format!("writing output: {e}")))
+}
+
+fn render(message: &TypedMessage, types: bool, typed_root: bool) -> Option<Json> {
     let mut renderer = Renderer {
         types,
         remaining: 8 * 1024 * 1024,

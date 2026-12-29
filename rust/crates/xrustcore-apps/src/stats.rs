@@ -79,6 +79,25 @@ impl StatsRegistry {
             .collect()
     }
 
+    /// Read matching counters, optionally swapping each one to zero. Hold the
+    /// registry read lock so removal/re-registration can't redirect a reset.
+    pub fn query(&self, pattern: &str, reset: bool) -> Vec<(String, i64)> {
+        self.counters
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(name, _)| name.contains(pattern))
+            .map(|(name, counter)| {
+                let value = if reset {
+                    counter.set(0)
+                } else {
+                    counter.value()
+                };
+                (name.clone(), value)
+            })
+            .collect()
+    }
+
     /// Detaches a counter; outstanding handles still refer to that counter.
     pub fn remove(&self, name: &str) -> Option<Arc<Counter>> {
         self.counters

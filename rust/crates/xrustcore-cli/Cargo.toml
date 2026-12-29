@@ -19,9 +19,10 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 time.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "time"] }
 x25519-dalek.workspace = true
 x509-parser.workspace = true
+xrustcore-api.workspace = true
 xrustcore-config.workspace = true
 xrustcore-core.workspace = true
 xrustcore-proto.workspace = true
@@ -33,6 +34,8 @@ zeroize.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "process", "time"] }
 x509-parser = { workspace = true, features = ["verify"] }
+xrustcore-api = { workspace = true, features = ["test-backend"] }
+xrustcore-apps.workspace = true
 xrustcore-proxy.workspace = true
 
 [lints]

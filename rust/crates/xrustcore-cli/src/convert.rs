@@ -1,16 +1,13 @@
 //! `convert pb` builds a core.Config. `convert json` instead accepts one
 //! JSON-encoded common.serial.TypedMessage, not a binary config or protojson.
 
-mod reflect;
-
 use std::{
     ffi::{OsStr, OsString},
     fs::{self, File},
-    io::{self, Write},
+    io,
 };
 
-use serde::Serialize;
-use serde_json::{Value, ser::PrettyFormatter};
+use serde_json::Value;
 use xrustcore_config::{
     ConfigError, ConfigFormat, ConfigSource, FormatArg, LoadOptions, STDIN_SOURCE, build_config,
     load_sources, parse_json,
@@ -19,7 +16,7 @@ use xrustcore_proto::{Message, TypedMessage};
 use xrustcore_util::base64::{DecodeError, STANDARD};
 
 use super::{
-    CliError, CliResult, Flag, file_error, read_error, read_limited, run::config_message,
+    CliError, CliResult, Flag, file_error, read_error, read_limited, reflect, run::config_message,
     write_line,
 };
 
@@ -112,7 +109,12 @@ fn protobuf(args: &[OsString], output: &str, debug: bool, types: bool) -> CliRes
         .map_err(|e| load_error(e, &sources))?;
     let config = build_config(&loaded).map_err(|e| load_error(e, &sources))?;
     if debug {
-        return print_json(&TypedMessage::pack(&config), types, false);
+        return reflect::print(
+            &TypedMessage::pack(&config),
+            types,
+            false,
+            "failed to marshal *core.Config to JSON",
+        );
     }
     // Keep unknown wire fields on an already validated protobuf input.
     let bytes = loaded
@@ -140,7 +142,12 @@ fn json(source: &OsStr, types: bool) -> CliResult {
     })?;
     let message = envelope(&bytes)
         .map_err(|e| CliError::Failure(format!("failed to unmarshal config: {e}")))?;
-    print_json(&message, types, true)
+    reflect::print(
+        &message,
+        types,
+        true,
+        "failed to marshal *serial.TypedMessage to JSON",
+    )
 }
 
 fn envelope(bytes: &[u8]) -> Result<TypedMessage, String> {
@@ -212,25 +219,4 @@ fn base64_error(input: &str, error: DecodeError) -> String {
     format!(
         "json: cannot unmarshal string into Go struct field TypedMessage.value of type []uint8: illegal base64 data at input byte {offset}"
     )
-}
-
-fn print_json(message: &TypedMessage, types: bool, typed_root: bool) -> CliResult {
-    let mut json = reflect::render(message, types, typed_root).ok_or_else(|| {
-        let name = if typed_root {
-            "serial.TypedMessage"
-        } else {
-            "core.Config"
-        };
-        CliError::Failure(format!("failed to marshal *{name} to JSON"))
-    })?;
-    json.sort_all_objects();
-    let mut stdout = io::stdout().lock();
-    let mut serializer =
-        serde_json::Serializer::with_formatter(&mut stdout, PrettyFormatter::with_indent(b"    "));
-    json.serialize(&mut serializer)
-        .map_err(|e| CliError::Failure(format!("writing output: {e}")))?;
-    // Go's JSON encoder appends a newline and printJSON adds another.
-    stdout
-        .write_all(b"\n\n")
-        .map_err(|e| CliError::Failure(format!("writing output: {e}")))
 }

@@ -1,8 +1,10 @@
 //! XRustCore command-line entry point.
 
+mod api;
 mod base64;
 mod convert;
 mod keys;
+mod reflect;
 mod run;
 mod tls;
 
@@ -27,11 +29,9 @@ const USAGE: &str = "Usage: xrustcore <command> [arguments]
     mlkem768, mldsa65   Generate ML-KEM-768 or ML-DSA-65 keys
     vlessenc            Generate VLESS decryption/encryption pairs
     base64              Encode and decode Base64
-    api                 gRPC management client (unsupported)
+    api                 Call the Xray gRPC management API
 
 Run 'xrustcore help <command>' for details.";
-const API: &str = "Usage: xrustcore api <command> [arguments]\n\
-                   api is unsupported: the gRPC management client is not implemented yet.";
 const UUID_USAGE: &str = "Usage: xrustcore uuid [-i \"example\"]\n\
                           Generate UUIDv4 (random) or UUIDv5 from a name of up to 30 bytes.";
 
@@ -79,8 +79,7 @@ fn run(argv: &[OsString]) -> CliResult {
         Some("base64") => base64::run(args),
         Some("convert") => convert::run(args),
         Some("tls") => tls::run(args),
-        Some("api") if args.first().is_some_and(|arg| arg == "help") => write_line(API),
-        Some("api") => Err(CliError::Failure(API.into())),
+        Some("api") => api::run(args),
         Some("run") => run::execute(args),
         Some(flag) if flag.starts_with('-') => run::execute(argv),
         _ => keys::Command::parse(command)?.run(args),
@@ -96,7 +95,7 @@ fn help(args: &[OsString]) -> CliResult {
         [cmd, rest @ ..] if cmd == "base64" => base64::help(rest),
         [cmd, rest @ ..] if cmd == "convert" => convert::help(rest),
         [cmd, rest @ ..] if cmd == "tls" => tls::help(rest),
-        [cmd, ..] if cmd == "api" => write_line(API),
+        [cmd, rest @ ..] if cmd == "api" => api::help(rest),
         [cmd] => write_line(keys::Command::parse(cmd)?.usage()),
         _ => Err(CliError::Usage(USAGE.into())),
     }
