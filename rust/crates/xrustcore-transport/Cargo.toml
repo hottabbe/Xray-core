@@ -8,10 +8,13 @@ publish.workspace = true
 
 [dependencies]
 bytes.workspace = true
+fastrand.workspace = true
 futures-util = { workspace = true, features = ["std", "sink"] }
 h2.workspace = true
 http.workspace = true
 httparse.workspace = true
+hyper = { workspace = true, features = ["client", "server", "http1", "http2"] }
+hyper-util = { workspace = true, features = ["tokio", "server-auto"] }
 percent-encoding.workspace = true
 prost.workspace = true
 ring.workspace = true

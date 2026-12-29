@@ -1,4 +1,4 @@
-//! Tokio byte streams: RAW, WebSocket, HTTPUpgrade and gRPC, with optional TLS.
+//! Tokio byte streams: RAW, WebSocket, HTTPUpgrade, gRPC and XHTTP, with optional TLS.
 
 mod config;
 mod grpc;
@@ -8,6 +8,7 @@ mod registry;
 mod stream;
 pub mod tls;
 mod upgrade;
+mod xhttp;
 
 use std::{io, time::Duration};
 
@@ -52,6 +53,8 @@ pub enum TransportError {
     HttpStatus(u16),
     #[error("HTTP/2 transport: {0}")]
     Http2(#[from] h2::Error),
+    #[error("XHTTP transport: {0}")]
+    Xhttp(#[from] hyper::Error),
     #[error("gRPC protocol: {0}")]
     Grpc(&'static str),
     #[error("truncated gRPC message")]
