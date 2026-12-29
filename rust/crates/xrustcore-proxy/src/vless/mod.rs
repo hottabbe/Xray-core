@@ -1,8 +1,9 @@
-//! VLESS wire codecs, encryption, UUID helpers, and TCP/UDP/Mux handlers.
+//! VLESS wire codecs, encryption, UUID helpers, fallback and TCP/UDP/Mux handlers.
 
 pub mod client;
 mod encoding;
 pub mod encryption;
+pub mod fallback;
 pub mod mux;
 pub mod server;
 mod uuid;
@@ -14,10 +15,18 @@ pub use encoding::{
     VLESS_VERSION, VlessError, XRV_FLOW, decode_request_header, decode_response_header,
     decode_udp_packet, encode_request_header, encode_response_header, encode_udp_packet,
 };
+pub use fallback::{
+    DirectFallbackConnector, FallbackConfig, FallbackConnector, FallbackError, FallbackMetadata,
+    FallbackRequest, FallbackTable, FallbackTarget, PROXY_V2_SIGNATURE, ProxyProtocolVersion,
+    http_request_path,
+};
 pub use mux::{
     DirectUdpConnector, ProxyMuxConnector, VlessMuxClient, connect_vless_mux,
     connect_vless_mux_with_options,
 };
-pub use server::{VlessServerConfig, VlessUser, handle_vless};
+pub use server::{
+    VlessServerConfig, VlessUser, handle_vless, handle_vless_with_fallback,
+    handle_vless_with_fallback_connector,
+};
 pub use uuid::{Uuid, UuidError};
 pub use xrustcore_mux::{MuxClient, MuxOptions, MuxSessionError, MuxStream};

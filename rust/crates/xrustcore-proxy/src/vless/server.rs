@@ -21,6 +21,10 @@ use xrustcore_net::{Address, AddressError, Destination, Network, SocketError};
 use super::{
     Addons, MAX_ADDONS_LEN, MAX_UDP_PAYLOAD, RequestCommand, RequestHeader, ResponseHeader,
     VLESS_VERSION, VlessError, decode_request_header, encode_response_header, encode_udp_packet,
+    fallback::{
+        DirectFallbackConnector, FallbackConnector, FallbackMetadata, FallbackRequest,
+        FallbackTable, relay_fallback,
+    },
     mux::{PrefixedStream, ProxyMuxConnector},
     uuid::Uuid,
 };
@@ -193,7 +197,57 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     C: Connector + ?Sized + 'static,
 {
-    handle(stream, connector, config, None).await
+    handle(stream, connector, config, None, None).await
+}
+
+/// Handles one VLESS connection with inbound fallback enabled.
+///
+/// A connection whose first bytes are not a VLESS request with a known UUID
+/// (non-VLESS handshake, invalid version, unknown UUID, or a short/truncated
+/// header) is matched against `fallback` using `meta` for SNI/ALPN and the
+/// buffered HTTP request line for the path. All bytes already read are
+/// forwarded to the selected fallback target, preceded by a PROXY protocol
+/// header when the entry has `xver` 1 or 2.
+///
+/// TCP fallback targets are dialed through `connector`; Unix targets are dialed
+/// directly through the system dialer. Use
+/// [`handle_vless_with_fallback_connector`] to supply a separate fallback
+/// connector. Valid VLESS requests keep the normal TCP, UDP and Mux behavior.
+pub async fn handle_vless_with_fallback<S, C>(
+    stream: S,
+    connector: Arc<C>,
+    config: &VlessServerConfig,
+    fallback: &FallbackTable,
+    meta: FallbackMetadata,
+) -> Result<(), ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    C: Connector + ?Sized + 'static,
+{
+    let direct = DirectFallbackConnector::new(Arc::clone(&connector));
+    handle_vless_with_fallback_connector(stream, connector, config, fallback, &direct, meta).await
+}
+
+/// Like [`handle_vless_with_fallback`], but dials fallback targets through the
+/// supplied [`FallbackConnector`].
+pub async fn handle_vless_with_fallback_connector<S, C>(
+    stream: S,
+    connector: Arc<C>,
+    config: &VlessServerConfig,
+    fallback: &FallbackTable,
+    fallback_connector: &dyn FallbackConnector,
+    meta: FallbackMetadata,
+) -> Result<(), ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    C: Connector + ?Sized + 'static,
+{
+    let context = FallbackContext {
+        table: fallback,
+        connector: fallback_connector,
+        meta: &meta,
+    };
+    handle(stream, connector, config, None, Some(context)).await
 }
 
 /// Like [`handle_vless`], but routes standalone UDP through a supplied
@@ -209,7 +263,21 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     C: Connector + ?Sized + 'static,
 {
-    handle(stream, connector, config, Some((udp_connector, source))).await
+    handle(
+        stream,
+        connector,
+        config,
+        Some((udp_connector, source)),
+        None,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+struct FallbackContext<'a> {
+    table: &'a FallbackTable,
+    connector: &'a dyn FallbackConnector,
+    meta: &'a FallbackMetadata,
 }
 
 async fn handle<S, C>(
@@ -217,17 +285,61 @@ async fn handle<S, C>(
     connector: Arc<C>,
     config: &VlessServerConfig,
     udp_connector: Option<(&dyn udp::UdpConnector, SocketAddr)>,
+    fallback: Option<FallbackContext<'_>>,
 ) -> Result<(), ProxyError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     C: Connector + ?Sized + 'static,
 {
-    let (request, user, early_data) = timed(
-        config.handshake_timeout,
-        "VLESS handshake",
-        read_request_header(&mut stream, &config.users),
-    )
-    .await?;
+    let (request, user, early_data) = match fallback {
+        Some(fallback) => {
+            let outcome = timed(
+                config.handshake_timeout,
+                "VLESS handshake",
+                read_request_header_with_fallback(&mut stream, &config.users),
+            )
+            .await?;
+            match outcome {
+                HeaderOutcome::Vless {
+                    header,
+                    user_index,
+                    early_data,
+                } => {
+                    let user = config
+                        .users
+                        .get(user_index)
+                        .ok_or(ProxyError::Authentication)?;
+                    (header, user, early_data)
+                }
+                HeaderOutcome::Fallback { buffered } => {
+                    let request = FallbackRequest::from_http_preface(
+                        &fallback.meta.name,
+                        &fallback.meta.alpn,
+                        &buffered,
+                    );
+                    let selected = fallback.table.select(&request)?;
+                    return relay_fallback(
+                        &mut stream,
+                        buffered,
+                        selected,
+                        fallback.connector,
+                        fallback.meta,
+                        config.handshake_timeout,
+                        config.relay_timeout,
+                    )
+                    .await;
+                }
+            }
+        }
+        None => {
+            timed(
+                config.handshake_timeout,
+                "VLESS handshake",
+                read_request_header(&mut stream, &config.users),
+            )
+            .await?
+        }
+    };
 
     if !request.addons.flow.is_empty() || !user.has_plain_flow() {
         return Err(ProxyError::Unsupported("VLESS flow"));
@@ -459,6 +571,108 @@ where
                 writer.write_all(&reply_wire).await?;
                 writer.flush().await?;
             }
+        }
+    }
+}
+
+enum HeaderOutcome {
+    Vless {
+        header: RequestHeader,
+        user_index: usize,
+        early_data: Vec<u8>,
+    },
+    Fallback {
+        buffered: Vec<u8>,
+    },
+}
+
+/// Reads a request header with fallback detection enabled.
+///
+/// Before a complete VLESS header can be validated, non-VLESS data, an invalid
+/// version, an unknown UUID, or a short (`< 18` byte) stream returns
+/// [`HeaderOutcome::Fallback`] with every byte read so far preserved. Once a
+/// VLESS version and a known UUID have been seen, later errors (malformed
+/// Addons, unknown command, invalid address, or an incomplete header of at
+/// least 18 bytes) are returned as errors rather than falling back, matching
+/// Go `encoding.DecodeRequestHeader`'s `isfb` return value.
+async fn read_request_header_with_fallback<S>(
+    stream: &mut S,
+    users: &[VlessUser],
+) -> Result<HeaderOutcome, ProxyError>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut buffer = Vec::with_capacity(MAX_REQUEST_HEADER_LEN);
+    let mut chunk = [0u8; 128];
+    let mut eof = false;
+
+    loop {
+        match buffer.first().copied() {
+            None => {
+                if eof {
+                    return Err(VlessError::Truncated.into());
+                }
+            }
+            Some(version) if version != VLESS_VERSION => {
+                if eof || buffer.len() >= 18 {
+                    return Ok(HeaderOutcome::Fallback { buffered: buffer });
+                }
+            }
+            Some(_) => {
+                if let Some(id) = buffer.get(1..17) {
+                    let raw: [u8; 16] = id.try_into().map_err(|_| VlessError::Truncated)?;
+                    let sent = Uuid::from_bytes(raw);
+                    if !users.iter().any(|user| user.matches(&sent)) {
+                        return Ok(HeaderOutcome::Fallback { buffered: buffer });
+                    }
+                    match decode_request_header(&buffer) {
+                        Ok((header, consumed)) => {
+                            let user_index = users
+                                .iter()
+                                .enumerate()
+                                .rev()
+                                .find(|(_, user)| user.matches(&header.uuid))
+                                .map(|(index, _)| index)
+                                .ok_or(ProxyError::Authentication)?;
+                            let early_data = buffer.get(consumed..).unwrap_or_default().to_vec();
+                            return Ok(HeaderOutcome::Vless {
+                                header,
+                                user_index,
+                                early_data,
+                            });
+                        }
+                        Err(error) if is_incomplete(&error) => {
+                            if buffer.len() >= MAX_REQUEST_HEADER_LEN {
+                                return Err(VlessError::Truncated.into());
+                            }
+                            if eof {
+                                if buffer.len() < 18 {
+                                    return Ok(HeaderOutcome::Fallback { buffered: buffer });
+                                }
+                                return Err(VlessError::Truncated.into());
+                            }
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                } else if eof {
+                    return Ok(HeaderOutcome::Fallback { buffered: buffer });
+                }
+            }
+        }
+
+        if eof {
+            return Err(VlessError::Truncated.into());
+        }
+        let remaining = MAX_REQUEST_HEADER_LEN.saturating_sub(buffer.len());
+        if remaining == 0 {
+            return Err(VlessError::Truncated.into());
+        }
+        let limit = remaining.min(chunk.len());
+        let read = stream.read(&mut chunk[..limit]).await?;
+        if read == 0 {
+            eof = true;
+        } else {
+            buffer.extend_from_slice(&chunk[..read]);
         }
     }
 }

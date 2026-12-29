@@ -23,8 +23,11 @@ pub mod vmess;
 
 pub use connector::{AsyncStream, BoxStream, Connector, DirectConnector, ProxyError};
 pub use vless::{
-    DirectUdpConnector, ProxyMuxConnector, VlessMuxClient, VlessUdpStream, connect_vless_mux,
-    connect_vless_mux_with_options, connect_vless_udp,
+    DirectFallbackConnector, DirectUdpConnector, FallbackConfig, FallbackConnector, FallbackError,
+    FallbackMetadata, FallbackRequest, FallbackTable, FallbackTarget, ProxyMuxConnector,
+    ProxyProtocolVersion, VlessMuxClient, VlessUdpStream, connect_vless_mux,
+    connect_vless_mux_with_options, connect_vless_udp, handle_vless_with_fallback,
+    handle_vless_with_fallback_connector,
 };
 
 use std::{future::Future, time::Duration};
