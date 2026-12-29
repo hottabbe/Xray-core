@@ -711,6 +711,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "xrustcore-mux"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "xrustcore-net",
+]
+
+[[package]]
 name = "xrustcore-net"
 version = "0.1.0"
 dependencies = [
@@ -728,6 +738,17 @@ dependencies = [
  "prost-reflect",
  "protox",
  "thiserror",
+]
+
+[[package]]
+name = "xrustcore-proxy"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "xrustcore-net",
+ "xrustcore-proto",
 ]
 
 [[package]]

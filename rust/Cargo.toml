@@ -9,6 +9,8 @@ members = [
     "crates/xrustcore-core",
     "crates/xrustcore-apps",
     "crates/xrustcore-cli",
+    "crates/xrustcore-proxy",
+    "crates/xrustcore-mux",
 ]
 
 [workspace.package]
@@ -21,6 +23,7 @@ publish = false
 [workspace.dependencies]
 xrustcore-core = { path = "crates/xrustcore-core" }
 xrustcore-net = { path = "crates/xrustcore-net" }
+xrustcore-proto = { path = "crates/xrustcore-proto" }
 xrustcore-session = { path = "crates/xrustcore-session" }
 
 # Reserved for M1. Members opt in to dependencies and features as needed.
