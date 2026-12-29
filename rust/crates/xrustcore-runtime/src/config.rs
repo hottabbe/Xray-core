@@ -21,7 +21,7 @@ use xrustcore_proto::{
         common::{
             log::Severity,
             net::{IpOrDomain, Network as ProtoNetwork, PortRange, ip_or_domain},
-            protocol::User,
+            protocol::{ServerEndpoint, User},
         },
         core::{Config, InboundHandlerConfig, OutboundHandlerConfig, app::observatory},
         proxy::{
@@ -35,11 +35,14 @@ use xrustcore_proto::{
     },
 };
 use xrustcore_proxy::{
-    http::server::HttpServerConfig,
+    http::{HttpProxyClientConfig, server::HttpServerConfig},
     hysteria::{HysteriaClientConfig, HysteriaServerConfig},
     shadowsocks::{ShadowsocksClientConfig, ShadowsocksServerConfig},
     shadowsocks_2022::{Shadowsocks2022ClientConfig, Shadowsocks2022ServerConfig},
-    socks::server::{SocksAuth, SocksServerConfig},
+    socks::{
+        Socks5ClientConfig,
+        server::{SocksAuth, SocksServerConfig},
+    },
     trojan::{TrojanClientConfig, TrojanServerConfig},
     vless::{
         VlessClientConfig, VlessServerConfig, VlessUser,
@@ -56,8 +59,8 @@ use xrustcore_util::PlatformEnv;
 use crate::{
     RuntimeError, SettingsResult,
     dispatch::{
-        Dispatcher, HysteriaOutbound, Outbound, OutboundHandler, ShadowsocksClient,
-        ShadowsocksOutbound, TrojanOutbound, VlessOutbound, VmessOutbound,
+        Dispatcher, HysteriaOutbound, Outbound, OutboundHandler, ProxyClient, ProxyOutbound,
+        ShadowsocksClient, ShadowsocksOutbound, TrojanOutbound, VlessOutbound, VmessOutbound,
     },
     dns,
     dns_outbound::DnsOutbound,
@@ -732,6 +735,9 @@ fn parse_outbound(
                 geo,
             )?))
         }
+        "xray.proxy.socks.ClientConfig" | "xray.proxy.http.ClientConfig" => {
+            parse_proxy_outbound(settings, socket_strategy, stream, policy)?
+        }
         "xray.proxy.vless.outbound.Config" => {
             parse_vless_outbound(settings.unpack()?, socket_strategy, stream, policy)?
         }
@@ -828,6 +834,60 @@ fn parse_outbound(
         handler,
         traffic: Traffic::outbound(stats, &outbound.tag, system),
     })
+}
+
+fn parse_proxy_outbound(
+    settings: &TypedMessage,
+    socket_strategy: Option<i32>,
+    mut stream: MemoryStreamConfig,
+    policy: Option<&app::policy::Config>,
+) -> SettingsResult<OutboundHandler> {
+    let handshake_timeout = |server: Option<&ServerEndpoint>| {
+        let level = server
+            .and_then(|server| server.user.as_ref())
+            .map_or(0, |user| user.level);
+        handshake(policy, level)
+    };
+    let (client, server) = if settings.r#type == socks::ClientConfig::full_name() {
+        let config = settings.unpack::<socks::ClientConfig>()?;
+        let mut client = Socks5ClientConfig::try_from(&config)?;
+        if let Some(timeout) = handshake_timeout(config.server.as_ref()) {
+            client.timeout = timeout;
+        }
+        let server = client.server.take();
+        (ProxyClient::Socks(client), server)
+    } else {
+        let config = settings.unpack::<http::ClientConfig>()?;
+        let mut client = HttpProxyClientConfig::try_from(&config)?;
+        if let Some(timeout) = handshake_timeout(config.server.as_ref()) {
+            client.timeout = timeout;
+        }
+        // The default TLS list also offers h2. For a direct HTTP proxy, offer
+        // HTTP/1.1 by default; wrapped transports negotiate their own ALPN.
+        if stream.protocol_name == "raw"
+            && let Some(settings) = &mut stream.security_settings
+        {
+            let mut tls = settings.unpack::<tls::Config>()?;
+            if tls.next_protocol.is_empty() {
+                tls.next_protocol.push("http/1.1".into());
+                *settings = TypedMessage::pack(&tls);
+            }
+        }
+        let server = client.server.take();
+        (ProxyClient::Http(client), server)
+    };
+    let server = server.ok_or("missing proxy server endpoint")?;
+    if matches!(server.address, Address::Ipv4(ip) if ip.is_unspecified())
+        || matches!(server.address, Address::Ipv6(ip) if ip.is_unspecified())
+    {
+        return Err("proxy server address must not be unspecified".into());
+    }
+    Ok(OutboundHandler::Proxy(Box::new(ProxyOutbound {
+        client,
+        server,
+        strategy: DomainStrategy::try_from(socket_strategy.unwrap_or_default())?,
+        stream: Arc::new(stream),
+    })))
 }
 
 fn parse_freedom(

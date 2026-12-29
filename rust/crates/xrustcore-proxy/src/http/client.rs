@@ -28,6 +28,7 @@ use xrustcore_transport::PrefixedStream;
 use super::{
     BasicAuth, Headers, HttpError, HttpRequest, HttpResponse, HttpVersion, MAX_HEADER_BYTES,
     MAX_STATUS_LINE_LEN, decode_response, encode_request,
+    headers::{is_field_value, is_token},
 };
 use crate::{DEFAULT_HANDSHAKE_TIMEOUT, ProxyError, timed};
 
@@ -132,6 +133,12 @@ pub enum HttpProxyConfigError {
     /// The account payload failed type checking or protobuf decoding.
     #[error("invalid HTTP proxy user account: {0}")]
     Account(#[from] TypedMessageError),
+    /// The account's username cannot be represented unambiguously in Basic auth.
+    #[error("HTTP proxy account username must be nonempty and contain no colon")]
+    InvalidUsername,
+    /// A configured header is invalid on the wire.
+    #[error("invalid HTTP proxy header: {0}")]
+    Header(#[from] HttpError),
     /// The endpoint address was malformed.
     #[error("invalid HTTP proxy server endpoint address: {0}")]
     Address(#[from] AddressError),
@@ -162,6 +169,12 @@ impl TryFrom<&proto::ClientConfig> for HttpProxyClientConfig {
         };
         let mut headers = Headers::new();
         for header in &config.header {
+            if !is_token(&header.key) {
+                return Err(HttpError::InvalidHeaderName.into());
+            }
+            if !is_field_value(&header.value) {
+                return Err(HttpError::InvalidHeaderValue.into());
+            }
             headers.set(header.key.clone(), header.value.clone());
         }
         Ok(Self {
@@ -187,6 +200,9 @@ fn parse_proto_user(user: &ProtoUser) -> Result<BasicAuth, HttpProxyConfigError>
         .as_ref()
         .ok_or(HttpProxyConfigError::MissingAccount)?;
     let account: proto::Account = account.unpack()?;
+    if account.username.is_empty() || account.username.contains(':') {
+        return Err(HttpProxyConfigError::InvalidUsername);
+    }
     Ok(BasicAuth::new(account.username, account.password))
 }
 

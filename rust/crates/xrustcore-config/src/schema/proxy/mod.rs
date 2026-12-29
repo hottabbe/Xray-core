@@ -297,16 +297,36 @@ fn local(s: Settings, is_http: bool) -> Result<TypedMessage> {
 }
 
 fn upstream(s: Settings, is_http: bool) -> Result<TypedMessage> {
+    let fields = ["address", "port", "user", "pass", "level", "email"];
+    if let Some(key) = s.raw.as_object().and_then(|object| {
+        object.keys().find(|key| {
+            !(fields.iter().any(|field| key.eq_ignore_ascii_case(field))
+                || is_http && key.eq_ignore_ascii_case("headers"))
+        })
+    }) {
+        return Err(invalid(format!("unknown proxy outbound setting {key:?}")));
+    }
+
     let username = s.text("user")?.to_owned();
-    let password = s.read("pass")?;
+    let password: String = s.read("pass")?;
+    let level = s.read("level")?;
+    let email = s.read("email")?;
     let user = if username.is_empty() {
+        if !password.is_empty() {
+            return Err(invalid("proxy outbound pass requires a user"));
+        }
         None
     } else {
-        Some(s.user(if is_http {
+        let account = if is_http {
             TypedMessage::pack(&http::Account { username, password })
         } else {
             TypedMessage::pack(&socks::Account { username, password })
-        })?)
+        };
+        Some(User {
+            level,
+            email,
+            account: Some(account),
+        })
     };
     let server = Some(s.server(user)?);
     Ok(if is_http {

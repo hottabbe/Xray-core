@@ -323,7 +323,7 @@ fn unsupported_settings_fail_before_start() {
             "unsupported transport",
         ),
         (
-            json!({"protocol":"socks","settings":{"address":"127.0.0.1","port":1080}}),
+            json!({"protocol":"loopback","settings":{"inboundTag":"entry"}}),
             "unsupported outbound protocol",
         ),
         (

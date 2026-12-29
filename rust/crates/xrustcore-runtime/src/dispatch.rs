@@ -29,6 +29,7 @@ use xrustcore_proto::{
 };
 use xrustcore_proxy::{
     AsyncStream, BoxStream, Connector, ProxyError,
+    http::{HttpProxyClientConfig, connect_http_proxy},
     hysteria::{HysteriaClientConfig, connect_hysteria, connect_hysteria_udp},
     shadowsocks::{
         ShadowsocksClientConfig, ShadowsocksError, ShadowsocksUdpClient,
@@ -38,6 +39,7 @@ use xrustcore_proxy::{
         Shadowsocks2022ClientConfig, Shadowsocks2022Error, Shadowsocks2022UdpClient,
         connect_shadowsocks_2022_with_config,
     },
+    socks::{Socks5ClientConfig, connect_socks5},
     trojan::{TrojanClientConfig, connect_trojan},
     udp::{UdpConnector, UdpSession},
     vless::{
@@ -79,8 +81,50 @@ pub(crate) enum OutboundHandler {
     Trojan(Box<TrojanOutbound>),
     Hysteria(Box<HysteriaOutbound>),
     Shadowsocks(Box<ShadowsocksOutbound>),
+    Proxy(Box<ProxyOutbound>),
     Dns(Arc<DnsOutbound>),
     Blackhole,
+}
+
+pub(crate) enum ProxyClient {
+    Socks(Socks5ClientConfig),
+    Http(HttpProxyClientConfig),
+}
+
+pub(crate) struct ProxyOutbound {
+    pub(crate) client: ProxyClient,
+    pub(crate) server: Destination,
+    pub(crate) strategy: DomainStrategy,
+    pub(crate) stream: Arc<MemoryStreamConfig>,
+}
+
+impl ProxyOutbound {
+    async fn connect(
+        &self,
+        connector: &RoutedConnector,
+        target: Destination,
+    ) -> Result<BoxStream, ProxyError> {
+        let stream = connector
+            .connect_stream(self.stream.clone(), self.server.clone(), self.strategy)
+            .await?;
+        match &self.client {
+            ProxyClient::Socks(client) => connect_socks5(stream, client, target).await,
+            ProxyClient::Http(client) => {
+                if self.stream.protocol_name == "raw"
+                    && stream.tls_info().is_some_and(|tls| tls.alpn == Some(b"h2"))
+                {
+                    return Err(ProxyError::Unsupported("HTTP/2 CONNECT outbound"));
+                }
+                let peer = stream.peer_addr().ok().flatten();
+                let local = stream.local_addr().ok().flatten();
+                Ok(Box::new(ProxyOutboundStream {
+                    inner: connect_http_proxy(stream, client, target).await?,
+                    peer,
+                    local,
+                }))
+            }
+        }
+    }
 }
 
 pub(crate) struct TrojanOutbound {
@@ -845,6 +889,21 @@ impl RoutedConnector {
                 self.log(original, outbound, AccessStatus::Accepted, None);
                 shadowsocks.connect(self, target).await?
             }
+            OutboundHandler::Proxy(proxy) => match proxy.connect(self, target).await {
+                Ok(stream) => {
+                    self.log(original, outbound, AccessStatus::Accepted, None);
+                    stream
+                }
+                Err(error) => {
+                    self.log(
+                        original,
+                        outbound,
+                        AccessStatus::Rejected,
+                        Some(&error.to_string()),
+                    );
+                    return Err(error);
+                }
+            },
         };
         Ok(outbound.traffic.wrap(result))
     }
@@ -1035,6 +1094,12 @@ impl RoutedConnector {
                     Ok(Some(Box::new(session) as Box<dyn UdpSession>))
                 }
                 OutboundHandler::Trojan(_) => Err(ProxyError::Unsupported("Trojan UDP")),
+                OutboundHandler::Proxy(proxy) => {
+                    Err(ProxyError::Unsupported(match &proxy.client {
+                        ProxyClient::Socks(_) => "SOCKS5 outbound UDP ASSOCIATE",
+                        ProxyClient::Http(_) => "HTTP outbound UDP",
+                    }))
+                }
                 OutboundHandler::Vmess(vmess) => {
                     let session = vmess
                         .connect_udp(self, target, outbound.traffic.clone())

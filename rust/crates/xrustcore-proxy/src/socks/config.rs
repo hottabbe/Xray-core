@@ -4,8 +4,7 @@
 //! endpoint carries the proxy address and an optional
 //! `xray.proxy.socks.Account` with RFC 1929 credentials. The async helper
 //! [`super::connect_socks5`] operates on an already opened stream; the parsed
-//! [`Socks5ClientConfig::server`] is retained for future runtime outbound
-//! integration.
+//! [`Socks5ClientConfig::server`] is used by callers to dial the proxy.
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -24,7 +23,7 @@ use xrustcore_proto::{
     },
 };
 
-use super::SocksAuth;
+use super::{SocksAuth, SocksError, encode_auth};
 use crate::DEFAULT_HANDSHAKE_TIMEOUT;
 
 /// Configuration for [`super::connect_socks5`].
@@ -117,6 +116,12 @@ pub enum SocksClientConfigError {
     /// The account payload failed type checking or protobuf decoding.
     #[error("invalid SOCKS5 user account: {0}")]
     Account(#[from] TypedMessageError),
+    /// The account has an empty username.
+    #[error("SOCKS5 account username must not be empty")]
+    EmptyUsername,
+    /// The account cannot be encoded for SOCKS5 authentication.
+    #[error("invalid SOCKS5 credentials: {0}")]
+    Credentials(#[from] SocksError),
     /// The endpoint address was malformed.
     #[error("invalid SOCKS5 server endpoint address: {0}")]
     Address(#[from] AddressError),
@@ -167,10 +172,15 @@ fn parse_proto_user(user: &ProtoUser) -> Result<SocksAuth, SocksClientConfigErro
         .as_ref()
         .ok_or(SocksClientConfigError::MissingAccount)?;
     let account: proto::Account = account.unpack()?;
-    Ok(SocksAuth {
+    if account.username.is_empty() {
+        return Err(SocksClientConfigError::EmptyUsername);
+    }
+    let auth = SocksAuth {
         username: account.username,
         password: account.password,
-    })
+    };
+    encode_auth(&auth, &mut Vec::new())?;
+    Ok(auth)
 }
 
 fn parse_proto_address(address: &IpOrDomain) -> Result<Address, SocksClientConfigError> {

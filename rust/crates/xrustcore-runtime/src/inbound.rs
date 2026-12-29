@@ -25,7 +25,9 @@ use xrustcore_proxy::{
         Shadowsocks2022ServerConfig, handle_shadowsocks_2022,
         udp::serve_shadowsocks_2022_udp_with_packet_io,
     },
-    socks::server::{SocksServerConfig, SocksUdpConfig, handle_socks5, handle_socks5_with_udp},
+    socks::server::{
+        SocksServerConfig, SocksUdpConfig, handle_socks_auto, handle_socks_auto_with_udp,
+    },
     trojan::{TrojanServerConfig, handle_trojan_with_fallback_connector},
     vless::{
         VlessServerConfig,
@@ -503,13 +505,13 @@ async fn serve(
                     if let Some(udp) = udp
                         && let Some(local) = udp.bind_ip.map(|ip| SocketAddr::new(ip, 0)).or(local)
                     {
-                        handle_socks5_with_udp(stream, connector.clone(), server, connector, SocksUdpConfig {
+                        handle_socks_auto_with_udp(stream, connector.clone(), server, connector, SocksUdpConfig {
                             local,
                             peer,
                             idle_timeout: udp.idle_timeout,
                         }).await
                     } else {
-                        handle_socks5(stream, connector, server).await
+                        handle_socks_auto(stream, connector, server).await
                     }
                 }
                 Protocol::Http(config) => handle_http(stream, connector, config).await,
