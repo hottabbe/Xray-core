@@ -1,0 +1,71 @@
+XRustCore M0 Go baseline — raw end-to-end log
+captured_at_utc: 2026-12-29T15:01:22Z
+xray_bin: /root/tmp/xray-hray-bench
+xray_sha256: 61f30a11719a92c34c7bf9fd855f7f740e9e32d3c24c99efe0fdefa4edf39e33
+xray_version: Xray 26.12.22 (Xray, Penetrates Everything.) Custom (go1.27.3 linux/amd64)
+binary_size_bytes: original=49551814 stripped=34024912 reduction=15526902 (31.33%)
+
+[environment]
+{
+  "captured_at_utc": "2026-12-29T15:01:22Z",
+  "hostname": "hurt-coffee.ptr.network",
+  "kernel": "7.0.0-48-generic",
+  "uname": "Linux hurt-coffee.ptr.network 7.0.0-48-generic #48-Ubuntu SMP PREEMPT_DYNAMIC Wed Dec  2 13:12:37 UTC 2026 x86_64 GNU/Linux",
+  "os_pretty_name": "Ubuntu 26.04.1 LTS",
+  "nproc": 6,
+  "nproc_all": 6,
+  "cpu": {
+    "architecture": "x86_64",
+    "model_name": "AMD Ryzen 9 9950X 16-Core Processor",
+    "cpus": "6",
+    "online_cpus_list": "0-5",
+    "threads_per_core": "1",
+    "cores_per_socket": "6",
+    "sockets": "1",
+    "hypervisor_vendor": "KVM",
+    "virtualization_type": "full"
+  },
+  "memory_total_kb": 16370984,
+  "loadavg_at_start": "4.40 4.36 4.37 1/482 3595916",
+  "go_version": "go version go1.27.3 linux/amd64",
+  "rustc_version": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+  "cargo_version": "cargo 1.101.0 (6b5fa4792 2026-12-16)",
+  "python_version": "3.14.4",
+  "taskset_available": true,
+  "strip_available": true,
+  "repo_root": "/root/xrust-wt/m0-bench",
+  "git_branch": "m0-bench",
+  "git_head": "d6934dc1a01da2ba9c34f8275c99519e1e70c35d"
+}
+
+[lifecycle]
+sample	startup_ns	stop_ns	rss_kb	vmhwm_kb	threads
+1	46699956	23783925	29408	29408	7
+2	71612079	12266933	29616	29616	8
+3	48794521	13123144	29448	29448	7
+4	54816304	13408798	29236	29236	8
+5	57554029	21067888	29544	29544	7
+
+[loadgen throughput via SOCKS5 -> freedom (raw JSON lines)]
+{"mode":"throughput","socks_proxy":"127.0.0.1:32785","payload_bytes":67108864,"warmup_bytes":4194304,"elapsed_ns":92705896,"mb_per_sec":723.8899238943767,"mbit_per_sec":5791.119391155014}
+{"mode":"throughput","socks_proxy":"127.0.0.1:32785","payload_bytes":67108864,"warmup_bytes":4194304,"elapsed_ns":183410214,"mb_per_sec":365.8949113924484,"mbit_per_sec":2927.1592911395874}
+{"mode":"throughput","socks_proxy":"127.0.0.1:32785","payload_bytes":67108864,"warmup_bytes":4194304,"elapsed_ns":135269726,"mb_per_sec":496.1114802583395,"mbit_per_sec":3968.891842066716}
+{"mode":"throughput","socks_proxy":"127.0.0.1:32785","payload_bytes":67108864,"warmup_bytes":4194304,"elapsed_ns":122388524,"mb_per_sec":548.3264427635388,"mbit_per_sec":4386.6115421083105}
+{"mode":"throughput","socks_proxy":"127.0.0.1:32785","payload_bytes":67108864,"warmup_bytes":4194304,"elapsed_ns":139100122,"mb_per_sec":482.4500729050403,"mbit_per_sec":3859.6005832403225}
+
+[loadgen latency via SOCKS5 -> freedom (raw JSON lines)]
+{"mode":"latency","socks_proxy":"127.0.0.1:32785","payload_bytes":64,"requests":300,"warmup_requests":20,"request_latency_us":{"samples":300,"mean_us":647.403,"min_us":69.749,"p50_us":507.8,"p90_us":1358.829,"p95_us":1707.7,"p99_us":2637.178,"max_us":3286.722},"connect_latency_us":{"samples":50,"mean_us":2073.082,"min_us":292.747,"p50_us":1553.354,"p90_us":3674.045,"p95_us":6463.318,"p99_us":9229.266,"max_us":9229.266},"connect_samples":50,"connect_includes_socks_handshake":true}
+{"mode":"latency","socks_proxy":"127.0.0.1:32785","payload_bytes":64,"requests":300,"warmup_requests":20,"request_latency_us":{"samples":300,"mean_us":367.738,"min_us":50.936,"p50_us":115.665,"p90_us":1094.185,"p95_us":1413.542,"p99_us":2506.203,"max_us":2833.585},"connect_latency_us":{"samples":50,"mean_us":290.929,"min_us":151.043,"p50_us":236.674,"p90_us":589.691,"p95_us":649.675,"p99_us":877.41,"max_us":877.41},"connect_samples":50,"connect_includes_socks_handshake":true}
+{"mode":"latency","socks_proxy":"127.0.0.1:32785","payload_bytes":64,"requests":300,"warmup_requests":20,"request_latency_us":{"samples":300,"mean_us":386.682,"min_us":69.96,"p50_us":144.131,"p90_us":990.832,"p95_us":1422.349,"p99_us":2760.017,"max_us":3162.58},"connect_latency_us":{"samples":50,"mean_us":1106.053,"min_us":191.878,"p50_us":620.669,"p90_us":2191.156,"p95_us":2825.82,"p99_us":4840.094,"max_us":4840.094},"connect_samples":50,"connect_includes_socks_handshake":true}
+{"mode":"latency","socks_proxy":"127.0.0.1:32785","payload_bytes":64,"requests":300,"warmup_requests":20,"request_latency_us":{"samples":300,"mean_us":641.558,"min_us":70.561,"p50_us":334.164,"p90_us":1735.805,"p95_us":2127.456,"p99_us":3454.224,"max_us":4069.053},"connect_latency_us":{"samples":50,"mean_us":1530.443,"min_us":215.754,"p50_us":1094.215,"p90_us":3268.388,"p95_us":4456.909,"p99_us":5726.761,"max_us":5726.761},"connect_samples":50,"connect_includes_socks_handshake":true}
+{"mode":"latency","socks_proxy":"127.0.0.1:32785","payload_bytes":64,"requests":300,"warmup_requests":20,"request_latency_us":{"samples":300,"mean_us":746.341,"min_us":73.147,"p50_us":463.967,"p90_us":1828.717,"p95_us":2369.388,"p99_us":3112.255,"max_us":4250.644},"connect_latency_us":{"samples":50,"mean_us":1990.223,"min_us":465.841,"p50_us":1745.332,"p90_us":2982.434,"p95_us":3444.207,"p99_us":8787.292,"max_us":8787.292},"connect_samples":50,"connect_includes_socks_handshake":true}
+
+[loadgen direct in-process throughput baseline (raw JSON lines)]
+{"mode":"throughput","socks_proxy":"","payload_bytes":67108864,"warmup_bytes":4194304,"elapsed_ns":43987758,"mb_per_sec":1525.6259252858488,"mbit_per_sec":12205.00740228679}
+{"mode":"throughput","socks_proxy":"","payload_bytes":67108864,"warmup_bytes":4194304,"elapsed_ns":30123169,"mb_per_sec":2227.81553959346,"mbit_per_sec":17822.52431674768}
+{"mode":"throughput","socks_proxy":"","payload_bytes":67108864,"warmup_bytes":4194304,"elapsed_ns":73498584,"mb_per_sec":913.0633591526062,"mbit_per_sec":7304.506873220849}
+
+[loadgen direct in-process latency baseline (raw JSON lines)]
+{"mode":"latency","socks_proxy":"","payload_bytes":64,"requests":300,"warmup_requests":20,"request_latency_us":{"samples":300,"mean_us":12.832,"min_us":4.027,"p50_us":5.891,"p90_us":27.761,"p95_us":33.302,"p99_us":75.722,"max_us":302.445},"connect_latency_us":{"samples":50,"mean_us":59.917,"min_us":9.437,"p50_us":50.695,"p90_us":131.666,"p95_us":145.171,"p99_us":172.082,"max_us":172.082},"connect_samples":50,"connect_includes_socks_handshake":false}
+{"mode":"latency","socks_proxy":"","payload_bytes":64,"requests":300,"warmup_requests":20,"request_latency_us":{"samples":300,"mean_us":10.43,"min_us":4.117,"p50_us":5.59,"p90_us":22.372,"p95_us":29.725,"p99_us":80.751,"max_us":111.749},"connect_latency_us":{"samples":50,"mean_us":59.582,"min_us":10.521,"p50_us":35.346,"p90_us":80.55,"p95_us":176.027,"p99_us":691.823,"max_us":691.823},"connect_samples":50,"connect_includes_socks_handshake":false}
+{"mode":"latency","socks_proxy":"","payload_bytes":64,"requests":300,"warmup_requests":20,"request_latency_us":{"samples":300,"mean_us":26.408,"min_us":4.067,"p50_us":5.75,"p90_us":59.231,"p95_us":76.093,"p99_us":155.1,"max_us":1768.224},"connect_latency_us":{"samples":50,"mean_us":253.892,"min_us":13.185,"p50_us":44.344,"p90_us":355.085,"p95_us":2026.417,"p99_us":2570.924,"max_us":2570.924},"connect_samples":50,"connect_includes_socks_handshake":false}
