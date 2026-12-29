@@ -136,7 +136,7 @@ impl Dispatcher {
     }
 
     /// Dial a transport endpoint before exchanging proxy protocol messages.
-    /// A DNS override does not replace the logical destination used for TLS.
+    /// A DNS override does not replace the logical destination used for SNI or HTTP Host.
     pub(crate) async fn connect_stream(
         &self,
         stream: Arc<MemoryStreamConfig>,
@@ -185,6 +185,7 @@ impl Connector for RoutedConnector {
                 strategy,
                 stream,
             } => {
+                // Go Freedom TCP uses the configured transport to dial the target itself.
                 self.log(&target, outbound, AccessStatus::Accepted, None);
                 if let Some(address) = address {
                     target.address = address.clone();

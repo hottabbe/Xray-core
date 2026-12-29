@@ -1,4 +1,4 @@
-//! Configuration-driven runtime for the RAW TCP proxy stack.
+//! Configuration-driven TCP proxy runtime over RAW, WebSocket and HTTPUpgrade, with optional TLS.
 
 mod config;
 mod dispatch;

@@ -18,6 +18,7 @@ use xrustcore_proto::{
 use crate::{
     BoxStream, DialContext, ListenContext, Listener, MemoryStreamConfig, SecurityType,
     StreamDialer, StreamListener, TransportError, TransportSettings, raw, stream::with_budget, tls,
+    unified_protocol_name,
 };
 use handshake::Socket;
 
@@ -47,6 +48,18 @@ fn unpack<T: Name + Default>(config: &MemoryStreamConfig) -> Result<T, Transport
         _ => Err(TransportError::InvalidConfig(
             "expected HTTP upgrade settings",
         )),
+    }
+}
+
+impl MemoryStreamConfig {
+    /// Validate the selected WebSocket or HTTPUpgrade payload without dialing or binding.
+    pub fn validate_upgrade_settings(&self) -> Result<(), TransportError> {
+        let upgrade = match unified_protocol_name(&self.protocol_name) {
+            "websocket" => Upgrade::WebSocket,
+            "httpupgrade" => Upgrade::HttpUpgrade,
+            other => return Err(TransportError::UnsupportedTransport(other.to_owned())),
+        };
+        upgrade.settings(self).map(|_| ())
     }
 }
 
