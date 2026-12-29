@@ -39,11 +39,16 @@ fn legacy_user(s: Settings) -> Result<User> {
     }))
 }
 
-pub(super) fn inbound(s: Settings) -> Result<TypedMessage> {
+pub(super) fn inbound(s: Settings, require_modern: bool) -> Result<TypedMessage> {
     let method = s.text("method")?.to_ascii_lowercase();
     let network = s.networks()?;
     let entries = s.users()?;
     if !modern_cipher(&method) {
+        if require_modern {
+            return Err(invalid(
+                "shadowsocks-2022 requires a Shadowsocks 2022 method",
+            ));
+        }
         let users = if s.field("clients").or(s.field("users")).is_some() {
             entries
                 .into_iter()
@@ -115,7 +120,7 @@ pub(super) fn inbound(s: Settings) -> Result<TypedMessage> {
     })
 }
 
-pub(super) fn outbound(s: Settings) -> Result<TypedMessage> {
+pub(super) fn outbound(s: Settings, require_modern: bool) -> Result<TypedMessage> {
     let mut server = s.server(None)?;
     if server.port == 0 {
         return Err(invalid("Invalid Shadowsocks port."));
@@ -133,6 +138,11 @@ pub(super) fn outbound(s: Settings) -> Result<TypedMessage> {
             address: server.address,
             port: server.port,
         }));
+    }
+    if require_modern {
+        return Err(invalid(
+            "shadowsocks-2022 requires a Shadowsocks 2022 method",
+        ));
     }
     server.user = Some(legacy_user(s)?);
     Ok(TypedMessage::pack(&ss::ClientConfig {

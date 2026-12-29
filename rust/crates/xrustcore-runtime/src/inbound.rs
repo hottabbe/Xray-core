@@ -17,6 +17,8 @@ use xrustcore_net::{Destination, ListenOptions, Network, Port};
 use xrustcore_proxy::{
     DirectConnector, ProxyError,
     http::server::{HttpServerConfig, handle_http},
+    shadowsocks::{ShadowsocksServerConfig, handle_shadowsocks},
+    shadowsocks_2022::{Shadowsocks2022ServerConfig, handle_shadowsocks_2022},
     socks::server::{SocksServerConfig, SocksUdpConfig, handle_socks5, handle_socks5_with_udp},
     trojan::{TrojanServerConfig, handle_trojan_with_fallback_connector},
     vless::{
@@ -58,6 +60,8 @@ pub(crate) enum Protocol {
         udp_idle: Duration,
     },
     Trojan(TrojanServerConfig),
+    Shadowsocks(ShadowsocksServerConfig),
+    Shadowsocks2022(Shadowsocks2022ServerConfig),
     Dokodemo(Dokodemo),
 }
 
@@ -73,6 +77,8 @@ impl Protocol {
             Self::Http(config) => config.handshake_timeout,
             Self::Vless { server, .. } => server.handshake_timeout,
             Self::Trojan(server) => server.handshake_timeout,
+            Self::Shadowsocks(server) => server.handshake_timeout,
+            Self::Shadowsocks2022(server) => server.handshake_timeout,
             Self::Dokodemo(config) => config.dial_timeout,
         }
     }
@@ -111,6 +117,7 @@ impl InboundConfig {
                     Protocol::Http(_) => "http",
                     Protocol::Vless { .. } => "vless",
                     Protocol::Trojan(_) => "trojan",
+                    Protocol::Shadowsocks(_) | Protocol::Shadowsocks2022(_) => "shadowsocks",
                     Protocol::Dokodemo(_) => "dokodemo-door",
                 }
                 .into(),
@@ -412,6 +419,8 @@ async fn serve(
                     }
                 }
                 Protocol::Http(config) => handle_http(stream, connector, config).await,
+                Protocol::Shadowsocks(server) => handle_shadowsocks(stream, connector, server).await,
+                Protocol::Shadowsocks2022(server) => handle_shadowsocks_2022(stream, connector, server).await,
                 Protocol::Trojan(server) => {
                     let metadata = fallback_metadata(&stream, peer, local);
                     let direct = DirectFallbackConnector::new(Arc::new(DirectConnector {

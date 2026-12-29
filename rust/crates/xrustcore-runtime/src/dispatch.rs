@@ -2,11 +2,17 @@ use std::{
     collections::HashMap,
     io,
     net::{IpAddr, SocketAddr},
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll},
     time::Duration,
 };
 
-use tokio::{io::AsyncRead, net::UdpSocket, time::timeout};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::UdpSocket,
+    time::timeout,
+};
 use xrustcore_apps::log::{AccessRecord, AccessStatus, Logger};
 use xrustcore_core::{CancellationToken, async_trait};
 use xrustcore_dns::{DnsClient, DomainStrategy as Query};
@@ -15,7 +21,9 @@ use xrustcore_proto::xray::{
     app::router::config::DomainStrategy as RoutingStrategy, transport::internet::DomainStrategy,
 };
 use xrustcore_proxy::{
-    BoxStream, Connector, ProxyError,
+    AsyncStream, BoxStream, Connector, ProxyError,
+    shadowsocks::{ShadowsocksClientConfig, connect_shadowsocks_with_config},
+    shadowsocks_2022::{Shadowsocks2022ClientConfig, connect_shadowsocks_2022_with_config},
     trojan::{TrojanClientConfig, connect_trojan},
     udp::{UdpConnector, UdpSession},
     vless::{
@@ -28,7 +36,7 @@ use xrustcore_proxy::{
 };
 use xrustcore_router::{RouteContext, Router};
 use xrustcore_session::{Content, Inbound, Outbound as SessionOutbound};
-use xrustcore_transport::{DialContext, MemoryStreamConfig, TransportRegistry};
+use xrustcore_transport::{DialContext, MemoryStreamConfig, StreamAddr, TransportRegistry};
 
 use crate::{
     mux_pool::VlessMux,
@@ -46,6 +54,7 @@ pub(crate) enum OutboundHandler {
     },
     Vless(Box<VlessOutbound>),
     Trojan(Box<TrojanOutbound>),
+    Shadowsocks(Box<ShadowsocksOutbound>),
     Blackhole,
 }
 
@@ -54,6 +63,107 @@ pub(crate) struct TrojanOutbound {
     pub(crate) client: TrojanClientConfig,
     pub(crate) strategy: DomainStrategy,
     pub(crate) stream: Arc<MemoryStreamConfig>,
+}
+
+pub(crate) enum ShadowsocksClient {
+    Legacy(ShadowsocksClientConfig),
+    Modern(Shadowsocks2022ClientConfig),
+}
+
+pub(crate) struct ShadowsocksOutbound {
+    pub(crate) server: Destination,
+    pub(crate) client: ShadowsocksClient,
+    pub(crate) strategy: DomainStrategy,
+    pub(crate) stream: Arc<MemoryStreamConfig>,
+}
+
+impl ShadowsocksOutbound {
+    async fn connect(
+        &self,
+        connector: &RoutedConnector,
+        target: Destination,
+    ) -> Result<BoxStream, ProxyError> {
+        let dispatcher = &connector.dispatcher;
+        let resolved = dispatcher
+            .resolve_endpoint(&self.server, self.strategy)
+            .await?;
+        let stream = dispatcher
+            .connect_stream(
+                self.stream.clone(),
+                self.server.clone(),
+                resolved,
+                connector.cancel.clone(),
+            )
+            .await?;
+        let peer = stream.peer_addr().ok().flatten();
+        let local = stream.local_addr().ok().flatten();
+        // The proxy helpers validate the server response lazily on the
+        // first read, allowing the caller to send client-first payload.
+        match &self.client {
+            ShadowsocksClient::Legacy(client) => Ok(Box::new(ShadowsocksOutboundStream {
+                inner: connect_shadowsocks_with_config(stream, client, target).await?,
+                peer,
+                local,
+            })),
+            ShadowsocksClient::Modern(client) => Ok(Box::new(ShadowsocksOutboundStream {
+                inner: connect_shadowsocks_2022_with_config(stream, client, target).await?,
+                peer,
+                local,
+            })),
+        }
+    }
+
+    fn udp_error(&self) -> ProxyError {
+        ProxyError::Unsupported(match self.client {
+            ShadowsocksClient::Legacy(_) => "Shadowsocks UDP",
+            ShadowsocksClient::Modern(_) => "Shadowsocks 2022 UDP",
+        })
+    }
+}
+
+/// Exposes the carrier addresses after the proxy helper takes ownership of it.
+struct ShadowsocksOutboundStream<S> {
+    inner: S,
+    peer: Option<StreamAddr>,
+    local: Option<StreamAddr>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ShadowsocksOutboundStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ShadowsocksOutboundStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for ShadowsocksOutboundStream<S> {
+    fn peer_addr(&self) -> io::Result<Option<StreamAddr>> {
+        Ok(self.peer.clone())
+    }
+
+    fn local_addr(&self) -> io::Result<Option<StreamAddr>> {
+        Ok(self.local.clone())
+    }
 }
 
 pub(crate) struct VlessOutbound {
@@ -392,6 +502,10 @@ impl RoutedConnector {
                     .await?;
                 connect_trojan(stream, &trojan.client, target).await?
             }
+            OutboundHandler::Shadowsocks(shadowsocks) => {
+                self.log(&original, outbound, AccessStatus::Accepted, None);
+                shadowsocks.connect(self, target).await?
+            }
         };
         Ok(outbound.traffic.wrap(result))
     }
@@ -564,6 +678,7 @@ impl RoutedConnector {
                     Ok(Some(Box::new(session) as Box<dyn UdpSession>))
                 }
                 OutboundHandler::Trojan(_) => Err(ProxyError::Unsupported("Trojan UDP")),
+                OutboundHandler::Shadowsocks(shadowsocks) => Err(shadowsocks.udp_error()),
             }
         };
         tokio::select! {

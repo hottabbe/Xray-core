@@ -23,7 +23,7 @@ use xrustcore_proto::{
             protocol::User,
         },
         core::{Config, InboundHandlerConfig, OutboundHandlerConfig},
-        proxy::{dokodemo, freedom, http, socks, trojan, vless},
+        proxy::{dokodemo, freedom, http, shadowsocks, shadowsocks_2022, socks, trojan, vless},
         transport::internet::{
             DomainStrategy, HappyEyeballsConfig, SocketConfig, StreamConfig,
             headers::noop::ConnectionConfig, tls,
@@ -32,6 +32,8 @@ use xrustcore_proto::{
 };
 use xrustcore_proxy::{
     http::server::HttpServerConfig,
+    shadowsocks::{ShadowsocksClientConfig, ShadowsocksServerConfig},
+    shadowsocks_2022::{Shadowsocks2022ClientConfig, Shadowsocks2022ServerConfig},
     socks::server::{SocksAuth, SocksServerConfig},
     trojan::{TrojanClientConfig, TrojanServerConfig},
     vless::{
@@ -47,7 +49,10 @@ use xrustcore_util::PlatformEnv;
 
 use crate::{
     RuntimeError, SettingsResult,
-    dispatch::{Dispatcher, Outbound, OutboundHandler, TrojanOutbound, VlessOutbound},
+    dispatch::{
+        Dispatcher, Outbound, OutboundHandler, ShadowsocksClient, ShadowsocksOutbound,
+        TrojanOutbound, VlessOutbound,
+    },
     dns,
     dokodemo::Dokodemo,
     geo::GeoAssets,
@@ -302,6 +307,27 @@ fn parse_inbound(
             }
             Protocol::Trojan(server)
         }
+        "xray.proxy.shadowsocks.ServerConfig" => {
+            let config = settings.unpack::<shadowsocks::ServerConfig>()?;
+            validate_shadowsocks_network(&config.network)?;
+            let mut server = ShadowsocksServerConfig::try_from(config)?;
+            if server.users.is_empty() {
+                return Err("Shadowsocks inbound requires at least one user".into());
+            }
+            if let Some(timeout) = handshake(policy, 0) {
+                server.handshake_timeout = timeout;
+            }
+            Protocol::Shadowsocks(server)
+        }
+        "xray.proxy.shadowsocks_2022.ServerConfig"
+        | "xray.proxy.shadowsocks_2022.MultiUserServerConfig"
+        | "xray.proxy.shadowsocks_2022.RelayServerConfig" => {
+            let mut server = parse_shadowsocks_2022_inbound(settings)?;
+            if let Some(timeout) = handshake(policy, 0) {
+                server.handshake_timeout = timeout;
+            }
+            Protocol::Shadowsocks2022(server)
+        }
         "xray.proxy.dokodemo.Config" => {
             Protocol::Dokodemo(parse_dokodemo(settings.unpack()?, policy)?)
         }
@@ -368,6 +394,41 @@ fn parse_inbound(
         sniffing: Arc::new(sniffing),
         traffic: Traffic::inbound(stats, &inbound.tag, system),
     })
+}
+
+fn validate_shadowsocks_network(networks: &[i32]) -> SettingsResult<()> {
+    for &network in networks {
+        match ProtoNetwork::try_from(network)? {
+            ProtoNetwork::Tcp => {}
+            ProtoNetwork::Udp => return Err("unsupported Shadowsocks inbound UDP".into()),
+            other => {
+                return Err(format!("unsupported Shadowsocks inbound network {other:?}").into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_shadowsocks_2022_inbound(
+    settings: &TypedMessage,
+) -> SettingsResult<Shadowsocks2022ServerConfig> {
+    if settings.r#type == "xray.proxy.shadowsocks_2022.ServerConfig" {
+        let config = settings.unpack::<shadowsocks_2022::ServerConfig>()?;
+        validate_shadowsocks_network(&config.network)?;
+        return Ok(Shadowsocks2022ServerConfig::try_from(config)?);
+    }
+    if settings.r#type == "xray.proxy.shadowsocks_2022.RelayServerConfig" {
+        return Ok(Shadowsocks2022ServerConfig::try_from(
+            settings.unpack::<shadowsocks_2022::RelayServerConfig>()?,
+        )?);
+    }
+    let config = settings.unpack::<shadowsocks_2022::MultiUserServerConfig>()?;
+    validate_shadowsocks_network(&config.network)?;
+    let server = Shadowsocks2022ServerConfig::try_from(config)?;
+    if server.user_count() == 0 {
+        return Err("Shadowsocks 2022 multi-user inbound requires at least one user".into());
+    }
+    Ok(server)
 }
 
 fn parse_dokodemo(
@@ -466,6 +527,37 @@ fn parse_outbound(
             OutboundHandler::Trojan(Box::new(TrojanOutbound {
                 server,
                 client,
+                strategy: DomainStrategy::try_from(socket_strategy.unwrap_or_default())?,
+                stream: Arc::new(stream),
+            }))
+        }
+        "xray.proxy.shadowsocks.ClientConfig" | "xray.proxy.shadowsocks_2022.ClientConfig" => {
+            let (client, server) = if settings.r#type == "xray.proxy.shadowsocks.ClientConfig" {
+                let config = settings.unpack::<shadowsocks::ClientConfig>()?;
+                let level = config
+                    .server
+                    .as_ref()
+                    .and_then(|server| server.user.as_ref())
+                    .map_or(0, |user| user.level);
+                let mut client = ShadowsocksClientConfig::try_from(config)?;
+                if let Some(timeout) = handshake(policy, level) {
+                    client.handshake_timeout = timeout;
+                }
+                let server = client.server.take();
+                (ShadowsocksClient::Legacy(client), server)
+            } else {
+                let mut client = Shadowsocks2022ClientConfig::try_from(
+                    settings.unpack::<shadowsocks_2022::ClientConfig>()?,
+                )?;
+                if let Some(timeout) = handshake(policy, 0) {
+                    client.handshake_timeout = timeout;
+                }
+                let server = client.server.take();
+                (ShadowsocksClient::Modern(client), server)
+            };
+            OutboundHandler::Shadowsocks(Box::new(ShadowsocksOutbound {
+                client,
+                server: server.ok_or("missing Shadowsocks server endpoint")?,
                 strategy: DomainStrategy::try_from(socket_strategy.unwrap_or_default())?,
                 stream: Arc::new(stream),
             }))

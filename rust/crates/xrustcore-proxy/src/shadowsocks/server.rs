@@ -16,9 +16,10 @@
 
 use std::{io, sync::Arc};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, copy_bidirectional, join};
 use tokio::net::TcpListener;
 use xrustcore_net::Destination;
+use xrustcore_transport::PrefixedStream;
 
 use super::async_io::{AeadReadHalf, AeadWriteHalf};
 use super::config::ShadowsocksServerConfig;
@@ -67,14 +68,6 @@ where
         .get(header.user_index)
         .ok_or(ProxyError::Authentication)?;
 
-    let target = timed(
-        config.handshake_timeout,
-        "dial",
-        connector.connect(header.destination),
-    )
-    .await?;
-
-    let salt = random_salt(user.method.iv_len())?;
     let (client_read_half, client_write_half) = tokio::io::split(stream);
     let mut client_reader = AeadReadHalf::new_server(
         client_read_half,
@@ -83,46 +76,21 @@ where
         header.reader,
         header.pending_ciphertext,
     );
-    let mut client_writer =
+    let mut prefix = header.early_data;
+    let mut target = timed(
+        config.handshake_timeout,
+        "dial",
+        connector.connect_with_payload(header.destination, &mut client_reader, &mut prefix),
+    )
+    .await?;
+
+    let salt = random_salt(user.method.iv_len())?;
+    let client_writer =
         AeadWriteHalf::new_server(client_write_half, user.method, user.master_key(), salt)?;
-
-    let (target_read_half, target_write_half) = tokio::io::split(target);
-    let mut target_reader = target_read_half;
-    let mut target_writer = target_write_half;
-    let early_data = header.early_data;
-
+    let mut client = PrefixedStream::new(prefix, join(client_reader, client_writer));
     timed(config.relay_timeout, "relay", async {
-        if !early_data.is_empty() {
-            target_writer.write_all(&early_data).await?;
-            target_writer.flush().await?;
-        }
-
-        let client_to_target = async {
-            let mut buffer = [0u8; 16 * 1024];
-            loop {
-                let read = client_reader.read(&mut buffer).await?;
-                if read == 0 {
-                    target_writer.shutdown().await?;
-                    return Ok::<(), ProxyError>(());
-                }
-                target_writer.write_all(&buffer[..read]).await?;
-            }
-        };
-
-        let target_to_client = async {
-            let mut buffer = [0u8; 16 * 1024];
-            loop {
-                let read = target_reader.read(&mut buffer).await?;
-                if read == 0 {
-                    client_writer.shutdown().await?;
-                    return Ok::<(), ProxyError>(());
-                }
-                client_writer.write_all(&buffer[..read]).await?;
-            }
-        };
-
-        tokio::try_join!(client_to_target, target_to_client)?;
-        Ok::<(), ProxyError>(())
+        copy_bidirectional(&mut client, &mut target).await?;
+        Ok(())
     })
     .await
 }

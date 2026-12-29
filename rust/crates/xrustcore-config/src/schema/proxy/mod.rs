@@ -173,7 +173,8 @@ pub(super) fn inbound(
         "tunnel" | "dokodemo-door" => tunnel(s, receiver),
         "mixed" | "socks" => local(s, false),
         "http" => local(s, true),
-        "shadowsocks" => shadowsocks::inbound(s),
+        "shadowsocks" => shadowsocks::inbound(s, false),
+        "shadowsocks-2022" => shadowsocks::inbound(s, true),
         "vless" => users::vless_in(s, xdrive),
         "vmess" => users::vmess_in(s),
         "trojan" => users::trojan_in(s),
@@ -211,7 +212,7 @@ pub(super) fn outbound(
         "socks" => Some(("SOCKS", "servers")),
         "http" => Some(("HTTP", "servers")),
         "trojan" => Some(("Trojan", "servers")),
-        "shadowsocks" => Some(("Shadowsocks", "servers")),
+        "shadowsocks" | "shadowsocks-2022" => Some(("Shadowsocks", "servers")),
         _ => None,
     };
     // These are json.RawMessage (not pointers): even an explicit null
@@ -232,7 +233,8 @@ pub(super) fn outbound(
         "dns" => dns_out(s),
         "http" => upstream(s, true),
         "socks" => upstream(s, false),
-        "shadowsocks" => shadowsocks::outbound(s),
+        "shadowsocks" => shadowsocks::outbound(s, false),
+        "shadowsocks-2022" => shadowsocks::outbound(s, true),
         "vless" => users::vless_out(s, xdrive),
         "vmess" => users::vmess_out(s),
         "trojan" => users::trojan_out(s),
