@@ -23,7 +23,7 @@ use super::{
     VLESS_VERSION, VlessError, decode_request_header, encode_response_header, encode_udp_packet,
     fallback::{
         DirectFallbackConnector, FallbackConnector, FallbackMetadata, FallbackRequest,
-        FallbackTable, relay_fallback,
+        FallbackTable, http_request_path_incomplete, relay_fallback,
     },
     mux::{PrefixedStream, ProxyMuxConnector},
     uuid::Uuid,
@@ -273,6 +273,31 @@ where
     .await
 }
 
+/// Like [`handle_vless_with_fallback_connector`], with routed standalone UDP.
+///
+/// `udp` contains the datagram connector and the incoming client's address.
+/// Mux UDP still uses [`VlessServerConfig::udp_connector`].
+pub async fn handle_vless_with_udp_and_fallback<S, C>(
+    stream: S,
+    connector: Arc<C>,
+    config: &VlessServerConfig,
+    udp: (&dyn udp::UdpConnector, SocketAddr),
+    fallback: &FallbackTable,
+    fallback_connector: &dyn FallbackConnector,
+    meta: FallbackMetadata,
+) -> Result<(), ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    C: Connector + ?Sized + 'static,
+{
+    let context = FallbackContext {
+        table: fallback,
+        connector: fallback_connector,
+        meta: &meta,
+    };
+    handle(stream, connector, config, Some(udp), Some(context)).await
+}
+
 #[derive(Clone, Copy)]
 struct FallbackContext<'a> {
     table: &'a FallbackTable,
@@ -296,7 +321,11 @@ where
             let outcome = timed(
                 config.handshake_timeout,
                 "VLESS handshake",
-                read_request_header_with_fallback(&mut stream, &config.users),
+                read_request_header_with_fallback(
+                    &mut stream,
+                    &config.users,
+                    fallback.table.has_path(),
+                ),
             )
             .await?;
             match outcome {
@@ -598,6 +627,7 @@ enum HeaderOutcome {
 async fn read_request_header_with_fallback<S>(
     stream: &mut S,
     users: &[VlessUser],
+    match_path: bool,
 ) -> Result<HeaderOutcome, ProxyError>
 where
     S: AsyncRead + Unpin,
@@ -614,7 +644,10 @@ where
                 }
             }
             Some(version) if version != VLESS_VERSION => {
-                if eof || buffer.len() >= 18 {
+                if eof
+                    || (buffer.len() >= 18
+                        && !(match_path && http_request_path_incomplete(&buffer)))
+                {
                     return Ok(HeaderOutcome::Fallback { buffered: buffer });
                 }
             }

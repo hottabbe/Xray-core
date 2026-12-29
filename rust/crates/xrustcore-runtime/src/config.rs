@@ -36,6 +36,7 @@ use xrustcore_proxy::{
     vless::{
         VlessClientConfig, VlessServerConfig, VlessUser,
         encryption::{Client, EncryptionConfig, Server},
+        fallback::FallbackTable,
     },
 };
 use xrustcore_transport::{
@@ -509,12 +510,15 @@ fn parse_vless_inbound(
     config: vless::inbound::Config,
     policy: Option<&app::policy::Config>,
 ) -> SettingsResult<Protocol> {
+    if !config.fallbacks.is_empty() && !matches!(config.decryption.as_str(), "" | "none") {
+        return Err(
+            "VLESS settings: \"fallbacks\" can not be used together with \"decryption\"".into(),
+        );
+    }
+    let fallbacks = FallbackTable::from_proto(&config.fallbacks)?;
     let decryption = EncryptionConfig::from_inbound(&config)?
         .map(Server::new)
         .transpose()?;
-    if !config.fallbacks.is_empty() {
-        return Err("unsupported VLESS fallbacks".into());
-    }
     let users = config
         .users
         .into_iter()
@@ -537,6 +541,7 @@ fn parse_vless_inbound(
     Ok(Protocol::Vless {
         server: Box::new(server),
         decryption,
+        fallbacks,
         udp_idle: connection_idle(policy, 0),
     })
 }

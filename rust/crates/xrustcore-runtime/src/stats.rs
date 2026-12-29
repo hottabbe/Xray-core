@@ -9,7 +9,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use xrustcore_apps::stats::{Counter, Direction, StatsRegistry, inbound_traffic, outbound_traffic};
 use xrustcore_proto::xray::app::policy::system_policy::Stats;
 use xrustcore_proxy::{AsyncStream, BoxStream};
-use xrustcore_transport::StreamAddr;
+use xrustcore_transport::{StreamAddr, tls::TlsInfo};
 
 #[derive(Clone)]
 pub(crate) struct Traffic {
@@ -122,5 +122,9 @@ impl AsyncStream for Counted {
 
     fn local_addr(&self) -> io::Result<Option<StreamAddr>> {
         self.stream.local_addr()
+    }
+
+    fn tls_info(&self) -> Option<TlsInfo<'_>> {
+        self.stream.tls_info()
     }
 }

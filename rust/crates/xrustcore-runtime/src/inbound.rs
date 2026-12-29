@@ -15,10 +15,15 @@ use xrustcore_apps::log::{Level, LogConfig, Logger};
 use xrustcore_core::{CancellationToken, Component, ComponentResult, async_trait};
 use xrustcore_net::{Destination, ListenOptions, Network, Port};
 use xrustcore_proxy::{
-    ProxyError,
+    DirectConnector, ProxyError,
     http::server::{HttpServerConfig, handle_http},
     socks::server::{SocksServerConfig, SocksUdpConfig, handle_socks5, handle_socks5_with_udp},
-    vless::{VlessServerConfig, encryption::Server, server::handle_vless_with_udp},
+    vless::{
+        VlessServerConfig,
+        encryption::Server,
+        fallback::{DirectFallbackConnector, FallbackMetadata, FallbackTable},
+        server::{handle_vless_with_udp, handle_vless_with_udp_and_fallback},
+    },
 };
 use xrustcore_session::Inbound;
 use xrustcore_transport::{
@@ -47,6 +52,7 @@ pub(crate) enum Protocol {
     Vless {
         server: Box<VlessServerConfig>,
         decryption: Option<Server>,
+        fallbacks: FallbackTable,
         udp_idle: Duration,
     },
     Dokodemo(Dokodemo),
@@ -399,7 +405,36 @@ async fn serve(
                     }
                 }
                 Protocol::Http(config) => handle_http(stream, connector, config).await,
-                Protocol::Vless { server, decryption, udp_idle } => {
+                Protocol::Vless { server, decryption, fallbacks, udp_idle } => {
+                    let mut server = server.as_ref().clone();
+                    server.mux.cancel = Some(cancel.clone());
+                    server.udp_connector = Some(Arc::new(RoutedMuxUdp::new(
+                        connector.clone(), peer, *udp_idle,
+                    )));
+                    if !fallbacks.is_empty() {
+                        let (name, alpn) = stream.tls_info().map_or(("", ""), |info| {
+                            let alpn = info.alpn
+                                .and_then(|protocol| std::str::from_utf8(protocol).ok());
+                            (info.server_name.unwrap_or_default(), alpn.unwrap_or_default())
+                        });
+                        let metadata = FallbackMetadata::new()
+                            .with_name(name)
+                            .with_alpn(alpn)
+                            .with_addresses(Some(peer), local);
+                        // Go dials fallback services directly, outside the outbound dispatcher.
+                        let direct = DirectFallbackConnector::new(Arc::new(DirectConnector {
+                            connect_timeout: server.handshake_timeout,
+                        }));
+                        return handle_vless_with_udp_and_fallback(
+                            stream,
+                            connector.clone(),
+                            &server,
+                            (connector.as_ref(), peer),
+                            fallbacks,
+                            &direct,
+                            metadata,
+                        ).await;
+                    }
                     let stream: BoxStream = if let Some(decryption) = decryption {
                         let decrypted = timeout(server.handshake_timeout, decryption.handshake(stream))
                             .await
@@ -409,9 +444,6 @@ async fn serve(
                     } else {
                         stream
                     };
-                    let mut server = server.as_ref().clone();
-                    server.mux.cancel = Some(cancel.clone());
-                    server.udp_connector = Some(Arc::new(RoutedMuxUdp::new(connector.clone(), peer, *udp_idle)));
                     handle_vless_with_udp(stream, connector.clone(), &server, connector.as_ref(), peer).await
                 }
                 Protocol::Dokodemo(config) => config.serve_tcp(stream, &connector).await,

@@ -415,24 +415,34 @@ impl FallbackRequest {
 /// request slash is searched at offsets 5..=9, and the path ends at `?`, a
 /// space, CR or LF. Only the first 64 bytes are inspected.
 pub fn http_request_path(first: &[u8]) -> Option<String> {
+    let candidate = http_path_candidate(first)?;
+    let end = candidate.iter().position(|byte| is_path_delimiter(*byte))?;
+    if matches!(candidate[end], b'\r' | b'\n') {
+        return None;
+    }
+    std::str::from_utf8(&candidate[..end])
+        .ok()
+        .map(str::to_owned)
+}
+
+/// Whether a fragmented HTTP preface could still contain a matchable path.
+pub(super) fn http_request_path_incomplete(first: &[u8]) -> bool {
+    first.len() < 64
+        && http_path_candidate(first)
+            .is_some_and(|candidate| !candidate.iter().any(|byte| is_path_delimiter(*byte)))
+}
+
+fn is_path_delimiter(byte: u8) -> bool {
+    matches!(byte, b'?' | b' ' | b'\r' | b'\n')
+}
+
+fn http_path_candidate(first: &[u8]) -> Option<&[u8]> {
     if first.len() < 18 || first.get(4) == Some(&b'*') {
         return None;
     }
-    let search = first.len().min(64);
     for index in 4..=8 {
         if first.get(index) == Some(&b'/') && first.get(index - 1) == Some(&b' ') {
-            for end in (index + 1)..search {
-                match first.get(end) {
-                    Some(b'\r' | b'\n') => return None,
-                    Some(b'?' | b' ') => {
-                        let path = first.get(index..end)?;
-                        return std::str::from_utf8(path).ok().map(str::to_owned);
-                    }
-                    Some(_) => {}
-                    None => return None,
-                }
-            }
-            return None;
+            return first.get(index..first.len().min(64));
         }
     }
     None
@@ -442,6 +452,7 @@ pub fn http_request_path(first: &[u8]) -> Option<String> {
 #[derive(Clone, Debug, Default)]
 pub struct FallbackTable {
     names: BTreeMap<String, BTreeMap<String, BTreeMap<String, FallbackConfig>>>,
+    has_path: bool,
 }
 
 impl FallbackTable {
@@ -453,7 +464,9 @@ impl FallbackTable {
     pub fn new(entries: impl IntoIterator<Item = FallbackConfig>) -> Self {
         let mut names: BTreeMap<String, BTreeMap<String, BTreeMap<String, FallbackConfig>>> =
             BTreeMap::new();
+        let mut has_path = false;
         for entry in entries {
+            has_path |= !entry.path.is_empty();
             names
                 .entry(entry.name.clone())
                 .or_default()
@@ -503,7 +516,7 @@ impl FallbackTable {
             }
         }
 
-        Self { names }
+        Self { names, has_path }
     }
 
     /// Builds a table from protobuf fallback entries.
@@ -518,6 +531,10 @@ impl FallbackTable {
     /// Reports whether the table has no configured name blocks.
     pub fn is_empty(&self) -> bool {
         self.names.is_empty()
+    }
+
+    pub(super) fn has_path(&self) -> bool {
+        self.has_path
     }
 
     /// Selects the fallback entry for a request using Go's matching rules.

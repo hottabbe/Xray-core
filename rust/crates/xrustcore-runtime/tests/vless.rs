@@ -32,6 +32,8 @@ use xrustcore_transport::{
 
 #[path = "vless/encryption.rs"]
 mod encryption;
+#[path = "vless/fallback.rs"]
+mod fallback;
 #[path = "vless/mkcp.rs"]
 mod mkcp;
 #[path = "vless/mux.rs"]
@@ -1117,11 +1119,6 @@ fn vless_config_reports_unsupported_options() {
             "/inbounds/0/settings/clients/0/flow",
             json!("xtls-rprx-vision"),
             "unsupported VLESS flow",
-        ),
-        (
-            "/inbounds/0/settings/fallbacks",
-            json!([{"dest": 8080}]),
-            "unsupported VLESS fallbacks",
         ),
         (
             "/outbounds/0/settings/flow",
