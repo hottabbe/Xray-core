@@ -23,7 +23,9 @@ use xrustcore_proto::{
         },
         core::{Config, InboundHandlerConfig, OutboundHandlerConfig},
         proxy::{freedom, http, socks},
-        transport::internet::{SocketConfig, StreamConfig, headers::noop::ConnectionConfig},
+        transport::internet::{
+            DomainStrategy, SocketConfig, StreamConfig, headers::noop::ConnectionConfig,
+        },
     },
 };
 use xrustcore_proxy::{
@@ -31,10 +33,13 @@ use xrustcore_proxy::{
     socks::server::{SocksAuth, SocksServerConfig},
 };
 use xrustcore_transport::{MemoryStreamConfig, TransportSettings, unified_protocol_name};
+use xrustcore_util::PlatformEnv;
 
 use crate::{
     RuntimeError, SettingsResult,
     dispatch::{Dispatcher, Outbound, OutboundHandler},
+    dns,
+    geo::GeoAssets,
     inbound::{InboundConfig, Protocol},
     routing,
     stats::Traffic,
@@ -48,7 +53,7 @@ pub(crate) struct RuntimeConfig {
 }
 
 impl RuntimeConfig {
-    pub(crate) fn parse(config: &Config) -> Result<Self, RuntimeError> {
+    pub(crate) fn parse(config: &Config, env: &PlatformEnv) -> Result<Self, RuntimeError> {
         let apps = Apps::parse(&config.app)?;
         let stats = apps.stats.then(|| Arc::new(StatsRegistry::new()));
         let system = apps
@@ -97,13 +102,17 @@ impl RuntimeConfig {
                 "proxy inbounds require at least one outbound".into(),
             ));
         }
+        let mut geo = GeoAssets::new(env);
+        let dns = scoped("application", "xray.app.dns.Config", || {
+            dns::build(apps.dns.unwrap_or_default(), &mut geo)
+        })?;
         let router = apps
             .router
-            .map(|config| routing::compile(config, ordered_tags))
+            .map(|config| routing::compile(config, ordered_tags, geo))
             .transpose()?
             .flatten();
         Ok(Self {
-            dispatcher: Arc::new(Dispatcher::new(outbounds, outbound_tags, router)),
+            dispatcher: Arc::new(Dispatcher::new(outbounds, outbound_tags, router, dns)),
             inbounds,
             log: apps.log.unwrap_or_default(),
             stats,
@@ -117,6 +126,7 @@ struct Apps {
     stats: bool,
     policy: Option<app::policy::Config>,
     router: Option<app::router::Config>,
+    dns: Option<app::dns::Config>,
 }
 
 impl Apps {
@@ -134,6 +144,13 @@ impl Apps {
                 match name {
                     "xray.app.log.Config" => result.log = Some(parse_log(message.unpack()?)?),
                     "xray.app.router.Config" => result.router = Some(message.unpack()?),
+                    "xray.app.dns.Config" => result.dns = Some(message.unpack()?),
+                    "xray.app.geodata.Config" => {
+                        let config = message.unpack::<app::geodata::Config>()?;
+                        if !config.cron.is_empty() {
+                            return Err("unsupported geodata scheduled reload or download".into());
+                        }
+                    }
                     "xray.app.policy.Config" => result.policy = Some(message.unpack()?),
                     "xray.app.stats.Config" => {
                         message.unpack::<app::stats::Config>()?;
@@ -308,8 +325,16 @@ fn parse_outbound(
     stats: Option<&StatsRegistry>,
     system: &Stats,
 ) -> SettingsResult<Outbound> {
+    let mut socket_strategy = None;
     if let Some(sender) = &outbound.sender_settings {
-        let sender = sender.unpack::<SenderConfig>()?;
+        let mut sender = sender.unpack::<SenderConfig>()?;
+        if let Some(socket) = sender
+            .stream_settings
+            .as_mut()
+            .and_then(|stream| stream.socket_settings.as_mut())
+        {
+            socket_strategy = Some(std::mem::take(&mut socket.domain_strategy));
+        }
         parse_stream(sender.stream_settings, false)?;
         if sender.via.is_some() || !sender.via_cidr.is_empty() || sender.target_strategy != 0 {
             return Err("unsupported outbound sendThrough or targetStrategy".into());
@@ -323,9 +348,10 @@ fn parse_outbound(
         return Err(format!("unsupported outbound protocol {:?}", settings.r#type).into());
     }
     let config = settings.unpack::<freedom::Config>()?;
-    if config.domain_strategy != 0 || config.fragment.is_some() || !config.noises.is_empty() {
-        return Err("unsupported Freedom domain strategy, fragment or noises".into());
+    if config.fragment.is_some() || !config.noises.is_empty() {
+        return Err("unsupported Freedom fragment or noises".into());
     }
+    let strategy = DomainStrategy::try_from(socket_strategy.unwrap_or(config.domain_strategy))?;
     let handler = match config.firewall.as_slice() {
         [] => {
             let mut address = None;
@@ -344,7 +370,11 @@ fn parse_outbound(
                     });
                 port = Port::try_from(server.port)?;
             }
-            OutboundHandler::Freedom { address, port }
+            OutboundHandler::Freedom {
+                address,
+                port,
+                strategy,
+            }
         }
         [rule]
             if config.destination_override.is_none()

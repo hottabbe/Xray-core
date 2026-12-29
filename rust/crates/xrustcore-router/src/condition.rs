@@ -224,14 +224,17 @@ impl Domains {
         let mut sites = Vec::new();
         for value in values {
             let (rule, invert) = inversion(&value);
-            if let Some(code) = rule.strip_prefix("geosite:") {
+            if let Some((file, code)) = geo_reference(rule, "geosite:") {
                 let (code, code_invert) = inversion(code);
                 if code.is_empty() || code.contains([':', '@']) {
                     return Err(invalid("domain", &value));
                 }
                 let matcher = geo
-                    .and_then(|geo| geo.shared_geosite(code))
-                    .ok_or_else(|| unknown_geo("domain", "GeoSite", code))?;
+                    .and_then(|geo| match file {
+                        Some(file) => geo.shared_geosite_in(file, code),
+                        None => geo.shared_geosite(code),
+                    })
+                    .ok_or_else(|| unknown_geo("domain", "GeoSite", rule))?;
                 sites.push((matcher, invert ^ code_invert));
                 continue;
             }
@@ -289,14 +292,17 @@ impl Ips {
         let error = |source| ConditionError::Matcher { field, source };
         for value in values {
             let (rule, invert) = inversion(value);
-            if let Some(code) = rule.strip_prefix("geoip:") {
+            if let Some((file, code)) = geo_reference(rule, "geoip:") {
                 let (code, code_invert) = inversion(code);
                 if code.is_empty() || code.contains(':') {
                     return Err(invalid(field, value));
                 }
                 let matcher = geo
-                    .and_then(|geo| geo.shared_geoip(code))
-                    .ok_or_else(|| unknown_geo(field, "GeoIP", code))?;
+                    .and_then(|geo| match file {
+                        Some(file) => geo.shared_geoip_in(file, code),
+                        None => geo.shared_geoip(code),
+                    })
+                    .ok_or_else(|| unknown_geo(field, "GeoIP", rule))?;
                 geoip.push((matcher, invert ^ code_invert));
             } else {
                 let cidr = parse_cidr(rule).ok_or_else(|| invalid(field, value))?;
@@ -347,6 +353,15 @@ fn parse_cidr(value: &str) -> Option<Cidr> {
         None => width,
     };
     (prefix <= width).then_some(Cidr { ip, prefix })
+}
+
+fn geo_reference<'a>(rule: &'a str, prefix: &str) -> Option<(Option<&'a str>, &'a str)> {
+    if let Some(code) = rule.strip_prefix(prefix) {
+        Some((None, code))
+    } else {
+        let (file, code) = rule.strip_prefix("ext:")?.split_once(':')?;
+        Some((Some(file), code))
+    }
 }
 
 #[derive(Debug)]

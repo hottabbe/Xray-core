@@ -88,7 +88,8 @@ pub(super) fn domain(input: &str, default: Type, platform: &PlatformEnv) -> Resu
             return Err(invalid(format!("illegal domain rule: {input}")));
         }
         let code = code.to_uppercase();
-        check_asset(platform, file, &code).context(format_args!("illegal domain rule: {input}"))?;
+        check_asset(platform, file, code.trim_start_matches('!'))
+            .context(format_args!("illegal domain rule: {input}"))?;
         domain_rule::Value::Geosite(geodata::GeoSiteRule {
             file: file.into(),
             code,
