@@ -445,7 +445,14 @@ async fn serve(
                     }
                 }
                 Protocol::Http(config) => handle_http(stream, connector, config).await,
-                Protocol::Vmess(server) => handle_vmess(stream, connector, server).await,
+                Protocol::Vmess(server) => {
+                    let mut server = server.clone();
+                    server.mux.cancel = Some(cancel.clone());
+                    let udp = RoutedMuxUdp::new(connector.clone(), peer, server.relay_timeout)
+                        .with_max_payload(xrustcore_proxy::vmess::MAX_CHUNK_SIZE);
+                    server.udp_connector = Some(Arc::new(udp));
+                    handle_vmess(stream, connector, &server).await
+                }
                 Protocol::Hysteria(hysteria) => {
                     let (handshake_timeout, relay_timeout) = hysteria
                         .levels

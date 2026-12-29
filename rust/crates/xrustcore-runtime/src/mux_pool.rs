@@ -11,16 +11,15 @@ use tokio::{
     time::timeout,
 };
 use xrustcore_core::CancellationToken;
-use xrustcore_mux::{MuxUdpSocket, XudpProxyUdp443};
-use xrustcore_net::{Destination, DialOptions};
-use xrustcore_proxy::{
-    AsyncStream, BoxStream, ProxyError,
-    vless::{MuxOptions, MuxSessionError, MuxStream, mux::OptimisticMuxClient},
+use xrustcore_mux::{
+    MuxClient, MuxOptions, MuxSessionError, MuxStream, MuxUdpSocket, XudpProxyUdp443,
 };
+use xrustcore_net::{Destination, DialOptions};
+use xrustcore_proxy::{AsyncStream, BoxStream, ProxyError};
 use xrustcore_transport::StreamAddr;
 
-struct Carrier {
-    client: OptimisticMuxClient,
+struct Carrier<S> {
+    client: MuxClient<S>,
     admitted: u32,
 }
 
@@ -28,13 +27,13 @@ type Admission<'a, T> = Pin<Box<dyn Future<Output = Result<T, MuxSessionError>> 
 
 /// One pool per outbound. Serialize admission and dial a single new carrier
 /// when all existing ones are full, draining or closed.
-pub(crate) struct MuxPool {
+pub(crate) struct MuxPool<S> {
     options: MuxOptions,
     max_reuse: u32,
-    carriers: Mutex<Vec<Carrier>>,
+    carriers: Mutex<Vec<Carrier<S>>>,
 }
 
-impl MuxPool {
+impl<S> MuxPool<S> {
     pub(crate) fn new(max_streams: u32, max_reuse: u32, options: &MuxOptions) -> Self {
         Self {
             options: MuxOptions {
@@ -57,7 +56,7 @@ impl MuxPool {
         dial: impl FnOnce(MuxOptions) -> F,
     ) -> Result<BoxStream, ProxyError>
     where
-        F: Future<Output = Result<OptimisticMuxClient, ProxyError>>,
+        F: Future<Output = Result<MuxClient<S>, ProxyError>>,
     {
         let stream = self
             .open(target, cancel, dial, |client, target| {
@@ -74,7 +73,7 @@ impl MuxPool {
         dial: impl FnOnce(MuxOptions) -> F,
     ) -> Result<MuxUdpSocket, ProxyError>
     where
-        F: Future<Output = Result<OptimisticMuxClient, ProxyError>>,
+        F: Future<Output = Result<MuxClient<S>, ProxyError>>,
     {
         self.open(target, cancel, dial, |client, target| {
             Box::pin(client.open_udp_session(target))
@@ -87,10 +86,10 @@ impl MuxPool {
         target: Destination,
         cancel: &CancellationToken,
         dial: impl FnOnce(MuxOptions) -> F,
-        open: impl for<'a> Fn(&'a OptimisticMuxClient, Destination) -> Admission<'a, T>,
+        open: impl for<'a> Fn(&'a MuxClient<S>, Destination) -> Admission<'a, T>,
     ) -> Result<T, ProxyError>
     where
-        F: Future<Output = Result<OptimisticMuxClient, ProxyError>>,
+        F: Future<Output = Result<MuxClient<S>, ProxyError>>,
     {
         let admission = async {
             let mut carriers = self.carriers.lock().await;
@@ -127,9 +126,9 @@ impl MuxPool {
         };
         tokio::select! {
             biased;
-            () = cancel.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "VLESS Mux dial cancelled").into()),
+            () = cancel.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "mux dial cancelled").into()),
             result = timeout(DialOptions::default().connect_timeout, admission) => {
-                result.map_err(|_| ProxyError::Timeout("VLESS Mux admission"))?
+                result.map_err(|_| ProxyError::Timeout("mux admission"))?
             }
         }
     }
@@ -145,17 +144,17 @@ impl MuxPool {
     }
 }
 
-pub(crate) struct VlessMux {
-    pub(crate) tcp: Option<MuxPool>,
-    pub(crate) xudp: Option<MuxPool>,
+pub(crate) struct Multiplex<S> {
+    pub(crate) tcp: Option<MuxPool<S>>,
+    pub(crate) xudp: Option<MuxPool<S>>,
     pub(crate) options: MuxOptions,
 }
 
-impl VlessMux {
+impl<S> Multiplex<S> {
     pub(crate) fn udp_pool(
         &self,
         target: &Destination,
-    ) -> Result<Option<&MuxPool>, MuxSessionError> {
+    ) -> Result<Option<&MuxPool<S>>, MuxSessionError> {
         let pool = self.xudp.as_ref().or(self.tcp.as_ref());
         if pool.is_none() && !self.options.hray_no_udp_mux {
             return Ok(None);

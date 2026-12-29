@@ -14,6 +14,7 @@ use xrustcore_proxy::{
     ProxyError,
     udp::{UdpConnector, UdpSession},
     vless::{MAX_UDP_PAYLOAD, VlessUdpStream},
+    vmess::{OptimisticVmessMuxClient, VmessPacketReader, VmessPacketWriter, VmessUdpStream},
 };
 
 use crate::{dispatch::RoutedConnector, stats::Traffic};
@@ -23,39 +24,84 @@ const MAX_TARGETS_PER_CARRIER: usize = 256;
 const MAX_FLOWS_PER_CARRIER: usize = 1024;
 const PACKET_QUEUE: usize = 8;
 
-pub(crate) struct VlessUdp {
+pub(crate) struct TunnelUdp {
     link: UdpLink,
     target: Destination,
     traffic: Traffic,
 }
 
 enum UdpLink {
-    Mux(MuxUdpSocket),
-    Standalone {
+    Mux {
+        socket: MuxUdpSocket,
+        _carrier: Option<Box<OptimisticVmessMuxClient>>,
+    },
+    Vless {
         reader: Mutex<VlessUdpStream<ReadHalf<BoxStream>>>,
         writer: Mutex<VlessUdpStream<WriteHalf<BoxStream>>>,
     },
+    Vmess {
+        reader: Mutex<VmessPacketReader<ReadHalf<BoxStream>>>,
+        writer: Mutex<VmessPacketWriter<WriteHalf<BoxStream>>>,
+        max_payload: usize,
+    },
 }
 
-impl VlessUdp {
+impl TunnelUdp {
     pub(crate) fn mux(socket: MuxUdpSocket, target: Destination, traffic: Traffic) -> Self {
         Self {
-            link: UdpLink::Mux(socket),
+            link: UdpLink::Mux {
+                socket,
+                _carrier: None,
+            },
             target,
             traffic,
         }
     }
 
-    pub(crate) fn standalone(
+    pub(crate) fn single_xudp(
+        socket: MuxUdpSocket,
+        carrier: OptimisticVmessMuxClient,
+        target: Destination,
+        traffic: Traffic,
+    ) -> Self {
+        Self {
+            link: UdpLink::Mux {
+                socket,
+                _carrier: Some(Box::new(carrier)),
+            },
+            target,
+            traffic,
+        }
+    }
+
+    pub(crate) fn vless(
         stream: VlessUdpStream<BoxStream>,
         target: Destination,
         traffic: Traffic,
     ) -> Self {
         let (reader, writer) = stream.into_split();
         Self {
-            link: UdpLink::Standalone {
+            link: UdpLink::Vless {
                 reader: Mutex::new(reader),
                 writer: Mutex::new(writer),
+            },
+            target,
+            traffic,
+        }
+    }
+
+    pub(crate) fn vmess(
+        stream: VmessUdpStream<BoxStream>,
+        target: Destination,
+        traffic: Traffic,
+    ) -> Self {
+        let (reader, writer) = stream.into_split();
+        let max_payload = writer.max_payload_len();
+        Self {
+            link: UdpLink::Vmess {
+                reader: Mutex::new(reader),
+                writer: Mutex::new(writer),
+                max_payload,
             },
             target,
             traffic,
@@ -64,19 +110,21 @@ impl VlessUdp {
 }
 
 #[async_trait]
-impl UdpSession for VlessUdp {
+impl UdpSession for TunnelUdp {
     async fn send(&self, payload: &[u8]) -> Result<(), ProxyError> {
         let limit = match &self.link {
-            UdpLink::Mux(_) => xrustcore_mux::MAX_XUDP_PAYLOAD,
-            UdpLink::Standalone { .. } => MAX_UDP_PAYLOAD,
+            UdpLink::Mux { .. } => xrustcore_mux::MAX_XUDP_PAYLOAD,
+            UdpLink::Vless { .. } => MAX_UDP_PAYLOAD,
+            UdpLink::Vmess { max_payload, .. } => *max_payload,
         };
         // An unencodable local datagram must not tear down the association.
         if payload.is_empty() || payload.len() > limit {
             return Ok(());
         }
         match &self.link {
-            UdpLink::Mux(socket) => socket.send_to(self.target.clone(), payload).await?,
-            UdpLink::Standalone { writer, .. } => writer.lock().await.send_packet(payload).await?,
+            UdpLink::Mux { socket, .. } => socket.send_to(self.target.clone(), payload).await?,
+            UdpLink::Vless { writer, .. } => writer.lock().await.send_packet(payload).await?,
+            UdpLink::Vmess { writer, .. } => writer.lock().await.send_packet(payload).await?,
         }
         self.traffic.written(payload.len());
         Ok(())
@@ -89,7 +137,7 @@ impl UdpSession for VlessUdp {
             Address::Ipv6(ip) => ip.into(),
             _ => {
                 return Err(ProxyError::Unsupported(
-                    "VLESS UDP reply source is not an IP",
+                    "UDP tunnel reply source is not an IP",
                 ));
             }
         };
@@ -98,11 +146,19 @@ impl UdpSession for VlessUdp {
 
     async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, Destination), ProxyError> {
         let (size, source) = match &self.link {
-            UdpLink::Mux(socket) => socket.recv_from(buf).await?.ok_or_else(|| {
-                io::Error::new(io::ErrorKind::UnexpectedEof, "VLESS mux UDP session closed")
+            UdpLink::Mux { socket, .. } => socket.recv_from(buf).await?.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "mux UDP session closed")
             })?,
-            UdpLink::Standalone { reader, .. } => {
+            UdpLink::Vless { reader, .. } => {
                 let payload = reader.lock().await.recv_packet().await?;
+                let size = payload.len().min(buf.len());
+                buf[..size].copy_from_slice(&payload[..size]);
+                (size, self.target.clone())
+            }
+            UdpLink::Vmess { reader, .. } => {
+                let payload = reader.lock().await.recv_packet().await?.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "VMess UDP session closed")
+                })?;
                 let size = payload.len().min(buf.len());
                 buf[..size].copy_from_slice(&payload[..size]);
                 (size, self.target.clone())
@@ -113,7 +169,7 @@ impl UdpSession for VlessUdp {
     }
 }
 
-/// One adapter per VLESS carrier or Hysteria DATAGRAM session. Each flow
+/// One adapter per mux carrier, VMess UDP or Hysteria DATAGRAM session. Each flow
 /// gets a bounded set of independently routed target sessions.
 pub(crate) struct RoutedMuxUdp {
     connector: Arc<RoutedConnector>,
@@ -145,6 +201,11 @@ impl RoutedMuxUdp {
             max_payload: xrustcore_proxy::hysteria::udp::MAX_UDP_PAYLOAD,
             ..Self::new(connector, peer, idle)
         }
+    }
+
+    pub(crate) fn with_max_payload(mut self, max_payload: usize) -> Self {
+        self.max_payload = max_payload;
+        self
     }
 }
 

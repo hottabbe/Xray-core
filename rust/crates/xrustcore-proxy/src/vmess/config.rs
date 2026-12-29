@@ -171,13 +171,11 @@ pub struct VmessServerConfig {
     /// cancellation and UDP/XUDP policies (`hray_no_udp_mux`,
     /// `xudp_proxy_udp_443`).
     pub mux: MuxOptions,
-    /// Optional UDP connector used for VMess Mux UDP/XUDP `New` frames.
+    /// Optional connector for standalone VMess UDP and Mux UDP/XUDP.
     ///
     /// When `None`, UDP `New` frames inside a Mux carrier are rejected with
-    /// `End(Error)` while TCP mux streams continue. Standalone VMess UDP
-    /// (`0x02`) always opens a direct wildcard UDP socket to the request
-    /// destination. Set this to [`crate::DirectUdpConnector`] (or a
-    /// runtime connector) to enable datagram proxying through mux.
+    /// `End(Error)` while TCP mux streams continue, and standalone VMess
+    /// UDP (`0x02`) opens a direct UDP socket to the request destination.
     pub udp_connector: Option<Arc<dyn MuxUdpConnector>>,
 }
 
@@ -234,7 +232,7 @@ impl VmessServerConfig {
         self
     }
 
-    /// Configures the UDP connector used for Mux UDP/XUDP sessions.
+    /// Configures the connector for standalone UDP and Mux UDP/XUDP sessions.
     pub fn with_udp_connector(mut self, connector: Arc<dyn MuxUdpConnector>) -> Self {
         self.udp_connector = Some(connector);
         self

@@ -16,6 +16,7 @@ use tokio::{
 use xrustcore_apps::log::{AccessRecord, AccessStatus, Logger};
 use xrustcore_core::{CancellationToken, async_trait};
 use xrustcore_dns::{DnsClient, DomainStrategy as Query};
+use xrustcore_mux::{BoxStream as MuxBoxStream, MuxOptions};
 use xrustcore_net::{Address, Destination, DialOptions, Network, Port, dial_udp};
 use xrustcore_proto::xray::{
     app::router::config::DomainStrategy as RoutingStrategy, transport::internet::DomainStrategy,
@@ -34,17 +35,21 @@ use xrustcore_proxy::{
         encryption::{Client, EncryptionError},
         mux::connect_vless_mux_optimistic,
     },
-    vmess::{VmessClientConfig, connect_vmess_optimistic},
+    vmess::{
+        OptimisticVmessMuxClient, VmessClientConfig, VmessStream, connect_vmess_optimistic,
+        mux::connect_vmess_mux_optimistic_with_response_timeout,
+        udp::connect_vmess_udp_optimistic_with_response_timeout,
+    },
 };
 use xrustcore_router::{RouteContext, Router};
 use xrustcore_session::{Content, Inbound, Outbound as SessionOutbound};
 use xrustcore_transport::{DialContext, MemoryStreamConfig, StreamAddr, TransportRegistry};
 
 use crate::{
-    mux_pool::VlessMux,
+    mux_pool::Multiplex,
     sniff::{Sniffed, Sniffing, inspect_tcp, sniff_udp},
     stats::Traffic,
-    vless_udp::VlessUdp,
+    vless_udp::TunnelUdp,
 };
 
 pub(crate) enum OutboundHandler {
@@ -102,6 +107,81 @@ pub(crate) struct VmessOutbound {
     pub(crate) strategy: DomainStrategy,
     pub(crate) stream: Arc<MemoryStreamConfig>,
     pub(crate) response_start_timeout: Duration,
+    pub(crate) mux: Option<Multiplex<VmessStream<MuxBoxStream>>>,
+}
+
+impl VmessOutbound {
+    async fn dial(&self, connector: &RoutedConnector) -> Result<BoxStream, ProxyError> {
+        let dispatcher = &connector.dispatcher;
+        let resolved = dispatcher
+            .resolve_endpoint(&self.server, self.strategy)
+            .await?;
+        dispatcher
+            .connect_stream(
+                self.stream.clone(),
+                self.server.clone(),
+                resolved,
+                connector.cancel.clone(),
+            )
+            .await
+    }
+
+    async fn dial_mux(
+        &self,
+        connector: &RoutedConnector,
+        options: MuxOptions,
+    ) -> Result<OptimisticVmessMuxClient, ProxyError> {
+        connect_vmess_mux_optimistic_with_response_timeout(
+            self.dial(connector).await?,
+            &self.client,
+            options,
+            Some(self.response_start_timeout),
+        )
+        .await
+    }
+
+    async fn connect_udp(
+        &self,
+        connector: &RoutedConnector,
+        target: Destination,
+        traffic: Traffic,
+    ) -> Result<TunnelUdp, ProxyError> {
+        if let Some(pool) = self
+            .mux
+            .as_ref()
+            .map(|mux| mux.udp_pool(&target))
+            .transpose()?
+            .flatten()
+        {
+            let socket = pool
+                .open_udp(target.clone(), &connector.cancel, |options| {
+                    self.dial_mux(connector, options)
+                })
+                .await?;
+            return Ok(TunnelUdp::mux(socket, target, traffic));
+        }
+
+        if matches!(target.port.get(), 53 | 443) {
+            let stream = connect_vmess_udp_optimistic_with_response_timeout(
+                self.dial(connector).await?,
+                &self.client,
+                target.clone(),
+                Some(self.response_start_timeout),
+            )
+            .await?;
+            return Ok(TunnelUdp::vmess(stream, target, traffic));
+        }
+
+        // As in Go, an unpooled UDP request to other ports uses a dedicated
+        // VMess Mux carrier with one XUDP session.
+        let options = MuxOptions {
+            max_streams: 1,
+            ..MuxOptions::client_default().with_cancel(connector.cancel.clone())
+        };
+        let carrier = self.dial_mux(connector, options).await?;
+        let socket = carrier.open_udp_session(target.clone()).await?;
+        Ok(TunnelUdp::single_xudp(socket, carrier, target, traffic))
+    }
 }
 
 pub(crate) enum ShadowsocksClient {
@@ -211,7 +291,7 @@ pub(crate) struct VlessOutbound {
     pub(crate) stream: Arc<MemoryStreamConfig>,
     pub(crate) client: VlessClientConfig,
     pub(crate) encryption: Option<Client>,
-    pub(crate) mux: Option<VlessMux>,
+    pub(crate) mux: Option<Multiplex<MuxBoxStream>>,
 }
 
 impl VlessOutbound {
@@ -366,10 +446,18 @@ impl Dispatcher {
 
     pub(crate) async fn shutdown(&self) {
         for outbound in &self.outbounds {
-            if let OutboundHandler::Vless(vless) = &outbound.handler
-                && let Some(mux) = &vless.mux
-            {
-                mux.shutdown().await;
+            match &outbound.handler {
+                OutboundHandler::Vless(vless) => {
+                    if let Some(mux) = &vless.mux {
+                        mux.shutdown().await;
+                    }
+                }
+                OutboundHandler::Vmess(vmess) => {
+                    if let Some(mux) = &vmess.mux {
+                        mux.shutdown().await;
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -554,19 +642,15 @@ impl RoutedConnector {
             }
             OutboundHandler::Vmess(vmess) => {
                 self.log(&original, outbound, AccessStatus::Accepted, None);
-                let resolved = self
-                    .dispatcher
-                    .resolve_endpoint(&vmess.server, vmess.strategy)
-                    .await?;
-                let stream = self
-                    .dispatcher
-                    .connect_stream(
-                        vmess.stream.clone(),
-                        vmess.server.clone(),
-                        resolved,
-                        self.cancel.clone(),
-                    )
-                    .await?;
+                if let Some(pool) = vmess.mux.as_ref().and_then(|mux| mux.tcp.as_ref()) {
+                    let stream = pool
+                        .open_tcp(target, &self.cancel, |options| {
+                            vmess.dial_mux(self, options)
+                        })
+                        .await?;
+                    return Ok(outbound.traffic.wrap(stream));
+                }
+                let stream = vmess.dial(self).await?;
                 let peer = stream.peer_addr().ok().flatten();
                 let local = stream.local_addr().ok().flatten();
                 Box::new(ProxyOutboundStream {
@@ -748,7 +832,7 @@ impl RoutedConnector {
                                 .await
                             })
                             .await?;
-                        VlessUdp::mux(socket, target, traffic)
+                        TunnelUdp::mux(socket, target, traffic)
                     } else {
                         let stream = connect_vless_udp_optimistic(
                             vless.dial(self).await?,
@@ -756,7 +840,7 @@ impl RoutedConnector {
                             target.clone(),
                         )
                         .await?;
-                        VlessUdp::standalone(stream, target, traffic)
+                        TunnelUdp::vless(stream, target, traffic)
                     };
                     Ok(Some(Box::new(session) as Box<dyn UdpSession>))
                 }
@@ -767,7 +851,33 @@ impl RoutedConnector {
                     Ok(Some(Box::new(session) as Box<dyn UdpSession>))
                 }
                 OutboundHandler::Trojan(_) => Err(ProxyError::Unsupported("Trojan UDP")),
-                OutboundHandler::Vmess(_) => Err(ProxyError::Unsupported("VMess UDP")),
+                OutboundHandler::Vmess(vmess) => {
+                    let session = vmess
+                        .connect_udp(self, target, outbound.traffic.clone())
+                        .await;
+                    match session {
+                        Ok(session) => {
+                            self.log_from(
+                                &inbound,
+                                &original,
+                                outbound,
+                                AccessStatus::Accepted,
+                                None,
+                            );
+                            Ok(Some(Box::new(session) as Box<dyn UdpSession>))
+                        }
+                        Err(error) => {
+                            self.log_from(
+                                &inbound,
+                                &original,
+                                outbound,
+                                AccessStatus::Rejected,
+                                Some(&error.to_string()),
+                            );
+                            Err(error)
+                        }
+                    }
+                }
                 OutboundHandler::Shadowsocks(shadowsocks) => Err(shadowsocks.udp_error()),
             }
         };

@@ -8,7 +8,10 @@ use std::{
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{
+        AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+        copy_bidirectional,
+    },
     net::{TcpListener, TcpSocket, TcpStream, UdpSocket},
     time::{sleep, timeout},
 };
@@ -20,13 +23,16 @@ use xrustcore_proto::{
 };
 use xrustcore_proxy::{
     shadowsocks::{LegacyMethod, connect_shadowsocks},
-    socks::{Socks5ReplyCode, SocksCommand, SocksRequest, decode_reply, encode_request},
+    socks::{
+        Socks5ReplyCode, SocksCommand, SocksRequest, decode_reply, decode_udp_packet,
+        encode_request, encode_udp_packet,
+    },
     trojan::{TrojanClientConfig, connect_trojan},
     vless::{VlessClientConfig, connect_vless},
     vmess::{
         RequestCommand, RequestHeader, RequestOption, SecurityType, VMESS_VERSION, VmessBodyKeys,
-        VmessBodyWriter, VmessClientConfig, VmessUser, connect_vmess, create_auth_id,
-        encode_request_header,
+        VmessBodyWriter, VmessClientConfig, VmessUser, connect_vmess, connect_vmess_mux,
+        connect_vmess_udp, create_auth_id, encode_request_header,
     },
 };
 use xrustcore_runtime::Runtime;
@@ -99,15 +105,19 @@ async fn transport_dial(proxy: SocketAddr, config: Value) -> BoxStream {
         .unwrap()
 }
 
-async fn socks(proxy: SocketAddr, dest: Destination) -> (TcpStream, Socks5ReplyCode) {
+async fn socks_request(
+    proxy: SocketAddr,
+    command: SocksCommand,
+    destination: Destination,
+) -> (TcpStream, [u8; 10]) {
     let mut stream = TcpStream::connect(proxy).await.unwrap();
     stream.write_all(&[5, 1, 0]).await.unwrap();
     assert_eq!(stream.read_u16().await.unwrap(), 0x0500);
     let mut request = Vec::new();
     encode_request(
         &SocksRequest {
-            command: SocksCommand::Connect,
-            destination: dest,
+            command,
+            destination,
         },
         &mut request,
     )
@@ -115,6 +125,11 @@ async fn socks(proxy: SocketAddr, dest: Destination) -> (TcpStream, Socks5ReplyC
     stream.write_all(&request).await.unwrap();
     let mut reply = [0; 10];
     stream.read_exact(&mut reply).await.unwrap();
+    (stream, reply)
+}
+
+async fn socks(proxy: SocketAddr, dest: Destination) -> (TcpStream, Socks5ReplyCode) {
+    let (stream, reply) = socks_request(proxy, SocksCommand::Connect, dest).await;
     (stream, decode_reply(&reply).unwrap().0.code)
 }
 
@@ -195,7 +210,7 @@ fn tls_streams(server: &mut Value, client: &mut Value, alpn_h3: bool) {
     client["tlsSettings"]["disableSystemRoot"] = json!(true);
 }
 
-async fn carrier_round_trip(stream: Value, secure: bool, half_close: bool) {
+async fn carrier_round_trip(stream: Value, secure: bool, half_close: bool, multiplex: bool) {
     timeout(LIMIT, async {
         let network = stream["network"].as_str().unwrap();
         let mut server_stream = stream.clone();
@@ -211,6 +226,9 @@ async fn carrier_round_trip(stream: Value, secure: bool, half_close: bool) {
         assert_eq!(bound.network, if udp_bind { Network::Udp } else { Network::Tcp });
         let mut tunnel = outbound(bound.addr, client_stream, "chacha20-poly1305");
         let mut direct_tunnel = tunnel.clone();
+        if multiplex {
+            tunnel["settings"]["multiplex"] = json!({"maxInnerConns": 4});
+        }
         if secure {
             tunnel["settings"]["address"] = json!(NAME);
             tunnel["streamSettings"]["sockopt"] = json!({"domainStrategy":"ForceIP"});
@@ -247,8 +265,8 @@ async fn carrier_round_trip(stream: Value, secure: bool, half_close: bool) {
         let http_stream = http(addrs[1].addr, addr).await;
         let payload = vec![0x5a; 32_081];
         tokio::join!(
-            round_trip(socks_stream, &payload, half_close),
-            round_trip(http_stream, b"http client first", half_close),
+            round_trip(socks_stream, &payload, half_close || multiplex),
+            round_trip(http_stream, b"http client first", half_close || multiplex),
         );
         echo_server.await.unwrap();
         local.shutdown().await.unwrap();
@@ -267,7 +285,7 @@ async fn carrier_round_trip(stream: Value, secure: bool, half_close: bool) {
 #[tokio::test]
 async fn vmess_raw_and_tls() {
     for secure in [false, true] {
-        carrier_round_trip(json!({"network":"raw"}), secure, true).await;
+        carrier_round_trip(json!({"network":"raw"}), secure, true, false).await;
     }
 }
 
@@ -276,6 +294,7 @@ async fn vmess_websocket_tls() {
     carrier_round_trip(
         json!({"network":"ws","wsSettings":{"path":"/vmess","host":NAME}}),
         true,
+        false,
         false,
     )
     .await;
@@ -287,7 +306,7 @@ async fn vmess_httpupgrade_and_grpc() {
         json!({"network":"httpupgrade","httpupgradeSettings":{"path":"/vmess"}}),
         json!({"network":"grpc","grpcSettings":{"serviceName":"vmess","multiMode":true}}),
     ] {
-        carrier_round_trip(stream, true, true).await;
+        carrier_round_trip(stream, true, true, false).await;
     }
 }
 
@@ -297,13 +316,14 @@ async fn vmess_xhttp() {
         json!({"network":"xhttp","xhttpSettings":{"path":"/vmess","mode":"stream-one"}}),
         false,
         true,
+        false,
     )
     .await;
 }
 
 #[tokio::test]
 async fn vmess_mkcp() {
-    carrier_round_trip(json!({"network":"kcp"}), false, true).await;
+    carrier_round_trip(json!({"network":"kcp"}), false, true, false).await;
 }
 
 #[tokio::test]
@@ -312,8 +332,28 @@ async fn vmess_hysteria() {
         json!({"network":"hysteria","hysteriaSettings":{"version":2,"auth":PASSWORD}}),
         true,
         true,
+        false,
     )
     .await;
+}
+
+#[tokio::test]
+async fn vmess_mux_over_websocket_tls_xhttp_and_mkcp() {
+    for (stream, secure, half_close) in [
+        (
+            json!({"network":"ws","wsSettings":{"path":"/vmess","host":NAME}}),
+            true,
+            false,
+        ),
+        (
+            json!({"network":"xhttp","xhttpSettings":{"path":"/vmess","mode":"stream-one"}}),
+            false,
+            true,
+        ),
+        (json!({"network":"kcp"}), false, true),
+    ] {
+        carrier_round_trip(stream, secure, half_close, true).await;
+    }
 }
 
 #[tokio::test]
@@ -327,9 +367,11 @@ async fn vmess_chains_vless_trojan_and_shadowsocks() {
         trojan["settings"] = json!({"users":[{"password":PASSWORD}]});
         let mut shadowsocks = inbound("ss", "shadowsocks");
         shadowsocks["settings"] = json!({"method":"aes-128-gcm","password":PASSWORD});
+        let mut tunnel = outbound(remote.local_addrs()[0].addr, json!({}), "aes-128-gcm");
+        tunnel["settings"]["multiplex"] = json!({"maxInnerConns": 3});
         let local = runtime(json!({
             "inbounds":[vless,trojan,shadowsocks],
-            "outbounds":[outbound(remote.local_addrs()[0].addr, json!({}), "aes-128-gcm")]
+            "outbounds":[tunnel]
         }));
         local.start().await.unwrap();
         let addrs = local.local_addrs();
@@ -427,6 +469,359 @@ async fn vmess_sniffs_decrypted_http_and_tls() {
         round_trip(direct(proxy_addr, dest).await, &record, true).await;
         echo_server.await.unwrap();
         proxy.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn vmess_mux_routes_and_sniffs_each_tcp_stream() {
+    timeout(LIMIT, async {
+        let first = listener().await;
+        let second = listener().await;
+        let target = first.local_addr().unwrap();
+        let other_target = second.local_addr().unwrap();
+        let mut config = server(json!({}));
+        config["inbounds"][0]["sniffing"] =
+            json!({"enabled":true, "destOverride":["http"], "routeOnly":true});
+        config["outbounds"] =
+            json!([{"protocol":"blackhole"},{"tag":"direct","protocol":"freedom"}]);
+        config["routing"] = json!({"rules":[
+            {"inboundTag":["vmess"],"port":target.port(),"domain":["full:echo.test"],
+             "protocol":["http1"],"outboundTag":"direct"},
+            {"inboundTag":["vmess"],"port":other_target.port(),
+             "ip":["127.0.0.1"],"outboundTag":"direct"}
+        ]});
+        let proxy = runtime(config);
+        proxy.start().await.unwrap();
+        let addr = proxy.local_addrs()[0].addr;
+        let mux = connect_vmess_mux(
+            TcpStream::connect(addr).await.unwrap(),
+            &client(ID, SecurityType::Auto),
+        )
+        .await
+        .unwrap();
+        let mut sniffed = mux
+            .open_stream(target.to_string().parse().unwrap())
+            .await
+            .unwrap();
+        let literal = mux
+            .open_stream(other_target.to_string().parse().unwrap())
+            .await
+            .unwrap();
+        let mut denied = mux
+            .open_stream(target.to_string().parse().unwrap())
+            .await
+            .unwrap();
+        let request = b"GET / HTTP/1.1\r\nHost: echo.test:777\r\n\r\n";
+        tokio::join!(
+            echo(first, 1),
+            echo(second, 1),
+            async {
+                sniffed.write_all(&request[..22]).await.unwrap();
+                sniffed.flush().await.unwrap();
+                assert!(
+                    timeout(Duration::from_millis(20), sniffed.read_u8())
+                        .await
+                        .is_err()
+                );
+                sniffed.write_all(&request[22..]).await.unwrap();
+                sniffed.shutdown().await.unwrap();
+                let mut reply = Vec::new();
+                sniffed.read_to_end(&mut reply).await.unwrap();
+                assert_eq!(reply, request);
+            },
+            round_trip(literal, b"other target", true),
+            async {
+                denied
+                    .write_all(b"GET / HTTP/1.1\r\nHost: denied.test\r\n\r\n")
+                    .await
+                    .unwrap();
+                denied.flush().await.unwrap();
+                assert_eq!(
+                    denied.read_u8().await.unwrap_err().kind(),
+                    ErrorKind::ConnectionReset
+                );
+            },
+        );
+        assert!(!mux.is_closed());
+        proxy.shutdown().await.unwrap();
+        mux.shutdown().await;
+        TcpListener::bind(addr).await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+async fn forward_carrier(tap: &TcpListener, remote: SocketAddr) -> tokio::task::JoinHandle<()> {
+    let (mut client, _) = tap.accept().await.unwrap();
+    tokio::spawn(async move {
+        let mut server = TcpStream::connect(remote).await.unwrap();
+        let _ = copy_bidirectional(&mut client, &mut server).await;
+    })
+}
+
+#[tokio::test]
+async fn vmess_mux_reuses_carrier_until_limit_and_reconnects_after_close() {
+    timeout(LIMIT, async {
+        let remote = runtime(server(json!({})));
+        remote.start().await.unwrap();
+        let remote_addr = remote.local_addrs()[0].addr;
+        let tap = listener().await;
+        let mut tunnel = outbound(tap.local_addr().unwrap(), json!({}), "auto");
+        tunnel["settings"]["multiplex"] = json!({"maxInnerConns": 2, "maxReuseTimes": 3});
+        let local = runtime(json!({
+            "inbounds":[inbound("socks","socks"), inbound("http","http")],
+            "outbounds":[tunnel]
+        }));
+        local.start().await.unwrap();
+        let addrs = local.local_addrs();
+        let origin = listener().await;
+        let addr = origin.local_addr().unwrap();
+        let dest: Destination = addr.to_string().parse().unwrap();
+        let echo_server = tokio::spawn(echo(origin, 5));
+        let (first, code) = socks(addrs[0].addr, dest.clone()).await;
+        assert_eq!(code, Socks5ReplyCode::Success);
+        let first_carrier = forward_carrier(&tap, remote_addr).await;
+        let second = http(addrs[1].addr, addr).await;
+        assert!(
+            timeout(Duration::from_millis(40), tap.accept())
+                .await
+                .is_err()
+        );
+
+        let (mut third, code) = socks(addrs[0].addr, dest.clone()).await;
+        assert_eq!(code, Socks5ReplyCode::Success);
+        let second_carrier = forward_carrier(&tap, remote_addr).await;
+        tokio::join!(
+            round_trip(first, b"first", true),
+            round_trip(second, b"second", true),
+            round_trip(&mut third, b"concurrency limit reached", false),
+        );
+
+        let (fourth, code) = socks(addrs[0].addr, dest.clone()).await;
+        assert_eq!(code, Socks5ReplyCode::Success);
+        round_trip(fourth, b"reuse after streams drain", true).await;
+        assert!(
+            timeout(Duration::from_millis(40), tap.accept())
+                .await
+                .is_err()
+        );
+        second_carrier.abort();
+        closed(third).await;
+
+        let (mut fifth, code) = socks(addrs[0].addr, dest).await;
+        assert_eq!(code, Socks5ReplyCode::Success);
+        let third_carrier = forward_carrier(&tap, remote_addr).await;
+        round_trip(&mut fifth, b"after reuse limit and disconnect", false).await;
+        local.shutdown().await.unwrap();
+        closed(fifth).await;
+        echo_server.await.unwrap();
+        first_carrier.await.unwrap();
+        third_carrier.await.unwrap();
+        remote.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+async fn echo_datagram(socket: &UdpSocket, payload: &[u8]) -> SocketAddr {
+    let mut buffer = vec![0; 8192];
+    let (size, source) = socket.recv_from(&mut buffer).await.unwrap();
+    assert_eq!(&buffer[..size], payload);
+    socket.send_to(&buffer[..size], source).await.unwrap();
+    source
+}
+
+#[tokio::test]
+async fn vmess_inbound_udp_and_xudp_use_runtime_dns_and_blackhole() {
+    timeout(LIMIT, async {
+        let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = origin.local_addr().unwrap();
+        let target: Destination = format!("udp:echo.test:{}", addr.port()).parse().unwrap();
+        let blocked: Destination = format!("udp:{addr}").parse().unwrap();
+        let mut config = server(json!({}));
+        config["dns"] = json!({"hosts":{"echo.test":"127.0.0.1"}});
+        config["outbounds"] = json!([{"protocol":"blackhole"},
+            {"tag":"direct","protocol":"freedom","settings":{"domainStrategy":"ForceIP"}}]);
+        config["routing"] = json!({"rules":[{"inboundTag":["vmess"],"network":"udp",
+            "port":addr.port(),"domain":["full:echo.test"],"outboundTag":"direct"}]});
+        let proxy = runtime(config);
+        proxy.start().await.unwrap();
+        let carrier = proxy.local_addrs()[0].addr;
+        let client = client(ID, SecurityType::ChaCha20Poly1305);
+        let mut standalone = connect_vmess_udp(
+            TcpStream::connect(carrier).await.unwrap(),
+            &client,
+            target.clone(),
+        )
+        .await
+        .unwrap();
+        let payload = vec![0x5a; 8000];
+        standalone.send_packet(&payload).await.unwrap();
+        let standalone_source = echo_datagram(&origin, &payload).await;
+        assert_eq!(standalone.recv_packet().await.unwrap().unwrap(), payload);
+
+        let mux = connect_vmess_mux(TcpStream::connect(carrier).await.unwrap(), &client)
+            .await
+            .unwrap();
+        let flow = mux
+            .open_udp_session_with_global_id(target.clone(), *b"vmessUDP")
+            .await
+            .unwrap();
+        flow.send_to(target.clone(), b"xudp").await.unwrap();
+        let mux_source = echo_datagram(&origin, b"xudp").await;
+        assert_ne!(standalone_source, mux_source);
+        assert_eq!(
+            flow.recv_packet().await.unwrap().unwrap(),
+            (blocked.clone(), b"xudp".to_vec())
+        );
+
+        flow.send_to(blocked.clone(), b"must be dropped")
+            .await
+            .unwrap();
+        let mut denied =
+            connect_vmess_udp(TcpStream::connect(carrier).await.unwrap(), &client, blocked)
+                .await
+                .unwrap();
+        denied.send_packet(b"must also be dropped").await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(100), origin.recv(&mut [0; 64]))
+                .await
+                .is_err()
+        );
+        flow.send_to(target, b"same flow").await.unwrap();
+        assert_eq!(echo_datagram(&origin, b"same flow").await, mux_source);
+        assert_eq!(flow.recv_packet().await.unwrap().unwrap().1, b"same flow");
+        proxy.shutdown().await.unwrap();
+        assert!(standalone.recv_packet().await.unwrap_or_default().is_none());
+        assert!(flow.recv_packet().await.unwrap_or_default().is_none());
+        TcpListener::bind(carrier).await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn vmess_outbound_udp_paths_and_443_policy() {
+    timeout(LIMIT, async {
+        let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = origin.local_addr().unwrap();
+        let mut config = server(json!({}));
+        config["outbounds"][0]["settings"] = json!({"redirect":echo_addr.to_string()});
+        let remote = runtime(config);
+        remote.start().await.unwrap();
+        let remote_addr = remote.local_addrs()[0].addr;
+        let mut socks = inbound("socks", "socks");
+        socks["settings"] = json!({"udp":true});
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client.local_addr().unwrap();
+        let mut door = inbound("door", "dokodemo-door");
+        door["settings"] = json!({"network":"udp","address":"echo.test","port":53});
+        for (settings, port, expected_source) in [
+            (
+                Value::Null,
+                53,
+                "udp:echo.test:53".parse::<Destination>().unwrap(),
+            ),
+            (
+                Value::Null,
+                1234,
+                format!("udp:{echo_addr}").parse().unwrap(),
+            ),
+            (
+                json!({"xudpMaxInnerConns":2,"xudpProxyUDP443":"allow"}),
+                443,
+                format!("udp:{echo_addr}").parse().unwrap(),
+            ),
+            (
+                json!({"maxInnerConns":2,"xudpProxyUDP443":"skip"}),
+                443,
+                "udp:echo.test:443".parse().unwrap(),
+            ),
+        ] {
+            let tap = if settings["xudpMaxInnerConns"].is_number() {
+                Some(listener().await)
+            } else {
+                None
+            };
+            let endpoint = tap
+                .as_ref()
+                .map_or(remote_addr, |tap| tap.local_addr().unwrap());
+            let mut tunnel = outbound(endpoint, json!({}), "auto");
+            if !settings.is_null() {
+                tunnel["settings"]["multiplex"] = settings;
+            }
+            let local = runtime(json!({
+                "inbounds":[socks.clone(),door.clone()],
+                "outbounds":[{"protocol":"blackhole"},tunnel],
+                "routing":{"rules":[{"inboundTag":["socks","door"],"network":"udp",
+                     "outboundTag":"tunnel"}]}
+            }));
+            local.start().await.unwrap();
+            let addrs = local.local_addrs();
+            let (_control, reply) = socks_request(
+                addrs[0].addr,
+                SocksCommand::UdpAssociate,
+                format!("udp:{client_addr}").parse().unwrap(),
+            )
+            .await;
+            let reply = decode_reply(&reply).unwrap().0;
+            assert_eq!(reply.code, Socks5ReplyCode::Success);
+            let relay: SocketAddr = format!("{}:{}", reply.address, reply.port).parse().unwrap();
+            let target = format!("udp:echo.test:{port}").parse().unwrap();
+            let mut buf = vec![0; 8192];
+            let mut source = None;
+            let mut carrier = None;
+            for payload in [b"one".as_slice(), b"another datagram".as_slice()] {
+                let mut wire = Vec::new();
+                encode_udp_packet(&target, payload, &mut wire).unwrap();
+                client.send_to(&wire, relay).await.unwrap();
+                if carrier.is_none()
+                    && let Some(tap) = &tap
+                {
+                    carrier = Some(forward_carrier(tap, remote_addr).await);
+                }
+                let peer = echo_datagram(&origin, payload).await;
+                assert_eq!(*source.get_or_insert(peer), peer);
+                let (size, from) = client.recv_from(&mut buf).await.unwrap();
+                assert_eq!(from, relay);
+                assert_eq!(
+                    decode_udp_packet(&buf[..size]).unwrap(),
+                    (expected_source.clone(), payload)
+                );
+            }
+            client.send_to(b"dokodemo", addrs[1].addr).await.unwrap();
+            echo_datagram(&origin, b"dokodemo").await;
+            let (size, from) = client.recv_from(&mut buf).await.unwrap();
+            assert_eq!(from, addrs[1].addr);
+            assert_eq!(&buf[..size], b"dokodemo");
+            local.shutdown().await.unwrap();
+            if let Some(carrier) = carrier {
+                carrier.await.unwrap();
+            }
+            UdpSocket::bind(addrs[1].addr).await.unwrap();
+        }
+
+        for settings in [json!({"maxInnerConns": 2}), json!({"hrayNoUdpMux": true})] {
+            let tap = listener().await;
+            let mut tunnel = outbound(tap.local_addr().unwrap(), json!({}), "auto");
+            tunnel["settings"]["multiplex"] = settings;
+            door["settings"]["port"] = json!(443);
+            let local = runtime(json!({"inbounds":[door.clone()],"outbounds":[tunnel]}));
+            local.start().await.unwrap();
+            client
+                .send_to(b"must not dial", local.local_addrs()[0].addr)
+                .await
+                .unwrap();
+            assert!(
+                timeout(Duration::from_millis(100), tap.accept())
+                    .await
+                    .is_err()
+            );
+            local.shutdown().await.unwrap();
+        }
+        remote.shutdown().await.unwrap();
     })
     .await
     .unwrap();
@@ -560,39 +955,18 @@ async fn vmess_optimistic_outbound_rejects_bad_response_and_times_out() {
 }
 
 #[tokio::test]
-async fn vmess_outbound_dial_failure_and_udp_rejection() {
+async fn vmess_outbound_dial_failure() {
     timeout(LIMIT, async {
         let refused = TcpSocket::new_v4().unwrap();
         refused.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let carrier = listener().await;
-        let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let origin_addr = origin.local_addr().unwrap();
-        let mut door = inbound("udp", "dokodemo-door");
-        door["settings"] = json!({"network":"udp","address":"127.0.0.1","port":origin_addr.port()});
-        let mut udp_tunnel = outbound(carrier.local_addr().unwrap(), json!({}), "auto");
-        udp_tunnel["tag"] = json!("udp-tunnel");
         let local = runtime(json!({
-            "inbounds":[inbound("socks","socks"), door],
-            "outbounds":[outbound(refused.local_addr().unwrap(), json!({}), "auto"), udp_tunnel],
-            "routing":{"rules":[{"inboundTag":["udp"],"outboundTag":"udp-tunnel"}]}
+            "inbounds":[inbound("socks","socks")],
+            "outbounds":[outbound(refused.local_addr().unwrap(), json!({}), "auto")]
         }));
         local.start().await.unwrap();
         let addr = local.local_addrs();
-        let (_, reply) = socks(addr[0].addr, origin_addr.to_string().parse().unwrap()).await;
+        let (_, reply) = socks(addr[0].addr, "127.0.0.1:53".parse().unwrap()).await;
         assert_ne!(reply, Socks5ReplyCode::Success);
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        socket.send_to(b"no UDP", addr[1].addr).await.unwrap();
-        assert!(
-            timeout(Duration::from_millis(100), async {
-                let mut packet = [0; 16];
-                tokio::select! {
-                    _ = carrier.accept() => panic!("UDP dialed the TCP VMess carrier"),
-                    _ = origin.recv(&mut packet) => panic!("UDP bypassed the selected outbound"),
-                }
-            })
-            .await
-            .is_err()
-        );
         local.shutdown().await.unwrap();
     })
     .await
@@ -648,10 +1022,17 @@ fn vmess_validates_json_and_typed_accounts_before_bind() {
     assert!(Runtime::from_config_value(&ConfigValue::Json(json!({"outbounds":[vnext]}))).is_err());
 
     let mut multiplex = outbound(addr, json!({}), "auto");
-    multiplex["settings"]["multiplex"] = json!({"maxInnerConns":2});
-    assert!(
-        Runtime::from_config_value(&ConfigValue::Json(json!({"outbounds":[multiplex]}))).is_err()
-    );
+    for settings in [
+        json!({"maxInnerConns":-1}),
+        json!({"maxInnerConns":2,"xudpProxyUDP443":"unknown"}),
+        json!({"hrayNoUdpMux":true,"xudpMaxInnerConns":1}),
+    ] {
+        multiplex["settings"]["multiplex"] = settings;
+        assert!(
+            Runtime::from_config_value(&ConfigValue::Json(json!({"outbounds":[multiplex]})))
+                .is_err()
+        );
+    }
 
     let value = json!({"outbounds":[outbound(addr, json!({}), "auto")]});
     let built = build_config_with_env(&ConfigValue::Json(value)).unwrap();

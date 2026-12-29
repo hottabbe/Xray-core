@@ -8,6 +8,8 @@
 //! encrypted body stream (`VmessStream`) handed to an ordinary
 //! `xrustcore_mux::MuxClient`.
 
+use std::time::Duration;
+
 use tokio::io::{AsyncRead, AsyncWrite};
 use xrustcore_mux::{BoxStream as MuxBoxStream, MuxClient, MuxOptions};
 use xrustcore_net::{Address, Destination, Network, Port};
@@ -106,9 +108,24 @@ where
 /// body read (the mux reader task). Any validation failure closes the carrier
 /// and fails its logical streams.
 pub async fn connect_vmess_mux_optimistic<S>(
+    stream: S,
+    config: &VmessClientConfig,
+    options: MuxOptions,
+) -> Result<OptimisticVmessMuxClient, ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    connect_vmess_mux_optimistic_with_response_timeout(stream, config, options, None).await
+}
+
+/// Opens an optimistic VMess Mux carrier with an optional separate deadline
+/// for the first byte of the response, which may depend on application traffic.
+/// The request write and remaining response header use `config.handshake_timeout`.
+pub async fn connect_vmess_mux_optimistic_with_response_timeout<S>(
     mut stream: S,
     config: &VmessClientConfig,
     options: MuxOptions,
+    response_start_timeout: Option<Duration>,
 ) -> Result<OptimisticVmessMuxClient, ProxyError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -120,6 +137,7 @@ where
         prepared.response_keys,
         prepared.response_header,
         config.handshake_timeout,
+        response_start_timeout,
     );
     let boxed: MuxBoxStream = Box::new(pending);
     let vmess = VmessStream::new_client(

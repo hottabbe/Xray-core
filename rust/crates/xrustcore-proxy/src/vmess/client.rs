@@ -212,11 +212,8 @@ where
         .map_err(response_error)?;
         timed(handshake_timeout, "VMess response", async {
             read_exact_response(&mut reader, &mut length_cipher[1..]).await?;
-            let length = open_response_header_length(
-                keys.payload_key(),
-                keys.payload_iv(),
-                &length_cipher,
-            )?;
+            let length =
+                open_response_header_length(keys.payload_key(), keys.payload_iv(), &length_cipher)?;
             if length > MAX_RESPONSE_PLAINTEXT_HEADER_LEN {
                 return Err(VmessError::HeaderTooLarge(length).into());
             }
@@ -372,8 +369,27 @@ pub(super) async fn read_response_header<S>(
 where
     S: AsyncRead + Unpin,
 {
-    let mut length_cipher = [0u8; AEAD_LENGTH_CIPHERTEXT_LEN];
-    read_exact_response(stream, &mut length_cipher).await?;
+    read_response_header_remaining(
+        stream,
+        keys,
+        expected_response_header,
+        [0; AEAD_LENGTH_CIPHERTEXT_LEN],
+        0,
+    )
+    .await
+}
+
+async fn read_response_header_remaining<S>(
+    stream: &mut S,
+    keys: &VmessBodyKeys,
+    expected_response_header: u8,
+    mut length_cipher: [u8; AEAD_LENGTH_CIPHERTEXT_LEN],
+    already_read: usize,
+) -> Result<ResponseHeader, ProxyError>
+where
+    S: AsyncRead + Unpin,
+{
+    read_exact_response(stream, &mut length_cipher[already_read..]).await?;
     let length =
         open_response_header_length(keys.payload_key(), keys.payload_iv(), &length_cipher)?;
     if length > MAX_RESPONSE_PLAINTEXT_HEADER_LEN {
@@ -400,16 +416,36 @@ pub(super) fn with_pending_response<S>(
     keys: VmessBodyKeys,
     expected_response_header: u8,
     budget: Duration,
+    response_start_timeout: Option<Duration>,
 ) -> impl AsyncRead + AsyncWrite + Unpin + Send
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (mut reader, writer) = split(stream);
     let response = ResponseReader::Pending(Box::pin(async move {
+        let mut length_cipher = [0; AEAD_LENGTH_CIPHERTEXT_LEN];
+        let already_read = if let Some(timeout) = response_start_timeout {
+            timed(
+                timeout,
+                "VMess response start",
+                read_exact_response(&mut reader, &mut length_cipher[..1]),
+            )
+            .await
+            .map_err(response_error)?;
+            1
+        } else {
+            0
+        };
         timed(
             budget,
             "VMess response",
-            read_response_header(&mut reader, &keys, expected_response_header),
+            read_response_header_remaining(
+                &mut reader,
+                &keys,
+                expected_response_header,
+                length_cipher,
+                already_read,
+            ),
         )
         .await
         .map_err(io::Error::other)?;

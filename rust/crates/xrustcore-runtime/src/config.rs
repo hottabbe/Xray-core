@@ -62,7 +62,7 @@ use crate::{
     dokodemo::Dokodemo,
     geo::GeoAssets,
     inbound::{HysteriaInbound, InboundConfig, Protocol, SocksUdpSettings},
-    mux_pool::{MuxPool, VlessMux},
+    mux_pool::{Multiplex, MuxPool},
     routing,
     stats::Traffic,
 };
@@ -313,6 +313,9 @@ fn parse_inbound(
             if let Some(timeout) = handshake(policy, 0) {
                 server.handshake_timeout = timeout;
             }
+            server.relay_timeout = connection_idle(policy, 0);
+            server.mux.connect_timeout = Some(server.handshake_timeout);
+            server.mux.xudp_proxy_udp_443 = xrustcore_mux::XudpProxyUdp443::Allow;
             Protocol::Vmess(server)
         }
         "xray.proxy.trojan.ServerConfig" => {
@@ -569,14 +572,8 @@ fn parse_outbound(
             parse_vless_outbound(settings.unpack()?, socket_strategy, stream, policy)?
         }
         "xray.proxy.vmess.outbound.Config" => {
-            let config = settings.unpack::<vmess::outbound::Config>()?;
-            if config
-                .multiplex
-                .as_ref()
-                .is_some_and(|mux| mux.max_inner_conns > 0 || mux.xudp_max_inner_conns > 0)
-            {
-                return Err("unsupported VMess outbound multiplex".into());
-            }
+            let mut config = settings.unpack::<vmess::outbound::Config>()?;
+            let mux = config.multiplex.take().map(parse_multiplex).transpose()?;
             let mut client = VmessClientConfig::try_from(config)?;
             client.resolved_security()?;
             let server = client
@@ -592,6 +589,7 @@ fn parse_outbound(
                 client,
                 strategy: DomainStrategy::try_from(socket_strategy.unwrap_or_default())?,
                 stream: Arc::new(stream),
+                mux,
             }))
         }
         "xray.proxy.trojan.ClientConfig" => {
@@ -771,7 +769,7 @@ fn parse_vless_outbound(
     stream: MemoryStreamConfig,
     policy: Option<&app::policy::Config>,
 ) -> SettingsResult<OutboundHandler> {
-    let mux = config.multiplex.map(parse_vless_multiplex).transpose()?;
+    let mux = config.multiplex.map(parse_multiplex).transpose()?;
     let server = config.vnext.ok_or("missing VLESS server (vnext)")?;
     let address = parse_address(server.address.ok_or("missing VLESS server address")?)?;
     let port = Port::try_from(server.port)?;
@@ -801,24 +799,22 @@ fn parse_vless_outbound(
     })))
 }
 
-fn parse_vless_multiplex(config: vless::Multiplex) -> SettingsResult<VlessMux> {
+fn parse_multiplex<S>(config: vless::Multiplex) -> SettingsResult<Multiplex<S>> {
     let max_streams = u32::try_from(config.max_inner_conns)
-        .map_err(|_| "VLESS multiplex maxInnerConns must be non-negative")?;
+        .map_err(|_| "multiplex maxInnerConns must be non-negative")?;
     let max_reuse = u32::try_from(config.max_reuse_times)
-        .map_err(|_| "VLESS multiplex maxReuseTimes must be non-negative")?;
+        .map_err(|_| "multiplex maxReuseTimes must be non-negative")?;
     let xudp_streams = u32::try_from(config.xudp_max_inner_conns)
-        .map_err(|_| "VLESS multiplex xudpMaxInnerConns must be non-negative")?;
+        .map_err(|_| "multiplex xudpMaxInnerConns must be non-negative")?;
     let xudp_reuse = u32::try_from(config.xudp_max_reuse_times)
-        .map_err(|_| "VLESS multiplex xudpMaxReuseTimes must be non-negative")?;
+        .map_err(|_| "multiplex xudpMaxReuseTimes must be non-negative")?;
     if config.hray_no_udp_mux && xudp_streams != 0 {
-        return Err(
-            "VLESS multiplex hrayNoUdpMux cannot be combined with xudpMaxInnerConns".into(),
-        );
+        return Err("multiplex hrayNoUdpMux cannot be combined with xudpMaxInnerConns".into());
     }
     let policy =
         xrustcore_mux::XudpProxyUdp443::parse(&config.xudp_proxy_udp443).ok_or_else(|| {
             format!(
-                "invalid VLESS multiplex xudpProxyUDP443 {:?}",
+                "invalid multiplex xudpProxyUDP443 {:?}",
                 config.xudp_proxy_udp443
             )
         })?;
@@ -827,7 +823,7 @@ fn parse_vless_multiplex(config: vless::Multiplex) -> SettingsResult<VlessMux> {
         xudp_proxy_udp_443: policy,
         ..xrustcore_mux::MuxOptions::client_default()
     };
-    Ok(VlessMux {
+    Ok(Multiplex {
         tcp: (max_streams != 0).then(|| MuxPool::new(max_streams, max_reuse, &options)),
         xudp: (xudp_streams != 0).then(|| MuxPool::new(xudp_streams, xudp_reuse, &options)),
         options,

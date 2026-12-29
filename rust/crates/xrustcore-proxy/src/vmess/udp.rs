@@ -14,6 +14,8 @@
 //! is handled by the Mux server/client in [`super::mux`]/`super::server`, not
 //! by the helpers in this module.
 
+use std::time::Duration;
+
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf, split};
 use xrustcore_mux::BoxStream as MuxBoxStream;
 use xrustcore_net::{Destination, Network};
@@ -470,9 +472,24 @@ where
 /// through immediately, so the caller can send a datagram to a Go Xray server
 /// that only flushes the response header together with its first reply.
 pub async fn connect_vmess_udp_optimistic<S>(
+    stream: S,
+    config: &VmessClientConfig,
+    target: Destination,
+) -> Result<VmessUdpStream<MuxBoxStream>, ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    connect_vmess_udp_optimistic_with_response_timeout(stream, config, target, None).await
+}
+
+/// Opens an optimistic VMess UDP session with an optional separate deadline
+/// for the first byte of the response, which may depend on the target's reply.
+/// The request write and remaining response header use `config.handshake_timeout`.
+pub async fn connect_vmess_udp_optimistic_with_response_timeout<S>(
     mut stream: S,
     config: &VmessClientConfig,
     target: Destination,
+    response_start_timeout: Option<Duration>,
 ) -> Result<VmessUdpStream<MuxBoxStream>, ProxyError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -484,6 +501,7 @@ where
         prepared.response_keys,
         prepared.response_header,
         config.handshake_timeout,
+        response_start_timeout,
     );
     let boxed: MuxBoxStream = Box::new(pending);
     let decoder = VmessBodyReader::new(prepared.security, config.option, &prepared.response_keys)?;

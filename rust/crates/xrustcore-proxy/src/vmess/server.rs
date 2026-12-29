@@ -14,14 +14,14 @@
 //!    - TCP (`0x01`): dial the destination (optionally after payload
 //!      inspection), write the AEAD response header and relay both directions
 //!      as a [`VmessStream`] with half-close support.
-//!    - UDP (`0x02`): open a wildcard UDP socket to the destination, write the
-//!      AEAD response header and relay one UDP datagram per VMess body chunk.
+//!    - UDP (`0x02`): dispatch to the destination through the configured UDP
+//!      connector or a direct socket, and relay one datagram per VMess chunk.
 //!    - Mux (`0x03`): write the AEAD response header and serve the decrypted
 //!      body stream as a `mux.cool` carrier (`VmessStream`), optionally with
 //!      UDP/XUDP sessions via the configured connector.
 //!
-//! Legacy MD5 authentication, the deterministic drainer, reverse mux and
-//! runtime integration are out of scope for this slice.
+//! Legacy MD5 authentication, the deterministic drainer and reverse mux
+//! are not implemented.
 
 use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -30,12 +30,10 @@ use std::{
 };
 
 use tokio::{
-    io::{
-        AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional, join, split,
-    },
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional, join, split},
     net::{TcpListener, UdpSocket, lookup_host},
 };
-use xrustcore_mux::{serve_mux, serve_mux_with_udp};
+use xrustcore_mux::{BoxUdpSession, serve_mux, serve_mux_with_udp};
 use xrustcore_net::{Address, Destination, Network, SocketError};
 use xrustcore_transport::PrefixedStream;
 
@@ -68,10 +66,10 @@ const AEAD_LENGTH_CIPHERTEXT_LEN: usize = 2 + super::AEAD_TAG_LEN;
 ///   header and relays both directions as a [`VmessStream`]. If the connector
 ///   inspects payload, the response is sent before dialing so clients that
 ///   wait for it can begin sending target traffic.
-/// - UDP resolves/binds a wildcard UDP socket to the request destination,
-///   writes the AEAD response header and relays datagrams one per VMess body
-///   chunk (Go `TransferTypePacket`). Datagram boundaries are preserved; empty
-///   and oversized replies are skipped like Go's packet writer.
+/// - UDP uses the configured UDP connector, or binds a direct socket to send
+///   to the request destination. It writes the AEAD response header and relays
+///   datagrams one per VMess body chunk (Go `TransferTypePacket`). Empty and
+///   oversized replies are skipped like Go's packet writer.
 /// - Mux writes the AEAD response header and serves the decrypted body stream
 ///   with `xrustcore-mux`. TCP logical streams use `connector`; UDP/XUDP
 ///   sessions use `config.udp_connector` when configured, otherwise receive
@@ -158,11 +156,17 @@ where
             if destination.network != Network::Udp {
                 return Err(ProxyError::Unsupported("VMess UDP destination"));
             }
-            let (socket, peer) = timed(
-                config.handshake_timeout,
-                "dial",
-                open_udp_socket(&destination),
-            )
+            let target = timed(config.handshake_timeout, "dial", async {
+                match &config.udp_connector {
+                    Some(connector) => Ok(UdpTarget::Routed(
+                        connector.connect_udp(destination.clone()).await?,
+                    )),
+                    None => {
+                        let (socket, peer) = open_udp_socket(&destination).await?;
+                        Ok(UdpTarget::Direct(socket, peer))
+                    }
+                }
+            })
             .await?;
 
             write_response_header(
@@ -179,7 +183,7 @@ where
             timed(
                 config.relay_timeout,
                 "relay",
-                relay_udp(packet_reader, packet_writer, socket, peer),
+                relay_udp(packet_reader, packet_writer, target, destination),
             )
             .await
         }
@@ -291,15 +295,15 @@ where
 
 /// Relays VMess UDP packets between the body stream and one fixed UDP peer.
 ///
-/// Each received chunk is one datagram sent to `peer`; each socket datagram is
+/// Each received chunk is one datagram sent to the fixed destination; each reply is
 /// encoded as one VMess chunk back to the client. Empty and oversized replies
 /// are skipped like Go's packet writer. A final empty chunk or clean EOF ends
 /// the session; errors close both directions.
 async fn relay_udp<R, W>(
     mut reader: VmessPacketReader<R>,
     mut writer: VmessPacketWriter<W>,
-    socket: UdpSocket,
-    peer: SocketAddr,
+    target: UdpTarget,
+    destination: Destination,
 ) -> Result<(), ProxyError>
 where
     R: AsyncRead + Unpin,
@@ -315,14 +319,14 @@ where
                 match packet? {
                     Some(payload) => {
                         if !payload.is_empty() {
-                            socket.send_to(&payload, peer).await?;
+                            target.send(&destination, &payload).await?;
                         }
                     }
                     None => return Ok(()),
                 }
             }
-            received = socket.recv_from(&mut recv_buf) => {
-                let (length, _source) = received?;
+            received = target.recv(&mut recv_buf) => {
+                let length = received?;
                 if length == 0 || length > max_payload {
                     continue;
                 }
@@ -331,6 +335,30 @@ where
                 };
                 writer.send_packet(payload).await?;
             }
+        }
+    }
+}
+
+enum UdpTarget {
+    Direct(UdpSocket, SocketAddr),
+    Routed(BoxUdpSession),
+}
+
+impl UdpTarget {
+    async fn send(&self, destination: &Destination, payload: &[u8]) -> Result<(), ProxyError> {
+        match self {
+            Self::Direct(socket, peer) => {
+                socket.send_to(payload, peer).await?;
+            }
+            Self::Routed(session) => session.send_to(destination, payload).await?,
+        }
+        Ok(())
+    }
+
+    async fn recv(&self, buf: &mut [u8]) -> Result<usize, ProxyError> {
+        match self {
+            Self::Direct(socket, _) => Ok(socket.recv_from(buf).await?.0),
+            Self::Routed(session) => Ok(session.recv_from(buf).await?.0),
         }
     }
 }
