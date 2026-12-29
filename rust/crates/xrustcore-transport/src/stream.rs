@@ -98,11 +98,11 @@ pub type BoxStream = Box<dyn AsyncStream>;
 
 /// Time the entire operation, not just the final socket or handshake step.
 /// An already cancelled context takes precedence over a zero budget.
-pub(crate) async fn with_budget(
+pub(crate) async fn with_budget<T>(
     cancel: &CancellationToken,
     budget: Duration,
-    operation: impl Future<Output = Result<BoxStream, TransportError>>,
-) -> Result<BoxStream, TransportError> {
+    operation: impl Future<Output = Result<T, TransportError>>,
+) -> Result<T, TransportError> {
     if budget.is_zero() && !cancel.is_cancelled() {
         return Err(TransportError::TimedOut(budget));
     }
@@ -159,7 +159,7 @@ pub trait Listener: Send {
 
     /// Accepts one connection. Dropping this future leaves the listener usable.
     /// Connections already returned are owned independently of the listener.
-    /// A peer's failed TLS handshake is a per-connection error; callers can
+    /// A peer's failed TLS or HTTP handshake is a per-connection error; callers can
     /// continue accepting on the same listener.
     async fn accept(&mut self) -> Result<BoxStream, TransportError>;
 }

@@ -17,6 +17,7 @@ pub use xrustcore_proto::xray::transport::internet::StreamConfig;
 pub fn unified_protocol_name(name: &str) -> &str {
     match name {
         "" | "tcp" => "raw",
+        "ws" => "websocket",
         "splithttp" => "xhttp",
         other => other,
     }

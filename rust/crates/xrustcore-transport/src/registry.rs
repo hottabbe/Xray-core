@@ -4,18 +4,18 @@ use xrustcore_core::{DuplicateName, FactoryRegistry};
 
 use crate::{
     BoxStream, DialContext, ListenContext, Listener, StreamDialer, StreamListener, TransportError,
-    raw::RawTransport, unified_protocol_name,
+    raw::RawTransport, unified_protocol_name, upgrade::Upgrade,
 };
 
 pub trait Transport: StreamDialer + StreamListener {}
 
 impl<T: StreamDialer + StreamListener> Transport for T {}
 
-/// Instance-local transport registry with RAW built in. Other protocols
-/// (for example `websocket`, `grpc`, `xhttp` and `chimera`) can be registered
-/// by callers; until then they return [`TransportError::UnsupportedTransport`].
+/// Instance-local transport registry with RAW, WebSocket and HTTPUpgrade built in.
 pub struct TransportRegistry {
     raw: Arc<dyn Transport>,
+    websocket: Arc<dyn Transport>,
+    httpupgrade: Arc<dyn Transport>,
     extensions: FactoryRegistry<dyn Transport>,
 }
 
@@ -29,6 +29,8 @@ impl TransportRegistry {
     pub fn new() -> Self {
         Self {
             raw: Arc::new(RawTransport),
+            websocket: Arc::new(Upgrade::WebSocket),
+            httpupgrade: Arc::new(Upgrade::HttpUpgrade),
             extensions: FactoryRegistry::new(),
         }
     }
@@ -39,7 +41,7 @@ impl TransportRegistry {
         transport: Arc<dyn Transport>,
     ) -> Result<(), TransportError> {
         let name = unified_protocol_name(name);
-        if name == "raw" {
+        if self.get(name).is_some() {
             return Err(DuplicateName(name.to_owned()).into());
         }
         self.extensions.register(name, transport)?;
@@ -49,6 +51,8 @@ impl TransportRegistry {
     pub fn get(&self, name: &str) -> Option<Arc<dyn Transport>> {
         match unified_protocol_name(name) {
             "raw" => Some(Arc::clone(&self.raw)),
+            "websocket" => Some(Arc::clone(&self.websocket)),
+            "httpupgrade" => Some(Arc::clone(&self.httpupgrade)),
             name => self.extensions.get(name),
         }
     }

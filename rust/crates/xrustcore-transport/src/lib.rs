@@ -1,10 +1,11 @@
-//! Byte-stream transports built on Tokio. RAW supports TCP and Unix sockets with optional TLS.
+//! Tokio byte streams: RAW, WebSocket and HTTPUpgrade, with optional TLS.
 
 mod config;
 pub mod raw;
 mod registry;
 mod stream;
 pub mod tls;
+mod upgrade;
 
 use std::{io, time::Duration};
 
@@ -43,6 +44,10 @@ pub enum TransportError {
     Certificate(String),
     #[error("TLS handshake failed: {0}")]
     TlsHandshake(#[source] io::Error),
+    #[error("HTTP upgrade failed: {0}")]
+    Upgrade(&'static str),
+    #[error("HTTP upgrade rejected: HTTP {0}")]
+    HttpStatus(u16),
     #[error("transport task failed: {0}")]
     Task(#[from] tokio::task::JoinError),
     #[error("invalid stream address: {0}")]
