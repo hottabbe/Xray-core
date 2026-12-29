@@ -1,9 +1,7 @@
 use std::{
-    collections::VecDeque,
     future::poll_fn,
-    net::IpAddr,
     pin::Pin,
-    sync::{Arc, Weak, atomic::Ordering},
+    sync::{Arc, atomic::Ordering},
     task::Poll,
 };
 
@@ -12,9 +10,8 @@ use http::{
     Request, Uri, Version,
     header::{CONTENT_TYPE, TE, USER_AGENT},
 };
-use tokio::sync::Mutex;
 use xrustcore_core::async_trait;
-use xrustcore_net::{Address, AddressFamilyPreference, Destination, DomainStrategy};
+use xrustcore_net::Address;
 
 use super::{
     CONNECTION_WINDOW, CONTENT, Grpc, MAX_HEADERS, Mode, Settings,
@@ -22,60 +19,14 @@ use super::{
     stream::Stream,
 };
 use crate::{
-    BoxStream, DialContext, MemoryStreamConfig, SecurityType, StreamDialer, TransportError,
-    http_common::{authority, take_xff},
+    BoxStream, DialContext, SecurityType, StreamDialer, TransportError,
+    http_common::{Endpoints, authority, take_xff},
     raw,
     stream::with_budget,
     tls,
 };
 
-type Slot = Arc<Mutex<Option<Client>>>;
-
-struct Entry {
-    config: Weak<MemoryStreamConfig>,
-    destination: Destination,
-    resolved: Option<IpAddr>,
-    family: AddressFamilyPreference,
-    strategy: DomainStrategy,
-    slot: Slot,
-}
-
-/// One connection per dialer configuration and endpoint. A Weak key prevents
-/// sharing across trust policies, even if Arc::make_mut changes a config.
-#[derive(Default)]
-pub(super) struct Pool(Mutex<VecDeque<Entry>>);
-
-impl Pool {
-    async fn slot(&self, ctx: &DialContext) -> Slot {
-        let config = Arc::downgrade(&ctx.stream_config);
-        let mut entries = self.0.lock().await;
-        entries.retain(|entry| entry.config.strong_count() != 0);
-        let existing = entries
-            .iter()
-            .position(|entry| {
-                entry.config.ptr_eq(&config)
-                    && entry.destination == ctx.destination
-                    && entry.resolved == ctx.resolved_addr
-                    && entry.family == ctx.address_family
-                    && entry.strategy == ctx.resolve_strategy
-            })
-            .and_then(|i| entries.remove(i));
-        if entries.len() == 64 {
-            entries.pop_front(); // active RPCs retain their own h2 handles
-        }
-        let entry = existing.unwrap_or_else(|| Entry {
-            config,
-            destination: ctx.destination.clone(),
-            resolved: ctx.resolved_addr,
-            family: ctx.address_family,
-            strategy: ctx.resolve_strategy,
-            slot: Slot::default(),
-        });
-        let slot = entry.slot.clone();
-        entries.push_back(entry);
-        slot
-    }
-}
+pub(super) type Pool = Endpoints<Option<Client>>;
 
 #[async_trait]
 impl StreamDialer for Grpc {
@@ -102,7 +53,7 @@ impl StreamDialer for Grpc {
     }
 }
 
-struct Client {
+pub(super) struct Client {
     sender: SendRequest<Data>,
     request: Request<()>,
     mode: Mode,

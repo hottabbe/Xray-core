@@ -1,12 +1,27 @@
 //! HTTP/1 upgrade and HTTP/2 tunnels share the same socket metadata and defaults.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+pub(crate) mod headers;
 
-use http::uri::Authority;
+use std::{
+    collections::VecDeque,
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Weak},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use http::{HeaderMap, uri::Authority};
+use tokio::{
+    sync::{Mutex, mpsc},
+    task::JoinHandle,
+};
+use xrustcore_core::async_trait;
+use xrustcore_net::{AddressFamilyPreference, Destination, DomainStrategy};
 use xrustcore_proto::xray::transport::internet::{HappyEyeballsConfig, SocketConfig};
+use xrustcore_session::CancellationToken;
 
 use crate::{
-    AsyncStream, StreamAddr,
+    AsyncStream, BoxStream, DialContext, ListenContext, Listener, MemoryStreamConfig, StreamAddr,
+    TransportError, raw,
     tls::{TlsInfo, TlsVersion},
 };
 
@@ -27,6 +42,15 @@ pub(crate) fn take_xff(opts: &mut SocketConfig) -> Vec<String> {
         opts.happy_eyeballs = None;
     }
     std::mem::take(&mut opts.trusted_x_forwarded_for)
+}
+
+pub(crate) fn forwarded(headers: &HeaderMap, trusted: &[String]) -> Option<StreamAddr> {
+    if !trusted.iter().any(|name| headers.contains_key(name)) {
+        return None;
+    }
+    let value = headers.get("x-forwarded-for")?.to_str().ok()?;
+    let ip = value.split(',').next()?.trim().parse().ok()?;
+    Some(StreamAddr::Ip(SocketAddr::new(ip, 0)))
 }
 
 pub(crate) fn days() -> u64 {
@@ -96,4 +120,124 @@ impl Metadata {
             resumed: tls.resumed,
         })
     }
+}
+
+struct Entry<T> {
+    config: Weak<MemoryStreamConfig>,
+    destination: Destination,
+    resolved: Option<IpAddr>,
+    family: AddressFamilyPreference,
+    strategy: DomainStrategy,
+    slot: Arc<Mutex<T>>,
+}
+
+/// Bounded, registry-local lookup. A Weak key prevents sharing across
+/// trust policies, even if Arc::make_mut changes a config.
+#[derive(Default)]
+pub(crate) struct Endpoints<T>(Mutex<VecDeque<Entry<T>>>);
+
+impl<T: Default> Endpoints<T> {
+    pub(crate) async fn slot(&self, ctx: &DialContext) -> Arc<Mutex<T>> {
+        let config = Arc::downgrade(&ctx.stream_config);
+        let mut entries = self.0.lock().await;
+        entries.retain(|entry| entry.config.strong_count() != 0);
+        let existing = entries
+            .iter()
+            .position(|entry| {
+                entry.config.ptr_eq(&config)
+                    && entry.destination == ctx.destination
+                    && entry.resolved == ctx.resolved_addr
+                    && entry.family == ctx.address_family
+                    && entry.strategy == ctx.resolve_strategy
+            })
+            .and_then(|i| entries.remove(i));
+        if entries.len() == 64 {
+            entries.pop_front(); // active streams retain their own h2 handles
+        }
+        let entry = existing.unwrap_or_else(|| Entry {
+            config,
+            destination: ctx.destination.clone(),
+            resolved: ctx.resolved_addr,
+            family: ctx.address_family,
+            strategy: ctx.resolve_strategy,
+            slot: Arc::default(),
+        });
+        let slot = entry.slot.clone();
+        entries.push_back(entry);
+        slot
+    }
+}
+
+pub(crate) type Accepted = Result<BoxStream, TransportError>;
+
+struct Incoming {
+    local: StreamAddr,
+    cancel: CancellationToken,
+    streams: Arc<Mutex<mpsc::Receiver<Accepted>>>,
+    acceptor: JoinHandle<()>,
+}
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+#[async_trait]
+impl Listener for Incoming {
+    fn local_addr(&self) -> &StreamAddr {
+        &self.local
+    }
+
+    async fn accept(&mut self) -> Accepted {
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Err(TransportError::Cancelled),
+            item = async { self.streams.lock().await.recv().await } => item.unwrap_or(Err(TransportError::Cancelled)),
+        }
+    }
+
+    async fn close(mut self: Box<Self>) {
+        self.cancel.cancel();
+        let _ = (&mut self.acceptor).await;
+    }
+}
+
+/// Keep accepting physical connections even while the application is
+/// servicing a logical stream (e.g. a second socket carrying its upload).
+pub(crate) async fn multiplex(
+    mut ctx: ListenContext,
+    server: impl FnOnce(mpsc::Sender<Accepted>, CancellationToken) -> Arc<dyn raw::Acceptor>,
+) -> Result<Box<dyn Listener>, TransportError> {
+    let (tx, rx) = mpsc::channel(32);
+    let streams = Arc::new(Mutex::new(rx));
+    let cancel = ctx.cancel.child_token();
+    ctx.cancel = cancel.clone();
+    let mut raw = raw::listen(ctx, Some(server(tx.clone(), cancel.clone()))).await?;
+    let local = raw.local_addr().clone();
+    let cancelled = cancel.clone();
+    let queue = streams.clone();
+    let acceptor = tokio::spawn(async move {
+        tokio::select! {
+            () = cancelled.cancelled() => (),
+            () = async {
+                loop {
+                    if tx.send(raw.accept().await).await.is_err() {
+                        break;
+                    }
+                }
+            } => (),
+        }
+        raw.close().await;
+        // Drop queued streams even when the caller retains a cancelled listener.
+        let mut queue = queue.lock().await;
+        queue.close();
+        while queue.try_recv().is_ok() {}
+    });
+    Ok(Box::new(Incoming {
+        local,
+        cancel,
+        streams,
+        acceptor,
+    }))
 }

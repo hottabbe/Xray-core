@@ -277,7 +277,18 @@ async fn registry_lookup_duplicate_and_unimplemented_protocols() {
         &registry.get("ws").unwrap(),
         &registry.get("websocket").unwrap()
     ));
-    for name in ["ws", "websocket", "httpupgrade", "grpc"] {
+    assert!(Arc::ptr_eq(
+        &registry.get("xhttp").unwrap(),
+        &registry.get("splithttp").unwrap()
+    ));
+    for name in [
+        "ws",
+        "websocket",
+        "httpupgrade",
+        "grpc",
+        "xhttp",
+        "splithttp",
+    ] {
         assert!(registry.get(name).is_some());
         assert!(matches!(
             registry.register(name, Arc::new(RawTransport)),
@@ -285,13 +296,7 @@ async fn registry_lookup_duplicate_and_unimplemented_protocols() {
         ));
     }
     let endpoint: Destination = "127.0.0.1:0".parse().unwrap();
-    for (name, canonical) in [
-        ("gun", "gun"),
-        ("xhttp", "xhttp"),
-        ("splithttp", "xhttp"),
-        ("chimera", "chimera"),
-        ("mkcp", "mkcp"),
-    ] {
+    for (name, canonical) in [("gun", "gun"), ("chimera", "chimera"), ("mkcp", "mkcp")] {
         assert!(registry.get(name).is_none());
         let config = Arc::new(MemoryStreamConfig {
             protocol_name: name.into(),
@@ -306,12 +311,10 @@ async fn registry_lookup_duplicate_and_unimplemented_protocols() {
             Err(TransportError::UnsupportedTransport(name)) if name == canonical
         ));
     }
-    registry
-        .register("splithttp", Arc::new(RawTransport))
-        .unwrap();
-    assert!(registry.get("xhttp").is_some());
+    registry.register("custom", Arc::new(RawTransport)).unwrap();
+    assert!(registry.get("custom").is_some());
     assert!(matches!(
-        registry.register("xhttp", Arc::new(RawTransport)),
+        registry.register("custom", Arc::new(RawTransport)),
         Err(TransportError::DuplicateTransport(_))
     ));
 }

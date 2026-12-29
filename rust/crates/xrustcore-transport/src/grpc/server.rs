@@ -1,17 +1,14 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::sync::Arc;
 
 use h2::{
     Reason, RecvStream,
     server::{self, SendResponse},
 };
 use http::{
-    HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Version,
+    HeaderValue, Method, Request, Response, StatusCode, Version,
     header::{CONTENT_TYPE, TE},
 };
-use tokio::{
-    sync::{Mutex, mpsc},
-    task::JoinHandle,
-};
+use tokio::sync::mpsc;
 use xrustcore_core::async_trait;
 use xrustcore_session::CancellationToken;
 
@@ -23,45 +20,12 @@ use super::{
     valid_content,
 };
 use crate::{
-    BoxStream, ListenContext, Listener, StreamAddr, StreamListener, TransportError,
-    http_common::take_xff, raw,
+    BoxStream, ListenContext, Listener, StreamListener, TransportError,
+    http_common::{Accepted, forwarded, multiplex, take_xff},
+    raw,
 };
 
-type Accepted = Result<BoxStream, TransportError>;
 type Channel = server::Connection<Socket, Data>;
-
-struct Incoming {
-    local: StreamAddr,
-    cancel: CancellationToken,
-    streams: Arc<Mutex<mpsc::Receiver<Accepted>>>,
-    acceptor: JoinHandle<()>,
-}
-
-impl Drop for Incoming {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-    }
-}
-
-#[async_trait]
-impl Listener for Incoming {
-    fn local_addr(&self) -> &StreamAddr {
-        &self.local
-    }
-
-    async fn accept(&mut self) -> Accepted {
-        tokio::select! {
-            biased;
-            () = self.cancel.cancelled() => Err(TransportError::Cancelled),
-            item = async { self.streams.lock().await.recv().await } => item.unwrap_or(Err(TransportError::Cancelled)),
-        }
-    }
-
-    async fn close(mut self: Box<Self>) {
-        self.cancel.cancel();
-        let _ = (&mut self.acceptor).await;
-    }
-}
 
 #[derive(Clone)]
 struct Server {
@@ -84,46 +48,15 @@ impl StreamListener for Grpc {
         } else {
             Vec::new()
         };
-        let (tx, rx) = mpsc::channel(32);
-        let streams = Arc::new(Mutex::new(rx));
-        let cancel = ctx.cancel.child_token();
-        ctx.cancel = cancel.clone();
-        let server = Server {
-            settings,
-            trusted: trusted.into(),
-            streams: tx.clone(),
-            cancel: cancel.clone(),
-        };
-        let mut raw = raw::listen(ctx, Some(Arc::new(server))).await?;
-        let local = raw.local_addr().clone();
-        let cancelled = cancel.clone();
-        let queue = streams.clone();
-        // RAW limits concurrent TLS + preface + first request handshakes.
-        // The multiplexing acceptor takes ownership of all successful sockets.
-        let acceptor = tokio::spawn(async move {
-            tokio::select! {
-                () = cancelled.cancelled() => (),
-                () = async {
-                    loop {
-                        if tx.send(raw.accept().await).await.is_err() {
-                            break;
-                        }
-                    }
-                } => (),
-            }
-            raw.close().await;
-            // Cancel queued, as yet unclaimed RPCs even when the caller
-            // retains a cancelled listener without polling accept again.
-            let mut queue = queue.lock().await;
-            queue.close();
-            while queue.try_recv().is_ok() {}
-        });
-        Ok(Box::new(Incoming {
-            local,
-            cancel,
-            streams,
-            acceptor,
-        }))
+        multiplex(ctx, |streams, cancel| {
+            Arc::new(Server {
+                settings,
+                trusted: trusted.into(),
+                streams,
+                cancel,
+            })
+        })
+        .await
     }
 }
 
@@ -222,7 +155,7 @@ impl Server {
         let Ok(permit) = self.streams.try_reserve() else {
             return reject(respond, StatusCode::OK, "8", "accept queue full");
         };
-        let peer = self.forwarded(headers);
+        let peer = forwarded(headers, &self.trusted);
         if let Ok(send) = respond.send_response(response(), false) {
             permit.send(Ok(Stream::server(
                 shared.clone(),
@@ -232,15 +165,6 @@ impl Server {
                 peer,
             )));
         }
-    }
-
-    fn forwarded(&self, headers: &HeaderMap) -> Option<StreamAddr> {
-        if !self.trusted.iter().any(|name| headers.contains_key(name)) {
-            return None;
-        }
-        let value = headers.get("x-forwarded-for")?.to_str().ok()?;
-        let ip = value.split(',').next()?.trim().parse().ok()?;
-        Some(StreamAddr::Ip(SocketAddr::new(ip, 0)))
     }
 }
 

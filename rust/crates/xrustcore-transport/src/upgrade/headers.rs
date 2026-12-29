@@ -1,13 +1,13 @@
 use std::collections::{HashMap, HashSet};
 
 use http::{HeaderName, HeaderValue};
-use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
+use percent_encoding::utf8_percent_encode;
 use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
 use xrustcore_util::{base64, fill_random};
 
 use super::{Settings, TransportError, Upgrade};
 pub(super) use crate::http_common::authority;
-use crate::http_common::{browser_agent, chrome_version, days};
+use crate::http_common::headers::{ESCAPE, GO_PATH, Profile, defaults, insert};
 
 pub(super) const KEY: &str = "Sec-WebSocket-Key";
 pub(super) const VERSION: &str = "Sec-WebSocket-Version";
@@ -74,29 +74,6 @@ pub(super) struct Request {
 
 // HTTPUpgrade puts the entire normalized string in url.URL.Path, whereas
 // gorilla/websocket parses a URI containing a separate query string.
-const ESCAPE: &AsciiSet = &CONTROLS
-    .add(b' ')
-    .add(b'"')
-    .add(b'#')
-    .add(b'<')
-    .add(b'>')
-    .add(b'\\')
-    .add(b'^')
-    .add(b'`')
-    .add(b'{')
-    .add(b'|')
-    .add(b'}');
-const GO_PATH: &AsciiSet = &ESCAPE
-    .add(b'%')
-    .add(b'?')
-    .add(b'!')
-    .add(b'\'')
-    .add(b'(')
-    .add(b')')
-    .add(b'*')
-    .add(b'[')
-    .add(b']');
-
 pub(super) fn request(
     settings: &Settings,
     host: &str,
@@ -111,7 +88,13 @@ pub(super) fn request(
     };
     let mut bytes = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n");
     let mut values = settings.headers.clone();
-    defaults(&mut values, settings.protocol);
+    defaults(
+        &mut values,
+        match settings.protocol {
+            Upgrade::WebSocket => Profile::WebSocket,
+            Upgrade::HttpUpgrade => Profile::HttpUpgrade,
+        },
+    );
     let get = |name: &str| values.iter().find(|(k, _)| k.eq_ignore_ascii_case(name));
     let key = if let Some((_, key)) = get(KEY) {
         key.clone()
@@ -156,87 +139,4 @@ pub(super) fn request(
         key,
         protocol,
     })
-}
-
-fn insert(values: &mut HashMap<String, String>, name: &str, value: &str) {
-    if !values.keys().any(|k| k.eq_ignore_ascii_case(name)) {
-        values.insert(name.to_owned(), value.to_owned());
-    }
-}
-
-// common/utils/browser.go, TryDefaultHeadersWith(..., "ws"). As in the M1
-// HTTP header builder use the start of the rollout, without CPU-specific lag.
-fn defaults(values: &mut HashMap<String, String>, protocol: Upgrade) {
-    let ua = values
-        .keys()
-        .find(|k| k.eq_ignore_ascii_case("user-agent"))
-        .cloned()
-        .unwrap_or_else(|| "User-Agent".to_owned());
-    let browser = values.get(&ua).map(String::as_str).unwrap_or("chrome");
-    let days = days();
-    let safari = browser == "safari";
-    let agent = match browser {
-        "chrome" | "edge" => {
-            let edge = browser == "edge";
-            let agent = browser_agent(browser, days);
-            let major = chrome_version(days);
-            insert(values, "Sec-CH-UA", &hints(major, edge));
-            insert(values, "Sec-CH-UA-Mobile", "?0");
-            insert(values, "Sec-CH-UA-Platform", "\"Windows\"");
-            insert(values, "DNT", "1");
-            agent
-        }
-        "firefox" => browser_agent(browser, days),
-        "safari" => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.1 Safari/605.1.15".to_owned(),
-        "golang" => {
-            values.remove(&ua);
-            if protocol == Upgrade::HttpUpgrade {
-                insert(values, "User-Agent", "Go-http-client/1.1");
-            }
-            return;
-        }
-        "curl" => {
-            values.insert(ua, format!("curl/8.{}.0", days.saturating_sub(19436 + 60) / 57));
-            return;
-        }
-        _ => return,
-    };
-    values.insert(ua, agent);
-    for (name, value) in [
-        ("Accept-Language", "en-US,en;q=0.9"),
-        ("Sec-Fetch-Mode", "websocket"),
-        ("Sec-Fetch-Dest", if safari { "websocket" } else { "empty" }),
-        ("Sec-Fetch-Site", "same-origin"),
-        ("Cache-Control", "no-cache"),
-        ("Pragma", "no-cache"),
-        ("Accept", "*/*"),
-    ] {
-        insert(values, name, value);
-    }
-}
-
-fn hints(major: usize, edge: bool) -> String {
-    const SEP: &[u8] = b" (:-./);=?_";
-    let a = SEP[major % SEP.len()] as char;
-    let b = SEP[(major + 1) % SEP.len()] as char;
-    let version = [8, 99, 24][major % 3];
-    let brand = if edge {
-        "Microsoft Edge"
-    } else {
-        "Google Chrome"
-    };
-    let order = [
-        [0, 1, 2],
-        [0, 2, 1],
-        [1, 0, 2],
-        [1, 2, 0],
-        [2, 0, 1],
-        [2, 1, 0],
-    ];
-    let [grease, chromium, product] = order[major % order.len()];
-    let mut hints = [const { String::new() }; 3];
-    hints[grease] = format!(r#""Not{a}A{b}Brand";v="{version}""#);
-    hints[chromium] = format!(r#""Chromium";v="{major}""#);
-    hints[product] = format!(r#""{brand}";v="{major}""#);
-    hints.join(", ")
 }
