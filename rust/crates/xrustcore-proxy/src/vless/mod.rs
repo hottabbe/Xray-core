@@ -6,6 +6,7 @@ pub mod encryption;
 pub mod mux;
 pub mod server;
 mod uuid;
+pub mod vision;
 
 pub use client::{VlessClientConfig, VlessUdpStream, connect_vless, connect_vless_udp};
 pub use encoding::{
