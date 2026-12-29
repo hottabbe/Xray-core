@@ -5,6 +5,7 @@ members = [
     "crates/xrustcore-buf",
     "crates/xrustcore-net",
     "crates/xrustcore-dns",
+    "crates/xrustcore-geodata",
     "crates/xrustcore-session",
     "crates/xrustcore-util",
     "crates/xrustcore-config",
@@ -25,6 +26,7 @@ publish = false
 [workspace.dependencies]
 xrustcore-core = { path = "crates/xrustcore-core" }
 xrustcore-dns = { path = "crates/xrustcore-dns" }
+xrustcore-geodata = { path = "crates/xrustcore-geodata" }
 xrustcore-net = { path = "crates/xrustcore-net" }
 xrustcore-proto = { path = "crates/xrustcore-proto" }
 xrustcore-session = { path = "crates/xrustcore-session" }
@@ -41,6 +43,7 @@ prost = "0.14"
 prost-build = { version = "0.14", default-features = false }
 prost-reflect = "0.16"
 protox = "0.10"
+regex = "1"
 serde = "1"
 serde_json = "1"
 serde_yaml_ng = "0.10"

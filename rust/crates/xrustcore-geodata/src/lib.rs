@@ -1,0 +1,233 @@
+//! Load GeoIP and GeoSite protobuf assets into immutable matchers.
+
+mod ip;
+mod site;
+
+use std::collections::{HashMap, hash_map::Entry};
+use std::io;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+
+use prost::Message;
+use thiserror::Error;
+
+pub use ip::GeoIpMatcher;
+pub use site::GeoSiteMatcher;
+pub use xrustcore_proto::xray::common::geodata::{
+    Cidr, Domain, GeoIp, GeoIpList, GeoSite, GeoSiteList, domain,
+};
+
+/// Failure to load or compile a GeoIP or GeoSite database.
+#[derive(Debug, Error)]
+pub enum GeoDataError {
+    #[error("could not read {dataset} file {path:?}: {source}")]
+    Read {
+        dataset: &'static str,
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("could not decode {dataset} protobuf: {source}")]
+    Decode {
+        dataset: &'static str,
+        #[source]
+        source: prost::DecodeError,
+    },
+    #[error("{dataset} entry #{index} has an empty code")]
+    EmptyCode { dataset: &'static str, index: usize },
+    #[error("duplicate {dataset} code {code:?}")]
+    DuplicateCode { dataset: &'static str, code: String },
+    #[error("could not compile {dataset} entry {code:?}: {source}")]
+    InvalidEntry {
+        dataset: &'static str,
+        code: String,
+        #[source]
+        source: MatcherError,
+    },
+}
+
+/// Invalid data in an individual matcher's input list. Indices are zero-based.
+#[derive(Debug, Error)]
+pub enum MatcherError {
+    #[error("CIDR #{index} has {length} address bytes; expected 4 or 16")]
+    IpLength { index: usize, length: usize },
+    #[error("CIDR #{index} has prefix length {prefix}; maximum is {max}")]
+    IpPrefix { index: usize, prefix: u32, max: u32 },
+    #[error("domain pattern #{index} has unknown type {kind}")]
+    DomainType { index: usize, kind: i32 },
+    #[error("domain pattern #{index} is empty or invalid: {pattern:?}")]
+    DomainPattern { index: usize, pattern: String },
+    #[error("invalid regex in domain pattern #{index}: {source}")]
+    Regex {
+        index: usize,
+        #[source]
+        source: regex::Error,
+    },
+}
+
+/// Named GeoIP matchers. Codes are compared case-insensitively in ASCII.
+#[derive(Debug, Default)]
+pub struct GeoIpDb {
+    matchers: HashMap<String, GeoIpMatcher>,
+}
+
+impl GeoIpDb {
+    /// Decode and compile a protobuf GeoIPList. Empty bytes are a valid empty list.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, GeoDataError> {
+        Self::from_list(decode("GeoIP", bytes)?)
+    }
+
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, GeoDataError> {
+        Self::from_bytes(&read("GeoIP", path.as_ref())?)
+    }
+
+    pub fn from_list(list: GeoIpList) -> Result<Self, GeoDataError> {
+        let entries = list.entry.into_iter().map(|entry| {
+            let GeoIp {
+                code,
+                cidr,
+                reverse_match,
+            } = entry;
+            (code, (cidr, reverse_match))
+        });
+        let matchers = compile_entries("GeoIP", entries, |(cidrs, reverse)| {
+            GeoIpMatcher::new(cidrs, reverse)
+        })?;
+        Ok(Self { matchers })
+    }
+
+    pub fn get(&self, code: &str) -> Option<&GeoIpMatcher> {
+        self.matchers.get(normalize_ascii(code).as_ref())
+    }
+}
+
+/// Named GeoSite matchers. Codes are compared case-insensitively in ASCII.
+#[derive(Debug, Default)]
+pub struct GeoSiteDb {
+    matchers: HashMap<String, GeoSiteMatcher>,
+}
+
+impl GeoSiteDb {
+    /// Decode and compile a protobuf GeoSiteList. Empty bytes are a valid empty list.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, GeoDataError> {
+        Self::from_list(decode("GeoSite", bytes)?)
+    }
+
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, GeoDataError> {
+        Self::from_bytes(&read("GeoSite", path.as_ref())?)
+    }
+
+    pub fn from_list(list: GeoSiteList) -> Result<Self, GeoDataError> {
+        let entries = list
+            .entry
+            .into_iter()
+            .map(|entry| (entry.code, entry.domain));
+        let matchers = compile_entries("GeoSite", entries, GeoSiteMatcher::new)?;
+        Ok(Self { matchers })
+    }
+
+    pub fn get(&self, code: &str) -> Option<&GeoSiteMatcher> {
+        self.matchers.get(normalize_ascii(code).as_ref())
+    }
+}
+
+/// A snapshot of both databases, suitable for sharing between router threads.
+///
+/// Lookups take bare asset codes (e.g. `cn` or `private`). Config syntax
+/// such as `geoip:`, `geosite:`, and `!` is interpreted by the caller.
+#[derive(Debug, Default)]
+pub struct GeoData {
+    ip: GeoIpDb,
+    site: GeoSiteDb,
+}
+
+impl GeoData {
+    pub fn new(ip: GeoIpDb, site: GeoSiteDb) -> Self {
+        Self { ip, site }
+    }
+
+    pub fn from_bytes(geoip: &[u8], geosite: &[u8]) -> Result<Self, GeoDataError> {
+        Ok(Self::new(
+            GeoIpDb::from_bytes(geoip)?,
+            GeoSiteDb::from_bytes(geosite)?,
+        ))
+    }
+
+    pub fn from_files(
+        geoip: impl AsRef<Path>,
+        geosite: impl AsRef<Path>,
+    ) -> Result<Self, GeoDataError> {
+        Ok(Self::new(
+            GeoIpDb::from_file(geoip)?,
+            GeoSiteDb::from_file(geosite)?,
+        ))
+    }
+
+    pub fn geoip(&self, code: &str) -> Option<&GeoIpMatcher> {
+        self.ip.get(code)
+    }
+
+    pub fn geosite(&self, code: &str) -> Option<&GeoSiteMatcher> {
+        self.site.get(code)
+    }
+
+    pub fn contains_geoip(&self, code: &str, ip: IpAddr) -> bool {
+        self.geoip(code).is_some_and(|matcher| matcher.contains(ip))
+    }
+
+    pub fn contains_geosite(&self, code: &str, domain: &str) -> bool {
+        self.geosite(code)
+            .is_some_and(|matcher| matcher.contains(domain))
+    }
+}
+
+fn read(dataset: &'static str, path: &Path) -> Result<Vec<u8>, GeoDataError> {
+    std::fs::read(path).map_err(|source| GeoDataError::Read {
+        dataset,
+        path: path.to_owned(),
+        source,
+    })
+}
+
+fn decode<T: Message + Default>(dataset: &'static str, bytes: &[u8]) -> Result<T, GeoDataError> {
+    T::decode(bytes).map_err(|source| GeoDataError::Decode { dataset, source })
+}
+
+fn compile_entries<T, M>(
+    dataset: &'static str,
+    entries: impl Iterator<Item = (String, T)>,
+    compile: impl Fn(T) -> Result<M, MatcherError>,
+) -> Result<HashMap<String, M>, GeoDataError> {
+    let mut matchers = HashMap::new();
+    for (index, (mut code, patterns)) in entries.enumerate() {
+        if code.is_empty() {
+            return Err(GeoDataError::EmptyCode { dataset, index });
+        }
+        code.make_ascii_lowercase();
+        match matchers.entry(code) {
+            Entry::Occupied(entry) => {
+                return Err(GeoDataError::DuplicateCode {
+                    dataset,
+                    code: entry.key().clone(),
+                });
+            }
+            Entry::Vacant(entry) => {
+                let matcher = compile(patterns).map_err(|source| GeoDataError::InvalidEntry {
+                    dataset,
+                    code: entry.key().clone(),
+                    source,
+                })?;
+                entry.insert(matcher);
+            }
+        }
+    }
+    Ok(matchers)
+}
+
+fn normalize_ascii(input: &str) -> std::borrow::Cow<'_, str> {
+    if input.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        input.to_ascii_lowercase().into()
+    } else {
+        input.into()
+    }
+}
