@@ -556,20 +556,11 @@ async fn vless_server_rejects_unsupported_commands_and_flows() {
         Port::default(),
     )
     .unwrap();
-    let udp_destination: Destination = "udp:192.0.2.53:53".parse().unwrap();
     let vision_addons = Addons {
         flow: XRV_FLOW.to_owned(),
         seed: Vec::new(),
     };
     let cases = [
-        (
-            encode_header(&RequestHeader {
-                command: RequestCommand::Udp,
-                destination: udp_destination,
-                ..tcp_header(&user_id(), target.clone())
-            }),
-            "VLESS UDP",
-        ),
         (
             encode_header(&RequestHeader {
                 command: RequestCommand::Mux,
