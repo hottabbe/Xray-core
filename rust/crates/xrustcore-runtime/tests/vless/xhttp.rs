@@ -309,11 +309,10 @@ fn xhttp_validates_json_and_typed_settings_before_start() {
     tunnel["streamSettings"] = stream_json("stream-one");
     tunnel["streamSettings"]["security"] = json!("tls");
     tunnel["streamSettings"]["tlsSettings"] = json!({"alpn": ["h3"]});
-    let error = Runtime::from_config_value(&ConfigValue::Json(json!({"outbounds": [tunnel]})))
-        .err()
-        .unwrap()
-        .to_string();
-    assert!(error.contains("XHTTP HTTP/3"), "{error}");
+    assert!(
+        Runtime::from_config_value(&ConfigValue::Json(json!({"outbounds": [tunnel]}))).is_ok(),
+        "XHTTP HTTP/3 config should be accepted"
+    );
 
     let mut proto = build_config_with_env(&ConfigValue::Json(json!({
         "inbounds": [incoming], "outbounds": [{"protocol": "freedom"}]
