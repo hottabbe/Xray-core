@@ -20,7 +20,10 @@ pub mod vless;
 pub mod vmess;
 
 pub use connector::{AsyncStream, BoxStream, Connector, DirectConnector, ProxyError};
-pub use vless::{VlessUdpStream, connect_vless_udp};
+pub use vless::{
+    ProxyMuxConnector, VlessMuxClient, VlessUdpStream, connect_vless_mux,
+    connect_vless_mux_with_options, connect_vless_udp,
+};
 
 use std::{future::Future, time::Duration};
 

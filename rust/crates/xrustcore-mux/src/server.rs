@@ -35,7 +35,7 @@ impl<C: MuxConnector + ?Sized + 'static> MuxServer<C> {
     /// or a protocol/I/O error.
     pub async fn serve<S>(&self, stream: S) -> Result<(), MuxSessionError>
     where
-        S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         serve_mux(stream, Arc::clone(&self.connector), self.options.clone()).await
     }
@@ -53,7 +53,7 @@ pub async fn serve_mux<S, C>(
     options: MuxOptions,
 ) -> Result<(), MuxSessionError>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     C: MuxConnector + ?Sized + 'static,
 {
     let (carrier, write_rx) = Carrier::new(&options);
