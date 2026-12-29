@@ -959,6 +959,7 @@ dependencies = [
  "thiserror",
  "xrustcore-net",
  "xrustcore-proto",
+ "xrustcore-util",
 ]
 
 [[package]]
