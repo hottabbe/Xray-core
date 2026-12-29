@@ -7,7 +7,10 @@ use xrustcore_net::{Address, Destination, Port};
 use xrustcore_proto::xray::{
     app::router::config::DomainStrategy as RoutingStrategy, transport::internet::DomainStrategy,
 };
-use xrustcore_proxy::{BoxStream, Connector, ProxyError};
+use xrustcore_proxy::{
+    BoxStream, Connector, ProxyError,
+    vless::{VlessClientConfig, connect_vless},
+};
 use xrustcore_router::{RouteContext, Router};
 use xrustcore_session::Inbound;
 use xrustcore_transport::{DialContext, MemoryStreamConfig, TransportRegistry};
@@ -20,6 +23,12 @@ pub(crate) enum OutboundHandler {
         port: Port,
         strategy: DomainStrategy,
         stream: Arc<MemoryStreamConfig>,
+    },
+    Vless {
+        server: Destination,
+        strategy: DomainStrategy,
+        stream: Arc<MemoryStreamConfig>,
+        client: VlessClientConfig,
     },
     Blackhole,
 }
@@ -89,7 +98,7 @@ impl Dispatcher {
         }
     }
 
-    async fn resolve_freedom(
+    async fn resolve_endpoint(
         &self,
         target: &Destination,
         strategy: DomainStrategy,
@@ -183,10 +192,29 @@ impl Connector for RoutedConnector {
                 if port.get() != 0 {
                     target.port = *port;
                 }
-                let resolved_addr = self.dispatcher.resolve_freedom(&target, *strategy).await?;
+                let resolved_addr = self.dispatcher.resolve_endpoint(&target, *strategy).await?;
                 self.dispatcher
                     .connect_stream(stream.clone(), target, resolved_addr, self.cancel.clone())
                     .await?
+            }
+            OutboundHandler::Vless {
+                server,
+                strategy,
+                stream,
+                client,
+            } => {
+                self.log(&target, outbound, AccessStatus::Accepted, None);
+                let resolved_addr = self.dispatcher.resolve_endpoint(server, *strategy).await?;
+                let stream = self
+                    .dispatcher
+                    .connect_stream(
+                        stream.clone(),
+                        server.clone(),
+                        resolved_addr,
+                        self.cancel.clone(),
+                    )
+                    .await?;
+                connect_vless(stream, client, target).await?
             }
         };
         Ok(outbound.traffic.wrap(result))

@@ -16,6 +16,7 @@ use xrustcore_net::{Destination, Network, Port};
 use xrustcore_proxy::{
     http::server::{HttpServerConfig, handle_http},
     socks::server::{SocksServerConfig, handle_socks5},
+    vless::{VlessServerConfig, handle_vless},
 };
 use xrustcore_session::Inbound;
 use xrustcore_transport::{
@@ -36,6 +37,7 @@ const MAX_CONNECTIONS_PER_LISTENER: usize = 1024;
 pub(crate) enum Protocol {
     Socks(SocksServerConfig),
     Http(HttpServerConfig),
+    Vless(VlessServerConfig),
 }
 
 impl Protocol {
@@ -43,6 +45,7 @@ impl Protocol {
         match self {
             Self::Socks(config) => config.handshake_timeout,
             Self::Http(config) => config.handshake_timeout,
+            Self::Vless(config) => config.handshake_timeout,
         }
     }
 }
@@ -247,6 +250,7 @@ async fn serve(
             name: match &inbound.protocol {
                 Protocol::Socks(_) => "socks",
                 Protocol::Http(_) => "http",
+                Protocol::Vless(_) => "vless",
             }
             .into(),
             ..Inbound::default()
@@ -262,6 +266,7 @@ async fn serve(
             match &inbound.protocol {
                 Protocol::Socks(config) => handle_socks5(stream, connector, config).await,
                 Protocol::Http(config) => handle_http(stream, connector, config).await,
+                Protocol::Vless(config) => handle_vless(stream, connector, config).await,
             }
         } => result,
     };

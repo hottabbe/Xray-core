@@ -20,9 +20,10 @@ use xrustcore_proto::{
         common::{
             log::Severity,
             net::{IpOrDomain, PortRange, ip_or_domain},
+            protocol::User,
         },
         core::{Config, InboundHandlerConfig, OutboundHandlerConfig},
-        proxy::{freedom, http, socks},
+        proxy::{freedom, http, socks, vless},
         transport::internet::{
             DomainStrategy, HappyEyeballsConfig, SocketConfig, StreamConfig,
             headers::noop::ConnectionConfig, tls,
@@ -32,6 +33,7 @@ use xrustcore_proto::{
 use xrustcore_proxy::{
     http::server::HttpServerConfig,
     socks::server::{SocksAuth, SocksServerConfig},
+    vless::{VlessClientConfig, VlessServerConfig, VlessUser},
 };
 use xrustcore_transport::{
     MemoryStreamConfig, SecurityType, TransportError, TransportSettings, unified_protocol_name,
@@ -96,7 +98,7 @@ impl RuntimeConfig {
                 ordered_tags.push(outbound.tag.clone());
             }
             let parsed = scoped("outbound", &outbound.tag, || {
-                parse_outbound(outbound, stats.as_deref(), &system)
+                parse_outbound(outbound, apps.policy.as_ref(), stats.as_deref(), &system)
             })?;
             outbounds.push(parsed);
         }
@@ -255,6 +257,9 @@ fn parse_inbound(
             }
             Protocol::Http(server)
         }
+        "xray.proxy.vless.inbound.Config" => {
+            Protocol::Vless(parse_vless_inbound(settings.unpack()?, policy)?)
+        }
         other => return Err(format!("unsupported inbound protocol {other:?}").into()),
     };
 
@@ -325,6 +330,7 @@ fn handshake(policy: Option<&app::policy::Config>, level: u32) -> Option<Duratio
 
 fn parse_outbound(
     outbound: &OutboundHandlerConfig,
+    policy: Option<&app::policy::Config>,
     stats: Option<&StatsRegistry>,
     system: &Stats,
 ) -> SettingsResult<Outbound> {
@@ -349,15 +355,30 @@ fn parse_outbound(
         .proxy_settings
         .as_ref()
         .ok_or("missing proxy_settings")?;
-    if settings.r#type != freedom::Config::full_name() {
-        return Err(format!("unsupported outbound protocol {:?}", settings.r#type).into());
-    }
-    let config = settings.unpack::<freedom::Config>()?;
+    let handler = match settings.r#type.as_str() {
+        "xray.proxy.freedom.Config" => parse_freedom(settings.unpack()?, socket_strategy, stream)?,
+        "xray.proxy.vless.outbound.Config" => {
+            parse_vless_outbound(settings.unpack()?, socket_strategy, stream, policy)?
+        }
+        other => return Err(format!("unsupported outbound protocol {other:?}").into()),
+    };
+    Ok(Outbound {
+        tag: outbound.tag.clone(),
+        handler,
+        traffic: Traffic::outbound(stats, &outbound.tag, system),
+    })
+}
+
+fn parse_freedom(
+    config: freedom::Config,
+    socket_strategy: Option<i32>,
+    stream: MemoryStreamConfig,
+) -> SettingsResult<OutboundHandler> {
     if config.fragment.is_some() || !config.noises.is_empty() {
         return Err("unsupported Freedom fragment or noises".into());
     }
     let strategy = DomainStrategy::try_from(socket_strategy.unwrap_or(config.domain_strategy))?;
-    let handler = match config.firewall.as_slice() {
+    Ok(match config.firewall.as_slice() {
         [] => {
             let mut address = None;
             let mut port = Port::default();
@@ -402,12 +423,91 @@ fn parse_outbound(
             "unsupported Freedom firewall or blackhole response (only immediate drop is supported)"
                 .into(),
         ),
-    };
-    Ok(Outbound {
-        tag: outbound.tag.clone(),
-        handler,
-        traffic: Traffic::outbound(stats, &outbound.tag, system),
     })
+}
+
+fn parse_vless_inbound(
+    config: vless::inbound::Config,
+    policy: Option<&app::policy::Config>,
+) -> SettingsResult<VlessServerConfig> {
+    plain_vless_encryption(&config.decryption)?;
+    if !config.fallbacks.is_empty() {
+        return Err("unsupported VLESS fallbacks".into());
+    }
+    let users = config
+        .users
+        .into_iter()
+        .map(parse_vless_user)
+        .collect::<SettingsResult<Vec<_>>>()?;
+    let mut server = VlessServerConfig::new(users);
+    // The inbound handshake starts before the user is known (Go uses level 0).
+    if let Some(timeout) = handshake(policy, 0) {
+        server.handshake_timeout = timeout;
+    }
+    Ok(server)
+}
+
+fn parse_vless_outbound(
+    config: vless::outbound::Config,
+    socket_strategy: Option<i32>,
+    stream: MemoryStreamConfig,
+    policy: Option<&app::policy::Config>,
+) -> SettingsResult<OutboundHandler> {
+    if config
+        .multiplex
+        .is_some_and(|mux| mux.max_inner_conns != 0 || mux.xudp_max_inner_conns != 0)
+    {
+        return Err("unsupported VLESS multiplex".into());
+    }
+    let server = config.vnext.ok_or("missing VLESS server (vnext)")?;
+    let address = parse_address(server.address.ok_or("missing VLESS server address")?)?;
+    let port = Port::try_from(server.port)?;
+    if port.get() == 0 {
+        return Err("VLESS server port must be nonzero".into());
+    }
+    let user = parse_vless_user(server.user.ok_or("missing VLESS server user")?)?;
+    let mut client = VlessClientConfig {
+        user,
+        ..VlessClientConfig::default()
+    };
+    if let Some(timeout) = handshake(policy, client.user.level) {
+        client.handshake_timeout = timeout;
+    }
+    Ok(OutboundHandler::Vless {
+        server: Destination::new(Network::Tcp, address, port)?,
+        strategy: DomainStrategy::try_from(socket_strategy.unwrap_or_default())?,
+        stream: Arc::new(stream),
+        client,
+    })
+}
+
+fn parse_vless_user(user: User) -> SettingsResult<VlessUser> {
+    let account = user
+        .account
+        .ok_or("missing VLESS user account")?
+        .unpack::<vless::Account>()?;
+    plain_vless_encryption(&account.encryption)?;
+    if !account.flow.is_empty() {
+        return Err(format!("unsupported VLESS flow {:?}", account.flow).into());
+    }
+    if account.reverse.is_some() {
+        return Err("unsupported VLESS reverse".into());
+    }
+    if account.testpre != 0 {
+        return Err("unsupported VLESS testpre".into());
+    }
+    let mut parsed = VlessUser::new(account.id.parse()?).with_level(user.level);
+    if !user.email.is_empty() {
+        parsed = parsed.with_email(user.email);
+    }
+    Ok(parsed)
+}
+
+fn plain_vless_encryption(value: &str) -> SettingsResult<()> {
+    if !matches!(value, "" | "none") {
+        return Err("unsupported VLESS encryption (only \"none\" is supported)".into());
+    }
+    Ok(())
 }
 
 fn parse_stream(config: Option<StreamConfig>, inbound: bool) -> SettingsResult<MemoryStreamConfig> {
