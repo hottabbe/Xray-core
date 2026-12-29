@@ -1,0 +1,472 @@
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use prost::Message as _;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream, UdpSocket},
+    task::JoinHandle,
+    time::timeout,
+};
+use xrustcore_config::{ConfigValue, build_config};
+use xrustcore_dns::wire::{Message, Record, RecordClass, RecordData};
+use xrustcore_geodata::{Cidr, Domain, GeoIp, GeoIpList, GeoSite, GeoSiteList, domain};
+use xrustcore_runtime::Runtime;
+use xrustcore_util::PlatformEnv;
+
+const LIMIT: Duration = Duration::from_secs(5);
+
+fn runtime(value: Value) -> Runtime {
+    Runtime::from_config_value(&ConfigValue::Json(value)).unwrap()
+}
+
+fn config() -> Value {
+    json!({
+        "inbounds": [{"tag":"proxy", "listen":"127.0.0.1", "port":0, "protocol":"http"}],
+        "outbounds": [
+            {"tag":"direct","protocol":"freedom","settings":{"domainStrategy":"ForceIPv4"}},
+            {"tag":"deny","protocol":"blackhole"}
+        ],
+    })
+}
+
+async fn request(proxy: SocketAddr, host: &str, port: u16) -> bool {
+    timeout(LIMIT, async {
+        let endpoint = format!("{host}:{port}");
+        let mut client = BufReader::new(TcpStream::connect(proxy).await.unwrap());
+        client
+            .write_all(
+                format!("CONNECT {endpoint} HTTP/1.1\r\nHost: {endpoint}\r\n\r\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut status = String::new();
+        client.read_line(&mut status).await.unwrap();
+        if !status.starts_with("HTTP/1.1 200 ") {
+            assert!(status.starts_with("HTTP/1.1 502 "), "{status:?}");
+            return false;
+        }
+        loop {
+            let mut line = String::new();
+            client.read_line(&mut line).await.unwrap();
+            assert!(!line.is_empty());
+            if line == "\r\n" {
+                break;
+            }
+        }
+        client.write_all(b"echo").await.unwrap();
+        let mut echoed = [0; 4];
+        client.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"echo");
+        true
+    })
+    .await
+    .unwrap()
+}
+
+async fn echo_server() -> (u16, JoinHandle<()>) {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = server.accept().await.unwrap();
+            let mut data = [0; 4];
+            stream.read_exact(&mut data).await.unwrap();
+            stream.write_all(&data).await.unwrap();
+        }
+    });
+    (port, task)
+}
+
+fn dns_response(mut message: Message) -> Option<Vec<u8>> {
+    let question = &message.questions[0];
+    let name = question.name.as_str();
+    if name.starts_with("timeout.") {
+        return None;
+    }
+    message.header.flags |= 0x8000;
+    if name.starts_with("missing.") || name == "localhost." {
+        message.header.flags |= 3;
+    } else {
+        message.answers.push(Record {
+            name: question.name.clone(),
+            class: RecordClass::IN,
+            ttl: 60,
+            data: RecordData::A(Ipv4Addr::LOCALHOST),
+        });
+    }
+    Some(message.to_bytes().unwrap())
+}
+
+struct MockDns {
+    port: u16,
+    seen: Arc<Mutex<Vec<String>>>,
+    task: JoinHandle<()>,
+}
+
+impl MockDns {
+    async fn udp() -> Self {
+        Self::udp_with(dns_response).await
+    }
+
+    async fn udp_with(reply: fn(Message) -> Option<Vec<u8>>) -> Self {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let queries = seen.clone();
+        let task = tokio::spawn(async move {
+            let mut buf = [0; 512];
+            loop {
+                let (size, peer) = socket.recv_from(&mut buf).await.unwrap();
+                let message = Message::parse(&buf[..size]).unwrap();
+                queries
+                    .lock()
+                    .unwrap()
+                    .push(message.questions[0].name.as_str().to_owned());
+                if let Some(reply) = reply(message) {
+                    socket.send_to(&reply, peer).await.unwrap();
+                }
+            }
+        });
+        Self { port, seen, task }
+    }
+
+    fn queries(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+#[tokio::test]
+async fn nameserver_failure_falls_back_unless_policy_stops_it() {
+    let silent = MockDns::udp_with(|_| None).await;
+    let good = MockDns::udp().await;
+    let (port, echo) = echo_server().await;
+    for (parallel, disable_if_match, final_query) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let mut value = config();
+        value["dns"] = json!({
+            "queryStrategy":"UseIPv4",
+            "enableParallelQuery":parallel,
+            "disableFallbackIfMatch":disable_if_match,
+            "servers":[
+                {"address":"127.0.0.1","port":silent.port,"timeoutMs":60,
+                 "domains":["full:policy.test"],"finalQuery":final_query},
+                {"address":"127.0.0.1","port":good.port}
+            ]
+        });
+        let before = good.queries().len();
+        let runtime = runtime(value);
+        runtime.start().await.unwrap();
+        let falls_back = !disable_if_match && !final_query;
+        assert_eq!(
+            request(runtime.local_addrs()[0].addr, "policy.test", port).await,
+            falls_back
+        );
+        assert_eq!(good.queries().len() - before, usize::from(falls_back));
+        runtime.shutdown().await.unwrap();
+    }
+    assert_eq!(silent.queries(), ["policy.test."; 4]);
+    echo.abort();
+}
+
+impl Drop for MockDns {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn assets() -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let ip = GeoIpList {
+        entry: vec![GeoIp {
+            code: "CN".into(),
+            cidr: vec![Cidr {
+                ip: vec![127, 0, 0, 1],
+                prefix: 32,
+            }],
+            reverse_match: false,
+        }],
+    }
+    .encode_to_vec();
+    let site = GeoSiteList {
+        entry: vec![GeoSite {
+            code: "CATEGORY-ADS".into(),
+            domain: vec![Domain {
+                r#type: domain::Type::Domain.into(),
+                value: "ads.test".into(),
+                attribute: vec![],
+            }],
+        }],
+    }
+    .encode_to_vec();
+    for (name, bytes) in [
+        ("geoip.dat", &ip),
+        ("office.dat", &ip),
+        ("geosite.dat", &site),
+        ("sites.dat", &site),
+    ] {
+        std::fs::write(dir.path().join(name), bytes).unwrap();
+    }
+    dir
+}
+
+#[tokio::test]
+async fn geoip_geosite_external_assets_and_inversion() {
+    let dir = assets();
+    let (port, echo) = echo_server().await;
+    for (field, rule, blocked, allowed) in [
+        ("ip", "geoip:cn", "127.0.0.1", "allowed.test"),
+        ("ip", "geoip:!cn", "127.0.0.2", "127.0.0.1"),
+        ("ip", "ext:office.dat:CN", "127.0.0.1", "allowed.test"),
+        (
+            "domain",
+            "geosite:category-ads",
+            "sub.ads.test",
+            "allowed.test",
+        ),
+        (
+            "domain",
+            "geosite:!category-ads",
+            "allowed.test",
+            "ads.test",
+        ),
+        (
+            "domain",
+            "ext:sites.dat:category-ads",
+            "ads.test",
+            "allowed.test",
+        ),
+    ] {
+        let mut value = config();
+        value["env"] = json!({"xray.location.asset":dir.path()});
+        value["geodata"] = json!({});
+        value["dns"] = json!({"hosts":{"allowed.test":"127.0.0.1","domain:ads.test":"127.0.0.1"}});
+        if rule == "geoip:!cn" {
+            value["outbounds"][0]["settings"]["redirect"] = json!("127.0.0.1:0");
+        }
+        value["routing"] = json!({"rules":[{(field):[rule],"outboundTag":"deny"}]});
+        let runtime = runtime(value);
+        runtime.start().await.unwrap();
+        let proxy = runtime.local_addrs()[0].addr;
+        assert!(request(proxy, allowed, port).await, "{rule}");
+        assert!(!request(proxy, blocked, port).await, "{rule}");
+        runtime.shutdown().await.unwrap();
+        assert!(runtime.local_addrs().is_empty());
+    }
+    echo.abort();
+}
+
+#[test]
+fn missing_and_corrupt_assets_fail_before_listen() {
+    let dir = assets();
+    let mut value = config();
+    value["env"] = json!({"XRAY_LOCATION_ASSET":dir.path()});
+    value["routing"] = json!({"rules":[{"ip":["ext:office.dat:CN"],"outboundTag":"deny"}]});
+    let config = ConfigValue::Json(value);
+    let proto = build_config(&config).unwrap();
+    let env = PlatformEnv::from_iter([("XRAY_LOCATION_ASSET", dir.path())]);
+    let file = dir.path().join("office.dat");
+    // Keep an intact code and entry length so schema Build accepts the asset,
+    // but set a corrupt field tag inside the entry.
+    let mut corrupt = std::fs::read(&file).unwrap();
+    corrupt[6] = 0xff;
+    std::fs::write(&file, corrupt).unwrap();
+    for error in [
+        Runtime::from_config_value(&config)
+            .err()
+            .unwrap()
+            .to_string(),
+        Runtime::from_proto_with_env(&proto, &env)
+            .err()
+            .unwrap()
+            .to_string(),
+    ] {
+        assert!(
+            error.contains("office.dat") && error.contains("decode"),
+            "{error}"
+        );
+    }
+    std::fs::remove_file(file).unwrap();
+    let error = Runtime::from_proto_with_env(&proto, &env)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.contains("could not read GeoIP") && error.contains("office.dat"),
+        "{error}"
+    );
+    assert!(Runtime::from_config_value(&config).is_err());
+}
+
+#[tokio::test]
+async fn route_resolution_order_and_freedom_cache() {
+    let dir = assets();
+    let (port, echo) = echo_server().await;
+    for (strategy, blocked, queries_after_route) in [
+        ("AsIs", false, 0),
+        ("IPIfNonMatch", false, 0),
+        ("IPOnDemand", true, 1),
+    ] {
+        let dns = MockDns::udp().await;
+        let mut value = config();
+        value["env"] = json!({"XRAY_LOCATION_ASSET":dir.path()});
+        value["dns"] =
+            json!({"queryStrategy":"UseIPv4","servers":[{"address":"127.0.0.1","port":dns.port}]});
+        value["outbounds"][0]["settings"]["redirect"] = json!("127.0.0.1:0");
+        value["routing"] = json!({"domainStrategy":strategy,"rules":[
+            {"ip":["geoip:cn"],"outboundTag":"deny"},
+            {"domain":["full:priority.test"],"outboundTag":"direct"}
+        ]});
+        let runtime = runtime(value);
+        runtime.start().await.unwrap();
+        let proxy = runtime.local_addrs()[0].addr;
+        assert_eq!(
+            request(proxy, "priority.test", port).await,
+            !blocked,
+            "{strategy}"
+        );
+        assert_eq!(dns.queries().len(), queries_after_route, "{strategy}");
+        assert_eq!(
+            request(proxy, "ordinary.test", port).await,
+            strategy == "AsIs",
+            "{strategy}"
+        );
+        assert_eq!(
+            request(proxy, "ordinary.test", port).await,
+            strategy == "AsIs",
+            "{strategy}"
+        );
+        assert_eq!(
+            dns.queries().len(),
+            queries_after_route + usize::from(strategy != "AsIs")
+        );
+        runtime.shutdown().await.unwrap();
+    }
+    echo.abort();
+}
+
+#[tokio::test]
+async fn freedom_hosts_cache_and_nxdomain_timeout_fallback() {
+    let dns = MockDns::udp().await;
+    let (port, echo) = echo_server().await;
+    let mut value = config();
+    value["dns"] = json!({
+        "queryStrategy":"UseIPv4",
+        "servers":[{"address":"127.0.0.1","port":dns.port,"timeoutMs":60}],
+        "hosts":{"cached-host.test":"127.0.0.1","alias.test":"cached-host.test"}
+    });
+    value["outbounds"].as_array_mut().unwrap().push(json!({
+        "tag":"soft","protocol":"freedom","settings":{"domainStrategy":"UseIPv4"}
+    }));
+    value["routing"] = json!({"domainStrategy":"IPIfNonMatch","rules":[
+        {"domain":["full:localhost"],"outboundTag":"soft"},
+        {"ip":["127.0.0.1"],"outboundTag":"direct"}
+    ]});
+    let runtime = runtime(value);
+    runtime.start().await.unwrap();
+    let proxy = runtime.local_addrs()[0].addr;
+    for name in [
+        "alias.test",
+        "cached-host.test",
+        "wire.test",
+        "WIRE.TEST.",
+        "localhost",
+    ] {
+        assert!(request(proxy, name, port).await, "{name}");
+    }
+    for name in ["missing.test", "timeout.test"] {
+        assert!(!request(proxy, name, port).await, "{name}");
+    }
+    assert_eq!(
+        dns.queries(),
+        [
+            "wire.test.",
+            "localhost.",
+            "missing.test.",
+            "missing.test.",
+            "timeout.test.",
+            "timeout.test."
+        ]
+    );
+    runtime.shutdown().await.unwrap();
+    echo.abort();
+}
+
+#[tokio::test]
+async fn tcp_nameserver_domain_selection_and_cache_disable() {
+    let fallback = MockDns::udp().await;
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_port = tcp.local_addr().unwrap().port();
+    let names = tokio::spawn(async move {
+        let mut names = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = tcp.accept().await.unwrap();
+            let size = stream.read_u16().await.unwrap();
+            let mut bytes = vec![0; usize::from(size)];
+            stream.read_exact(&mut bytes).await.unwrap();
+            let query = Message::parse(&bytes).unwrap();
+            names.push(query.questions[0].name.as_str().to_owned());
+            let reply = dns_response(query).unwrap();
+            stream
+                .write_u16(u16::try_from(reply.len()).unwrap())
+                .await
+                .unwrap();
+            stream.write_all(&reply).await.unwrap();
+        }
+        names
+    });
+    let (port, echo) = echo_server().await;
+    let mut value = config();
+    value["dns"] = json!({
+        "queryStrategy":"UseIPv4",
+        "disableCache":true,
+        "servers":[
+            {"address":"127.0.0.1","port":fallback.port},
+            {"address":format!("tcp+local://127.0.0.1:{tcp_port}"),"domains":["domain:selected.test"],
+                "skipFallback":true,"finalQuery":true,"expectIPs":["127.0.0.1"]}
+        ],
+    });
+    let runtime = runtime(value);
+    runtime.start().await.unwrap();
+    let proxy = runtime.local_addrs()[0].addr;
+    for name in ["a.selected.test", "a.selected.test", "other.test"] {
+        assert!(request(proxy, name, port).await, "{name}");
+    }
+    assert_eq!(
+        timeout(LIMIT, names).await.unwrap().unwrap(),
+        ["a.selected.test.", "a.selected.test."]
+    );
+    assert_eq!(fallback.queries(), ["other.test."]);
+    runtime.shutdown().await.unwrap();
+    echo.abort();
+}
+
+#[test]
+fn unsupported_dns_transports_are_configuration_errors() {
+    for address in [
+        "fakedns",
+        "https://127.0.0.1/dns-query",
+        "tls://127.0.0.1",
+        "quic+local://127.0.0.1",
+    ] {
+        let mut value = config();
+        value["dns"] = json!({"servers":[address]});
+        let error = Runtime::from_config_value(&ConfigValue::Json(value))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("nameserver") && error.contains("supported"),
+            "{error}"
+        );
+    }
+}

@@ -2,6 +2,8 @@
 
 mod config;
 mod dispatch;
+mod dns;
+mod geo;
 mod inbound;
 mod routing;
 mod stats;
@@ -9,9 +11,10 @@ mod stats;
 use std::{net::SocketAddr, sync::Arc};
 
 use xrustcore_apps::stats::StatsRegistry;
-use xrustcore_config::{ConfigError, ConfigValue, build_config};
+use xrustcore_config::{BuiltConfig, ConfigError, ConfigValue, build_config_with_env};
 use xrustcore_core::{CoreError, Instance};
 use xrustcore_proto::xray;
+use xrustcore_util::PlatformEnv;
 
 use inbound::Listeners;
 
@@ -43,11 +46,23 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn from_config_value(config: &ConfigValue) -> Result<Self, RuntimeError> {
-        Self::from_proto(&build_config(config)?)
+        Self::from_built_config(&build_config_with_env(config)?)
     }
 
     pub fn from_proto(config: &xray::core::Config) -> Result<Self, RuntimeError> {
-        let config = config::RuntimeConfig::parse(config)?;
+        Self::from_proto_with_env(config, &PlatformEnv::from_process_env())
+    }
+
+    /// Use the same instance environment for asset lookup as the schema builder.
+    pub fn from_built_config(built: &BuiltConfig) -> Result<Self, RuntimeError> {
+        Self::from_proto_with_env(&built.config, &built.platform_env())
+    }
+
+    pub fn from_proto_with_env(
+        config: &xray::core::Config,
+        env: &PlatformEnv,
+    ) -> Result<Self, RuntimeError> {
+        let config = config::RuntimeConfig::parse(config, env)?;
         let instance = Instance::new();
         let stats = config.stats.clone();
         let listeners = Arc::new(Listeners::new(config, instance.child_token()));

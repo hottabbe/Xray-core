@@ -8,7 +8,7 @@ use std::io;
 use thiserror::Error;
 use xrustcore_net::SocketError;
 
-pub use client::{DnsClient, DnsClientConfig, DomainStrategy, NameServer};
+pub use client::{DnsClient, DnsClientConfig, DomainStrategy, HostMapping, HostValue, NameServer};
 use wire::RCode;
 
 /// Wire, configuration, or resolution failure.

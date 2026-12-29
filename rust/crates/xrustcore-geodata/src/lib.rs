@@ -144,11 +144,17 @@ impl GeoSiteDb {
 pub struct GeoData {
     ip: GeoIpDb,
     site: GeoSiteDb,
+    external_ip: HashMap<String, GeoIpDb>,
+    external_site: HashMap<String, GeoSiteDb>,
 }
 
 impl GeoData {
     pub fn new(ip: GeoIpDb, site: GeoSiteDb) -> Self {
-        Self { ip, site }
+        Self {
+            ip,
+            site,
+            ..Self::default()
+        }
     }
 
     pub fn from_bytes(geoip: &[u8], geosite: &[u8]) -> Result<Self, GeoDataError> {
@@ -187,6 +193,36 @@ impl GeoData {
     /// Share a compiled entry without retaining the whole database.
     pub fn shared_geosite(&self, code: &str) -> Option<Arc<GeoSiteMatcher>> {
         self.site
+            .matchers
+            .get(normalize_ascii(code).as_ref())
+            .cloned()
+    }
+
+    pub fn load_geoip(&mut self, file: &str, path: &Path) -> Result<(), GeoDataError> {
+        if let Entry::Vacant(entry) = self.external_ip.entry(file.to_owned()) {
+            entry.insert(GeoIpDb::from_file(path)?);
+        }
+        Ok(())
+    }
+
+    pub fn load_geosite(&mut self, file: &str, path: &Path) -> Result<(), GeoDataError> {
+        if let Entry::Vacant(entry) = self.external_site.entry(file.to_owned()) {
+            entry.insert(GeoSiteDb::from_file(path)?);
+        }
+        Ok(())
+    }
+
+    pub fn shared_geoip_in(&self, file: &str, code: &str) -> Option<Arc<GeoIpMatcher>> {
+        self.external_ip
+            .get(file)?
+            .matchers
+            .get(normalize_ascii(code).as_ref())
+            .cloned()
+    }
+
+    pub fn shared_geosite_in(&self, file: &str, code: &str) -> Option<Arc<GeoSiteMatcher>> {
+        self.external_site
+            .get(file)?
             .matchers
             .get(normalize_ascii(code).as_ref())
             .cloned()

@@ -1662,8 +1662,10 @@ dependencies = [
 name = "xrustcore-dns"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "thiserror",
  "tokio",
+ "xrustcore-geodata",
  "xrustcore-net",
  "xrustcore-util",
 ]
@@ -1753,18 +1755,23 @@ dependencies = [
 name = "xrustcore-runtime"
 version = "0.1.0"
 dependencies = [
+ "prost",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
  "xrustcore-apps",
  "xrustcore-config",
  "xrustcore-core",
+ "xrustcore-dns",
+ "xrustcore-geodata",
  "xrustcore-net",
  "xrustcore-proto",
  "xrustcore-proxy",
  "xrustcore-router",
  "xrustcore-session",
  "xrustcore-transport",
+ "xrustcore-util",
 ]
 
 [[package]]

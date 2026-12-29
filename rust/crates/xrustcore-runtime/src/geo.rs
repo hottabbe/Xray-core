@@ -1,0 +1,74 @@
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use xrustcore_geodata::{GeoData, GeoIpMatcher, GeoSiteMatcher};
+use xrustcore_proto::xray::common::geodata::{GeoIpRule, GeoSiteRule};
+use xrustcore_util::{PlatformEnv, platform::executable_dir};
+
+use crate::SettingsResult;
+
+pub(crate) struct GeoAssets<'a> {
+    env: &'a PlatformEnv,
+    executable_dir: PathBuf,
+    pub(crate) data: GeoData,
+}
+
+impl<'a> GeoAssets<'a> {
+    pub(crate) fn new(env: &'a PlatformEnv) -> Self {
+        Self {
+            env,
+            executable_dir: executable_dir(),
+            data: GeoData::default(),
+        }
+    }
+
+    pub(crate) fn ip(&mut self, rule: &GeoIpRule) -> SettingsResult<Arc<GeoIpMatcher>> {
+        let file = ip_file(rule);
+        let path = self.env.asset_path(&self.executable_dir, Path::new(file))?;
+        self.data
+            .load_geoip(file, &path)
+            .map_err(|error| format!("{path:?}: {error}"))?;
+        self.data
+            .shared_geoip_in(file, &rule.code)
+            .ok_or_else(|| format!("{path:?}: unknown GeoIP code {:?}", rule.code).into())
+    }
+
+    pub(crate) fn site(
+        &mut self,
+        rule: &GeoSiteRule,
+    ) -> SettingsResult<(Arc<GeoSiteMatcher>, bool)> {
+        if !rule.attrs.is_empty() {
+            return Err("unsupported GeoSite attribute filter".into());
+        }
+        let file = site_file(rule);
+        let code = rule.code.trim_start_matches('!');
+        let reversed = (rule.code.len() - code.len()) % 2 == 1;
+        let path = self.env.asset_path(&self.executable_dir, Path::new(file))?;
+        self.data
+            .load_geosite(file, &path)
+            .map_err(|error| format!("{path:?}: {error}"))?;
+        let matcher = self
+            .data
+            .shared_geosite_in(file, code)
+            .ok_or_else(|| format!("{path:?}: unknown GeoSite code {code:?}"))?;
+        Ok((matcher, reversed))
+    }
+}
+
+pub(crate) fn ip_file(rule: &GeoIpRule) -> &str {
+    if rule.file.is_empty() {
+        "geoip.dat"
+    } else {
+        &rule.file
+    }
+}
+
+pub(crate) fn site_file(rule: &GeoSiteRule) -> &str {
+    if rule.file.is_empty() {
+        "geosite.dat"
+    } else {
+        &rule.file
+    }
+}

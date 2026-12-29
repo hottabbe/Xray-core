@@ -12,15 +12,20 @@ tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 xrustcore-apps.workspace = true
 xrustcore-config.workspace = true
 xrustcore-core.workspace = true
+xrustcore-dns.workspace = true
+xrustcore-geodata.workspace = true
 xrustcore-net.workspace = true
 xrustcore-proto.workspace = true
 xrustcore-proxy.workspace = true
 xrustcore-router.workspace = true
 xrustcore-session.workspace = true
 xrustcore-transport.workspace = true
+xrustcore-util.workspace = true
 
 [dev-dependencies]
+prost.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "rt-multi-thread"] }
 
 [lints]

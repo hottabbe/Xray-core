@@ -5,7 +5,7 @@ mod condition;
 mod context;
 
 use std::collections::{HashMap, HashSet, hash_map::Entry};
-use std::sync::Arc;
+use std::{future::Future, net::IpAddr, sync::Arc};
 
 use thiserror::Error;
 use xrustcore_geodata::GeoData;
@@ -183,21 +183,66 @@ impl Router {
             {
                 continue;
             }
-            let (outbound, balancer_tag) = match &rule.target {
-                Target::Outbound(tag) => (Some(tag.as_str()), None),
-                Target::Balancer(tag) => (
-                    self.balancer(tag)
-                        .and_then(|balancer| balancer.pick(health)),
-                    Some(tag.as_str()),
-                ),
-            };
-            return RouteResult {
-                outbound_tag: outbound.unwrap_or(&self.default_outbound),
-                balancer_tag,
-                rule_index: Some(index),
-                used_default: outbound.is_none(),
-            };
+            return self.select_rule(index, rule, health);
         }
+        self.default_route()
+    }
+
+    /// Resolve at most once, when an evaluated target-IP condition needs DNS.
+    /// Return `None` from the resolver to retain the original addresses on error.
+    pub async fn match_route_on_demand<F>(
+        &self,
+        context: RouteContext<'_>,
+        resolve: impl FnOnce() -> F,
+    ) -> RouteResult<'_>
+    where
+        F: Future<Output = Option<Vec<IpAddr>>>,
+    {
+        let mut resolve = Some(resolve);
+        let mut resolved = None;
+        'rules: for (index, rule) in self.rules.iter().enumerate() {
+            for condition in &rule.conditions {
+                if matches!(condition, Condition::TargetIp(_))
+                    && context.resolved_target_ips.is_none()
+                    && let Some(resolve) = resolve.take()
+                {
+                    resolved = resolve().await;
+                }
+                if !condition.matches(&RouteContext {
+                    resolved_target_ips: resolved.as_deref().or(context.resolved_target_ips),
+                    ..context
+                }) {
+                    continue 'rules;
+                }
+            }
+            return self.select_rule(index, rule, None);
+        }
+        self.default_route()
+    }
+
+    fn select_rule<'a>(
+        &'a self,
+        index: usize,
+        rule: &'a Rule,
+        health: Option<&HealthSnapshot>,
+    ) -> RouteResult<'a> {
+        let (outbound, balancer_tag) = match &rule.target {
+            Target::Outbound(tag) => (Some(tag.as_str()), None),
+            Target::Balancer(tag) => (
+                self.balancer(tag)
+                    .and_then(|balancer| balancer.pick(health)),
+                Some(tag.as_str()),
+            ),
+        };
+        RouteResult {
+            outbound_tag: outbound.unwrap_or(&self.default_outbound),
+            balancer_tag,
+            rule_index: Some(index),
+            used_default: outbound.is_none(),
+        }
+    }
+
+    fn default_route(&self) -> RouteResult<'_> {
         RouteResult {
             outbound_tag: &self.default_outbound,
             balancer_tag: None,

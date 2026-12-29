@@ -97,7 +97,7 @@ pub(super) fn execute(mut args: &[OsString]) -> CliResult {
         if test {
             return write_line("Configuration OK.");
         }
-        let runtime = Runtime::from_proto(&built.config).map_err(start_error)?;
+        let runtime = Runtime::from_built_config(&built).map_err(start_error)?;
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()

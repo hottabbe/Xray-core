@@ -1,5 +1,7 @@
+use std::sync::Arc;
+
 use xrustcore_proto::xray::{
-    app::router::{self, routing_rule::TargetTag},
+    app::router::{self, config::DomainStrategy, routing_rule::TargetTag},
     common::{
         geodata::{DomainRule, IpRule, domain::Type, domain_rule, ip_rule},
         net::{Network, PortList},
@@ -7,18 +9,22 @@ use xrustcore_proto::xray::{
 };
 use xrustcore_router::{BalancerConfig, Conditions, Router, RouterConfig, RuleConfig, Strategy};
 
-use crate::{RuntimeError, SettingsResult, config::parse_ip};
+use crate::{
+    RuntimeError, SettingsResult,
+    config::parse_ip,
+    geo::{GeoAssets, ip_file, site_file},
+};
 
 pub(crate) fn compile(
     config: router::Config,
     mut tags: Vec<String>,
-) -> Result<Option<Router>, RuntimeError> {
-    let result = (|| -> SettingsResult<Option<Router>> {
-        if !config.script.is_empty() || config.domain_strategy != 0 {
-            return Err(
-                "unsupported routing script or DNS domainStrategy (only AsIs is supported)".into(),
-            );
+    mut geo: GeoAssets<'_>,
+) -> Result<Option<(Router, DomainStrategy)>, RuntimeError> {
+    let result = (|| -> SettingsResult<Option<(Router, DomainStrategy)>> {
+        if !config.script.is_empty() {
+            return Err("unsupported routing script".into());
         }
+        let strategy = DomainStrategy::try_from(config.domain_strategy)?;
         if config.rule.is_empty() && config.balancing_rule.is_empty() {
             return Ok(None);
         }
@@ -27,7 +33,7 @@ pub(crate) fn compile(
             .into_iter()
             .enumerate()
             .map(|(index, rule)| {
-                parse_rule(rule).map_err(|error| format!("rule #{index}: {error}"))
+                parse_rule(rule, &mut geo).map_err(|error| format!("rule #{index}: {error}"))
             })
             .collect::<Result<_, _>>()?;
         // Go expands the selector prefixes against tagged outbounds and sorts
@@ -67,20 +73,23 @@ pub(crate) fn compile(
             .collect::<Result<_, _>>()?;
         // Dispatcher uses the first configured handler (which may be untagged)
         // whenever the router reports `used_default`.
-        Ok(Some(Router::new(
-            RouterConfig {
-                outbounds: tags,
-                rules,
-                balancers,
-                ..RouterConfig::default()
-            },
-            None,
-        )?))
+        Ok(Some((
+            Router::new(
+                RouterConfig {
+                    outbounds: tags,
+                    rules,
+                    balancers,
+                    ..RouterConfig::default()
+                },
+                Some(Arc::new(geo.data)),
+            )?,
+            strategy,
+        )))
     })();
     result.map_err(|error| RuntimeError::Config(format!("routing: {error}")))
 }
 
-fn parse_rule(rule: router::RoutingRule) -> SettingsResult<RuleConfig> {
+fn parse_rule(rule: router::RoutingRule, geo: &mut GeoAssets<'_>) -> SettingsResult<RuleConfig> {
     if !rule.user_email.is_empty()
         || !rule.protocol.is_empty()
         || !rule.attributes.is_empty()
@@ -114,14 +123,14 @@ fn parse_rule(rule: router::RoutingRule) -> SettingsResult<RuleConfig> {
             domain: rule
                 .domain
                 .into_iter()
-                .map(domain)
+                .map(|rule| domain(rule, geo))
                 .collect::<SettingsResult<_>>()?,
-            ip: ip_rules(rule.ip)?,
+            ip: ip_rules(rule.ip, geo)?,
             port: ports(rule.port_list)?,
             network,
-            source: ip_rules(rule.source_ip)?,
+            source: ip_rules(rule.source_ip, geo)?,
             source_port: ports(rule.source_port_list)?,
-            local_ip: ip_rules(rule.local_ip)?,
+            local_ip: ip_rules(rule.local_ip, geo)?,
             local_port: ports(rule.local_port_list)?,
             ..Conditions::default()
         },
@@ -130,9 +139,12 @@ fn parse_rule(rule: router::RoutingRule) -> SettingsResult<RuleConfig> {
     })
 }
 
-fn domain(rule: DomainRule) -> SettingsResult<String> {
+fn domain(rule: DomainRule, geo: &mut GeoAssets<'_>) -> SettingsResult<String> {
     match rule.value.ok_or("missing domain rule value")? {
-        domain_rule::Value::Geosite(_) => Err("unsupported GeoSite rule".into()),
+        domain_rule::Value::Geosite(rule) => {
+            geo.site(&rule)?;
+            Ok(format!("ext:{}:{}", site_file(&rule), rule.code))
+        }
         domain_rule::Value::Custom(domain) => {
             let prefix = match Type::try_from(domain.r#type)? {
                 Type::Substr => "keyword",
@@ -145,11 +157,15 @@ fn domain(rule: DomainRule) -> SettingsResult<String> {
     }
 }
 
-fn ip_rules(rules: Vec<IpRule>) -> SettingsResult<Vec<String>> {
+fn ip_rules(rules: Vec<IpRule>, geo: &mut GeoAssets<'_>) -> SettingsResult<Vec<String>> {
     rules
         .into_iter()
         .map(|rule| match rule.value.ok_or("missing IP rule value")? {
-            ip_rule::Value::Geoip(_) => Err("unsupported GeoIP rule".into()),
+            ip_rule::Value::Geoip(rule) => {
+                geo.ip(&rule)?;
+                let invert = if rule.reverse_match { "!" } else { "" };
+                Ok(format!("{invert}ext:{}:{}", ip_file(&rule), rule.code))
+            }
             ip_rule::Value::Custom(rule) => {
                 let cidr = rule.cidr.ok_or("missing CIDR in IP rule")?;
                 let address = parse_ip(&cidr.ip)?;
