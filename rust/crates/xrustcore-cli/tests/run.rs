@@ -1,0 +1,238 @@
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, Output, Stdio},
+};
+
+use serde_json::{Value, json};
+
+fn cli(dir: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_xrustcore"));
+    cmd.current_dir(dir)
+        .env_clear()
+        .env("XRAY_LOCATION_ASSET", "testdata/configs/fixtures");
+    cmd
+}
+
+fn stdin(args: &[&str], input: &[u8]) -> Output {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = cli(dir.path())
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn dump(output: Output) -> Value {
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn all_m0_test_and_dump_results_match_go() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let cases: Vec<Value> =
+        serde_json::from_slice(&fs::read(root.join("testdata/golden/configs/run.json")).unwrap())
+            .unwrap();
+    assert_eq!(cases.len(), 21);
+    let mut mismatches = vec![];
+    for case in cases {
+        let file = format!("testdata/configs/{}", case["file"].as_str().unwrap());
+        for mode in ["test", "dump"] {
+            let result = cli(&root)
+                .args(["run", &format!("-{mode}"), "-c", &file])
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8(result.stdout).unwrap();
+            let stderr = String::from_utf8(result.stderr).unwrap();
+            // Only drop line terminators: a missing protocol leaves a
+            // significant trailing space after "unknown config id: ".
+            let text = if mode == "dump" && result.status.success() {
+                match serde_json::from_str::<Value>(&stdout) {
+                    Ok(json) if json == case["merged_json"] => (),
+                    other => mismatches.push(format!(
+                        "{file}: merged_json expected {}, got {other:?}",
+                        case["merged_json"]
+                    )),
+                }
+                ""
+            } else {
+                stdout.trim_end_matches(['\r', '\n'])
+            };
+            let actual = json!({
+                "exit_code": result.status.code(),
+                "stdout": text,
+                "stderr": stderr.trim_end_matches(['\r','\n']),
+            });
+            if actual != case[mode] {
+                mismatches.push(format!(
+                    "{file} -{mode}: expected {}, got {actual}",
+                    case[mode]
+                ));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[test]
+fn files_and_confdir_merge_in_order_with_legacy_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::write(
+        path.join("base.yaml"),
+        "OutBounds: [{protocol: freedom, tag: direct}]",
+    )
+    .unwrap();
+    fs::write(
+        path.join("more.json"),
+        r#"{"OUTBOUNDS":[{"protocol":"blackhole","Tag":"drop"}]}"#,
+    )
+    .unwrap();
+    fs::create_dir(path.join("extra")).unwrap();
+    fs::write(
+        path.join("extra/20-tail.toml"),
+        "[[outbounds]]\nprotocol='loopback'\ntag='tail'\n",
+    )
+    .unwrap();
+    fs::write(
+        path.join("extra/10.jsonc"),
+        r#"{"stats":{}, "outbounds":[{"protocol":"dns","tag":"drop"}]}"#,
+    )
+    .unwrap();
+    fs::write(path.join("extra/skip.pb"), [0xff]).unwrap();
+    let result = cli(path)
+        .args([
+            "-c=base.yaml",
+            "--config",
+            "more.json",
+            "-confdir=extra",
+            "-test",
+            "--dump=true",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        dump(result),
+        json!({"stats":{}, "outbounds":[
+            {"protocol":"dns","tag":"drop"},
+            {"protocol":"freedom","tag":"direct"},
+            {"protocol":"loopback","tag":"tail"}
+        ]})
+    );
+    let result = cli(path)
+        .env("XRAY_LOCATION_CONFDIR", "extra")
+        .args(["run", "-dump", "-format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        dump(result),
+        json!({"stats":{}, "outbounds":[{"protocol":"dns","tag":"drop"}]})
+    );
+}
+
+#[test]
+fn discovers_default_and_environment_files_and_honors_strict_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::create_dir(path.join("defaults")).unwrap();
+    fs::write(
+        path.join("defaults/config.json"),
+        "// JSONC\n{\"stats\":{}}",
+    )
+    .unwrap();
+    let run = || {
+        let mut cmd = cli(path);
+        cmd.env("XRAY_LOCATION_CONFIG", "defaults")
+            .args(["run", "-dump"]);
+        cmd
+    };
+    assert_eq!(dump(run().output().unwrap()), json!({"stats":{}}));
+    assert_eq!(
+        run()
+            .env("XRAY_JSON_STRICT", "true")
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(23)
+    );
+    fs::write(path.join("config.yaml"), "api: {tag: api}").unwrap();
+    assert_eq!(dump(run().output().unwrap()), json!({"api":{"tag":"api"}}));
+}
+
+#[test]
+fn stdin_auto_explicit_and_protobuf() {
+    assert_eq!(
+        dump(stdin(&["run", "-dump"], br#"{"unknown":true}"#)),
+        json!({})
+    );
+    let result = stdin(
+        &["run", "-format=yml", "-test", "-config=stdin:"],
+        b"stats: {}",
+    );
+    assert_eq!(result.stdout, b"Configuration OK.\n");
+    assert!(result.status.success());
+    // A valid empty protobuf is already built. An unterminated varint isn't.
+    assert!(stdin(&["run", "-test", "-format=pb"], b"").status.success());
+    let bad = stdin(&["run", "-test", "-format=protobuf"], &[0x80]);
+    assert_eq!(bad.status.code(), Some(23));
+    assert!(bad.stdout.starts_with(b"Failed to start:"));
+    let bad = stdin(&["run", "-dump", "-format=pb"], b"");
+    assert_eq!(bad.status.code(), Some(23));
+    assert_eq!(
+        bad.stderr,
+        b"core: unsupported config format for merging: stdin:\n"
+    );
+}
+
+#[test]
+fn geodata_uses_config_env_and_checks_the_requested_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    // Two length-delimited entries with field 1 = "AB", "CD".
+    fs::write(
+        path.join("geoip.dat"),
+        b"\x0a\x04\x0a\x02AB\x0a\x04\x0a\x02CD",
+    )
+    .unwrap();
+    let run = |ip: &str| {
+        let config = json!({
+            "env":{"xray.location.asset":path},
+            "routing":{"rules":[{"ip":[ip],"outboundTag":"direct"}]}
+        });
+        stdin(&["run", "-test"], config.to_string().as_bytes())
+    };
+    assert!(run("geoip:!cd").status.success());
+    for rule in ["geoip:missing", "ext:../geoip.dat:ab", "ext:missing.dat:cd"] {
+        assert_eq!(run(rule).status.code(), Some(23), "{rule}");
+    }
+    fs::write(path.join("geoip.dat"), [10, 0xff, 0xff, 0xff, 0x7f]).unwrap();
+    assert_eq!(run("geoip:cd").status.code(), Some(23));
+}
+
+#[test]
+fn run_usage_and_flag_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        &["run", "-config"][..],
+        &["run", "-test", "config.json"],
+        &["run", "-test=maybe"],
+        &["run", "-unknown"],
+        &["run", "-test=false"],
+    ] {
+        let output = cli(dir.path()).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Usage: xrustcore run"));
+    }
+    let help = cli(dir.path()).args(["help", "run"]).output().unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("-confdir"));
+}

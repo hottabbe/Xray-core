@@ -39,6 +39,15 @@ const REPLACED_FIELDS: &[&str] = &[
     "geodata",
 ];
 
+// Config.Override sees the field names after encoding/json's case folding.
+// Only fold schema keys used for merging; env names and RawMessages are data.
+fn canonical_field(key: &str) -> Option<&'static str> {
+    ["env", "inbounds", "outbounds"]
+        .into_iter()
+        .chain(REPLACED_FIELDS.iter().copied())
+        .find(|name| name.eq_ignore_ascii_case(key))
+}
+
 /// Merges `override_value` into `base` using Go `Override` semantics.
 ///
 /// Protobuf payloads cannot be merged as raw trees and return
@@ -98,19 +107,32 @@ fn merge_json_roots(base: &mut Value, over_value: Value, origin: &str) -> Result
         }
     };
 
+    let aliases: Vec<_> = base_obj
+        .keys()
+        .filter_map(|key| {
+            let canonical = canonical_field(key)?;
+            (canonical != key).then(|| (key.clone(), canonical))
+        })
+        .collect();
+    for (alias, key) in aliases {
+        if let Some(value) = base_obj.shift_remove(&alias) {
+            base_obj.insert(key.to_owned(), value);
+        }
+    }
+
     let mut outbounds_override = None;
     for (key, value) in over {
-        match key.as_str() {
+        let Some(key) = canonical_field(&key) else {
+            continue;
+        };
+        match key {
             "env" => merge_env(base_obj, value, origin)?,
             "inbounds" => merge_entries(base_obj, value, origin, EntryKind::Inbound)?,
             "outbounds" => outbounds_override = Some(value),
-            _ if REPLACED_FIELDS.contains(&key.as_str()) && !value.is_null() => {
-                base_obj.insert(key, value);
+            _ if !value.is_null() => {
+                base_obj.insert(key.to_owned(), value);
             }
-            _ => {
-                // Go's JSON decoder drops unknown fields from the override
-                // before Override runs, so they have no effect here either.
-            }
+            _ => (),
         }
     }
     if let Some(value) = outbounds_override {
@@ -286,7 +308,12 @@ fn entry_tag(value: &Value, kind: EntryKind, origin: &str) -> Result<String, Con
             ));
         }
     };
-    match object.get("tag") {
+    match object.get("tag").or_else(|| {
+        object
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("tag"))
+            .map(|(_, v)| v)
+    }) {
         None => Ok(String::new()),
         Some(Value::String(tag)) => Ok(tag.clone()),
         Some(Value::Null) => Ok(String::new()),

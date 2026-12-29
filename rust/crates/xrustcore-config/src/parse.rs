@@ -43,11 +43,27 @@ pub(crate) fn decode_json(input: &[u8], strict: bool, origin: &str) -> Result<Va
     serde_json::from_slice(data).map_err(|error| {
         let line = error.line();
         let column = error.column();
-        let message = strip_json_location_suffix(&error.to_string(), line, column);
+        let mut message = strip_json_location_suffix(&error.to_string(), line, column);
+        // serde_json uses one error for both trailing comma cases. Use the
+        // decoder's actual byte position in the comment-stripped input.
+        if message == "trailing comma" {
+            let byte = data
+                .split(|&b| b == b'\n')
+                .nth(line.saturating_sub(1))
+                .and_then(|row| row.get(column.saturating_sub(1)));
+            message = match byte {
+                Some(b'}') => {
+                    "invalid character '}' looking for beginning of object key string".into()
+                }
+                Some(b']') => "invalid character ']' looking for beginning of value".into(),
+                _ => message,
+            };
+        }
         ConfigError::Parse {
             format: ConfigFormat::Json,
             origin: origin.to_string(),
             location: TextLocation::new(line, column),
+            go_location: None,
             message,
         }
     })
@@ -85,6 +101,7 @@ fn yaml_parse_error(origin: &str, error: &serde_yaml_ng::Error) -> ConfigError {
         format: ConfigFormat::Yaml,
         origin: origin.to_string(),
         location,
+        go_location: None,
         message: error.to_string(),
     }
 }
@@ -94,6 +111,7 @@ fn yaml_conversion_error(origin: &str, message: impl Into<String>) -> ConfigErro
         format: ConfigFormat::Yaml,
         origin: origin.to_string(),
         location: TextLocation::NONE,
+        go_location: None,
         message: message.into(),
     }
 }
@@ -208,6 +226,7 @@ pub(crate) fn decode_toml(input: &[u8], origin: &str) -> Result<Value, ConfigErr
             format: ConfigFormat::Toml,
             origin: origin.to_string(),
             location: location_from_byte_offset(input, offset),
+            go_location: None,
             message: format!("invalid UTF-8 at byte offset {offset}"),
         }
     })?;
@@ -216,11 +235,24 @@ pub(crate) fn decode_toml(input: &[u8], origin: &str) -> Result<Value, ConfigErr
             .span()
             .map(|span| location_from_byte_offset(input, span.start))
             .unwrap_or_default();
+        // The Go TOML parser reports EOF, while toml points to the end of
+        // the last item. Keep both positions for library and CLI consumers.
+        let at_eof = error.message().starts_with("unclosed array")
+            && error
+                .span()
+                .and_then(|span| text.get(span.start..))
+                .is_some_and(|s| s.trim().is_empty());
         ConfigError::Parse {
             format: ConfigFormat::Toml,
             origin: origin.to_string(),
             location,
-            message: error.message().to_string(),
+            go_location: at_eof.then(|| location_from_byte_offset(input, input.len())),
+            message: if at_eof {
+                "unterminated array"
+            } else {
+                error.message()
+            }
+            .into(),
         }
     })?;
     toml_value_to_json(value, origin, 0)
@@ -231,6 +263,7 @@ fn toml_conversion_error(origin: &str, message: impl Into<String>) -> ConfigErro
         format: ConfigFormat::Toml,
         origin: origin.to_string(),
         location: TextLocation::NONE,
+        go_location: None,
         message: message.into(),
     }
 }

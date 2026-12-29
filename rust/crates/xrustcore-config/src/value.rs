@@ -7,9 +7,8 @@ use crate::merge;
 
 /// Raw protobuf payload for `xray.core.Config`.
 ///
-/// Decoding into prost messages is intentionally deferred to the proto/config
-/// build track. The bytes are preserved untouched so a future decoder can be
-/// plugged in through [`ProtobufDecoder`] or by consuming the payload.
+/// The loader preserves bytes until [`crate::build_config`] or an explicit
+/// [`ProtobufDecoder`] is invoked.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RawProtobuf {
     bytes: Vec<u8>,
@@ -44,10 +43,6 @@ impl RawProtobuf {
     }
 
     /// Decodes the payload with a caller-provided decoder.
-    ///
-    /// This keeps protobuf support decoupled from prost code generation: the
-    /// proto track can implement [`ProtobufDecoder`] without changing this
-    /// crate's public API.
     pub fn decode_with<D: ProtobufDecoder>(&self, decoder: &D) -> Result<D::Output, ConfigError> {
         decoder.decode(self)
     }
@@ -59,8 +54,7 @@ impl AsRef<[u8]> for RawProtobuf {
     }
 }
 
-/// Adapter for a future protobuf decoder (for example prost-generated
-/// `xray.core.Config`).
+/// Adapter for a protobuf decoder such as [`crate::CoreDecoder`].
 pub trait ProtobufDecoder {
     /// Output produced by the decoder.
     type Output;
