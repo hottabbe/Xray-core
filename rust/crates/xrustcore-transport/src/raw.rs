@@ -180,6 +180,14 @@ fn unix_path(dest: &Destination) -> Result<&str, TransportError> {
 }
 
 pub(crate) fn validate_base(config: &MemoryStreamConfig) -> Result<(), TransportError> {
+    validate_security(config)?;
+    if !config.finalmask.tcp.is_empty() || !config.finalmask.udp.is_empty() {
+        return Err(TransportError::UnsupportedSetting("finalmask"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_security(config: &MemoryStreamConfig) -> Result<(), TransportError> {
     if !matches!(config.security_type, SecurityType::None | SecurityType::Tls) {
         return Err(TransportError::UnsupportedSecurity(config.security_type));
     }
@@ -187,9 +195,6 @@ pub(crate) fn validate_base(config: &MemoryStreamConfig) -> Result<(), Transport
         return Err(TransportError::InvalidConfig(
             "security settings are present without a security type",
         ));
-    }
-    if !config.finalmask.tcp.is_empty() || !config.finalmask.udp.is_empty() {
-        return Err(TransportError::UnsupportedSetting("finalmask"));
     }
     Ok(())
 }
@@ -217,13 +222,13 @@ fn validate_raw(config: &MemoryStreamConfig) -> Result<(), TransportError> {
     Ok(())
 }
 
-fn socket_options(
+pub(crate) fn socket_options(
     sockopt: Option<&SocketConfig>,
-    tcp: bool,
+    allow_v6only: bool,
 ) -> Result<ListenOptions, TransportError> {
     let mut options = ListenOptions::default();
     if let Some(sockopt) = sockopt {
-        options.ipv6_only = tcp && sockopt.v6only;
+        options.ipv6_only = allow_v6only && sockopt.v6only;
         let supported = SocketConfig {
             v6only: options.ipv6_only,
             dialer_proxy: sockopt.dialer_proxy.clone(),

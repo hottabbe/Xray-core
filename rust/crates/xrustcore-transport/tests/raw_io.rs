@@ -281,6 +281,10 @@ async fn registry_lookup_duplicate_and_unimplemented_protocols() {
         &registry.get("xhttp").unwrap(),
         &registry.get("splithttp").unwrap()
     ));
+    assert!(Arc::ptr_eq(
+        &registry.get("kcp").unwrap(),
+        &registry.get("mkcp").unwrap()
+    ));
     for name in [
         "ws",
         "websocket",
@@ -288,6 +292,8 @@ async fn registry_lookup_duplicate_and_unimplemented_protocols() {
         "grpc",
         "xhttp",
         "splithttp",
+        "kcp",
+        "mkcp",
     ] {
         assert!(registry.get(name).is_some());
         assert!(matches!(
@@ -296,7 +302,11 @@ async fn registry_lookup_duplicate_and_unimplemented_protocols() {
         ));
     }
     let endpoint: Destination = "127.0.0.1:0".parse().unwrap();
-    for (name, canonical) in [("gun", "gun"), ("chimera", "chimera"), ("mkcp", "mkcp")] {
+    for (name, canonical) in [
+        ("gun", "gun"),
+        ("chimera", "chimera"),
+        ("hysteria", "hysteria"),
+    ] {
         assert!(registry.get(name).is_none());
         let config = Arc::new(MemoryStreamConfig {
             protocol_name: name.into(),

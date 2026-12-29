@@ -25,7 +25,7 @@ pub struct DialContext {
     pub timeout: Duration,
     /// Optional outbound tag, in addition to the tag stored in sockopt.
     pub dialer_proxy: Option<String>,
-    /// Use this IP instead of resolving a TCP domain in the system resolver.
+    /// Use this IP instead of resolving a domain in the system resolver.
     pub resolved_addr: Option<IpAddr>,
     /// Resolution policy passed to xrustcore-net (currently the system resolver).
     pub resolve_strategy: DomainStrategy,
@@ -172,13 +172,13 @@ pub trait Listener: Send {
     fn local_addr(&self) -> &StreamAddr;
 
     /// Accepts one connection. Dropping this future leaves the listener usable.
-    /// Connections already returned are owned independently of the listener.
+    /// mKCP streams share the listener's UDP socket and end when it closes.
     /// A peer's failed handshake is a per-connection error; callers can continue
     /// accepting on the same listener.
     async fn accept(&mut self) -> Result<BoxStream, TransportError>;
 
     /// Close the listening socket and wait for any background acceptor.
-    /// Previously accepted streams remain independently owned.
+    /// For mKCP this also closes all sessions on the socket.
     async fn close(self: Box<Self>) {
         drop(self);
     }

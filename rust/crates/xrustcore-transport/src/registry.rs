@@ -4,20 +4,22 @@ use xrustcore_core::{DuplicateName, FactoryRegistry};
 
 use crate::{
     BoxStream, DialContext, ListenContext, Listener, StreamDialer, StreamListener, TransportError,
-    grpc::Grpc, raw::RawTransport, unified_protocol_name, upgrade::Upgrade, xhttp::Xhttp,
+    grpc::Grpc, mkcp::Mkcp, raw::RawTransport, unified_protocol_name, upgrade::Upgrade,
+    xhttp::Xhttp,
 };
 
 pub trait Transport: StreamDialer + StreamListener {}
 
 impl<T: StreamDialer + StreamListener> Transport for T {}
 
-/// Instance-local transport registry with RAW, WebSocket, HTTPUpgrade, gRPC and XHTTP built in.
+/// Instance-local registry with RAW, WebSocket, HTTPUpgrade, gRPC, XHTTP and mKCP built in.
 pub struct TransportRegistry {
     raw: Arc<dyn Transport>,
     websocket: Arc<dyn Transport>,
     httpupgrade: Arc<dyn Transport>,
     grpc: Arc<dyn Transport>,
     xhttp: Arc<dyn Transport>,
+    mkcp: Arc<dyn Transport>,
     extensions: FactoryRegistry<dyn Transport>,
 }
 
@@ -35,6 +37,7 @@ impl TransportRegistry {
             httpupgrade: Arc::new(Upgrade::HttpUpgrade),
             grpc: Arc::new(Grpc::default()),
             xhttp: Arc::new(Xhttp::default()),
+            mkcp: Arc::new(Mkcp::default()),
             extensions: FactoryRegistry::new(),
         }
     }
@@ -59,6 +62,7 @@ impl TransportRegistry {
             "httpupgrade" => Some(Arc::clone(&self.httpupgrade)),
             "grpc" => Some(Arc::clone(&self.grpc)),
             "xhttp" => Some(Arc::clone(&self.xhttp)),
+            "mkcp" => Some(Arc::clone(&self.mkcp)),
             name => self.extensions.get(name),
         }
     }

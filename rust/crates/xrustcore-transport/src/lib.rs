@@ -1,8 +1,9 @@
-//! Tokio byte streams: RAW, WebSocket, HTTPUpgrade, gRPC and XHTTP, with optional TLS.
+//! Tokio byte streams: RAW, WebSocket, HTTPUpgrade, gRPC, XHTTP and mKCP, with optional TLS.
 
 mod config;
 mod grpc;
 mod http_common;
+mod mkcp;
 pub mod raw;
 mod registry;
 mod stream;

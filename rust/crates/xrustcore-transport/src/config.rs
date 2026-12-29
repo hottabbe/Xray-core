@@ -13,12 +13,13 @@ use crate::{SecurityType, TransportError, tls::TlsOptions};
 
 pub use xrustcore_proto::xray::transport::internet::StreamConfig;
 
-/// Canonical protocol name as in Go's `normalizeProtocolName`.
+/// Canonical protocol name including the aliases accepted by Go's JSON builder.
 pub fn unified_protocol_name(name: &str) -> &str {
     match name {
         "" | "tcp" => "raw",
         "ws" => "websocket",
         "splithttp" => "xhttp",
+        "kcp" => "mkcp",
         other => other,
     }
 }
