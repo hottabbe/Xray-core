@@ -21,7 +21,7 @@ use xrustcore_proto::{
 };
 use xrustcore_proxy::{
     socks::{Socks5ReplyCode, SocksCommand, SocksRequest, decode_reply, encode_request},
-    vless::{VlessClientConfig, connect_vless},
+    vless::{VlessClientConfig, connect_vless, connect_vless_mux},
 };
 use xrustcore_runtime::Runtime;
 use xrustcore_session::CancellationToken;
@@ -32,6 +32,8 @@ use xrustcore_transport::{
 
 #[path = "vless/encryption.rs"]
 mod encryption;
+#[path = "vless/mux.rs"]
+mod mux;
 
 const ID: &str = "66ad4540-b58c-4ad2-9926-ea63445a9b57";
 const OTHER_ID: &str = "892b967b-7207-453d-8a3c-efdab9f50bcf";
@@ -869,6 +871,15 @@ async fn tls_inbound_survives_untrusted_and_stalled_handshakes() {
 
 #[tokio::test]
 async fn socks_http_and_vless_chain_with_routing_and_blackhole() {
+    routed_vless_chain(false).await;
+}
+
+#[tokio::test]
+async fn socks_http_and_vless_chain_with_mux_routing_and_blackhole() {
+    routed_vless_chain(true).await;
+}
+
+async fn routed_vless_chain(mux: bool) {
     timeout(LIMIT, async {
         let origin = listener().await;
         let port = origin.local_addr().unwrap().port();
@@ -878,13 +889,16 @@ async fn socks_http_and_vless_chain_with_routing_and_blackhole() {
             "outbounds": [{"protocol": "freedom", "settings": {"domainStrategy": "ForceIP"}}]
         }));
         remote.start().await.unwrap();
+        let mut tunnel = outbound(remote.local_addrs()[0].addr);
+        if mux {
+            tunnel["settings"]["multiplex"]["maxInnerConns"] = json!(4);
+        }
         // The domain is only known to the remote runtime's resolver. A successful
         // tunnel proves the outbound forwarded it rather than resolving it locally.
         let local = runtime(json!({
             "inbounds": [inbound("socks", "socks"), inbound("http", "http"),
                          inbound("vless", "vless"), inbound("other", "socks")],
-            "outbounds": [{"protocol": "blackhole"},
-                          outbound(remote.local_addrs()[0].addr),
+            "outbounds": [{"protocol": "blackhole"}, tunnel,
                           {"tag": "direct", "protocol": "freedom"}],
             "routing": {
                 "balancers": [{"tag": "pick-tunnel", "selector": ["tunnel"]}],
@@ -922,11 +936,23 @@ async fn socks_http_and_vless_chain_with_routing_and_blackhole() {
             round_trip(http, b"http -> VLESS").await;
 
             let vless = TcpStream::connect(addrs[2].addr).await.unwrap();
-            round_trip(
-                vless_dial(vless, ID, domain.clone()).await,
-                b"VLESS -> VLESS",
-            )
-            .await;
+            if mux {
+                let carrier =
+                    connect_vless_mux(vless, &VlessClientConfig::new(ID.parse().unwrap()))
+                        .await
+                        .unwrap();
+                round_trip(
+                    carrier.open_stream(domain.clone()).await.unwrap(),
+                    b"Mux -> Mux",
+                )
+                .await;
+            } else {
+                round_trip(
+                    vless_dial(vless, ID, domain.clone()).await,
+                    b"VLESS -> VLESS",
+                )
+                .await;
+            }
             let (_, status) = socks_dial(addrs[3].addr, domain).await;
             assert_ne!(status, Socks5ReplyCode::Success);
             let (stream, status) = socks_dial(addrs[3].addr, literal).await;
@@ -1070,8 +1096,8 @@ fn vless_config_reports_unsupported_options() {
         ),
         (
             "/outbounds/0/settings/multiplex",
-            json!({"maxInnerConns": 4}),
-            "unsupported VLESS multiplex",
+            json!({"xudpMaxInnerConns": 4}),
+            "unsupported VLESS multiplex XUDP pool",
         ),
         (
             "/outbounds/0/settings/port",

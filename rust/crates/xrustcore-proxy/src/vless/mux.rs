@@ -7,6 +7,7 @@
 //! asynchronous mux layer in `xrustcore-mux`.
 
 use std::{
+    future::Future,
     io,
     net::SocketAddr,
     pin::Pin,
@@ -16,7 +17,7 @@ use std::{
 
 use async_trait::async_trait;
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, join, split},
     net::{UdpSocket, lookup_host},
 };
 use xrustcore_mux::{
@@ -269,6 +270,51 @@ pub async fn connect_vless_mux_with_options<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    write_mux_request(&mut stream, config).await?;
+    timed(
+        config.handshake_timeout,
+        "VLESS response",
+        read_response_header(&mut stream),
+    )
+    .await?;
+    Ok(MuxClient::new(stream, options))
+}
+
+/// An optimistic VLESS Mux carrier with a pending response header.
+pub type OptimisticMuxClient = MuxClient<MuxBoxStream>;
+
+/// Sends the Mux request before starting independent frame reads and writes.
+///
+/// Some VLESS servers (including Go Xray) prefix the first downlink frame
+/// with the response header. Waiting for the header before sending `New`
+/// would prevent those servers from ever dialing the target. Here the reader
+/// validates the header under the handshake deadline before consuming any mux
+/// frames. Rejection, malformed headers and timeouts fail the carrier and its
+/// logical streams, possibly after the caller has started sending data.
+pub async fn connect_vless_mux_optimistic<S>(
+    mut stream: S,
+    config: &VlessClientConfig,
+    options: MuxOptions,
+) -> Result<OptimisticMuxClient, ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    write_mux_request(&mut stream, config).await?;
+    let (mut reader, writer) = split(stream);
+    let budget = config.handshake_timeout;
+    let response = ResponseReader::Pending(Box::pin(async move {
+        timed(budget, "VLESS response", read_response_header(&mut reader))
+            .await
+            .map_err(|error| io::Error::other(format!("VLESS Mux response: {error}")))?;
+        Ok(reader)
+    }));
+    Ok(MuxClient::new(Box::new(join(response, writer)), options))
+}
+
+async fn write_mux_request<S>(stream: &mut S, config: &VlessClientConfig) -> Result<(), ProxyError>
+where
+    S: AsyncWrite + Unpin,
+{
     if config
         .user
         .flow
@@ -293,15 +339,36 @@ where
         stream.flush().await?;
         Ok::<(), ProxyError>(())
     })
-    .await?;
+    .await
+}
 
-    timed(
-        config.handshake_timeout,
-        "VLESS response",
-        read_response_header(&mut stream),
-    )
-    .await?;
-    Ok(MuxClient::new(stream, options))
+enum ResponseReader<R> {
+    Pending(Pin<Box<dyn Future<Output = io::Result<R>> + Send>>),
+    Ready(R),
+    Failed,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for ResponseReader<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if let Self::Pending(response) = this {
+            match std::task::ready!(response.as_mut().poll(cx)) {
+                Ok(reader) => *this = Self::Ready(reader),
+                Err(error) => {
+                    *this = Self::Failed;
+                    return Poll::Ready(Err(error));
+                }
+            }
+        }
+        match this {
+            Self::Ready(reader) => Pin::new(reader).poll_read(cx, buf),
+            _ => Poll::Ready(Err(io::Error::other("VLESS Mux response failed"))),
+        }
+    }
 }
 
 /// Stream wrapper that serves bytes retained from the VLESS request read

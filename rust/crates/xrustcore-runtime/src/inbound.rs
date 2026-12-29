@@ -144,12 +144,11 @@ impl Listeners {
 #[async_trait]
 impl Component for Listeners {
     async fn start(&self) -> ComponentResult {
-        // The running tasks own the dispatcher, including its outbound gRPC pool.
         let dispatcher = self
             .dispatcher
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .take()
+            .clone()
             .ok_or("proxy listeners already started")?;
         let mut listeners = Vec::new();
         let mut addresses = Vec::new();
@@ -252,6 +251,14 @@ impl Component for Listeners {
             if let Err(error) = result.map_err(Into::into).and_then(|result| result) {
                 outcome = Err(error);
             }
+        }
+        let dispatcher = self
+            .dispatcher
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(dispatcher) = dispatcher {
+            dispatcher.shutdown().await;
         }
         outcome
     }

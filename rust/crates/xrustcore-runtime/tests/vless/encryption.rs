@@ -172,13 +172,32 @@ async fn encrypted_vless_over_raw_tls_ws_httpupgrade_and_grpc() {
         ("grpc", false, "random"),
         ("grpc", true, "native"),
     ] {
-        timeout(LIMIT, encrypted_transport_round_trip(network, secure, mode))
-            .await
-            .unwrap_or_else(|_| panic!("encrypted {network}, TLS={secure}, mode={mode} timed out"));
+        timeout(
+            LIMIT,
+            encrypted_transport_round_trip(network, secure, mode, false),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("encrypted {network}, TLS={secure}, mode={mode} timed out"));
     }
 }
 
-async fn encrypted_transport_round_trip(network: &str, secure: bool, mode: &str) {
+#[tokio::test]
+async fn encrypted_mux_outbound_over_tls_ws_httpupgrade_and_grpc() {
+    for (network, mode) in [
+        ("ws", "random"),
+        ("httpupgrade", "xorpub"),
+        ("grpc", "native"),
+    ] {
+        timeout(
+            LIMIT,
+            encrypted_transport_round_trip(network, true, mode, true),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("encrypted mux over {network}/TLS, mode={mode} timed out"));
+    }
+}
+
+async fn encrypted_transport_round_trip(network: &str, secure: bool, mode: &str, mux: bool) {
     let key = identity();
     let mut server_stream = match network {
         "raw" => json!({"network": "raw"}),
@@ -217,6 +236,9 @@ async fn encrypted_transport_round_trip(network: &str, secure: bool, mode: &str)
     let encryption = settings(mode, "0rtt", PUBLIC_KEY);
     let mut tunnel = outbound(proxy);
     tunnel["settings"]["encryption"] = json!(encryption);
+    if mux {
+        tunnel["settings"]["multiplex"]["maxInnerConns"] = json!(2);
+    }
     tunnel["streamSettings"] = client_stream;
     let config = ConfigValue::Json(json!({"inbounds": [socks], "outbounds": [tunnel]}));
     let built = build_config_with_env(&config).unwrap();
@@ -255,7 +277,7 @@ async fn encrypted_transport_round_trip(network: &str, secure: bool, mode: &str)
                     socks_handshake(&mut stream, target.clone()).await,
                     Socks5ReplyCode::Success
                 );
-                if network == "ws" {
+                if network == "ws" && !mux {
                     upgrade_round_trip(stream, network).await;
                 } else {
                     round_trip(stream, b"encrypted outbound over TLS").await;
@@ -333,10 +355,22 @@ async fn encrypted_outbound_reuses_ticket_and_redials_on_ticket_rejection() {
 
 #[tokio::test]
 async fn encrypted_outbound_timeout_and_shutdown_close_pending_dials() {
+    encrypted_timeout_and_shutdown(false).await;
+}
+
+#[tokio::test]
+async fn encrypted_mux_outbound_timeout_and_shutdown_close_pending_dials() {
+    encrypted_timeout_and_shutdown(true).await;
+}
+
+async fn encrypted_timeout_and_shutdown(mux: bool) {
     timeout(LIMIT, async {
         let peer = listener().await;
         let mut tunnel = outbound(peer.local_addr().unwrap());
         tunnel["settings"]["encryption"] = json!(settings("native", "1rtt", PUBLIC_KEY));
+        if mux {
+            tunnel["settings"]["multiplex"]["maxInnerConns"] = json!(2);
+        }
         let runtime = runtime(json!({
             "inbounds": [inbound("socks", "socks")],
             "outbounds": [tunnel],
@@ -387,6 +421,7 @@ fn encryption_config_rejects_bad_keys_padding_and_vision_before_start() {
     let decryption = settings("native", "0s", PRIVATE_KEY);
     let mut tunnel = outbound("127.0.0.1:9000".parse().unwrap());
     tunnel["settings"]["encryption"] = json!(settings("native", "1rtt", PUBLIC_KEY));
+    tunnel["settings"]["multiplex"]["maxInnerConns"] = json!(2);
     let config = json!({
         "inbounds": [encrypted_inbound(&decryption, json!({}))],
         "outbounds": [tunnel]
