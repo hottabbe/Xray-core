@@ -230,7 +230,7 @@ async fn http_plain_forward_routes_on_handler_protocol_without_sniffing_body() {
         let client = async {
             let mut socket = TcpStream::connect(proxy.local_addrs()[0].addr).await.unwrap();
             socket.write_all(
-                format!("POST http://{address}/path HTTP/1.1\r\nHost: invalid.test\r\nContent-Length: 4\r\n\r\nbody").as_bytes(),
+                format!("POST http://{address}/path HTTP/1.1\r\nHost: invalid.test\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody").as_bytes(),
             ).await.unwrap();
             let mut response = Vec::new();
             socket.read_to_end(&mut response).await.unwrap();

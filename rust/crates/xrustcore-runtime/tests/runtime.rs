@@ -165,18 +165,20 @@ async fn http_basic_connect_and_absolute_get() {
         tunnel.read_to_end(&mut tail).await.unwrap();
         assert_eq!(tail, b"!");
 
-        let mut client = TcpStream::connect(proxy).await.unwrap();
+        let mut client = BufReader::new(TcpStream::connect(proxy).await.unwrap());
         client
+            .get_mut()
             .write_all(
                 format!("GET http://{addr}/hello?q=1 HTTP/1.1\r\nHost: {addr}\r\n{auth}\r\n\r\n")
                     .as_bytes(),
             )
             .await
             .unwrap();
-        let mut response = Vec::new();
-        client.read_to_end(&mut response).await.unwrap();
-        assert!(response.starts_with(b"HTTP/1.1 200 "));
-        assert!(response.ends_with(b"\r\n\r\nhello"));
+        let head = read_head(&mut client).await;
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        let mut body = [0u8; 5];
+        client.read_exact(&mut body).await.unwrap();
+        assert_eq!(&body, b"hello");
         origin.await.unwrap();
         runtime.close().await.unwrap();
     })

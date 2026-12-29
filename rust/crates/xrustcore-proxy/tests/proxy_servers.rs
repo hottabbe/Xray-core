@@ -319,7 +319,7 @@ async fn http_get_rewrites_target_and_strips_hop_headers_in_both_directions() {
     let request = format!(
         "GET http://{address}/path?key=value HTTP/1.1\r\n\
          Host: invalid.example\r\nProxy-Authorization: {authorization}\r\n\
-         Proxy-Connection: keep-alive\r\nKeep-Alive: timeout=42\r\n\
+         Proxy-Connection: close\r\nKeep-Alive: timeout=42\r\n\
          Connection: X-Hop\r\nConnection: x-other\r\nX-Hop: gone\r\nX-Other: gone\r\nX-End: kept\r\n\r\n"
     );
     client.write_all(request.as_bytes()).await.unwrap();
@@ -438,10 +438,13 @@ async fn http_rejects_invalid_and_unsupported_requests() {
             400,
         ),
         (oversized.as_str(), 400),
-        ("DELETE http://127.0.0.1/ HTTP/1.1\r\n\r\n", 405),
+        (
+            "DELETE http://127.0.0.1/ HTTP/1.1\r\nConnection: close\r\n\r\n",
+            405,
+        ),
         ("GET https://127.0.0.1/ HTTP/1.1\r\n\r\n", 501),
         (
-            "POST http://127.0.0.1/ HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "POST http://127.0.0.1/ HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n",
             501,
         ),
     ] {

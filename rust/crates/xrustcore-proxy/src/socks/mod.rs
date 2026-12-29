@@ -11,7 +11,12 @@ use std::net::Ipv4Addr;
 
 use xrustcore_net::{Address, AddressCodec, AddressError, Destination, Network, Port};
 
+pub mod client;
 pub mod server;
+
+pub use client::{
+    connect_socks4, connect_socks4_with_timeout, connect_socks4a, connect_socks4a_with_timeout,
+};
 
 /// SOCKS4 version byte.
 pub const SOCKS4_VERSION: u8 = 0x04;
@@ -370,6 +375,9 @@ pub enum SocksError {
     /// A SOCKS5 UDP packet exceeds the 8192-byte buffer limit.
     #[error("SOCKS5 UDP packet of {0} bytes exceeds the 8192-byte buffer limit")]
     UdpPacketTooLarge(usize),
+    /// A SOCKS4 server rejected a client request.
+    #[error("SOCKS4 request rejected: {0:?}")]
+    Socks4Rejected(Socks4ReplyCode),
     /// An address field is invalid or cannot be represented on the wire.
     #[error(transparent)]
     Address(#[from] AddressError),

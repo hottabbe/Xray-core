@@ -1,21 +1,27 @@
-//! Asynchronous SOCKS5 CONNECT and UDP ASSOCIATE server.
+//! Asynchronous SOCKS4/4a/5 CONNECT and SOCKS5 UDP ASSOCIATE server.
 
 use std::{
     collections::HashMap,
+    future::Future,
     io,
     net::{Ipv4Addr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional},
+    time::{Instant, timeout_at},
+};
 use xrustcore_net::{Address, AddressError, Port, SocketError};
 use xrustcore_transport::{PrefixedStream, StreamAddr};
 
 use super::{
-    AUTH_METHOD_NO_ACCEPTABLE, AUTH_VERSION, MAX_CREDENTIAL_LEN, MAX_DOMAIN_LEN, SOCKS5_VERSION,
-    Socks5ReplyCode, SocksAuthMethod, SocksAuthStatus, SocksCommand, SocksError, SocksReply,
-    SocksRequest, decode_auth, decode_request, encode_reply,
+    AUTH_METHOD_NO_ACCEPTABLE, AUTH_VERSION, MAX_CREDENTIAL_LEN, MAX_DOMAIN_LEN,
+    MAX_SOCKS4_USER_ID_LEN, SOCKS4_VERSION, SOCKS5_VERSION, Socks4Command, Socks4Reply,
+    Socks4ReplyCode, Socks4Request, Socks5ReplyCode, SocksAuthMethod, SocksAuthStatus,
+    SocksCommand, SocksError, SocksReply, SocksRequest, decode_auth, decode_request,
+    decode_socks4_request, encode_reply, encode_socks4_reply,
 };
 use crate::{
     Connector, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_RELAY_TIMEOUT, ProxyError,
@@ -90,11 +96,140 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send,
     C: Connector + ?Sized,
 {
-    handle(stream, connector, config, Some((udp_connector, udp_config))).await
+    let deadline = Instant::now() + config.handshake_timeout;
+    handle_with_deadline(
+        stream,
+        connector,
+        config,
+        Some((udp_connector, udp_config)),
+        deadline,
+    )
+    .await
+}
+
+/// Handles one SOCKS4/4a CONNECT client. Drop the future to close its streams.
+///
+/// SOCKS4 BIND and unknown commands receive a rejected reply (`0x5B`) and an
+/// error. When username/password authentication is configured, SOCKS4 is
+/// rejected with `0x5B` like Go's server; with no authentication any user id is
+/// accepted and ignored.
+pub async fn handle_socks4<S, C>(
+    stream: S,
+    connector: Arc<C>,
+    config: &SocksServerConfig,
+) -> Result<(), ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    C: Connector + ?Sized,
+{
+    let deadline = Instant::now() + config.handshake_timeout;
+    handle_socks4_with_deadline(stream, connector, config, deadline).await
+}
+
+/// Auto-detects SOCKS4/4a or SOCKS5 from the first byte and handles CONNECT.
+///
+/// Other version bytes fail with [`SocksError::InvalidVersion`] without a
+/// reply, matching the version dispatch in Go's `ServerSession.Handshake`.
+pub async fn handle_socks_auto<S, C>(
+    mut stream: S,
+    connector: Arc<C>,
+    config: &SocksServerConfig,
+) -> Result<(), ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    C: Connector + ?Sized,
+{
+    let deadline = Instant::now() + config.handshake_timeout;
+    let version = read_version(&mut stream, deadline).await?;
+    let stream = PrefixedStream::new(vec![version], stream);
+    match version {
+        SOCKS4_VERSION => handle_socks4_with_deadline(stream, connector, config, deadline).await,
+        SOCKS5_VERSION => handle_with_deadline(stream, connector, config, None, deadline).await,
+        other => Err(SocksError::InvalidVersion(other).into()),
+    }
+}
+
+/// Alias for [`handle_socks_auto`] for future runtime integration.
+pub async fn handle_socks<S, C>(
+    stream: S,
+    connector: Arc<C>,
+    config: &SocksServerConfig,
+) -> Result<(), ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    C: Connector + ?Sized,
+{
+    handle_socks_auto(stream, connector, config).await
+}
+
+/// Auto-detects SOCKS4/4a or SOCKS5 and supports SOCKS5 UDP ASSOCIATE.
+pub async fn handle_socks_auto_with_udp<S, C>(
+    mut stream: S,
+    connector: Arc<C>,
+    config: &SocksServerConfig,
+    udp_connector: Arc<dyn UdpConnector>,
+    udp_config: SocksUdpConfig,
+) -> Result<(), ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    C: Connector + ?Sized,
+{
+    let deadline = Instant::now() + config.handshake_timeout;
+    let version = read_version(&mut stream, deadline).await?;
+    let stream = PrefixedStream::new(vec![version], stream);
+    match version {
+        SOCKS4_VERSION => handle_socks4_with_deadline(stream, connector, config, deadline).await,
+        SOCKS5_VERSION => {
+            handle_with_deadline(
+                stream,
+                connector,
+                config,
+                Some((udp_connector, udp_config)),
+                deadline,
+            )
+            .await
+        }
+        other => Err(SocksError::InvalidVersion(other).into()),
+    }
+}
+
+/// Alias for [`handle_socks_auto_with_udp`].
+pub async fn handle_socks_with_udp<S, C>(
+    stream: S,
+    connector: Arc<C>,
+    config: &SocksServerConfig,
+    udp_connector: Arc<dyn UdpConnector>,
+    udp_config: SocksUdpConfig,
+) -> Result<(), ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    C: Connector + ?Sized,
+{
+    handle_socks_auto_with_udp(stream, connector, config, udp_connector, udp_config).await
+}
+
+async fn read_version(
+    stream: &mut (impl AsyncRead + Unpin),
+    deadline: Instant,
+) -> Result<u8, ProxyError> {
+    timeout_at(deadline, stream.read_u8())
+        .await
+        .map_err(|_| ProxyError::Timeout("SOCKS handshake"))?
+        .map_err(ProxyError::from)
+}
+
+async fn timed_until<T>(
+    deadline: Instant,
+    phase: &'static str,
+    operation: impl Future<Output = Result<T, ProxyError>>,
+) -> Result<T, ProxyError> {
+    timeout_at(deadline, operation)
+        .await
+        .map_err(|_| ProxyError::Timeout(phase))?
 }
 
 async fn handle<S, C>(
-    mut stream: S,
+    stream: S,
     connector: Arc<C>,
     config: &SocksServerConfig,
     udp: Option<(Arc<dyn UdpConnector>, SocksUdpConfig)>,
@@ -103,7 +238,22 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send,
     C: Connector + ?Sized,
 {
-    let request = timed(config.handshake_timeout, "SOCKS handshake", async {
+    let deadline = Instant::now() + config.handshake_timeout;
+    handle_with_deadline(stream, connector, config, udp, deadline).await
+}
+
+async fn handle_with_deadline<S, C>(
+    mut stream: S,
+    connector: Arc<C>,
+    config: &SocksServerConfig,
+    udp: Option<(Arc<dyn UdpConnector>, SocksUdpConfig)>,
+    handshake_deadline: Instant,
+) -> Result<(), ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    C: Connector + ?Sized,
+{
+    let request = timed_until(handshake_deadline, "SOCKS handshake", async {
         authenticate(&mut stream, &config.auth).await?;
         match read_request(&mut stream, udp.is_some()).await {
             Ok(request) => Ok(request),
@@ -173,6 +323,148 @@ where
         Ok(())
     })
     .await
+}
+
+async fn handle_socks4_with_deadline<S, C>(
+    mut stream: S,
+    connector: Arc<C>,
+    config: &SocksServerConfig,
+    handshake_deadline: Instant,
+) -> Result<(), ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    C: Connector + ?Sized,
+{
+    let request = timed_until(handshake_deadline, "SOCKS handshake", async {
+        let mut header = [0u8; 2];
+        stream.read_exact(&mut header).await?;
+        let [version, command] = header;
+        if version != SOCKS4_VERSION {
+            return Err(SocksError::InvalidVersion(version).into());
+        }
+        if matches!(config.auth, SocksAuth::UsernamePassword(_)) {
+            send_socks4_reply(&mut stream, Socks4ReplyCode::Rejected).await?;
+            return Err(ProxyError::Authentication);
+        }
+        match read_socks4_request(&mut stream, version, command).await {
+            Ok(request) if request.command == Socks4Command::Connect => Ok(request),
+            Ok(request) => {
+                send_socks4_reply(&mut stream, Socks4ReplyCode::Rejected).await?;
+                Err(SocksError::UnknownCommand(request.command.as_u8()).into())
+            }
+            Err(error) => {
+                if matches!(error, ProxyError::Socks(SocksError::UnknownCommand(_))) {
+                    send_socks4_reply(&mut stream, Socks4ReplyCode::Rejected).await?;
+                }
+                Err(error)
+            }
+        }
+    })
+    .await?;
+
+    let early_reply = connector.inspects_payload();
+    if early_reply {
+        timed(
+            config.handshake_timeout,
+            "SOCKS reply",
+            send_socks4_reply(&mut stream, Socks4ReplyCode::Granted),
+        )
+        .await?;
+    }
+    let mut prefix = Vec::new();
+    let dial = timed(
+        config.handshake_timeout,
+        "dial",
+        connector.connect_with_payload(request.destination, &mut stream, &mut prefix),
+    )
+    .await;
+    if !early_reply {
+        let code = if dial.is_ok() {
+            Socks4ReplyCode::Granted
+        } else {
+            Socks4ReplyCode::Rejected
+        };
+        timed(
+            config.handshake_timeout,
+            "SOCKS reply",
+            send_socks4_reply(&mut stream, code),
+        )
+        .await?;
+    }
+    let mut target = dial?;
+    let mut stream = PrefixedStream::new(prefix, stream);
+    timed(config.relay_timeout, "relay", async {
+        copy_bidirectional(&mut stream, &mut target).await?;
+        Ok(())
+    })
+    .await
+}
+
+async fn read_socks4_request(
+    stream: &mut (impl AsyncRead + Unpin),
+    version: u8,
+    command: u8,
+) -> Result<Socks4Request, ProxyError> {
+    let mut raw = Vec::with_capacity(32);
+    raw.push(version);
+    raw.push(command);
+    let mut fixed = [0u8; 6];
+    stream.read_exact(&mut fixed).await?;
+    raw.extend_from_slice(&fixed);
+    let ip_first = fixed[2];
+
+    let mut user_id_len = 0usize;
+    loop {
+        let byte = stream.read_u8().await?;
+        raw.push(byte);
+        if byte == 0 {
+            break;
+        }
+        user_id_len = user_id_len
+            .checked_add(1)
+            .ok_or(SocksError::UserIdTooLong(usize::MAX))?;
+        if user_id_len > MAX_SOCKS4_USER_ID_LEN {
+            return Err(SocksError::UserIdTooLong(user_id_len).into());
+        }
+    }
+
+    if ip_first == 0 {
+        let mut domain_len = 0usize;
+        loop {
+            let byte = stream.read_u8().await?;
+            raw.push(byte);
+            if byte == 0 {
+                break;
+            }
+            domain_len = domain_len
+                .checked_add(1)
+                .ok_or(SocksError::Address(AddressError::DomainLength))?;
+            if domain_len > MAX_DOMAIN_LEN {
+                return Err(SocksError::Address(AddressError::DomainLength).into());
+            }
+        }
+    }
+
+    let (request, consumed) = decode_socks4_request(&raw)?;
+    if consumed != raw.len() {
+        return Err(ProxyError::InvalidMessage("invalid SOCKS4 request"));
+    }
+    Ok(request)
+}
+
+async fn send_socks4_reply(
+    stream: &mut (impl AsyncWrite + Unpin),
+    code: Socks4ReplyCode,
+) -> Result<(), ProxyError> {
+    let reply = Socks4Reply {
+        code,
+        address: Ipv4Addr::UNSPECIFIED,
+        port: Port::new(0),
+    };
+    let mut wire = Vec::with_capacity(8);
+    encode_socks4_reply(&reply, &mut wire)?;
+    write_message(stream, &wire).await?;
+    Ok(())
 }
 
 async fn authenticate(
