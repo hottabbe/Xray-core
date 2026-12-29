@@ -3,6 +3,17 @@
 version = 4
 
 [[package]]
+name = "async-trait"
+version = "0.1.95"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e479a42d1e9018dfd6bc42c7c719078ec5a9f697a53520cbdf076569af6fcf9"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
 name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -173,6 +184,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
+name = "xrustcore-apps"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "xrustcore-session",
+]
+
+[[package]]
 name = "xrustcore-buf"
 version = "0.1.0"
 dependencies = [
@@ -193,6 +212,12 @@ version = "0.1.0"
 [[package]]
 name = "xrustcore-core"
 version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "thiserror",
+ "tokio",
+ "xrustcore-session",
+]
 
 [[package]]
 name = "xrustcore-net"
