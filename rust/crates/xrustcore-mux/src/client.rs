@@ -1,0 +1,157 @@
+//! Client-side mux.cool carrier: session allocation, frame demultiplexing and
+//! [`MuxStream`] lifecycle.
+
+use std::{
+    marker::PhantomData,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    task::JoinHandle,
+};
+use xrustcore_net::{Destination, Network};
+
+use crate::session::{
+    Carrier, MuxCloseReason, MuxOptions, MuxSessionError, MuxStream, encode_end_frame,
+    encode_new_frame, idle_task, keepalive_task, lock, run_client_reader, send_end_once,
+    writer_task,
+};
+
+const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// A client mux.cool carrier wrapping one byte stream.
+///
+/// The stream is split into a background frame reader and a bounded writer
+/// task. `open_stream` allocates a session ID, sends a `New` frame and returns
+/// a [`MuxStream`]. Dropping/closing the client cancels all background tasks
+/// and wakes every logical stream with an error.
+pub struct MuxClient<S> {
+    carrier: Arc<Carrier>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+    _stream: PhantomData<fn() -> S>,
+}
+
+impl<S> MuxClient<S> {
+    /// Returns the reason the carrier closed, if it has closed.
+    pub fn close_reason(&self) -> Option<MuxCloseReason> {
+        self.carrier.close_reason()
+    }
+
+    /// Returns true once the carrier is closed or closing.
+    pub fn is_closed(&self) -> bool {
+        self.carrier.is_closed()
+    }
+
+    /// Returns the number of currently registered logical streams.
+    pub fn active_streams(&self) -> usize {
+        self.carrier.active_streams()
+    }
+
+    /// Opens a new logical TCP stream to `target`.
+    ///
+    /// The returned stream sends `New` immediately and later `Keep` + `Data`
+    /// frames. Only TCP targets are supported by this layer; UDP/XUDP targets
+    /// are rejected before any frame is written.
+    pub async fn open_stream(&self, target: Destination) -> Result<MuxStream, MuxSessionError> {
+        if target.network != Network::Tcp {
+            return Err(MuxSessionError::UnsupportedNetwork(target.network));
+        }
+        let (id, entry, rx) = self.carrier.insert_stream()?;
+        let bytes = match encode_new_frame(id, &target) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.carrier.remove_session(id, &entry);
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.carrier.send_frame_bytes(bytes).await {
+            self.carrier.remove_session(id, &entry);
+            return Err(error);
+        }
+        Ok(MuxStream::new(id, Arc::clone(&self.carrier), entry, rx))
+    }
+
+    /// Immediately closes the carrier, all streams and background tasks.
+    ///
+    /// `End` frames are queued on a best-effort basis before cancellation.
+    /// Use [`Self::shutdown`] for a flush-aware graceful close.
+    pub fn close(&self) {
+        if !self.carrier.is_closed() {
+            self.carrier.begin_shutdown();
+            for (id, entry) in self.carrier.session_snapshot() {
+                if entry.swap_end_queued(true) {
+                    continue;
+                }
+                if let Ok(bytes) = encode_end_frame(id, false) {
+                    let _ = self.carrier.try_send_frame(bytes);
+                }
+            }
+            self.carrier.fail(MuxCloseReason::LocalShutdown);
+        }
+    }
+
+    /// Gracefully closes the carrier.
+    ///
+    /// New streams are rejected, every active stream gets an `End` frame, and
+    /// the write queue is flushed (bounded by a short timeout) before all
+    /// streams are failed and background tasks are aborted and awaited.
+    pub async fn shutdown(&self) {
+        if !self.carrier.is_closed() {
+            self.carrier.begin_shutdown();
+            for (id, entry) in self.carrier.session_snapshot() {
+                let _ = send_end_once(&self.carrier, id, &entry, false).await;
+            }
+            let _ = tokio::time::timeout(SHUTDOWN_FLUSH_TIMEOUT, self.carrier.flush()).await;
+            self.carrier.fail(MuxCloseReason::LocalShutdown);
+        }
+        let tasks = std::mem::take(&mut *lock(&self.tasks));
+        for handle in &tasks {
+            handle.abort();
+        }
+        for handle in tasks {
+            let _ = handle.await;
+        }
+    }
+}
+
+impl<S> MuxClient<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+{
+    /// Wraps one connected stream (for example a TCP or TLS stream).
+    ///
+    /// Must be called inside a Tokio runtime.
+    pub fn new(stream: S, options: MuxOptions) -> Self {
+        let (carrier, write_rx) = Carrier::new(&options);
+        let (read_half, write_half) = tokio::io::split(stream);
+        let mut tasks = Vec::new();
+        tasks.push(tokio::spawn(writer_task(
+            write_half,
+            write_rx,
+            Arc::clone(&carrier),
+        )));
+        tasks.push(tokio::spawn(run_client_reader(
+            read_half,
+            Arc::clone(&carrier),
+        )));
+        if let Some(timeout) = carrier.limits.idle_timeout {
+            tasks.push(tokio::spawn(idle_task(Arc::clone(&carrier), timeout)));
+        }
+        if let Some(interval) = carrier.limits.keepalive_interval {
+            tasks.push(tokio::spawn(keepalive_task(Arc::clone(&carrier), interval)));
+        }
+        Self {
+            carrier,
+            tasks: Mutex::new(tasks),
+            _stream: PhantomData,
+        }
+    }
+}
+
+impl<S> Drop for MuxClient<S> {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
