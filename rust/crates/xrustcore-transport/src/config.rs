@@ -9,7 +9,7 @@ use xrustcore_proto::{
     },
 };
 
-use crate::{SecurityType, TransportError};
+use crate::{SecurityType, TransportError, tls::TlsOptions};
 
 pub use xrustcore_proto::xray::transport::internet::StreamConfig;
 
@@ -48,6 +48,8 @@ pub struct MemoryStreamConfig {
     pub transport_settings: Option<TransportSettings>,
     pub security_type: SecurityType,
     pub security_settings: Option<TypedMessage>,
+    /// Local TLS policy and session cache, scoped to this configuration.
+    pub tls: TlsOptions,
     pub sockopt: Option<SocketConfig>,
     pub finalmask: FinalMask,
     pub quic_params: Option<QuicParams>,
@@ -63,6 +65,7 @@ impl Default for MemoryStreamConfig {
             transport_settings: None,
             security_type: SecurityType::None,
             security_settings: None,
+            tls: TlsOptions::default(),
             sockopt: None,
             finalmask: FinalMask::default(),
             quic_params: None,
@@ -128,6 +131,7 @@ impl TryFrom<StreamConfig> for MemoryStreamConfig {
             transport_settings,
             security_type,
             security_settings,
+            tls: TlsOptions::default(),
             sockopt: config.socket_settings,
             finalmask: FinalMask {
                 tcp: config.tcpmasks,

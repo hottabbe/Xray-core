@@ -13,7 +13,7 @@ use xrustcore_core::async_trait;
 use xrustcore_net::{AddressFamilyPreference, Destination, DialOptions, DomainStrategy};
 use xrustcore_session::CancellationToken;
 
-use crate::{MemoryStreamConfig, TransportError};
+use crate::{MemoryStreamConfig, TransportError, tls::TlsInfo};
 
 #[derive(Clone)]
 pub struct DialContext {
@@ -21,7 +21,7 @@ pub struct DialContext {
     pub destination: Destination,
     pub stream_config: Arc<MemoryStreamConfig>,
     pub cancel: CancellationToken,
-    /// Connection budget including resolution. Zero expires immediately.
+    /// Connection budget including resolution and handshake. Zero expires immediately.
     pub timeout: Duration,
     /// Optional outbound tag, in addition to the tag stored in sockopt.
     pub dialer_proxy: Option<String>,
@@ -56,6 +56,8 @@ pub struct ListenContext {
     pub bind: Destination,
     pub stream_config: Arc<MemoryStreamConfig>,
     pub cancel: CancellationToken,
+    /// Budget per accepted connection, starting after socket accept.
+    pub handshake_timeout: Duration,
 }
 
 impl ListenContext {
@@ -68,6 +70,7 @@ impl ListenContext {
             bind,
             stream_config,
             cancel,
+            handshake_timeout: DialOptions::default().connect_timeout,
         }
     }
 }
@@ -84,9 +87,31 @@ pub enum StreamAddr {
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {
     fn peer_addr(&self) -> io::Result<Option<StreamAddr>>;
     fn local_addr(&self) -> io::Result<Option<StreamAddr>>;
+
+    /// Negotiated TLS metadata for secured streams.
+    fn tls_info(&self) -> Option<TlsInfo<'_>> {
+        None
+    }
 }
 
 pub type BoxStream = Box<dyn AsyncStream>;
+
+/// Time the entire operation, not just the final socket or handshake step.
+/// An already cancelled context takes precedence over a zero budget.
+pub(crate) async fn with_budget(
+    cancel: &CancellationToken,
+    budget: Duration,
+    operation: impl Future<Output = Result<BoxStream, TransportError>>,
+) -> Result<BoxStream, TransportError> {
+    if budget.is_zero() && !cancel.is_cancelled() {
+        return Err(TransportError::TimedOut(budget));
+    }
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(TransportError::Cancelled),
+        result = tokio::time::timeout(budget, operation) => result.map_err(|_| TransportError::TimedOut(budget))?,
+    }
+}
 
 impl dyn AsyncStream {
     /// Splits the stream into Tokio read/write halves.
@@ -134,5 +159,7 @@ pub trait Listener: Send {
 
     /// Accepts one connection. Dropping this future leaves the listener usable.
     /// Connections already returned are owned independently of the listener.
+    /// A peer's failed TLS handshake is a per-connection error; callers can
+    /// continue accepting on the same listener.
     async fn accept(&mut self) -> Result<BoxStream, TransportError>;
 }

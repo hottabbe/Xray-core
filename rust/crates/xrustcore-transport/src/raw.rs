@@ -1,8 +1,12 @@
 //! RAW TCP and Unix stream sockets.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
-use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle};
+use tokio::{
+    net::TcpListener,
+    sync::Mutex,
+    task::{JoinHandle, JoinSet},
+};
 use xrustcore_core::async_trait;
 use xrustcore_net::{Address, Destination, DialOptions, ListenOptions, Network};
 use xrustcore_proto::{
@@ -13,8 +17,12 @@ use xrustcore_session::CancellationToken;
 
 use crate::{
     BoxStream, DialContext, ListenContext, Listener, MemoryStreamConfig, SecurityType, StreamAddr,
-    StreamDialer, StreamListener, TransportError, TransportSettings,
+    StreamDialer, StreamListener, TransportError, TransportSettings, stream::with_budget, tls,
 };
+
+// Do not let a silent ClientHello block the next accept, or create an
+// unbounded queue of work while the caller is busy with other connections.
+const MAX_HANDSHAKES: usize = 32;
 
 /// Built-in RAW transport. Dial cancellation applies until a stream is returned.
 /// A listener's socket closes on drop or cancellation; accepted streams remain
@@ -26,16 +34,24 @@ pub struct RawTransport;
 #[async_trait]
 impl StreamDialer for RawTransport {
     async fn dial(&self, ctx: DialContext) -> Result<BoxStream, TransportError> {
-        tokio::select! {
-            biased;
-            () = ctx.cancel.cancelled() => Err(TransportError::Cancelled),
-            result = dial_raw(&ctx) => result,
-        }
+        with_budget(&ctx.cancel, ctx.timeout, async {
+            validate_raw(&ctx.stream_config)?;
+            let client = if ctx.stream_config.security_type == SecurityType::Tls {
+                Some(tls::Client::prepare(&ctx).await?)
+            } else {
+                None
+            };
+            let stream = dial_raw(&ctx).await?;
+            match client {
+                Some(client) => client.connect(stream).await,
+                None => Ok(stream),
+            }
+        })
+        .await
     }
 }
 
 async fn dial_raw(ctx: &DialContext) -> Result<BoxStream, TransportError> {
-    validate_raw(&ctx.stream_config)?;
     if let Some(tag) = ctx
         .dialer_proxy
         .as_deref()
@@ -66,9 +82,6 @@ async fn dial_raw(ctx: &DialContext) -> Result<BoxStream, TransportError> {
         None => dest,
     };
 
-    if ctx.timeout.is_zero() {
-        return Err(TransportError::TimedOut(ctx.timeout));
-    }
     match dest.network {
         Network::Tcp => {
             let options = DialOptions {
@@ -102,17 +115,24 @@ async fn dial_raw(ctx: &DialContext) -> Result<BoxStream, TransportError> {
 #[async_trait]
 impl StreamListener for RawTransport {
     async fn listen(&self, ctx: ListenContext) -> Result<Box<dyn Listener>, TransportError> {
-        let socket = tokio::select! {
+        let (socket, server) = tokio::select! {
             biased;
             () = ctx.cancel.cancelled() => return Err(TransportError::Cancelled),
-            result = bind_raw(&ctx) => result?,
+            result = async {
+                validate_raw(&ctx.stream_config)?;
+                let server = if ctx.stream_config.security_type == SecurityType::Tls {
+                    Some(tls::Server::prepare(&ctx).await?)
+                } else {
+                    None
+                };
+                Ok::<_, TransportError>((bind_raw(&ctx).await?, server))
+            } => result?,
         };
-        Ok(Box::new(RawListener::new(socket, ctx.cancel)?))
+        Ok(Box::new(RawListener::new(socket, server, ctx)?))
     }
 }
 
 async fn bind_raw(ctx: &ListenContext) -> Result<BoundSocket, TransportError> {
-    validate_raw(&ctx.stream_config)?;
     let options = socket_options(&ctx.stream_config, ctx.bind.network == Network::Tcp)?;
     match ctx.bind.network {
         Network::Tcp => Ok(BoundSocket::Tcp(options.listen_tcp(&ctx.bind).await?)),
@@ -135,10 +155,10 @@ fn unix_path(dest: &Destination) -> Result<&str, TransportError> {
 }
 
 fn validate_raw(config: &MemoryStreamConfig) -> Result<(), TransportError> {
-    if config.security_type != SecurityType::None {
+    if !matches!(config.security_type, SecurityType::None | SecurityType::Tls) {
         return Err(TransportError::UnsupportedSecurity(config.security_type));
     }
-    if config.security_settings.is_some() {
+    if config.security_type == SecurityType::None && config.security_settings.is_some() {
         return Err(TransportError::InvalidConfig(
             "security settings are present without a security type",
         ));
@@ -208,20 +228,35 @@ impl BoundSocket {
     }
 }
 
+struct AcceptState {
+    socket: BoundSocket,
+    handshakes: JoinSet<Result<BoxStream, TransportError>>,
+}
+
 struct RawListener {
-    socket: Arc<Mutex<Option<BoundSocket>>>,
+    socket: Arc<Mutex<Option<AcceptState>>>,
     address: StreamAddr,
+    server: Option<tls::Server>,
+    handshake_timeout: Duration,
     cancel: CancellationToken,
     close_on_cancel: JoinHandle<()>,
 }
 
 impl RawListener {
-    fn new(socket: BoundSocket, cancel: CancellationToken) -> Result<Self, TransportError> {
+    fn new(
+        socket: BoundSocket,
+        server: Option<tls::Server>,
+        ctx: ListenContext,
+    ) -> Result<Self, TransportError> {
         let address = socket.local_addr()?;
-        let socket = Arc::new(Mutex::new(Some(socket)));
+        let socket = Arc::new(Mutex::new(Some(AcceptState {
+            socket,
+            handshakes: JoinSet::new(),
+        })));
         let weak_socket = Arc::downgrade(&socket);
+        let cancel = ctx.cancel;
         let token = cancel.clone();
-        // Close idle listeners too, without an accept task or a connection queue.
+        // Close idle listeners and any pending handshakes even outside accept().
         let close_on_cancel = tokio::spawn(async move {
             token.cancelled().await;
             if let Some(socket) = weak_socket.upgrade() {
@@ -231,6 +266,8 @@ impl RawListener {
         Ok(Self {
             socket,
             address,
+            server,
+            handshake_timeout: ctx.handshake_timeout,
             cancel,
             close_on_cancel,
         })
@@ -254,14 +291,27 @@ impl Listener for RawListener {
 
     async fn accept(&mut self) -> Result<BoxStream, TransportError> {
         let mut socket = self.socket.lock().await;
-        let bound = socket.as_ref().ok_or(TransportError::Cancelled)?;
-        tokio::select! {
-            biased;
-            () = self.cancel.cancelled() => {
-                socket.take();
-                Err(TransportError::Cancelled)
+        let state = socket.as_mut().ok_or(TransportError::Cancelled)?;
+        loop {
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => {
+                    socket.take();
+                    return Err(TransportError::Cancelled);
+                }
+                Some(result) = state.handshakes.join_next(), if !state.handshakes.is_empty() => {
+                    return result?;
+                }
+                stream = state.socket.accept(), if state.handshakes.len() < MAX_HANDSHAKES => {
+                    let Some(server) = self.server.clone() else { return stream };
+                    let stream = stream?;
+                    let cancel = self.cancel.clone();
+                    let timeout = self.handshake_timeout;
+                    state.handshakes.spawn(async move {
+                        with_budget(&cancel, timeout, server.accept(stream)).await
+                    });
+                }
             }
-            result = bound.accept() => result,
         }
     }
 }
