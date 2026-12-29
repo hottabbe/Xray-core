@@ -2,9 +2,9 @@
 //!
 //! This crate contains framing and header codecs for VLESS, VMess, Trojan,
 //! Shadowsocks legacy AEAD, Shadowsocks 2022 (SIP022), SOCKS4/4a/5 and
-//! HTTP/1.x proxy messages, asynchronous SOCKS5/HTTP CONNECT outbound client
-//! helpers, and asynchronous SOCKS5/HTTP/VLESS/VMess/Trojan
-//! and Shadowsocks (legacy AEAD and SIP022) TCP handlers, legacy/SS2022 UDP
+//! HTTP/1.x proxy messages, asynchronous SOCKS5/HTTP CONNECT and SOCKS5 UDP
+//! ASSOCIATE outbound client helpers, and asynchronous SOCKS5/HTTP/VLESS/VMess/
+//! Trojan and Shadowsocks (legacy AEAD and SIP022) TCP handlers, legacy/SS2022 UDP
 //! server loops and client helpers, Hysteria v2 TCP/UDP (including VMess with
 //! UDP and Mux), VLESS Encryption, pure XTLS Vision primitives and the
 //! connector abstraction.
@@ -52,7 +52,8 @@ pub use shadowsocks_2022::{
     handle_shadowsocks_2022, serve_shadowsocks_2022, serve_shadowsocks_2022_udp,
 };
 pub use socks::{
-    Socks5ClientConfig, SocksClientConfigError, SocksError, connect_socks5,
+    Socks5ClientConfig, Socks5UdpClient, SocksClientConfigError, SocksError, connect_socks5,
+    connect_socks5_udp, connect_socks5_udp_with_stream, connect_socks5_udp_with_timeout,
     connect_socks5_with_timeout,
 };
 pub use trojan::{

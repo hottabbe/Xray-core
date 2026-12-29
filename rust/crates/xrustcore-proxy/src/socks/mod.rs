@@ -5,7 +5,9 @@
 //! bytes (for example UDP datagrams or bytes following a SOCKS5 request).
 //! Asynchronous handlers live in [`server`], while [`client`] provides
 //! helpers for an already connected proxy stream (SOCKS4/4a CONNECT and
-//! SOCKS5 CONNECT with no-auth or RFC 1929 authentication).
+//! SOCKS5 CONNECT with no-auth or RFC 1929 authentication) and
+//! [`udp_client`] implements the SOCKS5 UDP ASSOCIATE client over a TCP control
+//! stream.
 //!
 //! SOCKS5 address fields use `xrustcore_net::AddressCodec::Socks` (ATYP tags
 //! `0x01` IPv4, `0x03` domain, `0x04` IPv6 followed by a big-endian port).
@@ -17,12 +19,17 @@ use xrustcore_net::{Address, AddressCodec, AddressError, Destination, Network, P
 pub mod client;
 pub mod config;
 pub mod server;
+pub mod udp_client;
 
 pub use client::{
     connect_socks4, connect_socks4_with_timeout, connect_socks4a, connect_socks4a_with_timeout,
     connect_socks5, connect_socks5_with_timeout,
 };
 pub use config::{Socks5ClientConfig, SocksClientConfigError};
+pub use udp_client::{
+    Socks5UdpClient, connect_socks5_udp, connect_socks5_udp_with_stream,
+    connect_socks5_udp_with_timeout,
+};
 
 /// SOCKS4 version byte.
 pub const SOCKS4_VERSION: u8 = 0x04;
@@ -381,6 +388,12 @@ pub enum SocksError {
     /// A SOCKS5 UDP packet exceeds the 8192-byte buffer limit.
     #[error("SOCKS5 UDP packet of {0} bytes exceeds the 8192-byte buffer limit")]
     UdpPacketTooLarge(usize),
+    /// A SOCKS5 UDP datagram header is malformed.
+    #[error("invalid SOCKS5 UDP header: {0}")]
+    UdpHeader(&'static str),
+    /// A SOCKS5 UDP ASSOCIATE reply is malformed or unusable.
+    #[error("invalid SOCKS5 UDP ASSOCIATE reply: {0}")]
+    UdpReply(&'static str),
     /// A SOCKS4 server rejected a client request.
     #[error("SOCKS4 request rejected: {0:?}")]
     Socks4Rejected(Socks4ReplyCode),
