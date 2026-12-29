@@ -869,7 +869,10 @@ dependencies = [
 name = "xrustcore-cli"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "tempfile",
+ "xrustcore-config",
  "xrustcore-core",
  "xrustcore-util",
 ]
@@ -883,6 +886,9 @@ dependencies = [
  "serde_yaml_ng",
  "thiserror",
  "toml",
+ "xrustcore-core",
+ "xrustcore-proto",
+ "xrustcore-util",
 ]
 
 [[package]]

@@ -26,6 +26,7 @@ license = "MPL-2.0"
 publish = false
 
 [workspace.dependencies]
+xrustcore-config = { path = "crates/xrustcore-config" }
 xrustcore-core = { path = "crates/xrustcore-core" }
 xrustcore-dns = { path = "crates/xrustcore-dns" }
 xrustcore-geodata = { path = "crates/xrustcore-geodata" }

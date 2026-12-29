@@ -1,0 +1,562 @@
+use std::path::Path;
+
+use serde_json::{Value, json};
+use xrustcore_config::{
+    ConfigError, ConfigValue, FormatArg, LoadOptions, RawProtobuf, build_config,
+    build_config_with_env, dump_config, load_file,
+};
+use xrustcore_proto::{
+    Message, Name, TypedMessage,
+    xray::{
+        app::{
+            commander, dns, log, policy,
+            proxyman::{ReceiverConfig, SenderConfig},
+            router,
+        },
+        common::{
+            log::Severity,
+            net::{Network, ip_or_domain::Address},
+        },
+        core::Config,
+        proxy::{freedom, shadowsocks, shadowsocks_2022, socks, tun, vless},
+        transport::internet::{
+            DomainStrategy, chimera,
+            finalmask::{fragment, mkcp, noise, proxyprotocol},
+            headers::http,
+            kcp, raw, reality, splithttp, tls, websocket,
+        },
+    },
+};
+
+fn fixture(name: &str) -> ConfigValue {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../testdata/configs")
+        .join(name);
+    load_file(path, FormatArg::Auto, &LoadOptions::default()).unwrap()
+}
+
+fn build(raw: Value) -> Config {
+    build_config(&ConfigValue::Json(raw)).unwrap()
+}
+
+fn unpack<T: Name + Default>(message: &Option<TypedMessage>) -> T {
+    message.as_ref().unwrap().unpack().unwrap()
+}
+
+fn sender(config: &Config, i: usize) -> SenderConfig {
+    unpack(&config.outbound[i].sender_settings)
+}
+
+#[test]
+fn minimal_config_has_go_startup_order_and_default_logging() {
+    let config = build(json!({"futureOption": 1}));
+    assert_eq!(
+        config
+            .app
+            .iter()
+            .map(|m| m.r#type.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "xray.app.log.Config",
+            "xray.app.dispatcher.Config",
+            "xray.app.proxyman.OutboundConfig",
+            "xray.app.proxyman.InboundConfig",
+        ]
+    );
+    assert!(config.inbound.is_empty() && config.outbound.is_empty());
+    let log = config.app[0].unpack::<log::Config>().unwrap();
+    assert_eq!(log.access_log_type(), log::LogType::None);
+    assert_eq!(log.error_log_type(), log::LogType::Console);
+    assert_eq!(log.error_log_level(), Severity::Warning);
+    let explicit = build(json!({"log":{}})).app[0]
+        .unpack::<log::Config>()
+        .unwrap();
+    assert_eq!(explicit.access_log_type(), log::LogType::Console);
+}
+
+#[test]
+fn fake_dns_precedes_logger_and_inbound_manager_is_last() {
+    let mut raw = fixture("apps.jsonc");
+    let obj = raw.as_json_mut().unwrap();
+    obj["version"] = json!({"min":"1.0.0"});
+    obj["burstObservatory"] = json!({"pingConfig":{"interval":"1m30s"}});
+    let config = build_config(&raw).unwrap();
+    let apps = config.app;
+    assert_eq!(
+        apps.iter().map(|m| m.r#type.as_str()).collect::<Vec<_>>(),
+        [
+            "xray.app.dns.fakedns.FakeDnsPoolMulti",
+            "xray.app.log.Config",
+            "xray.app.dispatcher.Config",
+            "xray.app.proxyman.OutboundConfig",
+            "xray.app.commander.Config",
+            "xray.app.metrics.Config",
+            "xray.app.stats.Config",
+            "xray.app.router.Config",
+            "xray.app.dns.Config",
+            "xray.app.policy.Config",
+            "xray.core.app.observatory.Config",
+            "xray.core.app.observatory.burst.Config",
+            "xray.app.version.Config",
+            "xray.app.geodata.Config",
+            "xray.app.proxyman.InboundConfig",
+        ]
+    );
+    let fake = apps[0].unpack::<dns::fakedns::FakeDnsPoolMulti>().unwrap();
+    assert_eq!(fake.pools[0].lru_size, 256);
+    let api = apps[4].unpack::<commander::Config>().unwrap();
+    assert_eq!(api.service[1].r#type, "xray.app.stats.command.Config");
+    let router = apps[7].unpack::<router::Config>().unwrap();
+    assert_eq!(
+        (router.rule[0].domain.len(), router.rule[0].ip.len()),
+        (1, 1)
+    );
+    let dns = apps[8].unpack::<dns::Config>().unwrap();
+    assert_eq!(dns.name_server[1].policy_id, dns.name_server[0].policy_id);
+    let policy = apps[9].unpack::<policy::Config>().unwrap();
+    assert_eq!(
+        policy.level[&0]
+            .timeout
+            .as_ref()
+            .unwrap()
+            .connection_idle
+            .unwrap()
+            .value,
+        120
+    );
+}
+
+#[test]
+fn environment_is_instance_local_and_available_when_decoding_settings() {
+    let before = std::env::var_os("XRUSTCORE_TEST_HOST");
+    let raw = ConfigValue::Json(json!({
+        "env":{"XRUSTCORE_TEST_HOST":"192.0.2.1","xray.hray.dial.fast":"true","XRAY_HRAY_WARM_REFILL":"false"},
+        "outbounds":[{"protocol":"socks","settings":{"address":"env:XRUSTCORE_TEST_HOST","port":1080}}]
+    }));
+    let built = build_config_with_env(&raw).unwrap();
+    assert_eq!(built.env["XRUSTCORE_TEST_HOST"], "192.0.2.1");
+    assert_eq!(
+        built.platform_env().get("xray.hray.dial.fast"),
+        Some("true")
+    );
+    assert_eq!(
+        built.platform_env().get("XRAY_HRAY_WARM_REFILL"),
+        Some("false")
+    );
+    let socks: socks::ClientConfig = unpack(&built.config.outbound[0].proxy_settings);
+    assert_eq!(
+        socks.server.unwrap().address.unwrap().address,
+        Some(Address::Ip(vec![192, 0, 2, 1]))
+    );
+    assert_eq!(std::env::var_os("XRUSTCORE_TEST_HOST"), before);
+    for (name, value) in [("", "x"), ("a=b", "x"), ("key", "bad\0value")] {
+        let bad = ConfigValue::Json(json!({"env":{(name):value}}));
+        assert!(
+            build_config(&bad)
+                .unwrap_err()
+                .to_string()
+                .contains("environment")
+        );
+    }
+}
+
+#[test]
+fn hray_resume_only_keeps_yandex_and_native_multiplex() {
+    let raw = fixture("hray-route12.json");
+    let config = build_config(&raw).unwrap();
+    let stream = sender(&config, 0).stream_settings.unwrap();
+    assert_eq!(stream.protocol_name, "chimera");
+    assert_eq!(stream.security_type, tls::Config::full_name());
+    let tls = stream.security_settings[0].unpack::<tls::Config>().unwrap();
+    assert_eq!(tls.fingerprint, "yandex");
+    assert!(tls.enable_session_resumption);
+    let chimera: chimera::Config = unpack(&stream.transport_settings[0].settings);
+    let route = chimera.route12.unwrap();
+    assert_eq!(
+        (
+            route.bootstrap_port,
+            route.ticket_max_uses,
+            route.ticket_max_age_seconds
+        ),
+        (8443, 4, 300)
+    );
+    assert!(route.require_same_name);
+    let proxy: vless::outbound::Config = unpack(&config.outbound[0].proxy_settings);
+    let mux = proxy.multiplex.unwrap();
+    assert!(mux.hray_no_udp_mux);
+    assert_eq!(
+        (
+            mux.max_inner_conns,
+            mux.max_reuse_times,
+            mux.xudp_max_reuse_times
+        ),
+        (4, 1024, 1024)
+    );
+    assert_eq!(mux.xudp_proxy_udp443, "reject");
+    for (key, value, reason) in [
+        ("enableSessionResumption", json!(false), "resume-only"),
+        ("fingerprint", json!("chrome"), "yandex"),
+        ("alpn", json!(["h2", "http/1.1"]), "ALPN"),
+        (
+            "verifyPeerCertByName",
+            json!("entry.test"),
+            "standard verification",
+        ),
+    ] {
+        let mut bad = raw.clone();
+        bad.as_json_mut().unwrap()["outbounds"][0]["streamSettings"]["tlsSettings"][key] = value;
+        assert!(build_config(&bad).unwrap_err().to_string().contains(reason));
+    }
+}
+
+#[test]
+fn chimera_tls13_and_header_policy() {
+    let mut raw = json!({"outbounds":[{"protocol":"freedom","streamSettings":{
+        "network":"chimera","security":"tls","tlsSettings":{"minVersion":"1.3","maxVersion":"1.3"},
+        "chimeraSettings":{"tls13Tunnel":true,"token":"test","host":"a.test","trafficProfile":"max-feed"}
+    }}]});
+    let stream = sender(&build(raw.clone()), 0).stream_settings.unwrap();
+    let cfg: chimera::Config = unpack(&stream.transport_settings[0].settings);
+    assert!(cfg.tls13_tunnel);
+    assert_eq!(cfg.traffic_profile, "max-feed");
+    let settings = &mut raw["outbounds"][0]["streamSettings"];
+    settings["tlsSettings"]["alpn"] = json!(["h2"]);
+    assert!(build_config(&ConfigValue::Json(raw.clone())).is_err());
+    raw["outbounds"][0]["streamSettings"]["tlsSettings"]["alpn"] = json!([]);
+    for headers in [
+        json!({"Host":"x"}),
+        json!({"A":"a","a":"b"}),
+        json!({"Authorization":"Basic X"}),
+        json!({"x":"abc\r\n"}),
+    ] {
+        raw["outbounds"][0]["streamSettings"]["chimeraSettings"]["headers"] = headers;
+        assert!(build_config(&ConfigValue::Json(raw.clone())).is_err());
+    }
+}
+
+#[test]
+fn route12_tls13_full_requires_matching_names_and_forbids_session_tickets() {
+    let raw = json!({"outbounds":[{"protocol":"freedom","streamSettings":{
+        "network":"chimera","security":"tls",
+        "tlsSettings":{"serverName":"entry.test","minVersion":"1.3","maxVersion":"1.3"},
+        "chimeraSettings":{"host":"entry.test","token":"fixture","trafficProfile":"max-chat",
+            "route12":{"version":1,"sni":"entry.test","key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","direct":"tls13-full"}}
+    }}]});
+    let stream = sender(&build(raw.clone()), 0).stream_settings.unwrap();
+    let tls = stream.security_settings[0].unpack::<tls::Config>().unwrap();
+    assert!(
+        tls.fingerprint.is_empty()
+            && tls.next_protocol.is_empty()
+            && !tls.enable_session_resumption
+    );
+    for (field, key, value) in [
+        ("tlsSettings", "enableSessionResumption", json!(true)),
+        ("tlsSettings", "serverName", json!("other.test")),
+        ("chimeraSettings", "host", json!("other.test")),
+        ("chimeraSettings", "token", json!("")),
+        ("chimeraSettings", "tls13Tunnel", json!(true)),
+    ] {
+        let mut bad = raw.clone();
+        bad["outbounds"][0]["streamSettings"][field][key] = value;
+        assert!(build_config(&ConfigValue::Json(bad)).is_err(), "{key}");
+    }
+}
+
+#[test]
+fn raw_http_header_keeps_custom_order_and_response_defaults() {
+    let config = build(json!({"outbounds":[{"protocol":"freedom","streamSettings":{
+        "network":"tcp","tcpSettings":{"header":{"type":"http","request":{
+            "path":["/a","/b"],"headers":{"x-test":"1,2","Host":["a.test","b.test"]}
+        },"response":{"status":"401"}}}
+    }}]}));
+    let stream = sender(&config, 0).stream_settings.unwrap();
+    assert_eq!(stream.protocol_name, "raw");
+    let raw: raw::Config = unpack(&stream.transport_settings[0].settings);
+    let header: http::Config = unpack(&raw.header_settings);
+    let request = header.request.unwrap();
+    assert_eq!(request.uri, ["/a", "/b"]);
+    assert_eq!(request.header[0].name, "Host");
+    assert_eq!(request.header[1].value, ["1", "2"]);
+    let response = header.response.unwrap();
+    assert_eq!(response.status.unwrap().reason, "OK");
+    assert_eq!(response.header[0].name, "Content-Type");
+}
+
+#[test]
+fn transport_defaults_and_early_data_are_in_nested_typed_messages() {
+    let config = build_config(&fixture("stream-proxies.json")).unwrap();
+    let receiver: ReceiverConfig = unpack(&config.inbound[0].receiver_settings);
+    let ws: websocket::Config =
+        unpack(&receiver.stream_settings.unwrap().transport_settings[0].settings);
+    assert_eq!(ws.ed, 1024);
+    assert_eq!(ws.path, "/socket");
+    let stream = sender(&config, 2).stream_settings.unwrap();
+    let kcp: kcp::Config = unpack(&stream.transport_settings[0].settings);
+    assert_eq!(
+        (
+            kcp.tti,
+            kcp.uplink_capacity,
+            kcp.downlink_capacity,
+            kcp.max_sending_window
+        ),
+        (30, 5, 20, 2097152)
+    );
+    let config = build_config(&fixture("hray-xhttp-tls12.json")).unwrap();
+    let stream = sender(&config, 0).stream_settings.unwrap();
+    assert_eq!(
+        stream.security_settings[0]
+            .unpack::<tls::Config>()
+            .unwrap()
+            .fingerprint,
+        "unsafe"
+    );
+    let http: splithttp::Config = unpack(&stream.transport_settings[0].settings);
+    assert_eq!(http.xmux.unwrap().max_connections.unwrap().from, 3);
+    assert_eq!(http.uplink_http_method, "POST");
+}
+
+#[test]
+fn shadowsocks_dispatch_and_binary_config_round_trip() {
+    let config = build_config(&fixture("shadowsocks.json")).unwrap();
+    let legacy: shadowsocks::ServerConfig = unpack(&config.inbound[0].proxy_settings);
+    let modern: shadowsocks_2022::ServerConfig = unpack(&config.inbound[1].proxy_settings);
+    assert_eq!(legacy.network, [Network::Tcp as i32, Network::Udp as i32]);
+    assert_eq!(modern.key, "AAECAwQFBgcICQoLDA0ODw==");
+    let raw = ConfigValue::Protobuf(RawProtobuf::new(config.encode_to_vec()));
+    assert_eq!(build_config(&raw).unwrap(), config);
+    assert!(dump_config(&raw).is_err());
+    let invalid = ConfigValue::Protobuf(RawProtobuf::new(vec![0xff]));
+    assert!(matches!(
+        build_config(&invalid),
+        Err(ConfigError::ProtobufDecode { .. })
+    ));
+}
+
+#[test]
+fn freedom_migration_and_blackhole_follow_sender_semantics() {
+    let config = build(json!({"outbounds":[
+        {"protocol":"freedom","targetStrategy":"UseIPv6","sendThrough":"192.0.2.1/24",
+         "streamSettings":{"sockopt":{"tcpFastOpen":true,"domainStrategy":"UseIP"}},
+         "settings":{"domainStrategy":"UseIPv4","proxyProtocol":2}},
+        {"protocol":"blackhole","streamSettings":{"network":"tcp"},"settings":{"response":{"type":"http"}}}
+    ]}));
+    let first = sender(&config, 0);
+    assert_eq!(first.via_cidr, "24");
+    assert_eq!(first.target_strategy(), DomainStrategy::AsIs);
+    let stream = first.stream_settings.unwrap();
+    let sock = stream.socket_settings.unwrap();
+    assert_eq!(sock.domain_strategy(), DomainStrategy::UseIp6);
+    assert_eq!(sock.tfo, 256);
+    assert_eq!(sock.happy_eyeballs.unwrap().max_concurrent_try, 4);
+    assert_eq!(
+        stream.tcpmasks[0]
+            .unpack::<proxyprotocol::Config>()
+            .unwrap()
+            .version,
+        2
+    );
+    assert!(sender(&config, 1).stream_settings.is_none());
+    let block: freedom::Config = unpack(&config.outbound[1].proxy_settings);
+    assert_eq!(block.firewall[0].action(), freedom::RuleAction::Block);
+    assert_eq!(block.firewall[0].reply.as_ref().unwrap().r#type, "http");
+}
+
+#[test]
+fn removed_and_invalid_settings_fail_build_after_dump() {
+    for (value, reason) in [
+        (json!({"reverse":{}}), "legacy reverse"),
+        (json!({"geodata":{"cron":"* 32 * * *"}}), "cron"),
+        (
+            json!({"geodata":{"assets":[{"url":"http://example.test/geoip.dat"}]}}),
+            "url",
+        ),
+        (json!({"transport":{"tcpSettings":{}}}), "Global transport"),
+        (json!({"inbounds":[{"protocol":"socks"}]}), "no Port"),
+        (
+            json!({"outbounds":[{"protocol":"http","settings":{"servers":[]}}]}),
+            "flat",
+        ),
+        (
+            json!({"outbounds":[{"protocol":"socks","settings":{"servers":null}}]}),
+            "flat",
+        ),
+        (
+            json!({"inbounds":[{"protocol":"dokodemo-door","port":80,"settings":{"portMap":{"80":"::1:80"}}}]}),
+            "portMap",
+        ),
+        (
+            json!({"outbounds":[{"protocol":"vmess","settings":{"vnext":[]}}]}),
+            "flat",
+        ),
+        (
+            json!({"outbounds":[{"protocol":"freedom","proxySettings":{}}]}),
+            "dialerProxy",
+        ),
+        (
+            json!({"outbounds":[{"protocol":"freedom","streamSettings":{"network":"quic"}}]}),
+            "XHTTP",
+        ),
+        (
+            json!({"outbounds":[{"protocol":"vless","settings":{"address":"example.com","id":"a","encryption":"none"}}]}),
+            "private",
+        ),
+        (
+            json!({"outbounds":[{"protocol":"trojan","settings":{"address":"127.0.0.1","port":443}}]}),
+            "password",
+        ),
+        (
+            json!({"outbounds":[{"protocol":"freedom","streamSettings":{"security":"tls","tlsSettings":{"allowInsecure":true}}}]}),
+            "allowInsecure",
+        ),
+    ] {
+        let raw = ConfigValue::Json(value);
+        assert!(dump_config(&raw).is_ok(), "{raw:?}");
+        let err = build_config(&raw).unwrap_err().to_string();
+        assert!(err.contains(reason), "{raw:?}: {err}");
+    }
+}
+
+#[test]
+fn nested_download_streams_have_their_own_defaults_and_depth_limit() {
+    let download = json!({"network":"ws","wsSettings":{"path":"/download"}});
+    let mut stream = json!({"network":"splithttp","xhttpSettings":{
+        "downloadSettings":download,"sessionIDTable":"hex","sessionIDLength":"10-12"
+    }});
+    let outbound = |settings: &Value| {
+        ConfigValue::Json(json!({
+            "outbounds":[{"protocol":"freedom","streamSettings":settings}]
+        }))
+    };
+    let raw = outbound(&stream);
+    let dump = dump_config(&raw).unwrap();
+    assert_eq!(
+        dump["outbounds"][0]["streamSettings"]["xhttpSettings"]["downloadSettings"]["wsSettings"]["heartbeatPeriod"],
+        0
+    );
+    let sender = sender(&build_config(&raw).unwrap(), 0);
+    let http: splithttp::Config =
+        unpack(&sender.stream_settings.unwrap().transport_settings[0].settings);
+    assert_eq!(http.download_settings.unwrap().protocol_name, "websocket");
+    assert_eq!(http.session_id_table, "0123456789abcdef");
+    for _ in 0..8 {
+        stream = json!({"xhttpSettings":{"downloadSettings":stream}});
+    }
+    let deep = outbound(&stream);
+    assert!(
+        dump_config(&deep)
+            .unwrap_err()
+            .to_string()
+            .contains("too many nested")
+    );
+    assert!(
+        build_config(&deep)
+            .unwrap_err()
+            .to_string()
+            .contains("too many nested")
+    );
+}
+
+#[test]
+fn reality_client_and_tun_settings_are_normalized() {
+    let config = build(json!({
+        "inbounds":[{"protocol":"tun","settings":{"name":"utun10","gateway":["10.0.0.1/24"],
+            "autoSystemRoutingTable":["0.0.0.0/0"],"dns":["10.0.0.1"],
+            "autoSystemWfpBlockLeak":["DNS","53","192.0.2.1/24:TCP/1-65535"]}}],
+        "outbounds":[{"protocol":"freedom","streamSettings":{"security":"reality","realitySettings":{
+            "password":"hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo","shortId":"ab12",
+            "spiderX":"/test?p=2-5&foo=abc&c=3"
+        }}}]
+    }));
+    let tun: tun::Config = unpack(&config.inbound[0].proxy_settings);
+    assert_eq!(tun.mtu, 1500);
+    assert_eq!(tun.auto_outbounds_interface, "auto");
+    assert_eq!(
+        tun.auto_system_wfp_block_leak,
+        ["53", "853", "windnsclient", "192.0.2.0/24:tcp"]
+    );
+    let stream = sender(&config, 0).stream_settings.unwrap();
+    let reality = stream.security_settings[0]
+        .unpack::<reality::Config>()
+        .unwrap();
+    assert_eq!(reality.short_id, [0xab, 0x12, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(reality.spider_x, "/test?foo=abc");
+    assert_eq!(reality.spider_y, [2, 5, 3, 3, 0, 0, 0, 0, 0, 0]);
+}
+
+#[test]
+fn xdrive_requires_encrypted_vless_and_auto_enables_multiplex() {
+    let mut raw = fixture("xdrive.json");
+    raw.as_json_mut().unwrap()["outbounds"][0]["settings"]["multiplex"] = Value::Null;
+    let config = build_config(&raw).unwrap();
+    let proxy: vless::outbound::Config = unpack(&config.outbound[0].proxy_settings);
+    assert_eq!(proxy.multiplex.unwrap().max_inner_conns, 128);
+    let account: vless::Account = unpack(&proxy.vnext.unwrap().user.unwrap().account);
+    assert_eq!(
+        account.encryption,
+        "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
+    );
+    raw.as_json_mut().unwrap()["outbounds"][0]["settings"]["encryption"] = json!("none");
+    assert!(
+        build_config(&raw)
+            .unwrap_err()
+            .to_string()
+            .contains("needs VLESS")
+    );
+}
+
+#[test]
+fn mask_ranges_are_sorted_and_invalid_packets_rejected_only_at_build() {
+    let mut raw = ConfigValue::Json(json!({"outbounds":[{"protocol":"freedom","streamSettings":{
+        "finalmask":{
+            "tcp":[{"type":"fragment","settings":{"lengths":[2,"15-5"],"delay":"2-3","packets":"tlshello"}}],
+            "udp":[{"type":"noise","settings":{"noise":[{"type":"hex","packet":"abcd"},{"rand":"10-12"}]}},
+                   {"type":"mkcp-legacy","settings":{"header":"dns"}}]
+        }
+    }}]}));
+    let stream = sender(&build_config(&raw).unwrap(), 0)
+        .stream_settings
+        .unwrap();
+    let fragment = stream.tcpmasks[0].unpack::<fragment::Config>().unwrap();
+    assert_eq!((fragment.packets_from, fragment.packets_to), (0, 1));
+    assert_eq!(fragment.lengths_min, [2, 5]);
+    assert_eq!(fragment.lengths_max, [2, 15]);
+    let noise = stream.udpmasks[0].unpack::<noise::Config>().unwrap();
+    assert_eq!(noise.items[0].packet, [0xab, 0xcd]);
+    assert_eq!(
+        (noise.items[1].rand_max, noise.items[1].rand_range_max),
+        (12, 255)
+    );
+    assert_eq!(
+        stream.udpmasks[1]
+            .unpack::<mkcp::header::Config>()
+            .unwrap()
+            .domain,
+        "www.baidu.com"
+    );
+    raw.as_json_mut().unwrap()["outbounds"][0]["streamSettings"]["finalmask"]["udp"][0]["settings"]
+        ["noise"][0]["rand"] = json!(1);
+    assert!(dump_config(&raw).is_ok());
+    assert!(
+        build_config(&raw)
+            .unwrap_err()
+            .to_string()
+            .contains("item.Rand")
+    );
+}
+
+#[test]
+fn empty_pointer_fields_and_port_list_keep_go_dump_semantics() {
+    let input = ConfigValue::Json(json!({
+        "api":{"listen":""},"routing":{"domainStrategy":""},
+        "inbounds":[{"port":0,"listen":"","tag":""},{"port":99000}],
+        "outbounds":[{"sendThrough":"","streamSettings":{"method":"","network":"","address":""}}]
+    }));
+    assert_eq!(
+        dump_config(&input).unwrap(),
+        json!({
+            "api":{},"routing":{"domainStrategy":""},
+            "inbounds":[{"port":"","listen":""},{"port":99000}],
+            "outbounds":[{"sendThrough":"","streamSettings":{"method":"","network":"","address":"","port":0}}]
+        })
+    );
+}

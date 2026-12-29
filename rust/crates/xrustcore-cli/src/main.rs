@@ -1,6 +1,7 @@
 //! XRustCore command-line entry point.
 
 mod base64;
+mod run;
 
 use std::{
     env,
@@ -12,7 +13,7 @@ use std::{
 
 use xrustcore_util::Uuid;
 
-const USAGE: &str = "Usage: xrustcore --version | version | uuid | base64 | help [command]\n\
+const USAGE: &str = "Usage: xrustcore run | --version | version | uuid | base64 | help [command]\n\
                      Run 'xrustcore help <command>' for details.";
 const UUID_USAGE: &str = "Usage: xrustcore uuid [-i \"example\"]\n\
                           Generate UUIDv4 (random) or UUIDv5 from a name of up to 30 bytes.";
@@ -20,6 +21,7 @@ const UUID_USAGE: &str = "Usage: xrustcore uuid [-i \"example\"]\n\
 enum CliError {
     Usage(String),
     Failure(String),
+    Config { message: String, dump: bool },
 }
 
 type CliResult = Result<(), CliError>;
@@ -30,13 +32,24 @@ fn main() -> ExitCode {
         Ok(()) => return ExitCode::SUCCESS,
         Err(CliError::Failure(message)) => (1, message),
         Err(CliError::Usage(message)) => (2, message),
+        Err(CliError::Config {
+            message,
+            dump: true,
+        }) => (23, message),
+        Err(CliError::Config {
+            message,
+            dump: false,
+        }) => {
+            let _ = writeln!(io::stdout().lock(), "{message}");
+            return ExitCode::from(23);
+        }
     };
     let _ = writeln!(io::stderr().lock(), "{message}");
     ExitCode::from(code)
 }
 
-fn run(args: &[OsString]) -> CliResult {
-    let Some((command, args)) = args.split_first() else {
+fn run(argv: &[OsString]) -> CliResult {
+    let Some((command, args)) = argv.split_first() else {
         return Err(CliError::Usage(USAGE.into()));
     };
     match command.to_str() {
@@ -47,6 +60,8 @@ fn run(args: &[OsString]) -> CliResult {
         Some("-h" | "-help" | "--help") => write_line(USAGE),
         Some("uuid") => uuid(args),
         Some("base64") => base64::run(args),
+        Some("run") => run::execute(args),
+        Some(flag) if flag.starts_with('-') => run::execute(argv),
         _ => Err(CliError::Usage(USAGE.into())),
     }
 }
@@ -56,6 +71,7 @@ fn help(args: &[OsString]) -> CliResult {
         [] => write_line(USAGE),
         [cmd] if cmd == "version" => write_line("Usage: xrustcore version"),
         [cmd] if cmd == "uuid" => write_line(UUID_USAGE),
+        [cmd] if cmd == "run" => write_line(run::USAGE),
         [cmd, rest @ ..] if cmd == "base64" => base64::help(rest),
         _ => Err(CliError::Usage(USAGE.into())),
     }

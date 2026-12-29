@@ -11,6 +11,9 @@ name = "xrustcore"
 path = "src/main.rs"
 
 [dependencies]
+serde.workspace = true
+serde_json.workspace = true
+xrustcore-config.workspace = true
 xrustcore-core.workspace = true
 xrustcore-util.workspace = true
 

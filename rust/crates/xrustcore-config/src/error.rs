@@ -153,6 +153,8 @@ pub enum ConfigError {
         origin: String,
         /// Text location, when known.
         location: TextLocation,
+        /// Position used by the Go decoder if different from the parser span.
+        go_location: Option<TextLocation>,
         /// Decoder error message.
         message: String,
     },
@@ -191,7 +193,11 @@ pub enum ConfigError {
         origin: String,
     },
 
-    /// A future protobuf decoder rejected the raw payload.
+    /// Schema validation failed, including nested Xray builder context.
+    #[error("{0}")]
+    Schema(String),
+
+    /// A protobuf decoder rejected the raw payload.
     #[error("failed to decode protobuf config from {origin}: {message}")]
     ProtobufDecode {
         /// Source name.
@@ -226,7 +232,7 @@ impl ConfigError {
             | Self::ProtobufNotMergeable { origin }
             | Self::ProtobufDecode { origin, .. } => Some(origin),
             Self::UnsupportedFileExtension { path } => Some(path),
-            Self::MultipleProtobufFiles { .. } => None,
+            Self::MultipleProtobufFiles { .. } | Self::Schema(_) => None,
         }
     }
 }
