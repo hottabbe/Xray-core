@@ -7,6 +7,8 @@ mod dns_outbound;
 mod dokodemo;
 mod geo;
 mod inbound;
+mod log;
+mod management;
 mod mux_pool;
 mod observatory;
 mod routing;
@@ -128,6 +130,16 @@ impl Runtime {
     pub fn local_addrs(&self) -> Vec<BoundInbound> {
         if self.instance.is_running() {
             self.listeners.local_addrs()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Bound TCP management addresses. Unix and tagged listeners have no TCP address.
+    /// Like [`Self::local_addrs`], this is empty while the instance is stopped.
+    pub fn api_addrs(&self) -> Vec<SocketAddr> {
+        if self.instance.is_running() {
+            self.listeners.api_addr().into_iter().collect()
         } else {
             Vec::new()
         }

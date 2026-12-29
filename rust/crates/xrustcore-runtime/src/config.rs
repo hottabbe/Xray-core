@@ -67,6 +67,8 @@ use crate::{
     dokodemo::Dokodemo,
     geo::GeoAssets,
     inbound::{HysteriaInbound, InboundConfig, Protocol, ShadowsocksInbound, SocksUdpSettings},
+    log::RuntimeLogger,
+    management::{Commander, CommanderConfig},
     mux_pool::{Multiplex, MuxPool},
     observatory::{DEFAULT_TIMEOUT, ProbeConfig, ProbeTarget},
     routing,
@@ -76,7 +78,8 @@ use crate::{
 pub(crate) struct RuntimeConfig {
     pub(crate) inbounds: Vec<Arc<InboundConfig>>,
     pub(crate) dispatcher: Arc<Dispatcher>,
-    pub(crate) log: LogConfig,
+    pub(crate) log: Arc<RuntimeLogger>,
+    pub(crate) commander: Option<Commander>,
     pub(crate) stats: Option<Arc<StatsRegistry>>,
     pub(crate) observatories: Vec<Arc<ProbeConfig>>,
 }
@@ -84,6 +87,9 @@ pub(crate) struct RuntimeConfig {
 impl RuntimeConfig {
     pub(crate) fn parse(config: &Config, env: &PlatformEnv) -> Result<Self, RuntimeError> {
         let apps = Apps::parse(&config.app)?;
+        let log = Arc::new(scoped("application", "xray.app.log.Config", || {
+            RuntimeLogger::new(apps.log)
+        })?);
         let stats = apps.stats.then(|| Arc::new(StatsRegistry::new()));
         let system = apps
             .policy
@@ -139,6 +145,20 @@ impl RuntimeConfig {
             })?;
             outbounds.push(parsed);
         }
+        let mut commander = apps.commander;
+        if let Some(commander) = &mut commander
+            && let Some(outbound) = commander.tagged_outbound(stats.as_deref(), &system)
+        {
+            if outbound_tags.contains_key(&outbound.tag) {
+                return Err(RuntimeError::Config(format!(
+                    "tagged API outbound conflicts with outbound {:?}",
+                    outbound.tag
+                )));
+            }
+            outbound_tags.insert(outbound.tag.clone(), outbounds.len());
+            ordered_tags.push(outbound.tag.clone());
+            outbounds.push(outbound);
+        }
         if !inbounds.is_empty() && outbounds.is_empty() {
             return Err(RuntimeError::Config(
                 "proxy inbounds require at least one outbound".into(),
@@ -154,20 +174,33 @@ impl RuntimeConfig {
             .collect::<Result<Vec<_>, _>>()?;
         let router = apps
             .router
-            .map(|config| routing::compile(config, ordered_tags, geo))
-            .transpose()?
-            .flatten();
+            .map(|config| routing::RoutingState::new(config, ordered_tags, geo, env).map(Arc::new))
+            .transpose()?;
+        let observations = observatories.first().map(|app| app.observations.clone());
+        let dispatcher = Arc::new(Dispatcher::new(
+            outbounds,
+            outbound_tags,
+            router,
+            dns,
+            xrustcore_net::default_dial_timeout_with_env(env),
+            observations.clone(),
+        ));
+        let commander = commander
+            .map(|api| {
+                api.build(
+                    config,
+                    stats.clone(),
+                    log.clone(),
+                    dispatcher.clone(),
+                    observations,
+                )
+            })
+            .transpose()?;
         Ok(Self {
-            dispatcher: Arc::new(Dispatcher::new(
-                outbounds,
-                outbound_tags,
-                router,
-                dns,
-                xrustcore_net::default_dial_timeout_with_env(env),
-                observatories.first().map(|app| app.observations.clone()),
-            )),
+            dispatcher,
             inbounds,
-            log: apps.log.unwrap_or_default(),
+            log,
+            commander,
             stats,
             observatories,
         })
@@ -176,7 +209,8 @@ impl RuntimeConfig {
 
 #[derive(Default)]
 struct Apps {
-    log: Option<LogConfig>,
+    log: Option<app::log::Config>,
+    commander: Option<CommanderConfig>,
     stats: bool,
     policy: Option<app::policy::Config>,
     router: Option<app::router::Config>,
@@ -197,7 +231,10 @@ impl Apps {
             }
             scoped("application", name, || {
                 match name {
-                    "xray.app.log.Config" => result.log = Some(parse_log(message.unpack()?)?),
+                    "xray.app.log.Config" => result.log = Some(message.unpack()?),
+                    "xray.app.commander.Config" => {
+                        result.commander = Some(CommanderConfig::parse(message.unpack()?)?);
+                    }
                     "xray.app.router.Config" => result.router = Some(message.unpack()?),
                     "xray.app.dns.Config" => result.dns = Some(message.unpack()?),
                     "xray.app.geodata.Config" => {
@@ -354,8 +391,8 @@ pub(crate) fn scoped<T>(
     parse().map_err(|error| RuntimeError::Config(format!("{kind} {name:?}: {error}")))
 }
 
-fn parse_log(config: app::log::Config) -> SettingsResult<LogConfig> {
-    fn output(kind: i32, path: String) -> SettingsResult<LogOutput> {
+pub(crate) fn parse_log(config: &app::log::Config) -> SettingsResult<LogConfig> {
+    fn output(kind: i32, path: &str) -> SettingsResult<LogOutput> {
         Ok(match LogType::try_from(kind)? {
             LogType::None => LogOutput::Disabled,
             LogType::Console => LogOutput::Stdout,
@@ -372,8 +409,8 @@ fn parse_log(config: app::log::Config) -> SettingsResult<LogConfig> {
     };
     Ok(LogConfig {
         level,
-        access: output(config.access_log_type, config.access_log_path)?,
-        error: output(config.error_log_type, config.error_log_path)?,
+        access: output(config.access_log_type, &config.access_log_path)?,
+        error: output(config.error_log_type, &config.error_log_path)?,
         dns: if config.enable_dns_log {
             DnsOutput::Access
         } else {

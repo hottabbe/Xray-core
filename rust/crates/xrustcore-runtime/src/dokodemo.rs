@@ -1,7 +1,7 @@
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 
 use tokio::{io::copy_bidirectional, sync::mpsc, task::JoinSet, time::timeout};
-use xrustcore_apps::log::{Level, Logger};
+use xrustcore_apps::log::Level;
 use xrustcore_buf::IdleTimeout;
 use xrustcore_core::{CancellationToken, ComponentResult};
 use xrustcore_net::{Address, Destination, Network, Port};
@@ -11,6 +11,7 @@ use xrustcore_transport::{PrefixedStream, finalmask::PacketIo};
 use crate::{
     dispatch::{Dispatcher, RoutedConnector},
     inbound::InboundConfig,
+    log::RuntimeLogger,
 };
 
 const MAX_CLIENTS: usize = 256;
@@ -64,7 +65,7 @@ pub(crate) async fn serve_udp(
     socket: PacketIo,
     inbound: Arc<InboundConfig>,
     dispatcher: Arc<Dispatcher>,
-    logger: Arc<Logger>,
+    logger: Arc<RuntimeLogger>,
     cancel: CancellationToken,
 ) -> ComponentResult {
     let crate::inbound::Protocol::Dokodemo(config) = &inbound.protocol else {

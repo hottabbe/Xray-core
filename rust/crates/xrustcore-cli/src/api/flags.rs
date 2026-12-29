@@ -10,7 +10,7 @@ Call the Xray gRPC management API.
     adi, rmi, lsi, ado, rmo, lso
     adu, rmu, inbounduser, inboundusercount
     adrules, rmrules, lsrules, sib, bi, bo
-    restartlogger
+    restartlogger, observatory
 
 Shared flags: -s, -server 127.0.0.1:8080; -t, -timeout 3 (seconds); -json
 Run 'xrustcore help api <command>' for details.";
@@ -21,7 +21,12 @@ fn usage(command: &str) -> Result<String, CliError> {
         "statsquery" => "[-pattern substring] [-reset]",
         "statsonline" => "[-email email]",
         "statsonlineiplist" => "-email email | -all [-include-traffic] [-reset]",
-        "statssys" | "statsgetallonlineusers" | "restartlogger" | "lso" | "lsrules" => "",
+        "statssys"
+        | "statsgetallonlineusers"
+        | "restartlogger"
+        | "observatory"
+        | "lso"
+        | "lsrules" => "",
         "lsi" => "[-isOnlyTags=true]",
         "inbounduser" => "-tag tag [-email email]",
         "inboundusercount" => "-tag tag",

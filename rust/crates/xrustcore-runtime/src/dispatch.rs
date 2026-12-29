@@ -13,7 +13,7 @@ use tokio::{
     time::{Instant, timeout},
 };
 use xrustcore_apps::{
-    log::{AccessRecord, AccessStatus, Logger},
+    log::{AccessRecord, AccessStatus},
     observatory::ObservationStore,
 };
 use xrustcore_core::{CancellationToken, async_trait};
@@ -55,7 +55,7 @@ use xrustcore_proxy::{
         udp::connect_vmess_udp_optimistic_with_response_timeout,
     },
 };
-use xrustcore_router::{HealthSnapshot, OutboundHealth, RouteContext, Router};
+use xrustcore_router::{HealthSnapshot, OutboundHealth, RouteContext, RouteResult, Router};
 use xrustcore_session::{Content, Inbound, Outbound as SessionOutbound};
 use xrustcore_transport::{
     DialContext, MemoryStreamConfig, StreamAddr, TransportRegistry, finalmask::PacketIo,
@@ -63,7 +63,10 @@ use xrustcore_transport::{
 
 use crate::{
     dns_outbound::DnsOutbound,
+    log::RuntimeLogger,
+    management::ApiIo,
     mux_pool::Multiplex,
+    routing::RoutingState,
     sniff::{Sniffed, Sniffing, inspect_tcp, sniff_udp},
     stats::Traffic,
     vless_udp::TunnelUdp,
@@ -84,6 +87,7 @@ pub(crate) enum OutboundHandler {
     Proxy(Box<ProxyOutbound>),
     Dns(Arc<DnsOutbound>),
     Blackhole,
+    Management(tokio::sync::mpsc::Sender<ApiIo>),
 }
 
 pub(crate) enum ProxyClient {
@@ -461,7 +465,7 @@ pub(crate) struct Outbound {
 pub(crate) struct Dispatcher {
     outbounds: Vec<Outbound>,
     tags: HashMap<String, usize>,
-    router: Option<(Router, RoutingStrategy)>,
+    pub(crate) routing: Option<Arc<RoutingState>>,
     pub(crate) dns: DnsClient,
     dial_timeout: Duration,
     observations: Option<Arc<ObservationStore>>,
@@ -472,7 +476,7 @@ impl Dispatcher {
     pub(crate) fn new(
         outbounds: Vec<Outbound>,
         tags: HashMap<String, usize>,
-        router: Option<(Router, RoutingStrategy)>,
+        routing: Option<Arc<RoutingState>>,
         dns: DnsClient,
         dial_timeout: Duration,
         observations: Option<Arc<ObservationStore>>,
@@ -480,7 +484,7 @@ impl Dispatcher {
         Self {
             outbounds,
             tags,
-            router,
+            routing,
             dns,
             dial_timeout,
             observations,
@@ -488,10 +492,11 @@ impl Dispatcher {
         }
     }
 
-    async fn select(&self, context: RouteContext<'_>) -> Option<&Outbound> {
-        let Some((router, strategy)) = &self.router else {
-            return self.outbounds.first();
-        };
+    pub(crate) async fn match_route<'a>(
+        &self,
+        (router, strategy): &'a (Router, RoutingStrategy),
+        context: RouteContext<'_>,
+    ) -> RouteResult<'a> {
         let health = || -> Option<HealthSnapshot> {
             self.observations.as_ref().map(|store| {
                 store
@@ -511,7 +516,7 @@ impl Dispatcher {
                     .collect()
             })
         };
-        let route = match (strategy, context.domain()) {
+        match (strategy, context.domain()) {
             (RoutingStrategy::IpOnDemand, Some(domain)) => {
                 router
                     .match_route_on_demand_with_health(
@@ -536,14 +541,22 @@ impl Dispatcher {
                 }
             }
             _ => router.match_route_with_health_provider(&context, health),
-        };
-        if route.used_default {
-            self.outbounds.first()
-        } else {
-            self.tags
-                .get(route.outbound_tag)
-                .and_then(|&index| self.outbounds.get(index))
         }
+    }
+
+    async fn select(&self, context: RouteContext<'_>) -> Option<&Outbound> {
+        if let Some(table) = self.routing.as_ref().map(|routing| routing.snapshot())
+            && let Some(router) = &table.compiled
+        {
+            let route = self.match_route(router, context).await;
+            if !route.used_default {
+                return self
+                    .tags
+                    .get(route.outbound_tag)
+                    .and_then(|&index| self.outbounds.get(index));
+            }
+        }
+        self.outbounds.first()
     }
 
     async fn resolve_endpoint(
@@ -613,7 +626,7 @@ pub(crate) struct RoutedConnector {
     pub(crate) sniffing: Arc<Sniffing>,
     pub(crate) inbound: Inbound,
     pub(crate) user_email: Option<String>,
-    pub(crate) logger: Arc<Logger>,
+    pub(crate) logger: Arc<RuntimeLogger>,
     pub(crate) cancel: CancellationToken,
 }
 
@@ -779,6 +792,11 @@ impl RoutedConnector {
         outbound: &Outbound,
     ) -> Result<BoxStream, ProxyError> {
         let result = match &outbound.handler {
+            OutboundHandler::Management(send) => {
+                let stream = ApiIo::connect(send)?;
+                self.log(original, outbound, AccessStatus::Accepted, None);
+                Box::new(stream)
+            }
             OutboundHandler::Blackhole => {
                 self.log(
                     original,
@@ -1004,6 +1022,9 @@ impl RoutedConnector {
                 .await
                 .ok_or_else(|| io::Error::other("no outbound selected"))?;
             match &outbound.handler {
+                OutboundHandler::Management(_) => {
+                    Err(ProxyError::Unsupported("management API UDP"))
+                }
                 OutboundHandler::Blackhole => {
                     self.log_from(
                         &inbound,

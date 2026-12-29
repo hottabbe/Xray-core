@@ -200,6 +200,18 @@ impl ApiServer {
     pub fn routes(self, shutdown: CancellationToken) -> Result<Routes, ServerError> {
         let mut routes = Routes::builder();
         let mut names = Vec::new();
+        // Stop reading request bodies during shutdown. This includes idle
+        // bidirectional reflection streams and incomplete unary requests.
+        let drain = {
+            let shutdown = shutdown.clone();
+            MapRequestLayer::new(move |req: http::Request<Body>| {
+                req.map(|body| {
+                    let frames =
+                        BodyStream::new(body).take_until(shutdown.clone().cancelled_owned());
+                    Body::new(StreamBody::new(frames))
+                })
+            })
+        };
         fn name<S: NamedService>(_: &S) -> &'static str {
             S::NAME
         }
@@ -212,7 +224,7 @@ impl ApiServer {
             ($service:expr) => {{
                 let service = $service;
                 names.push(name(&service));
-                routes.add_service(service);
+                routes.add_service(drain.clone().named_layer(service));
             }};
         }
         if let Some(backend) = self.handlers {
@@ -259,16 +271,7 @@ impl ApiServer {
                 }
                 builder
             };
-            // Reflection is bidirectional. End the input stream on shutdown
-            // so an idle client doesn't hold the reflection worker open.
-            let drain = MapRequestLayer::new(move |req: http::Request<Body>| {
-                req.map(|body| {
-                    let frames =
-                        BodyStream::new(body).take_until(shutdown.clone().cancelled_owned());
-                    Body::new(StreamBody::new(frames))
-                })
-            });
-            routes.add_service(drain.named_layer(builder().build_v1()?));
+            routes.add_service(drain.clone().named_layer(builder().build_v1()?));
             routes.add_service(drain.named_layer(builder().build_v1alpha()?));
         }
         Ok(routes.routes())

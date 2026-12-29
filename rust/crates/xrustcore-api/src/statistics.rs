@@ -104,7 +104,7 @@ impl StatsService for Statistics {
         &self,
         _: Request<SysStatsRequest>,
     ) -> ApiResult<Response<SysStatsResponse>> {
-        let uptime = self.started.elapsed().as_secs() as u32;
+        let uptime = u32::try_from(self.started.elapsed().as_secs()).unwrap_or(u32::MAX);
         self.backend.system_stats(uptime).await.map(Response::new)
     }
 

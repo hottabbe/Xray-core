@@ -10,6 +10,7 @@ use xrustcore_api::{
     ApiClient, ApiResult,
     handler::*,
     logger::RestartLoggerRequest,
+    observatory::GetOutboundStatusRequest,
     routing::*,
     stats::*,
     tonic::{Code, Status},
@@ -143,6 +144,13 @@ async fn execute(api: &mut ApiClient, opts: Options<'_>, inputs: changes::Inputs
         "restartlogger" => json(
             "restart logger",
             call!(api, logger.restart_logger(RestartLoggerRequest {})),
+        ),
+        "observatory" => json(
+            "get outbound status",
+            call!(
+                api,
+                observatory.get_outbound_status(GetOutboundStatusRequest {})
+            ),
         ),
         "lsi" => json(
             "list inbounds",

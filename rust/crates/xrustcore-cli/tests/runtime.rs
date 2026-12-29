@@ -9,6 +9,8 @@ use tokio::{
     process::Command,
     time::{sleep, timeout},
 };
+use xrustcore_config::ConfigValue;
+use xrustcore_runtime::Runtime;
 
 const LIMIT: Duration = Duration::from_secs(8);
 
@@ -115,4 +117,56 @@ async fn run_bind_failure_uses_go_exit_code_and_diagnostic() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn api_commands_manage_a_live_runtime() {
+    timeout(LIMIT, async {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = Runtime::from_config_value(&ConfigValue::Json(json!({
+            "api":{
+                "tag":"api", "listen":"127.0.0.1:0",
+                "services":["StatsService","HandlerService","RoutingService","LoggerService","ObservatoryService"]
+            },
+            "stats":{},
+            "policy":{"system":{"statsInboundUplink":true}},
+            "observatory":{},
+            "inbounds":[{"tag":"proxy","listen":"127.0.0.1","port":0,"protocol":"socks"}],
+            "outbounds":[{"tag":"direct","protocol":"freedom"}],
+            "routing":{
+                "balancers":[{"tag":"pool","selector":["direct"]}],
+                "rules":[{"ruleTag":"to-direct","inboundTag":["proxy"],"outboundTag":"direct"}]
+            }
+        }))).unwrap();
+        runtime.start().await.unwrap();
+        let address = runtime.api_addrs()[0].to_string();
+        let run = |subcommand: &str, flags: &[&str]| {
+            let mut command = cli(directory.path());
+            command.args(["api", subcommand, "-s", &address]).args(flags);
+            command
+        };
+        for (command, flags, expected) in [
+            ("stats", &["-name", "inbound>>>proxy>>>traffic>>>uplink"][..], "inbound>>>proxy>>>traffic>>>uplink"),
+            ("statsquery", &["-pattern", ">>>traffic>>>"][..], "inbound>>>proxy>>>traffic>>>uplink"),
+            ("statssys", &[][..], "NumGoroutine"),
+            ("lsi", &["-isOnlyTags=true"][..], "proxy"),
+            ("lso", &[][..], "direct"),
+            ("lsrules", &[][..], "to-direct"),
+            ("bi", &["-json", "pool"][..], "direct"),
+            ("restartlogger", &[][..], "{}"),
+            ("observatory", &[][..], "status"),
+        ] {
+            let output = run(command, flags).output().await.unwrap();
+            assert!(output.status.success() && output.stderr.is_empty(), "{command}: {output:?}");
+            let stdout = str::from_utf8(&output.stdout).unwrap();
+            assert!(stdout.contains(expected), "{command}: {stdout}");
+        }
+        let mutation = run("rmi", &["proxy"]).output().await.unwrap();
+        assert_eq!(mutation.status.code(), Some(1), "{mutation:?}");
+        assert!(str::from_utf8(&mutation.stderr).unwrap().contains("Unimplemented"), "{mutation:?}");
+        runtime.shutdown().await.unwrap();
+        let refused = run("statssys", &[]).output().await.unwrap();
+        assert_eq!(refused.status.code(), Some(1));
+        assert!(str::from_utf8(&refused.stderr).unwrap().contains("failed to dial"));
+    }).await.unwrap();
 }

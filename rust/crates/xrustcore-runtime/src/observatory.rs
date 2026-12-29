@@ -10,10 +10,7 @@ use tokio::{
     task::JoinHandle,
     time::{Instant, sleep, timeout},
 };
-use xrustcore_apps::{
-    log::{Level, LogConfig, Logger},
-    observatory::ObservationStore,
-};
+use xrustcore_apps::observatory::ObservationStore;
 use xrustcore_core::{CancellationToken, Component, ComponentResult, async_trait};
 use xrustcore_net::{Address, Destination, Network, Port};
 use xrustcore_proto::{TypedMessage, xray::transport::internet::tls};
@@ -181,10 +178,7 @@ impl Component for Observatory {
             sniffing: Arc::new(Sniffing::default()),
             inbound: Inbound::default(),
             user_email: None,
-            logger: Arc::new(Logger::new(LogConfig {
-                level: Level::None,
-                ..LogConfig::default()
-            })?),
+            logger: Arc::new(crate::log::RuntimeLogger::default()),
             cancel: self.cancel.clone(),
         };
         let config = self.config.clone();

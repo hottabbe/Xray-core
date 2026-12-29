@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex, RwLock},
+    time::Duration,
+};
 
 use xrustcore_proto::xray::{
     app::router::{self, config::DomainStrategy, routing_rule::TargetTag},
@@ -11,6 +14,7 @@ use xrustcore_router::{
     BalancerConfig, Conditions, LeastLoadConfig, Router, RouterConfig, RuleConfig, Strategy,
     StrategyCost,
 };
+use xrustcore_util::PlatformEnv;
 
 use crate::{
     RuntimeError, SettingsResult,
@@ -18,7 +22,62 @@ use crate::{
     geo::{GeoAssets, ip_file, site_file},
 };
 
-pub(crate) fn compile(
+pub(crate) struct RouteTable {
+    pub(crate) config: router::Config,
+    pub(crate) compiled: Option<(Router, DomainStrategy)>,
+}
+
+pub(crate) struct RoutingState {
+    current: RwLock<Arc<RouteTable>>,
+    // Compilation may read geodata. Serialize updates without blocking
+    // lookups, and publish config and matchers together only after success.
+    updates: Mutex<()>,
+    tags: Vec<String>,
+    env: PlatformEnv,
+}
+
+impl RoutingState {
+    pub(crate) fn new(
+        config: router::Config,
+        tags: Vec<String>,
+        geo: GeoAssets<'_>,
+        env: &PlatformEnv,
+    ) -> Result<Self, RuntimeError> {
+        let compiled = compile(config.clone(), tags.clone(), geo)?;
+        Ok(Self {
+            current: RwLock::new(Arc::new(RouteTable { config, compiled })),
+            updates: Mutex::new(()),
+            tags,
+            env: env.clone(),
+        })
+    }
+
+    pub(crate) fn snapshot(&self) -> Arc<RouteTable> {
+        self.current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn update(
+        &self,
+        edit: impl FnOnce(&mut router::Config),
+    ) -> Result<(), RuntimeError> {
+        let _update = self.updates.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.snapshot();
+        let mut config = current.config.clone();
+        edit(&mut config);
+        if config == current.config {
+            return Ok(());
+        }
+        let compiled = compile(config.clone(), self.tags.clone(), GeoAssets::new(&self.env))?;
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) =
+            Arc::new(RouteTable { config, compiled });
+        Ok(())
+    }
+}
+
+fn compile(
     config: router::Config,
     mut tags: Vec<String>,
     mut geo: GeoAssets<'_>,
@@ -30,6 +89,12 @@ pub(crate) fn compile(
         let strategy = DomainStrategy::try_from(config.domain_strategy)?;
         if config.rule.is_empty() && config.balancing_rule.is_empty() {
             return Ok(None);
+        }
+        let mut rule_tags = std::collections::HashSet::new();
+        for rule in &config.rule {
+            if !rule.rule_tag.is_empty() && !rule_tags.insert(&rule.rule_tag) {
+                return Err(format!("duplicate ruleTag {:?}", rule.rule_tag).into());
+            }
         }
         let rules = config
             .rule

@@ -11,7 +11,7 @@ use tokio::{
     task::JoinSet,
     time::{sleep, timeout},
 };
-use xrustcore_apps::log::{Level, LogConfig, Logger};
+use xrustcore_apps::log::Level;
 use xrustcore_core::{CancellationToken, Component, ComponentResult, async_trait};
 use xrustcore_net::{Destination, ListenOptions, Network, Port};
 use xrustcore_proxy::{
@@ -131,7 +131,7 @@ impl InboundConfig {
     pub(crate) fn connector(
         &self,
         dispatcher: Arc<Dispatcher>,
-        logger: Arc<Logger>,
+        logger: Arc<crate::log::RuntimeLogger>,
         cancel: CancellationToken,
         network: Network,
         peer: SocketAddr,
@@ -175,7 +175,9 @@ enum BoundListener {
 pub(crate) struct Listeners {
     inbounds: Vec<Arc<InboundConfig>>,
     dispatcher: Mutex<Option<Arc<Dispatcher>>>,
-    log: Mutex<Option<LogConfig>>,
+    log: Arc<crate::log::RuntimeLogger>,
+    commander: Mutex<Option<crate::management::Commander>>,
+    api_addr: Mutex<Option<SocketAddr>>,
     cancel: CancellationToken,
     addresses: Mutex<Vec<BoundInbound>>,
     tasks: AsyncMutex<JoinSet<ComponentResult>>,
@@ -186,7 +188,9 @@ impl Listeners {
         Self {
             inbounds: config.inbounds,
             dispatcher: Mutex::new(Some(config.dispatcher)),
-            log: Mutex::new(Some(config.log)),
+            log: config.log,
+            commander: Mutex::new(config.commander),
+            api_addr: Mutex::default(),
             cancel,
             addresses: Mutex::default(),
             tasks: AsyncMutex::default(),
@@ -199,6 +203,14 @@ impl Listeners {
             .unwrap_or_else(|error| error.into_inner())
             .clone()
     }
+
+    pub(crate) fn api_addr(&self) -> Option<SocketAddr> {
+        *self
+            .api_addr
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
     async fn bind(
         &self,
         dispatcher: &Dispatcher,
@@ -270,16 +282,6 @@ impl Listeners {
         }
         Ok(addresses)
     }
-
-    fn open_logger(&self) -> SettingsResult<Logger> {
-        let config = self
-            .log
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take()
-            .unwrap_or_default();
-        Ok(Logger::new(config).map_err(|error| format!("could not open log: {error}"))?)
-    }
 }
 
 #[async_trait]
@@ -291,14 +293,24 @@ impl Component for Listeners {
             .unwrap_or_else(|error| error.into_inner())
             .clone()
             .ok_or("proxy listeners already started")?;
+        let commander = self
+            .commander
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let api = match commander {
+            Some(commander) => Some(commander.bind(self.cancel.clone()).await?),
+            None => None,
+        };
         let mut listeners = Vec::new();
         let bound: SettingsResult<_> = async {
             let addresses = self.bind(&dispatcher, &mut listeners).await?;
-            Ok((addresses, self.open_logger()?))
+            self.log.start()?;
+            Ok(addresses)
         }
         .await;
-        let (addresses, logger) = match bound {
-            Ok((addresses, logger)) => (addresses, Arc::new(logger)),
+        let addresses = match bound {
+            Ok(addresses) => addresses,
             Err(error) => {
                 for (listener, _) in listeners {
                     if let BoundListener::Stream(listener) = listener {
@@ -309,9 +321,13 @@ impl Component for Listeners {
             }
         };
         let mut tasks = self.tasks.lock().await;
+        if let Some(api) = api {
+            *self.api_addr.lock().unwrap_or_else(|e| e.into_inner()) = api.addr;
+            tasks.spawn(api.serve());
+        }
         for (listener, inbound) in listeners {
             let (dispatcher, logger, cancel) =
-                (dispatcher.clone(), logger.clone(), self.cancel.clone());
+                (dispatcher.clone(), self.log.clone(), self.cancel.clone());
             tasks.spawn(async move {
                 match listener {
                     BoundListener::Stream(listener) => {
@@ -332,6 +348,10 @@ impl Component for Listeners {
 
     async fn shutdown(&self) -> ComponentResult {
         self.cancel.cancel();
+        self.api_addr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         self.addresses
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -343,6 +363,7 @@ impl Component for Listeners {
                 outcome = Err(error);
             }
         }
+        self.log.close();
         let dispatcher = self
             .dispatcher
             .lock()
@@ -359,7 +380,7 @@ async fn serve_udp(
     socket: PacketIo,
     inbound: Arc<InboundConfig>,
     dispatcher: Arc<Dispatcher>,
-    logger: Arc<Logger>,
+    logger: Arc<crate::log::RuntimeLogger>,
     cancel: CancellationToken,
 ) -> ComponentResult {
     if matches!(inbound.protocol, Protocol::Dokodemo(_)) {
@@ -403,7 +424,7 @@ async fn accept_loop(
     mut listener: Box<dyn Listener>,
     inbound: Arc<InboundConfig>,
     dispatcher: Arc<Dispatcher>,
-    logger: Arc<Logger>,
+    logger: Arc<crate::log::RuntimeLogger>,
     cancel: CancellationToken,
 ) -> ComponentResult {
     let mut connections = JoinSet::new();
@@ -462,7 +483,7 @@ async fn serve(
     stream: BoxStream,
     inbound: Arc<InboundConfig>,
     dispatcher: Arc<Dispatcher>,
-    logger: Arc<Logger>,
+    logger: Arc<crate::log::RuntimeLogger>,
     cancel: CancellationToken,
 ) {
     let peer = match stream.peer_addr() {
