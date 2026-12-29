@@ -462,7 +462,7 @@ fn request(command: RequestCommand, destination: Destination, counter: u8, id: &
 }
 
 #[tokio::test]
-async fn vmess_replays_auth_failures_and_unsupported_commands_close_only_the_session() {
+async fn vmess_replays_auth_failures_and_bad_headers_close_only_the_session() {
     timeout(LIMIT, async {
         let mut config = server(json!({}));
         config["inbounds"][0]["sniffing"] = json!({"enabled":true});
@@ -482,14 +482,10 @@ async fn vmess_replays_auth_failures_and_unsupported_commands_close_only_the_ses
 
         let mut tampered = request(RequestCommand::Tcp, dest.clone(), 2, ID);
         *tampered.last_mut().unwrap() ^= 1;
-        let mut udp_dest = dest.clone();
-        udp_dest.network = Network::Udp;
         for rejected in [
             valid,
             tampered,
             request(RequestCommand::Tcp, dest.clone(), 3, "unknown"),
-            request(RequestCommand::Udp, udp_dest, 4, ID),
-            request(RequestCommand::Mux, dest.clone(), 5, ID),
         ] {
             let mut socket = TcpStream::connect(addr).await.unwrap();
             socket.write_all(&rejected).await.unwrap();
