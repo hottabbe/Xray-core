@@ -207,11 +207,22 @@ async fn encrypted_tcp_mux_and_xudp_over_xhttp_tls() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn encrypted_tcp_mux_and_xudp_over_mkcp_tls() {
+    timeout(
+        LIMIT,
+        encrypted_transport_round_trip("mkcp", true, "native", true),
+    )
+    .await
+    .unwrap();
+}
+
 async fn encrypted_transport_round_trip(network: &str, secure: bool, mode: &str, mux: bool) {
     let key = identity();
     let mut server_stream = match network {
         "raw" => json!({"network": "raw"}),
         "grpc" => grpc_json("encrypted/tunnel", true),
+        "mkcp" => super::mkcp::stream_json("kcp", "srtp", "encrypted test"),
         "xhttp" => super::xhttp::stream_json("stream-up"),
         _ => upgrade_json(network, "/encrypted", NAME),
     };
@@ -326,7 +337,11 @@ async fn encrypted_transport_round_trip(network: &str, secure: bool, mode: &str,
     local.shutdown().await.unwrap();
     remote.shutdown().await.unwrap();
     TcpListener::bind(socks).await.unwrap();
-    TcpListener::bind(proxy).await.unwrap();
+    if network == "mkcp" {
+        UdpSocket::bind(proxy).await.unwrap();
+    } else {
+        TcpListener::bind(proxy).await.unwrap();
+    }
 }
 
 #[tokio::test]

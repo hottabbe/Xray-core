@@ -1,11 +1,11 @@
-use xrustcore_proto::xray::{app::proxyman::SenderConfig, transport::internet::splithttp};
+use xrustcore_proto::xray::transport::internet::splithttp;
 
 use super::{
-    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ConfigValue,
-    Destination, ID, JoinSet, LIMIT, NAME, ReceiverConfig, Runtime, SocketAddr, Socks5ReplyCode,
-    StreamConfig, TcpListener, TcpStream, TransportError, TypedMessage, Value,
-    build_config_with_env, echo, identity, inbound, json, listener, outbound, round_trip, runtime,
-    socks_dial, timeout, tls_client, tls_server, transport_dial, vless_dial,
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ConfigValue, Destination, ID,
+    JoinSet, LIMIT, NAME, ReceiverConfig, Runtime, SocketAddr, Socks5ReplyCode, StreamConfig,
+    TcpListener, TcpStream, TransportError, TypedMessage, Value, build_config_with_env,
+    client_stream, echo, http_connect_stream, identity, inbound, json, listener, outbound,
+    round_trip, runtime, socks_dial, timeout, tls_client, tls_server, transport_dial, vless_dial,
 };
 
 pub(super) fn stream_json(mode: &str) -> Value {
@@ -21,20 +21,6 @@ pub(super) fn stream_json(mode: &str) -> Value {
     })
 }
 
-fn client_stream(tunnel: &Value) -> StreamConfig {
-    build_config_with_env(&ConfigValue::Json(json!({"outbounds": [tunnel]})))
-        .unwrap()
-        .config
-        .outbound[0]
-        .sender_settings
-        .as_ref()
-        .unwrap()
-        .unpack::<SenderConfig>()
-        .unwrap()
-        .stream_settings
-        .unwrap()
-}
-
 fn replace_settings(config: &mut StreamConfig, edit: impl FnOnce(&mut splithttp::Config)) {
     let payload = config.transport_settings[0].settings.as_mut().unwrap();
     let mut settings = payload.unpack().unwrap();
@@ -43,19 +29,7 @@ fn replace_settings(config: &mut StreamConfig, edit: impl FnOnce(&mut splithttp:
 }
 
 async fn http_connect(proxy: SocketAddr, target: SocketAddr) -> BufReader<TcpStream> {
-    let mut stream = BufReader::new(TcpStream::connect(proxy).await.unwrap());
-    stream
-        .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
-        .await
-        .unwrap();
-    let mut line = String::new();
-    stream.read_line(&mut line).await.unwrap();
-    assert!(line.starts_with("HTTP/1.1 200 "), "{line:?}");
-    while line != "\r\n" {
-        line.clear();
-        assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
-    }
-    stream
+    http_connect_stream(TcpStream::connect(proxy).await.unwrap(), target).await
 }
 
 async fn exchange(mut stream: impl AsyncRead + AsyncWrite + Unpin, byte: u8, streaming: bool) {

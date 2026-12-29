@@ -26,7 +26,7 @@ use xrustcore_transport::{
 };
 
 use crate::{
-    BoundInbound,
+    BoundInbound, SettingsResult,
     config::RuntimeConfig,
     dispatch::{Dispatcher, RoutedConnector},
     dokodemo::{self, Dokodemo},
@@ -110,8 +110,8 @@ impl InboundConfig {
 }
 
 enum BoundListener {
-    Tcp(Box<dyn Listener>),
-    Udp(UdpSocket),
+    Stream(Box<dyn Listener>),
+    Datagram(UdpSocket),
 }
 
 pub(crate) struct Listeners {
@@ -141,18 +141,11 @@ impl Listeners {
             .unwrap_or_else(|error| error.into_inner())
             .clone()
     }
-}
-
-#[async_trait]
-impl Component for Listeners {
-    async fn start(&self) -> ComponentResult {
-        let dispatcher = self
-            .dispatcher
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
-            .ok_or("proxy listeners already started")?;
-        let mut listeners = Vec::new();
+    async fn bind(
+        &self,
+        dispatcher: &Dispatcher,
+        listeners: &mut Vec<(BoundListener, Arc<InboundConfig>)>,
+    ) -> SettingsResult<Vec<BoundInbound>> {
         let mut addresses = Vec::new();
         for inbound in &self.inbounds {
             for endpoint in &inbound.endpoints {
@@ -173,15 +166,15 @@ impl Component for Listeners {
                     let addr = match listener.local_addr() {
                         StreamAddr::Ip(addr) => *addr,
                         #[cfg(unix)]
-                        StreamAddr::Unix(_) => return Err("expected a TCP listen address".into()),
+                        StreamAddr::Unix(_) => return Err("expected an IP listen address".into()),
                     };
                     udp_port = Port::new(addr.port());
                     addresses.push(BoundInbound {
                         tag: inbound.tag.clone(),
                         addr,
-                        network: Network::Tcp,
+                        network: endpoint.network,
                     });
-                    listeners.push((BoundListener::Tcp(listener), inbound.clone()));
+                    listeners.push((BoundListener::Stream(listener), inbound.clone()));
                 }
                 if matches!(&inbound.protocol, Protocol::Dokodemo(config) if config.udp) {
                     let endpoint = Destination {
@@ -207,28 +200,60 @@ impl Component for Listeners {
                         addr: socket.local_addr()?,
                         network: Network::Udp,
                     });
-                    listeners.push((BoundListener::Udp(socket), inbound.clone()));
+                    listeners.push((BoundListener::Datagram(socket), inbound.clone()));
                 }
             }
         }
-        let log = self
+        Ok(addresses)
+    }
+
+    fn open_logger(&self) -> SettingsResult<Logger> {
+        let config = self
             .log
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take()
             .unwrap_or_default();
-        let logger =
-            Arc::new(Logger::new(log).map_err(|error| format!("could not open log: {error}"))?);
+        Ok(Logger::new(config).map_err(|error| format!("could not open log: {error}"))?)
+    }
+}
+
+#[async_trait]
+impl Component for Listeners {
+    async fn start(&self) -> ComponentResult {
+        let dispatcher = self
+            .dispatcher
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+            .ok_or("proxy listeners already started")?;
+        let mut listeners = Vec::new();
+        let bound: SettingsResult<_> = async {
+            let addresses = self.bind(&dispatcher, &mut listeners).await?;
+            Ok((addresses, self.open_logger()?))
+        }
+        .await;
+        let (addresses, logger) = match bound {
+            Ok((addresses, logger)) => (addresses, Arc::new(logger)),
+            Err(error) => {
+                for (listener, _) in listeners {
+                    if let BoundListener::Stream(listener) = listener {
+                        listener.close().await;
+                    }
+                }
+                return Err(error);
+            }
+        };
         let mut tasks = self.tasks.lock().await;
         for (listener, inbound) in listeners {
             let (dispatcher, logger, cancel) =
                 (dispatcher.clone(), logger.clone(), self.cancel.clone());
             tasks.spawn(async move {
                 match listener {
-                    BoundListener::Tcp(listener) => {
+                    BoundListener::Stream(listener) => {
                         accept_loop(listener, inbound, dispatcher, logger, cancel).await
                     }
-                    BoundListener::Udp(socket) => {
+                    BoundListener::Datagram(socket) => {
                         dokodemo::serve_udp(socket, inbound, dispatcher, logger, cancel).await
                     }
                 }
@@ -337,7 +362,7 @@ async fn serve(
         _ => {
             let _ = logger.log(
                 Level::Debug,
-                format_args!("inbound {:?}: missing TCP peer address", inbound.tag),
+                format_args!("inbound {:?}: missing stream peer address", inbound.tag),
             );
             return;
         }

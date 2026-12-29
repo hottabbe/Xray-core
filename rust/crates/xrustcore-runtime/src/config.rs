@@ -319,6 +319,15 @@ fn parse_inbound(
             return Err("unsupported listen address: expected an IP literal or localhost".into());
         }
     };
+    let stream = parse_stream(receiver.stream_settings, true)?;
+    let network = if stream.protocol_name == "mkcp" {
+        if matches!(&protocol, Protocol::Dokodemo(config) if config.udp) {
+            return Err("unsupported dokodemo UDP listener with mKCP transport".into());
+        }
+        Network::Udp
+    } else {
+        Network::Tcp
+    };
     let mut ports = receiver.port_list.ok_or("missing listen ports")?;
     if ports.range.is_empty() {
         // The text schema encodes numeric port 0 as a present, empty list.
@@ -334,11 +343,7 @@ fn parse_inbound(
         }
         for port in from..=to {
             if seen.insert(port) {
-                endpoints.push(Destination::new(
-                    Network::Tcp,
-                    address.clone(),
-                    Port::new(port),
-                )?);
+                endpoints.push(Destination::new(network, address.clone(), Port::new(port))?);
             }
         }
     }
@@ -346,7 +351,7 @@ fn parse_inbound(
         tag: inbound.tag.clone(),
         protocol,
         endpoints,
-        stream: Arc::new(parse_stream(receiver.stream_settings, true)?),
+        stream: Arc::new(stream),
         traffic: Traffic::inbound(stats, &inbound.tag, system),
     })
 }
@@ -635,7 +640,7 @@ fn parse_stream(config: Option<StreamConfig>, inbound: bool) -> SettingsResult<M
     let protocol = unified_protocol_name(&config.protocol_name);
     if !matches!(
         protocol,
-        "raw" | "websocket" | "httpupgrade" | "grpc" | "xhttp"
+        "raw" | "websocket" | "httpupgrade" | "grpc" | "xhttp" | "mkcp"
     ) {
         return Err(TransportError::UnsupportedTransport(protocol.to_owned()).into());
     }
@@ -657,13 +662,16 @@ fn parse_stream(config: Option<StreamConfig>, inbound: bool) -> SettingsResult<M
     {
         return Err("unsupported stream endpoint or QUIC settings".into());
     }
-    if !stream.finalmask.tcp.is_empty() || !stream.finalmask.udp.is_empty() {
+    if stream.protocol_name != "mkcp"
+        && (!stream.finalmask.tcp.is_empty() || !stream.finalmask.udp.is_empty())
+    {
         return Err("unsupported stream FinalMask".into());
     }
     match stream.protocol_name.as_str() {
         "websocket" | "httpupgrade" => stream.validate_upgrade_settings()?,
         "grpc" => stream.validate_grpc_settings()?,
         "xhttp" => stream.validate_xhttp_settings()?,
+        "mkcp" => stream.validate_kcp_settings()?,
         _ => {}
     }
     if let Some(TransportSettings::Raw(raw)) = &stream.transport_settings {
@@ -692,7 +700,10 @@ fn parse_stream(config: Option<StreamConfig>, inbound: bool) -> SettingsResult<M
             v6only: inbound && socket.v6only,
             ..SocketConfig::default()
         };
-        if stream.protocol_name != "raw" {
+        if matches!(
+            stream.protocol_name.as_str(),
+            "websocket" | "httpupgrade" | "grpc" | "xhttp"
+        ) {
             supported.trusted_x_forwarded_for = socket.trusted_x_forwarded_for.clone();
         }
         if *socket != supported {

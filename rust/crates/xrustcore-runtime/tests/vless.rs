@@ -13,7 +13,7 @@ use xrustcore_net::Destination;
 use xrustcore_proto::{
     TypedMessage,
     xray::{
-        app::proxyman::ReceiverConfig,
+        app::proxyman::{ReceiverConfig, SenderConfig},
         transport::internet::{
             TransportConfig, grpc::encoding::Config as GrpcConfig, httpupgrade, tls, websocket,
         },
@@ -32,6 +32,8 @@ use xrustcore_transport::{
 
 #[path = "vless/encryption.rs"]
 mod encryption;
+#[path = "vless/mkcp.rs"]
+mod mkcp;
 #[path = "vless/mux.rs"]
 mod mux;
 #[path = "vless/xhttp.rs"]
@@ -64,6 +66,39 @@ fn outbound(addr: SocketAddr) -> Value {
             "multiplex": {"hrayNoUdpMux": true}
         }
     })
+}
+
+fn client_stream(tunnel: &Value) -> StreamConfig {
+    build_config_with_env(&ConfigValue::Json(json!({"outbounds": [tunnel]})))
+        .unwrap()
+        .config
+        .outbound[0]
+        .sender_settings
+        .as_ref()
+        .unwrap()
+        .unpack::<SenderConfig>()
+        .unwrap()
+        .stream_settings
+        .unwrap()
+}
+
+async fn http_connect_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    target: SocketAddr,
+) -> BufReader<S> {
+    let mut stream = BufReader::new(stream);
+    stream
+        .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    stream.read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("HTTP/1.1 200 "), "{line:?}");
+    while line != "\r\n" {
+        line.clear();
+        assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+    }
+    stream
 }
 
 fn runtime(value: Value) -> Runtime {
@@ -765,12 +800,12 @@ async fn grpc_tls_listener_requires_a_certificate() {
 
 #[test]
 fn malformed_transport_settings_fail_before_start() {
-    for network in ["ws", "httpupgrade", "grpc"] {
+    for network in ["ws", "httpupgrade", "grpc", "kcp"] {
         let mut inbound = inbound("bad", "vless");
-        inbound["streamSettings"] = if network == "grpc" {
-            grpc_json("tunnel", false)
-        } else {
-            upgrade_json(network, "tunnel", NAME)
+        inbound["streamSettings"] = match network {
+            "grpc" => grpc_json("tunnel", false),
+            "kcp" => mkcp::stream_json("kcp", "", ""),
+            _ => upgrade_json(network, "tunnel", NAME),
         };
         let built = build_config_with_env(&ConfigValue::Json(json!({
             "inbounds": [inbound], "outbounds": [{"protocol": "freedom"}]
@@ -795,20 +830,15 @@ fn malformed_transport_settings_fail_before_start() {
         );
     }
 
-    for (network, expected) in [
-        ("websocket", "invalid HTTP Host"),
-        ("kcp", "unsupported transport"),
-    ] {
-        let mut inbound = inbound("bad", "vless");
-        inbound["streamSettings"] = upgrade_json(network, "tunnel", "invalid/host");
-        let error = Runtime::from_config_value(&ConfigValue::Json(json!({
-            "inbounds": [inbound], "outbounds": [{"protocol": "freedom"}]
-        })))
-        .err()
-        .unwrap()
-        .to_string();
-        assert!(error.contains(expected), "{error}");
-    }
+    let mut inbound = inbound("bad", "vless");
+    inbound["streamSettings"] = upgrade_json("websocket", "tunnel", "invalid/host");
+    let error = Runtime::from_config_value(&ConfigValue::Json(json!({
+        "inbounds": [inbound], "outbounds": [{"protocol": "freedom"}]
+    })))
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(error.contains("invalid HTTP Host"), "{error}");
 }
 
 #[test]
