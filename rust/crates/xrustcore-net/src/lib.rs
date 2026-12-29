@@ -1,6 +1,12 @@
-//! Network address and destination types shared by listeners and dialers.
+//! Network address and destination types, wire codecs, and Tokio socket I/O.
+//!
+//! Socket operations require a Tokio runtime with I/O enabled, and dials
+//! also require its time driver.
 
 mod codec;
+mod dial;
+mod listen;
+mod socket;
 
 use std::{
     fmt,
@@ -12,6 +18,11 @@ use std::{
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 pub use codec::AddressCodec;
+pub use dial::{AddressFamilyPreference, DialOptions, DomainStrategy, dial_tcp, dial_udp};
+pub use listen::{ListenOptions, listen_tcp, listen_udp};
+pub use socket::{AddressAttempt, AddressAttempts, SocketError};
+#[cfg(unix)]
+pub use socket::{dial_unix, listen_unix};
 
 /// An invalid textual address or wire address field.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
