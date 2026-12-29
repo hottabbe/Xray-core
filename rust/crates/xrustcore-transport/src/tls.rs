@@ -16,14 +16,14 @@ use tokio::{sync::Mutex, task::spawn_blocking};
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 use xrustcore_core::async_trait;
 use xrustcore_net::Address;
-use xrustcore_proto::TypedMessage;
+use xrustcore_proto::{TypedMessage, xray::transport::internet::tls::Config};
 
 use crate::{
     AsyncStream, BoxStream, DialContext, ListenContext, MemoryStreamConfig, StreamAddr,
     TransportError, stream::with_budget,
 };
 
-pub(crate) use config::server as server_config;
+pub(crate) use config::{h3_server, server as server_config};
 pub use verify::PeerVerification;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -201,6 +201,22 @@ fn settings(config: &MemoryStreamConfig) -> Result<&TypedMessage, TransportError
         .ok_or(TransportError::UnsupportedSecurity(SecurityType::Tls))
 }
 
+/// QUIC uses the same identities and trust policy as RAW, but only TLS 1.3
+/// and HTTP/3. Keep the effective settings in the client cache key.
+pub(crate) fn h3_settings(memory: &MemoryStreamConfig) -> Result<Config, TransportError> {
+    let mut tls: Config = settings(memory)?.unpack()?;
+    config::validate(&tls)?;
+    if tls.max_version == "1.2" {
+        return Err(TransportError::InvalidConfig("QUIC requires TLS 1.3"));
+    }
+    if !tls.next_protocol.is_empty() && !config::alpn(&tls)?.iter().any(|v| v == b"h3") {
+        return Err(TransportError::InvalidConfig("QUIC requires ALPN h3"));
+    }
+    tls.min_version = "1.3".into();
+    tls.next_protocol = vec!["h3".into()];
+    Ok(tls)
+}
+
 struct CachedClient {
     settings: TypedMessage,
     verification: PeerVerification,
@@ -252,8 +268,26 @@ impl Client {
     }
 
     pub(crate) async fn prepare(ctx: &DialContext) -> Result<Self, TransportError> {
+        Self::prepare_settings(ctx, settings(&ctx.stream_config)?).await
+    }
+
+    pub(crate) async fn h3(
+        ctx: &DialContext,
+        tls: &Config,
+    ) -> Result<(Arc<rustls::ClientConfig>, String), TransportError> {
+        let settings = TypedMessage::pack(tls);
+        let client = Self::prepare_settings(ctx, &settings).await?;
+        Ok((
+            client.connector.config().clone(),
+            client.name.to_str().into_owned(),
+        ))
+    }
+
+    async fn prepare_settings(
+        ctx: &DialContext,
+        settings: &TypedMessage,
+    ) -> Result<Self, TransportError> {
         let config = &ctx.stream_config;
-        let settings = settings(config)?;
         let verification = config.tls.verification;
         let mut cache = config.tls.client.lock().await;
         // The protobuf and policy are public, so check both before reusing a

@@ -4,8 +4,8 @@ use xrustcore_core::{DuplicateName, FactoryRegistry};
 
 use crate::{
     BoxStream, DialContext, ListenContext, Listener, StreamDialer, StreamListener, TransportError,
-    chimera::Chimera, grpc::Grpc, mkcp::Mkcp, raw::RawTransport, unified_protocol_name,
-    upgrade::Upgrade, xhttp::Xhttp,
+    chimera::Chimera, grpc::Grpc, hysteria::Hysteria, mkcp::Mkcp, raw::RawTransport,
+    unified_protocol_name, upgrade::Upgrade, xhttp::Xhttp,
 };
 
 pub trait Transport: StreamDialer + StreamListener {}
@@ -21,6 +21,7 @@ pub struct TransportRegistry {
     grpc: Arc<dyn Transport>,
     xhttp: Arc<dyn Transport>,
     mkcp: Arc<dyn Transport>,
+    hysteria: Arc<dyn Transport>,
     chimera: Arc<dyn Transport>,
     extensions: FactoryRegistry<dyn Transport>,
 }
@@ -40,6 +41,7 @@ impl TransportRegistry {
             grpc: Arc::new(Grpc::default()),
             xhttp: Arc::new(Xhttp::default()),
             mkcp: Arc::new(Mkcp::default()),
+            hysteria: Arc::new(Hysteria::default()),
             chimera: Arc::new(Chimera),
             extensions: FactoryRegistry::new(),
         }
@@ -66,6 +68,7 @@ impl TransportRegistry {
             "grpc" => Some(Arc::clone(&self.grpc)),
             "xhttp" => Some(Arc::clone(&self.xhttp)),
             "mkcp" => Some(Arc::clone(&self.mkcp)),
+            "hysteria" => Some(Arc::clone(&self.hysteria)),
             "chimera" => Some(Arc::clone(&self.chimera)),
             name => self.extensions.get(name),
         }

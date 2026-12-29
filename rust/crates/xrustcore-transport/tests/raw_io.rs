@@ -294,6 +294,7 @@ async fn registry_lookup_duplicate_and_unimplemented_protocols() {
         "splithttp",
         "kcp",
         "mkcp",
+        "hysteria",
         "chimera",
     ] {
         assert!(registry.get(name).is_some());
@@ -303,7 +304,7 @@ async fn registry_lookup_duplicate_and_unimplemented_protocols() {
         ));
     }
     let endpoint: Destination = "127.0.0.1:0".parse().unwrap();
-    for (name, canonical) in [("gun", "gun"), ("hysteria", "hysteria")] {
+    for (name, canonical) in [("gun", "gun"), ("masque", "masque")] {
         assert!(registry.get(name).is_none());
         let config = Arc::new(MemoryStreamConfig {
             protocol_name: name.into(),

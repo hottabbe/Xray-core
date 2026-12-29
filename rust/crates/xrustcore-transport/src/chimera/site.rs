@@ -19,7 +19,7 @@ use crate::TransportError;
 
 pub(super) type Reply = Response<Outgoing>;
 
-pub(super) fn path(raw: &str) -> Option<String> {
+pub(crate) fn path(raw: &str) -> Option<String> {
     if !valid_escapes(raw) {
         return None;
     }
@@ -38,7 +38,7 @@ pub(super) fn path(raw: &str) -> Option<String> {
     Some(path.into_owned())
 }
 
-fn relative(path: &str, index: &str) -> String {
+pub(crate) fn relative(path: &str, index: &str) -> String {
     let mut parts = Vec::new();
     for part in path.split('/') {
         match part {
@@ -56,7 +56,7 @@ fn relative(path: &str, index: &str) -> String {
 }
 
 #[cfg(unix)]
-fn directory(path: String) -> Option<Arc<File>> {
+pub(crate) fn directory(path: String) -> Option<Arc<File>> {
     use rustix::fs::{Mode, OFlags, open};
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
     open(path, flags, Mode::empty())
@@ -65,7 +65,7 @@ fn directory(path: String) -> Option<Arc<File>> {
 }
 
 #[cfg(unix)]
-fn open(root: &File, relative: &str) -> io::Result<File> {
+pub(crate) fn open(root: &File, relative: &str) -> io::Result<File> {
     use rustix::fs::{Mode, OFlags, openat};
     let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -101,11 +101,11 @@ fn open(root: &File, relative: &str) -> io::Result<File> {
 }
 
 #[cfg(not(unix))]
-fn open(_: &File, _: &str) -> io::Result<File> {
+pub(crate) fn open(_: &File, _: &str) -> io::Result<File> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
-fn mime(path: &str) -> &'static str {
+pub(crate) fn mime(path: &str) -> &'static str {
     let ext = Path::new(path)
         .extension()
         .and_then(|v| v.to_str())

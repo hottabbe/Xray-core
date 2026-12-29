@@ -4,6 +4,7 @@ pub mod chimera;
 mod config;
 mod grpc;
 mod http_common;
+mod hysteria;
 mod mkcp;
 pub mod raw;
 mod registry;
@@ -17,6 +18,7 @@ use std::{io, time::Duration};
 pub use config::{
     FinalMask, MemoryStreamConfig, StreamConfig, TransportSettings, unified_protocol_name,
 };
+pub use hysteria::HysteriaDatagram;
 pub use registry::{Transport, TransportRegistry};
 pub use stream::{
     AsyncStream, BoxStream, DialContext, ListenContext, Listener, PrefixedStream, StreamAddr,
@@ -55,6 +57,12 @@ pub enum TransportError {
     HttpStatus(u16),
     #[error("HTTP/2 transport: {0}")]
     Http2(#[from] h2::Error),
+    #[error("QUIC connection: {0}")]
+    Quic(#[from] quinn::ConnectionError),
+    #[error("HTTP/3 connection: {0}")]
+    Http3(#[from] h3::error::ConnectionError),
+    #[error("HTTP/3 stream: {0}")]
+    Http3Stream(#[from] h3::error::StreamError),
     #[error("Chimera: {0}")]
     Chimera(&'static str),
     #[error("XHTTP transport: {0}")]

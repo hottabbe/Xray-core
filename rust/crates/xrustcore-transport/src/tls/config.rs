@@ -26,7 +26,7 @@ fn provider() -> Arc<CryptoProvider> {
     Arc::new(ring::default_provider())
 }
 
-fn validate(
+pub(super) fn validate(
     config: &Config,
 ) -> Result<&'static [&'static SupportedProtocolVersion], TransportError> {
     const BOTH: &[&SupportedProtocolVersion] = &[&TLS13, &TLS12];
@@ -56,7 +56,7 @@ fn validate(
     }
 }
 
-fn alpn(config: &Config) -> Result<Vec<Vec<u8>>, TransportError> {
+pub(super) fn alpn(config: &Config) -> Result<Vec<Vec<u8>>, TransportError> {
     if config.next_protocol.is_empty() {
         return Ok(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
     }
@@ -179,6 +179,25 @@ pub(crate) fn server(
     config: Config,
     require_client_certificate: bool,
 ) -> Result<ServerConfig, TransportError> {
+    server_with_provider(config, require_client_certificate, provider())
+}
+
+pub(crate) fn h3_server(
+    config: Config,
+    require_client_certificate: bool,
+) -> Result<ServerConfig, TransportError> {
+    // The quic-go Chrome profile sends an X25519 share but cannot complete
+    // a HelloRetryRequest for P-384 (preferred by rustls 0.23.49).
+    let mut crypto = provider();
+    Arc::make_mut(&mut crypto).kx_groups = vec![ring::kx_group::X25519, ring::kx_group::SECP256R1];
+    server_with_provider(config, require_client_certificate, crypto)
+}
+
+fn server_with_provider(
+    config: Config,
+    require_client_certificate: bool,
+    provider: Arc<CryptoProvider>,
+) -> Result<ServerConfig, TransportError> {
     let versions = validate(&config)?;
     let protocols = alpn(&config)?;
     if !config.pinned_peer_cert_sha256.is_empty() || !config.verify_peer_cert_by_name.is_empty() {
@@ -187,7 +206,6 @@ pub(crate) fn server(
         ));
     }
     let certs = certificates::load(config.certificate, true)?;
-    let provider = provider();
     let keys = ServerKeys::new(certs.identities, config.reject_unknown_sni, &provider)?;
     let builder = ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(versions)

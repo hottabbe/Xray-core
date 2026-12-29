@@ -11,6 +11,8 @@ bytes.workspace = true
 fastrand.workspace = true
 futures-util = { workspace = true, features = ["std", "sink"] }
 h2.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
 http.workspace = true
 httpdate.workspace = true
 httparse.workspace = true
@@ -18,6 +20,8 @@ hyper = { workspace = true, features = ["client", "server", "http1", "http2"] }
 hyper-util = { workspace = true, features = ["tokio", "server-auto"] }
 percent-encoding.workspace = true
 prost.workspace = true
+quinn.workspace = true
+quinn-proto.workspace = true
 ring.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true

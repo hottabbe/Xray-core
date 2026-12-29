@@ -1,0 +1,215 @@
+//! InterConn wire contract: one complete UDPMessage per I/O operation.
+//! The caller reserves four leading bytes, which Write replaces in place
+//! on the wire. Read includes those bytes, just like Xray's InterConn.
+
+use std::{
+    collections::HashMap,
+    io,
+    sync::{Arc, Mutex},
+    task::{Context, Poll, ready},
+    time::Duration,
+};
+
+use bytes::{BufMut, Bytes, BytesMut};
+use quinn::Connection;
+use tokio::{io::ReadBuf, sync::mpsc, time::Instant};
+use xrustcore_session::CancellationToken;
+
+use super::{MAX_FRAME, stream::Link};
+use crate::{BoxStream, TransportError};
+
+const MAX_SESSIONS: usize = 256;
+const QUEUE: usize = 32;
+
+/// One `read` or `write` is one datagram. Both sizes include the four-byte
+/// session ID. Query the send limit again after a path MTU change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HysteriaDatagram {
+    pub session_id: u32,
+    pub max_payload: usize,
+}
+
+pub(super) struct Session {
+    id: u32,
+    rx: mpsc::Receiver<Bytes>,
+    activity: Arc<Mutex<Instant>>,
+}
+
+impl Session {
+    pub(super) fn info(&self, conn: &Connection) -> HysteriaDatagram {
+        HysteriaDatagram {
+            session_id: self.id,
+            max_payload: conn
+                .max_datagram_size()
+                .unwrap_or_default()
+                .min(MAX_FRAME as usize - 3),
+        }
+    }
+
+    fn touch(&self) {
+        *self.activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    pub(super) fn read(
+        &mut self,
+        cx: &mut Context<'_>,
+        dst: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if dst.remaining() > 0
+            && let Some(data) = ready!(self.rx.poll_recv(cx))
+        {
+            self.touch();
+            dst.put_slice(&data[..dst.remaining().min(data.len())]);
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    pub(super) fn write(&self, conn: &Connection, packet: &[u8]) -> io::Result<usize> {
+        if self.rx.is_closed() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if packet.len() < 4 || packet.len() > self.info(conn).max_payload {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Hysteria datagram size",
+            ));
+        }
+        let mut data = BytesMut::with_capacity(packet.len());
+        data.put_u32(self.id);
+        data.extend_from_slice(&packet[4..]);
+        conn.send_datagram(data.freeze())
+            .map_err(io::Error::other)?;
+        self.touch();
+        Ok(packet.len())
+    }
+}
+
+struct Entry {
+    tx: mpsc::Sender<Bytes>,
+    activity: Arc<Mutex<Instant>>,
+}
+
+struct Table {
+    sessions: HashMap<u32, Entry>,
+    next: u32,
+    closed: bool,
+}
+
+impl Table {
+    fn open(&mut self, id: u32) -> Session {
+        let activity = Arc::new(Mutex::new(Instant::now()));
+        let (tx, rx) = mpsc::channel(QUEUE);
+        self.sessions.insert(
+            id,
+            Entry {
+                tx,
+                activity: activity.clone(),
+            },
+        );
+        Session { id, rx, activity }
+    }
+}
+
+pub(super) struct Sessions(Mutex<Table>);
+
+fn session_id(packet: &[u8]) -> Option<u32> {
+    if packet.len() > MAX_FRAME as usize - 3 {
+        return None;
+    }
+    Some(u32::from_be_bytes(packet.first_chunk().copied()?))
+}
+
+impl Sessions {
+    pub(super) fn new() -> Self {
+        Self(Mutex::new(Table {
+            sessions: HashMap::new(),
+            next: 1,
+            closed: false,
+        }))
+    }
+
+    pub(super) fn client(&self) -> Result<Session, TransportError> {
+        let mut table = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if table.closed {
+            return Err(io::Error::from(io::ErrorKind::NotConnected).into());
+        }
+        table.sessions.retain(|_, entry| !entry.tx.is_closed());
+        if table.sessions.len() >= MAX_SESSIONS {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "too many Hysteria UDP sessions",
+            )
+            .into());
+        }
+        loop {
+            let id = table.next;
+            table.next = id.wrapping_add(1);
+            if !table.sessions.contains_key(&id) {
+                return Ok(table.open(id));
+            }
+        }
+    }
+
+    pub(super) async fn run(
+        &self,
+        conn: &Connection,
+        server: Option<(
+            &Arc<Link>,
+            &mpsc::Sender<BoxStream>,
+            &CancellationToken,
+            Duration,
+        )>,
+    ) {
+        let mut timer = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                packet = conn.read_datagram() => {
+                    let Ok(packet) = packet else { break };
+                    let Some(id) = session_id(&packet) else { continue };
+                    let mut table = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = table.sessions.get(&id) && !entry.tx.is_closed() {
+                        let _ = entry.tx.try_send(packet);
+                        continue;
+                    }
+                    let Some((link, out, cancel, _)) = server else { continue };
+                    if table.sessions.len() >= MAX_SESSIONS { continue; }
+                    let Ok(permit) = out.try_reserve() else { continue };
+                    let session = table.open(id);
+                    if let Some(entry) = table.sessions.get(&id) {
+                        let _ = entry.tx.try_send(packet);
+                    }
+                    permit.send(link.datagram(session, cancel));
+                }
+                _ = timer.tick() => {
+                    let mut table = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                    table.sessions.retain(|_, entry| !entry.tx.is_closed() && server.is_none_or(|(_,_,_,idle)| {
+                        entry.activity.lock().unwrap_or_else(|e| e.into_inner()).elapsed() <= idle
+                    }));
+                }
+            }
+        }
+        self.close();
+    }
+
+    pub(super) fn close(&self) {
+        let mut table = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        table.closed = true;
+        table.sessions.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn datagrams_are_bounded_and_big_endian() {
+        let bytes = [0x12, 0x34, 0x56, 0x78].repeat(400);
+        for n in 0..=bytes.len() {
+            assert_eq!(
+                session_id(&bytes[..n]),
+                (4..=1197).contains(&n).then_some(0x12345678)
+            );
+        }
+    }
+}

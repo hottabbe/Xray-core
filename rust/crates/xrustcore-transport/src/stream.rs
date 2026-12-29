@@ -15,7 +15,7 @@ use xrustcore_core::async_trait;
 use xrustcore_net::{AddressFamilyPreference, Destination, DialOptions, DomainStrategy};
 use xrustcore_session::CancellationToken;
 
-use crate::{MemoryStreamConfig, TransportError, tls::TlsInfo};
+use crate::{HysteriaDatagram, MemoryStreamConfig, TransportError, tls::TlsInfo};
 
 /// Serve buffered input before reading the underlying stream. Writes go
 /// directly to the underlying stream.
@@ -102,6 +102,8 @@ pub struct DialContext {
     /// Resolution policy passed to xrustcore-net (currently the system resolver).
     pub resolve_strategy: DomainStrategy,
     pub address_family: AddressFamilyPreference,
+    /// Request a Hysteria UDP session instead of a bidirectional QUIC stream.
+    pub hysteria_datagram: bool,
 }
 
 impl DialContext {
@@ -119,6 +121,7 @@ impl DialContext {
             resolved_addr: None,
             resolve_strategy: DomainStrategy::AsIs,
             address_family: AddressFamilyPreference::System,
+            hysteria_datagram: false,
         }
     }
 }
@@ -130,6 +133,9 @@ pub struct ListenContext {
     pub cancel: CancellationToken,
     /// Budget per accepted connection, starting after socket accept.
     pub handshake_timeout: Duration,
+    /// Go's proxy supplies a validator even with an empty user list. `Some`
+    /// enables Hysteria UDP; a nonempty list takes precedence over config.auth.
+    pub hysteria_users: Option<Vec<String>>,
 }
 
 impl ListenContext {
@@ -143,6 +149,7 @@ impl ListenContext {
             stream_config,
             cancel,
             handshake_timeout: DialOptions::default().connect_timeout,
+            hysteria_users: None,
         }
     }
 }
@@ -160,6 +167,11 @@ pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {
     fn peer_addr(&self) -> io::Result<Option<StreamAddr>>;
     fn local_addr(&self) -> io::Result<Option<StreamAddr>>;
 
+    /// Hysteria UDP has packet boundaries and reserves four bytes per write.
+    fn hysteria_datagram(&self) -> Option<HysteriaDatagram> {
+        None
+    }
+
     /// Negotiated TLS metadata for secured streams.
     fn tls_info(&self) -> Option<TlsInfo<'_>> {
         None
@@ -175,6 +187,10 @@ impl AsyncStream for BoxStream {
 
     fn local_addr(&self) -> io::Result<Option<StreamAddr>> {
         (**self).local_addr()
+    }
+
+    fn hysteria_datagram(&self) -> Option<HysteriaDatagram> {
+        (**self).hysteria_datagram()
     }
 
     fn tls_info(&self) -> Option<TlsInfo<'_>> {
@@ -244,13 +260,13 @@ pub trait Listener: Send {
     fn local_addr(&self) -> &StreamAddr;
 
     /// Accepts one connection. Dropping this future leaves the listener usable.
-    /// mKCP streams share the listener's UDP socket and end when it closes.
+    /// mKCP and Hysteria streams share the listener's UDP socket and end when it closes.
     /// A peer's failed handshake is a per-connection error; callers can continue
     /// accepting on the same listener.
     async fn accept(&mut self) -> Result<BoxStream, TransportError>;
 
     /// Close the listening socket and wait for any background acceptor.
-    /// For mKCP this also closes all sessions on the socket.
+    /// For mKCP and Hysteria this also closes all sessions on the socket.
     async fn close(self: Box<Self>) {
         drop(self);
     }

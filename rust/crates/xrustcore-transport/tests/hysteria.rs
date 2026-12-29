@@ -1,0 +1,986 @@
+use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+
+use bytes::{Buf, Bytes};
+use http::{Request, Response};
+use rcgen::generate_simple_self_signed;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, UdpSocket},
+    time::timeout,
+};
+use xrustcore_proto::{
+    TypedMessage,
+    xray::transport::internet::{QuicParams, TransportConfig, hysteria::Config, tls},
+};
+use xrustcore_session::CancellationToken;
+use xrustcore_transport::{
+    BoxStream, DialContext, ListenContext, MemoryStreamConfig, SecurityType, StreamAddr,
+    StreamConfig, TransportError, TransportRegistry, TransportSettings,
+    tls::{PeerVerification, TlsVersion},
+};
+
+const LIMIT: Duration = Duration::from_secs(10);
+
+fn settings(auth: &str) -> Config {
+    Config {
+        auth: auth.into(),
+        ..Default::default()
+    }
+}
+
+fn config(c: Config, tls: tls::Config) -> MemoryStreamConfig {
+    let settings = TypedMessage::pack(&c);
+    assert_eq!(settings.r#type, "xray.transport.internet.hysteria.Config");
+    MemoryStreamConfig::try_from(StreamConfig {
+        protocol_name: "hysteria".into(),
+        transport_settings: vec![TransportConfig {
+            protocol_name: "hysteria".into(),
+            settings: Some(settings),
+        }],
+        security_type: "tls".into(),
+        security_settings: vec![TypedMessage::pack(&tls)],
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+fn pair(c: Config) -> (MemoryStreamConfig, MemoryStreamConfig) {
+    let pair = generate_simple_self_signed(vec!["loop.test".into()]).unwrap();
+    let der = pair.cert.der().to_vec();
+    let client = config(
+        settings(&c.auth),
+        tls::Config {
+            server_name: "loop.test".into(),
+            disable_system_root: true,
+            certificate: vec![tls::Certificate {
+                certificate: der.clone(),
+                usage: tls::certificate::Usage::AuthorityVerify.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    let server = config(
+        c,
+        tls::Config {
+            certificate: vec![tls::Certificate {
+                certificate: der,
+                key: pair.signing_key.serialize_der(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    (server, client)
+}
+
+fn bind(memory: MemoryStreamConfig) -> ListenContext {
+    ListenContext::new(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::new(memory),
+        CancellationToken::new(),
+    )
+}
+
+fn dial(addr: SocketAddr, memory: MemoryStreamConfig) -> DialContext {
+    DialContext::new(
+        addr.to_string().parse().unwrap(),
+        Arc::new(memory),
+        CancellationToken::new(),
+    )
+}
+
+fn ip(addr: &StreamAddr) -> SocketAddr {
+    match addr {
+        StreamAddr::Ip(a) => *a,
+        #[cfg(unix)]
+        StreamAddr::Unix(_) => panic!("expected UDP socket"),
+    }
+}
+
+fn local(s: &BoxStream) -> SocketAddr {
+    ip(&s.local_addr().unwrap().unwrap())
+}
+
+async fn echo(client: BoxStream, mut server: BoxStream, n: usize) {
+    let data: Vec<_> = (0..n).map(|i| (i % 251) as u8).collect();
+    let (mut rx, mut tx) = client.split();
+    let mut echoed = Vec::new();
+    let send = async {
+        tx.write_all(&data).await.unwrap();
+        tx.flush().await.unwrap();
+        tx.shutdown().await.unwrap();
+        tx.shutdown().await.unwrap();
+        assert!(tx.write_u8(1).await.is_err());
+    };
+    let relay = async {
+        let (mut rx, mut tx) = tokio::io::split(&mut server);
+        assert_eq!(tokio::io::copy(&mut rx, &mut tx).await.unwrap(), n as u64);
+        tx.write_all(b"tail").await.unwrap();
+        tx.shutdown().await.unwrap();
+    };
+    let (_, _, read) = tokio::join!(send, relay, rx.read_to_end(&mut echoed));
+    assert_eq!(read.unwrap(), n + 4);
+    assert_eq!(echoed.split_at(n), (&data[..], &b"tail"[..]));
+}
+
+#[tokio::test]
+async fn tls_h3_streams_share_quic_and_allow_half_close() {
+    timeout(LIMIT, async {
+        let (server, client) = pair(settings("secret"));
+        let registry = TransportRegistry::new();
+        let mut listener = registry.listen(bind(server)).await.unwrap();
+        let addr = ip(listener.local_addr());
+        let mut ctx = dial(addr, client);
+        ctx.destination = format!("loop.test:{}", addr.port()).parse().unwrap();
+        ctx.resolved_addr = Some(addr.ip());
+        let (mut a, mut b) =
+            tokio::try_join!(registry.dial(ctx.clone()), registry.dial(ctx.clone())).unwrap();
+        let mut first = listener.accept().await.unwrap();
+        let mut second = listener.accept().await.unwrap();
+        // A concurrent dial need not finish in accept order.
+        a.write_u8(1).await.unwrap();
+        b.write_u8(2).await.unwrap();
+        if first.read_u8().await.unwrap() == 2 {
+            std::mem::swap(&mut first, &mut second);
+            assert_eq!(first.read_u8().await.unwrap(), 1);
+        } else {
+            assert_eq!(second.read_u8().await.unwrap(), 2);
+        }
+        assert_eq!(local(&a), local(&b));
+        assert_eq!(ip(&first.peer_addr().unwrap().unwrap()), local(&a));
+        assert_eq!(ip(&b.peer_addr().unwrap().unwrap()), addr);
+        assert_eq!(local(&second), addr);
+        assert_eq!(a.tls_info().unwrap().version, TlsVersion::Tls13);
+        assert_eq!(b.tls_info().unwrap().alpn, Some(&b"h3"[..]));
+        assert_eq!(first.tls_info().unwrap().server_name, Some("loop.test"));
+        assert!(first.hysteria_datagram().is_none());
+        let other = TransportRegistry::new().dial(ctx).await.unwrap();
+        assert_ne!(local(&a), local(&other));
+        let third = listener.accept().await.unwrap();
+        tokio::join!(
+            echo(a, first, 1_100_103),
+            echo(b, second, 65_551),
+            echo(other, third, 1)
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn udp_interconn_preserves_messages_and_rewrites_only_session_id() {
+    timeout(LIMIT, async {
+        let (server, client) = pair(settings("secret"));
+        let mut listen = bind(server);
+        listen.hysteria_users = Some(vec![]);
+        let registry = TransportRegistry::new();
+        let mut listener = registry.listen(listen).await.unwrap();
+        let mut ctx = dial(ip(listener.local_addr()), client);
+        let tcp = registry.dial(ctx.clone()).await.unwrap();
+        let peer = listener.accept().await.unwrap();
+        ctx.hysteria_datagram = true;
+        let mut a = registry.dial(ctx.clone()).await.unwrap();
+        let mut b = registry.dial(ctx).await.unwrap();
+        assert_eq!(local(&tcp), local(&a));
+        assert_eq!(local(&a), local(&b));
+        assert_eq!(a.hysteria_datagram().unwrap().session_id, 1);
+        assert_eq!(b.hysteria_datagram().unwrap().session_id, 2);
+        assert!(a.hysteria_datagram().unwrap().max_payload >= 1100);
+        for size in [1, 2, 3, 1200, 65535] {
+            assert_eq!(
+                a.write(&vec![0; size]).await.unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        let mut buf = [0; 1500];
+        let msg = b"\xff\xff\xff\xff\x01\x02\x00\x02\x09host:1234payload";
+        a.write_all(msg).await.unwrap();
+        let mut first = listener.accept().await.unwrap();
+        b.write_all(msg).await.unwrap();
+        let mut second = listener.accept().await.unwrap();
+        for (stream, id) in [(&mut first, 1u32), (&mut second, 2)] {
+            assert_eq!(stream.hysteria_datagram().unwrap().session_id, id);
+            let n = stream.read(&mut buf).await.unwrap();
+            assert_eq!(n, msg.len());
+            assert_eq!(&buf[..4], &id.to_be_bytes());
+            assert_eq!(&buf[4..n], &msg[4..]);
+        }
+        second.write_all(b"xxxxsecond").await.unwrap();
+        first.write_all(b"xxxxfirst").await.unwrap();
+        first.write_all(b"xxxxtruncated").await.unwrap();
+        let n = a.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"\0\0\0\x01first");
+        assert_eq!(a.read(&mut buf[..5]).await.unwrap(), 5);
+        let n = b.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"\0\0\0\x02second");
+        echo(tcp, peer, 4096).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn auth_failure_and_plain_transport_has_no_udp() {
+    timeout(LIMIT, async {
+        let (server, client) = pair(settings("right"));
+        let registry = TransportRegistry::new();
+        let mut listener = registry.listen(bind(server)).await.unwrap();
+        let addr = ip(listener.local_addr());
+        let mut wrong = client.clone();
+        wrong.transport_settings = Some(TransportSettings::Typed(TypedMessage::pack(&settings(
+            "wrong",
+        ))));
+        assert!(matches!(
+            registry.dial(dial(addr, wrong)).await,
+            Err(TransportError::HttpStatus(404))
+        ));
+        let mut ctx = dial(addr, client);
+        ctx.hysteria_datagram = true;
+        assert!(matches!(
+            registry.dial(ctx.clone()).await,
+            Err(TransportError::UnsupportedSetting(_))
+        ));
+        ctx.hysteria_datagram = false;
+        echo(
+            registry.dial(ctx).await.unwrap(),
+            listener.accept().await.unwrap(),
+            4,
+        )
+        .await;
+    })
+    .await
+    .unwrap();
+}
+
+fn tls_config(memory: &MemoryStreamConfig) -> tls::Config {
+    memory.security_settings.as_ref().unwrap().unpack().unwrap()
+}
+
+#[tokio::test]
+async fn ca_name_pins_and_explicit_insecure_policy() {
+    timeout(LIMIT, async {
+        let (server, client) = pair(settings("right"));
+        let registry = TransportRegistry::new();
+        let mut listener = registry.listen(bind(server)).await.unwrap();
+        let addr = ip(listener.local_addr());
+        let mut tls = tls_config(&client);
+        let der = &tls.certificate[0].certificate;
+        let pin = ring::digest::digest(&ring::digest::SHA256, der)
+            .as_ref()
+            .to_vec();
+        tls.server_name = "wrong.test".into();
+        let make = |tls: &tls::Config| config(settings("right"), tls.clone());
+        assert!(matches!(
+            registry.dial(dial(addr, make(&tls))).await,
+            Err(TransportError::Quic(_))
+        ));
+        tls.server_name = "loop.test".into();
+        tls.certificate.clear();
+        assert!(matches!(
+            registry.dial(dial(addr, make(&tls))).await,
+            Err(TransportError::Quic(_))
+        ));
+        let mut insecure = make(&tls);
+        insecure.tls.verification = PeerVerification::AllowInsecure;
+        echo(
+            registry.dial(dial(addr, insecure)).await.unwrap(),
+            listener.accept().await.unwrap(),
+            100,
+        )
+        .await;
+        tls.pinned_peer_cert_sha256 = vec![vec![0; 32]];
+        let mut insecure = make(&tls);
+        insecure.tls.verification = PeerVerification::AllowInsecure;
+        assert!(matches!(
+            registry.dial(dial(addr, insecure)).await,
+            Err(TransportError::Quic(_))
+        ));
+        tls.pinned_peer_cert_sha256 = vec![pin];
+        tls.next_protocol = vec!["h3".into()];
+        echo(
+            registry.dial(dial(addr, make(&tls))).await.unwrap(),
+            listener.accept().await.unwrap(),
+            100,
+        )
+        .await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn user_set_precedes_config_and_udp_times_out_then_reopens() {
+    timeout(LIMIT, async {
+        let (server, mut client) = pair(Config {
+            udp_idle_timeout: 2,
+            ..settings("fallback")
+        });
+        let mut listen = bind(server);
+        listen.hysteria_users = Some(vec!["alice".into(), "bob".into()]);
+        let registry = TransportRegistry::new();
+        let mut listener = registry.listen(listen).await.unwrap();
+        let addr = ip(listener.local_addr());
+        assert!(matches!(
+            registry.dial(dial(addr, client.clone())).await,
+            Err(TransportError::HttpStatus(404))
+        ));
+        client.transport_settings = Some(TransportSettings::Typed(TypedMessage::pack(&settings(
+            "bob",
+        ))));
+        let mut ctx = dial(addr, client);
+        ctx.hysteria_datagram = true;
+        let mut session = registry.dial(ctx).await.unwrap();
+        session.write_all(b"xxxxhi").await.unwrap();
+        let mut peer = listener.accept().await.unwrap();
+        let mut data = [0; 16];
+        assert_eq!(peer.read(&mut data).await.unwrap(), 6);
+        assert_eq!(peer.read(&mut data).await.unwrap(), 0);
+        assert_eq!(
+            peer.write(b"xxxx").await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        session.write_all(b"xxxxtwo").await.unwrap();
+        let mut other = listener.accept().await.unwrap();
+        assert_eq!(other.read(&mut data).await.unwrap(), 7);
+        assert_eq!(&data[..7], b"\0\0\0\x01two");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn quic_modes_and_minimal_windows() {
+    timeout(LIMIT, async {
+        for mode in ["reno", "bbr", "brutal", "force-brutal"] {
+            let (mut server, mut client) = pair(settings("right"));
+            let q = QuicParams {
+                congestion: mode.into(),
+                bbr_profile: "standard".into(),
+                brutal_up: 4_000_000,
+                brutal_down: 2_000_000,
+                brutal_disable_loss_compensation: mode == "force-brutal",
+                init_stream_receive_window: 16384,
+                max_stream_receive_window: 16384,
+                init_conn_receive_window: 16384,
+                max_conn_receive_window: 32768,
+                max_idle_timeout: 4,
+                keep_alive_period: 2,
+                disable_gso: true,
+                disable_chrome_parrot: true,
+                disable_path_mtu_discovery: true,
+                max_incoming_streams: 8,
+                ..Default::default()
+            };
+            server.quic_params = Some(q.clone());
+            client.quic_params = Some(q);
+            let registry = TransportRegistry::new();
+            let mut listener = registry.listen(bind(server)).await.unwrap();
+            let addr = ip(listener.local_addr());
+            let ctx = dial(addr, client);
+            echo(
+                registry.dial(ctx).await.unwrap(),
+                listener.accept().await.unwrap(),
+                120_003,
+            )
+            .await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cancel_one_stream_and_close_listener_with_live_handles() {
+    timeout(LIMIT, async {
+        let (server, client) = pair(settings("secret"));
+        let registry = TransportRegistry::new();
+        let mut listener = registry.listen(bind(server)).await.unwrap();
+        let addr = ip(listener.local_addr());
+        let mut ctx = dial(addr, client);
+        let mut first = registry.dial(ctx.clone()).await.unwrap();
+        let _one = listener.accept().await.unwrap();
+        let cancel = ctx.cancel;
+        ctx.cancel = CancellationToken::new();
+        let mut second = registry.dial(ctx.clone()).await.unwrap();
+        let mut two = listener.accept().await.unwrap();
+        let (_, read) = tokio::join!(
+            async {
+                tokio::task::yield_now().await;
+                cancel.cancel()
+            },
+            first.read_u8()
+        );
+        assert_eq!(read.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(
+            first.write_u8(0).await.unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        second.write_all(b"A").await.unwrap();
+        assert_eq!(two.read_u8().await.unwrap(), b'A');
+        listener.close().await;
+        assert!(two.read_u8().await.is_err());
+        let _rebound = UdpSocket::bind(addr).await.unwrap();
+        ctx.timeout = Duration::ZERO;
+        assert!(matches!(
+            registry.dial(ctx.clone()).await,
+            Err(TransportError::TimedOut(_))
+        ));
+        ctx.cancel.cancel();
+        assert!(matches!(
+            registry.dial(ctx).await,
+            Err(TransportError::Cancelled)
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cancel_during_quic_handshake_and_timeout_silent_peer() {
+    timeout(LIMIT, async {
+        let (_, client) = pair(settings("secret"));
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut ctx = dial(silent.local_addr().unwrap(), client);
+        let registry = TransportRegistry::new();
+        let cancel = ctx.cancel.clone();
+        let (dialed, ()) = tokio::join!(registry.dial(ctx.clone()), async {
+            silent.recv_from(&mut [0; 1500]).await.unwrap();
+            cancel.cancel();
+        });
+        assert!(matches!(dialed, Err(TransportError::Cancelled)));
+        ctx.cancel = CancellationToken::new();
+        ctx.timeout = Duration::from_millis(100);
+        assert!(matches!(
+            registry.dial(ctx).await,
+            Err(TransportError::TimedOut(_))
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn listener_cancellation_ends_udp_sessions_and_releases_both_ports() {
+    timeout(LIMIT, async {
+        let (server, client) = pair(settings("secret"));
+        let mut listen = bind(server);
+        let cancel = listen.cancel.clone();
+        listen.hysteria_users = Some(vec![]);
+        let registry = TransportRegistry::new();
+        let mut listener = registry.listen(listen).await.unwrap();
+        let addr = ip(listener.local_addr());
+        let mut ctx = dial(addr, client);
+        ctx.hysteria_datagram = true;
+        let mut session = registry.dial(ctx).await.unwrap();
+        let client_addr = local(&session);
+        session.write_all(b"xxxxhi").await.unwrap();
+        let mut peer = listener.accept().await.unwrap();
+        let mut data = [0; 16];
+        assert_eq!(peer.read(&mut data).await.unwrap(), 6);
+        cancel.cancel();
+        assert!(matches!(
+            listener.accept().await,
+            Err(TransportError::Cancelled)
+        ));
+        assert_eq!(
+            peer.read(&mut data).await.unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        assert_eq!(session.read(&mut data).await.unwrap(), 0);
+        assert!(session.write(b"xxxx").await.is_err());
+        listener.close().await;
+        let _server = UdpSocket::bind(addr).await.unwrap();
+        drop((registry, session));
+        // The last client handle starts Quinn's asynchronous drain period.
+        loop {
+            match UdpSocket::bind(client_addr).await {
+                Ok(_) => break,
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                    tokio::time::sleep(Duration::from_millis(10)).await
+                }
+                Err(e) => panic!("client rebind: {e}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn invalid_settings_rejected_before_io() {
+    let registry = TransportRegistry::new();
+    let (server, client) = pair(settings("right"));
+    let mut invalid = Vec::new();
+    for q in [
+        QuicParams {
+            max_idle_timeout: -1,
+            ..Default::default()
+        },
+        QuicParams {
+            keep_alive_period: 1,
+            ..Default::default()
+        },
+        QuicParams {
+            max_incoming_streams: 7,
+            ..Default::default()
+        },
+        QuicParams {
+            max_incoming_streams: i64::MAX,
+            ..Default::default()
+        },
+        QuicParams {
+            init_conn_receive_window: 100,
+            ..Default::default()
+        },
+        QuicParams {
+            init_stream_receive_window: u64::MAX,
+            ..Default::default()
+        },
+        QuicParams {
+            brutal_down: 65535,
+            ..Default::default()
+        },
+        QuicParams {
+            congestion: "force-brutal".into(),
+            ..Default::default()
+        },
+        QuicParams {
+            bbr_profile: "invalid".into(),
+            ..Default::default()
+        },
+        QuicParams {
+            bbr_profile: "aggressive".into(),
+            ..Default::default()
+        },
+        QuicParams {
+            init_stream_receive_window: 16384,
+            max_stream_receive_window: 32768,
+            ..Default::default()
+        },
+        QuicParams {
+            congestion: "invalid".into(),
+            ..Default::default()
+        },
+        QuicParams {
+            disable_stateless_reset: true,
+            ..Default::default()
+        },
+    ] {
+        invalid.push(MemoryStreamConfig {
+            quic_params: Some(q),
+            ..client.clone()
+        });
+    }
+    for c in [
+        settings("bad\r\nheader"),
+        Config {
+            udp_idle_timeout: 601,
+            ..settings("right")
+        },
+        Config {
+            masq_type: "other".into(),
+            ..settings("right")
+        },
+        Config {
+            masq_type: "string".into(),
+            masq_string_status_code: 233,
+            ..settings("right")
+        },
+        Config {
+            masq_type: "string".into(),
+            masq_string_headers: [("bad".into(), "\n".into())].into(),
+            ..settings("right")
+        },
+        Config {
+            masq_type: "proxy".into(),
+            masq_url: "file:///etc".into(),
+            ..settings("right")
+        },
+    ] {
+        invalid.push(config(c, tls_config(&client)));
+    }
+    for tls in [
+        tls::Config {
+            max_version: "1.2".into(),
+            ..Default::default()
+        },
+        tls::Config {
+            next_protocol: vec!["h2".into()],
+            ..Default::default()
+        },
+        tls::Config {
+            next_protocol: vec!["h3".into(), "fromMitm".into()],
+            ..Default::default()
+        },
+        tls::Config {
+            ech_config_list: "invalid".into(),
+            ..Default::default()
+        },
+    ] {
+        invalid.push(config(settings("right"), tls));
+    }
+    let mut mask = client.clone();
+    mask.finalmask.udp.push(TypedMessage::default());
+    invalid.push(mask);
+    invalid.push(MemoryStreamConfig {
+        security_type: SecurityType::None,
+        security_settings: None,
+        ..client.clone()
+    });
+    invalid.push(MemoryStreamConfig {
+        transport_settings: Some(TransportSettings::Typed(TypedMessage::pack(
+            &tls::Config::default(),
+        ))),
+        ..client.clone()
+    });
+    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    for memory in invalid {
+        assert!(memory.validate_hysteria_settings().is_err());
+        assert!(registry.dial(dial(addr, memory.clone())).await.is_err());
+        assert!(registry.listen(bind(memory)).await.is_err());
+    }
+    assert!(matches!(
+        registry.listen(bind(client)).await,
+        Err(TransportError::Certificate(_))
+    ));
+    assert!(
+        registry
+            .listen(bind(config(settings(""), tls_config(&server))))
+            .await
+            .is_err()
+    );
+}
+
+// Independent H3 peer: use unmodified Quinn transport parameters and no
+// Hysteria client code to inspect the actual response headers and body.
+async fn quic(
+    addr: SocketAddr,
+    client: &MemoryStreamConfig,
+) -> (quinn::Endpoint, quinn::Connection) {
+    let mut roots = rustls::RootCertStore::empty();
+    let der = tls_config(client).certificate[0].certificate.clone();
+    roots.add(der.into()).unwrap();
+    #[allow(deprecated)]
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let cfg = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+    let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let conn = endpoint
+        .connect_with(quinn::ClientConfig::new(Arc::new(cfg)), addr, "loop.test")
+        .unwrap()
+        .await
+        .unwrap();
+    (endpoint, conn)
+}
+
+async fn h3(
+    addr: SocketAddr,
+    client: &MemoryStreamConfig,
+    req: Request<Bytes>,
+) -> Response<Vec<u8>> {
+    let (_endpoint, conn) = quic(addr, client).await;
+    let (mut driver, mut sender) = h3::client::new(h3_quinn::Connection::new(conn))
+        .await
+        .unwrap();
+    let exchange = async {
+        let (parts, body) = req.into_parts();
+        let mut stream = sender
+            .send_request(Request::from_parts(parts, ()))
+            .await
+            .unwrap();
+        if !body.is_empty() {
+            stream.send_data(body).await.unwrap();
+        }
+        stream.finish().await.unwrap();
+        let resp = stream.recv_response().await.unwrap();
+        let mut bytes = vec![];
+        while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+            bytes.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+        }
+        resp.map(|_| bytes)
+    };
+    tokio::select! {
+        response = exchange => response,
+        error = driver.wait_idle() => panic!("unexpected H3 close: {error}"),
+    }
+}
+
+#[tokio::test]
+async fn malformed_streams_and_short_datagrams_are_isolated_after_auth() {
+    timeout(LIMIT, async {
+        let (server, client) = pair(settings("secret"));
+        let mut listen = bind(server);
+        listen.hysteria_users = Some(vec![]);
+        let mut listener = TransportRegistry::new().listen(listen).await.unwrap();
+        let (_endpoint, conn) = quic(ip(listener.local_addr()), &client).await;
+        let (_driver, mut sender) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
+            .await
+            .unwrap();
+        let req = Request::post("https://hysteria/auth")
+            .header("hysteria-auth", "secret")
+            .body(())
+            .unwrap();
+        let mut stream = sender.send_request(req).await.unwrap();
+        stream.finish().await.unwrap();
+        let resp = stream.recv_response().await.unwrap();
+        assert_eq!(resp.status(), 233);
+        assert_eq!(resp.headers()["hysteria-udp"], "true");
+        assert!((1100..=1197).contains(&conn.max_datagram_size().unwrap()));
+        let (mut stalled, _rx) = conn.open_bi().await.unwrap();
+        stalled.write_all(&[0xc0]).await.unwrap();
+        for bytes in [&[0x44][..], &[0x00], &[0x44, 0x02], &[0x80, 0, 1]] {
+            let (mut tx, _rx) = conn.open_bi().await.unwrap();
+            tx.write_all(bytes).await.unwrap();
+            tx.finish().unwrap();
+        }
+        for len in 0..4 {
+            conn.send_datagram(Bytes::from(vec![1; len])).unwrap();
+        }
+        let (mut tx, _rx) = conn.open_bi().await.unwrap();
+        // Valid 4-byte encoding of 0x401; do not consume the next byte.
+        tx.write_all(b"\x80\x00\x04\x01x").await.unwrap();
+        let mut tcp = listener.accept().await.unwrap();
+        assert!(tcp.hysteria_datagram().is_none());
+        assert_eq!(tcp.read_u8().await.unwrap(), b'x');
+        conn.send_datagram(Bytes::from_static(b"\x12\x34\x56\x78body"))
+            .unwrap();
+        let mut udp = listener.accept().await.unwrap();
+        assert_eq!(udp.hysteria_datagram().unwrap().session_id, 0x12345678);
+        udp.write_all(b"xxxxanswer").await.unwrap();
+        assert_eq!(
+            conn.read_datagram().await.unwrap(),
+            &b"\x12\x34\x56\x78answer"[..]
+        );
+        assert!(
+            timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn h3_auth_headers_and_string_masquerade() {
+    timeout(LIMIT, async {
+        let (mut server, client) = pair(Config {
+            masq_type: "String".into(),
+            masq_string: "cover page".into(),
+            masq_string_status_code: 418,
+            masq_string_headers: [("X-Cover".into(), "yes".into())].into(),
+            ..settings("secret")
+        });
+        server.quic_params = Some(QuicParams {
+            brutal_down: 2_000_000,
+            ..Default::default()
+        });
+        let mut listener = TransportRegistry::new().listen(bind(server)).await.unwrap();
+        let addr = ip(listener.local_addr());
+        let url = "https://hysteria/auth";
+        for req in [
+            Request::get(url).header("hysteria-auth", "secret"),
+            Request::post("https://other/auth").header("hysteria-auth", "secret"),
+            Request::post("https://hysteria/other").header("hysteria-auth", "secret"),
+            Request::post(url),
+            Request::post(url).header("hysteria-auth", "wrong"),
+            Request::post(url)
+                .header("hysteria-auth", "secret")
+                .header("hysteria-auth", "other"),
+        ] {
+            let resp = h3(addr, &client, req.body(Bytes::new()).unwrap()).await;
+            assert_eq!(resp.status(), 418);
+            assert_eq!(resp.headers()["x-cover"], "yes");
+            assert_eq!(resp.body(), b"cover page");
+            assert!(!resp.headers().contains_key("hysteria-udp"));
+        }
+        let req = Request::post(url)
+            .header("hysteria-auth", "secret")
+            .header("hysteria-cc-rx", "999999999999999999999")
+            .body(Bytes::new())
+            .unwrap();
+        let resp = h3(addr, &client, req).await;
+        assert_eq!(resp.status(), 233);
+        assert_eq!(resp.headers()["hysteria-cc-rx"], "2000000");
+        assert_eq!(resp.headers()["hysteria-udp"], "false");
+        let padding = resp.headers()["hysteria-padding"].as_bytes();
+        assert!((256..2048).contains(&padding.len()));
+        assert!(padding.iter().all(u8::is_ascii_alphanumeric));
+        assert!(
+            timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn client_wire_is_post_then_an_unframed_quic_stream() {
+    timeout(LIMIT, async {
+        let (server, mut client) = pair(settings("opaque-token"));
+        let material = tls_config(&server).certificate.remove(0);
+        #[allow(deprecated)]
+        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![material.certificate.into()],
+            rustls_pki_types::PrivatePkcs8KeyDer::from(material.key).into(),
+        )
+        .unwrap();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let tls = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+        let endpoint = quinn::Endpoint::server(
+            quinn::ServerConfig::with_crypto(Arc::new(tls)),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+        let registry = TransportRegistry::new();
+        client.quic_params = Some(QuicParams {
+            brutal_down: 8_000_000,
+            ..Default::default()
+        });
+        let send = async {
+            let mut stream = registry
+                .dial(dial(endpoint.local_addr().unwrap(), client))
+                .await
+                .unwrap();
+            stream.write_all(b"one").await.unwrap();
+            stream.write_all(b"two").await.unwrap();
+            stream.shutdown().await.unwrap();
+        };
+        let receive = async {
+            let conn = endpoint.accept().await.unwrap().await.unwrap();
+            assert!(conn.max_datagram_size().is_none());
+            let mut h3 =
+                h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(conn.clone()))
+                    .await
+                    .unwrap();
+            let (request, mut stream) = h3
+                .accept()
+                .await
+                .unwrap()
+                .unwrap()
+                .resolve_request()
+                .await
+                .unwrap();
+            assert_eq!(request.method(), "POST");
+            assert_eq!(request.uri(), "https://hysteria/auth");
+            assert_eq!(request.headers()["hysteria-auth"], "opaque-token");
+            assert_eq!(request.headers()["hysteria-cc-rx"], "8000000");
+            assert!(!request.headers().contains_key("hysteria-cc-tx"));
+            let padding = request.headers()["hysteria-padding"].as_bytes();
+            assert!((256..2048).contains(&padding.len()));
+            assert!(padding.iter().all(u8::is_ascii_alphanumeric));
+            assert!(stream.recv_data().await.unwrap().is_none());
+            stream
+                .send_response(
+                    Response::builder()
+                        .status(233)
+                        .header("hysteria-udp", "false")
+                        .body(())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            stream.finish().await.unwrap();
+            let (_tx, mut rx) = conn.accept_bi().await.unwrap();
+            assert_eq!(rx.read_to_end(100).await.unwrap(), b"\x44\x01onetwo");
+        };
+        tokio::join!(send, receive);
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_masquerade_stays_beneath_root() {
+    timeout(LIMIT, async {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("site");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("index.html"), "welcome").unwrap();
+        std::fs::write(dir.path().join("private"), "private").unwrap();
+        std::os::unix::fs::symlink("../private", root.join("link")).unwrap();
+        let (server, client) = pair(Config {
+            masq_type: "file".into(),
+            masq_file: root.to_str().unwrap().into(),
+            ..settings("secret")
+        });
+        let listener = TransportRegistry::new().listen(bind(server)).await.unwrap();
+        let addr = ip(listener.local_addr());
+        for path in ["/", "/%2e%2e/private", "/link", "/unknown"] {
+            let req = Request::get(format!("https://example.test{path}"))
+                .body(Bytes::new())
+                .unwrap();
+            let resp = h3(addr, &client, req).await;
+            if path == "/" {
+                assert_eq!(resp.status(), 200);
+                assert_eq!(resp.body(), b"welcome");
+            } else {
+                assert_eq!(resp.status(), 404);
+                assert_eq!(resp.body(), b"404 page not found\n");
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn proxy_masquerade_forwards_post_to_fixed_origin() {
+    timeout(LIMIT, async {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let (server, client) = pair(Config {
+            masq_type: "proxy".into(),
+            masq_url: format!("http://{origin_addr}/base?a=b"),
+            masq_url_x_forwarded: true,
+            masq_url_rewrite_host: true,
+            ..settings("secret")
+        });
+        let listener = TransportRegistry::new().listen(bind(server)).await.unwrap();
+        let req = Request::post("https://example.test/page?x=y")
+            .header("x-forwarded-for", "fake")
+            .body(Bytes::from_static(b"content"))
+            .unwrap();
+        let serve = async {
+            let (mut socket, _) = origin.accept().await.unwrap();
+            let mut bytes = vec![];
+            while !bytes.ends_with(b"\r\n\r\ncontent") {
+                bytes.push(socket.read_u8().await.unwrap());
+            }
+            let req = String::from_utf8(bytes).unwrap();
+            assert!(req.starts_with("POST /base/page?a=b&x=y HTTP/1.1\r\n"));
+            assert!(req.contains(&format!("host: {origin_addr}\r\n")));
+            assert!(req.contains("x-forwarded-host: example.test\r\n"));
+            assert!(req.contains("x-forwarded-for: 127.0.0.1\r\n"));
+            assert!(!req.contains("fake"));
+            socket
+                .write_all(
+                    b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                )
+                .await
+                .unwrap();
+        };
+        let (_, resp) = tokio::join!(serve, h3(ip(listener.local_addr()), &client, req));
+        assert_eq!(resp.status(), 201);
+        assert_eq!(resp.body(), b"ok");
+        assert!(!resp.headers().contains_key("connection"));
+    })
+    .await
+    .unwrap();
+}
