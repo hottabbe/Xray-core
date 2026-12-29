@@ -40,6 +40,10 @@ pub(super) struct Stream {
     xdrive_settings: Option<methods::Xdrive>,
     sockopt: Option<socket::Socket>,
     finalmask: Option<socket::FinalMask>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tcp_masks: Option<Vec<socket::Mask>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    udp_masks: Option<Vec<socket::Mask>>,
 }
 
 fn network(name: &str) -> Result<&'static str> {
@@ -89,8 +93,14 @@ pub(super) fn check_depth(depth: usize) -> Result<()> {
 }
 
 impl Stream {
-    pub(super) fn build(self, platform: &PlatformEnv, depth: usize) -> Result<StreamConfig> {
+    pub(super) fn build(mut self, platform: &PlatformEnv, depth: usize) -> Result<StreamConfig> {
         check_depth(depth)?;
+        if self.tcp_masks.is_some() || self.udp_masks.is_some() {
+            self.finalmask.get_or_insert_with(Default::default).extend(
+                self.tcp_masks.take().unwrap_or_default(),
+                self.udp_masks.take().unwrap_or_default(),
+            );
+        }
         let name = network(self.method.or(self.network).as_deref().unwrap_or("raw"))?;
         let mut stream = StreamConfig {
             protocol_name: name.into(),

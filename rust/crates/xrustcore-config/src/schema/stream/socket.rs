@@ -160,7 +160,7 @@ pub(super) struct FinalMask {
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
-struct Mask {
+pub(super) struct Mask {
     r#type: String,
     settings: Option<Value>,
 }
@@ -171,8 +171,11 @@ impl Mask {
         let settings = self.settings.as_ref().unwrap_or(&empty);
         match (tcp, self.r#type.to_ascii_lowercase().as_str()) {
             (true, "fragment") => masks::fragment(settings),
+            (true, "header-custom") => masks::custom::tcp(settings),
+            (false, "header-custom") => masks::custom::udp(settings),
             (false, "noise") => masks::noise(settings),
             (false, "mkcp-legacy") => masks::mkcp_legacy(settings),
+            (false, "udphop") => masks::udp_hop(settings),
             (true, "proxy-protocol") => {
                 #[derive(Deserialize)]
                 struct Proxy {
@@ -239,6 +242,15 @@ impl Mask {
 }
 
 impl FinalMask {
+    pub(super) fn extend(&mut self, tcp: Vec<Mask>, udp: Vec<Mask>) {
+        if !tcp.is_empty() {
+            self.tcp.get_or_insert_with(Vec::new).extend(tcp);
+        }
+        if !udp.is_empty() {
+            self.udp.get_or_insert_with(Vec::new).extend(udp);
+        }
+    }
+
     pub(super) fn has_non_noise_udp(&self) -> bool {
         self.udp
             .iter()

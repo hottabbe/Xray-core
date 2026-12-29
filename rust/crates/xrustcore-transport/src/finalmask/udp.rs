@@ -125,7 +125,8 @@ impl UdpChain {
         self.stages.is_empty() && self.hop.is_none()
     }
 
-    pub(crate) fn validate_server(&self) -> Result<(), TransportError> {
+    /// Validate masks that require a client dial before binding a listener.
+    pub fn validate_server(&self) -> Result<(), TransportError> {
         if self.hop.is_some() {
             return Err(UnsupportedSetting("udphop is client only"));
         }
@@ -237,7 +238,8 @@ impl UdpChain {
 
     /// Open a connected UDP client, resolving the configured endpoint only
     /// after a possible per-connection hop has selected its address.
-    pub(crate) async fn dial(
+    /// The caller sets the cancellation and timeout budget for this operation.
+    pub async fn dial(
         self,
         ctx: &DialContext,
         mut dest: Destination,

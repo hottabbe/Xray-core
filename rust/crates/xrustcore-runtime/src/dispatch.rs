@@ -10,16 +10,19 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::UdpSocket,
     time::timeout,
 };
 use xrustcore_apps::log::{AccessRecord, AccessStatus, Logger};
 use xrustcore_core::{CancellationToken, async_trait};
 use xrustcore_dns::{DnsClient, DomainStrategy as Query};
 use xrustcore_mux::{BoxStream as MuxBoxStream, MuxOptions};
-use xrustcore_net::{Address, Destination, DialOptions, Network, Port, dial_udp};
-use xrustcore_proto::xray::{
-    app::router::config::DomainStrategy as RoutingStrategy, transport::internet::DomainStrategy,
+use xrustcore_net::{Address, Destination, DialOptions, Network, Port};
+use xrustcore_proto::{
+    Name,
+    xray::{
+        app::router::config::DomainStrategy as RoutingStrategy,
+        transport::internet::{DomainStrategy, finalmask::proxyprotocol},
+    },
 };
 use xrustcore_proxy::{
     AsyncStream, BoxStream, Connector, ProxyError,
@@ -43,7 +46,9 @@ use xrustcore_proxy::{
 };
 use xrustcore_router::{RouteContext, Router};
 use xrustcore_session::{Content, Inbound, Outbound as SessionOutbound};
-use xrustcore_transport::{DialContext, MemoryStreamConfig, StreamAddr, TransportRegistry};
+use xrustcore_transport::{
+    DialContext, MemoryStreamConfig, StreamAddr, TransportRegistry, finalmask::PacketIo,
+};
 
 use crate::{
     mux_pool::Multiplex,
@@ -112,17 +117,8 @@ pub(crate) struct VmessOutbound {
 
 impl VmessOutbound {
     async fn dial(&self, connector: &RoutedConnector) -> Result<BoxStream, ProxyError> {
-        let dispatcher = &connector.dispatcher;
-        let resolved = dispatcher
-            .resolve_endpoint(&self.server, self.strategy)
-            .await?;
-        dispatcher
-            .connect_stream(
-                self.stream.clone(),
-                self.server.clone(),
-                resolved,
-                connector.cancel.clone(),
-            )
+        connector
+            .connect_stream(self.stream.clone(), self.server.clone(), self.strategy)
             .await
     }
 
@@ -202,17 +198,8 @@ impl ShadowsocksOutbound {
         connector: &RoutedConnector,
         target: Destination,
     ) -> Result<BoxStream, ProxyError> {
-        let dispatcher = &connector.dispatcher;
-        let resolved = dispatcher
-            .resolve_endpoint(&self.server, self.strategy)
-            .await?;
-        let stream = dispatcher
-            .connect_stream(
-                self.stream.clone(),
-                self.server.clone(),
-                resolved,
-                connector.cancel.clone(),
-            )
+        let stream = connector
+            .connect_stream(self.stream.clone(), self.server.clone(), self.strategy)
             .await?;
         let peer = stream.peer_addr().ok().flatten();
         let local = stream.local_addr().ok().flatten();
@@ -296,17 +283,8 @@ pub(crate) struct VlessOutbound {
 
 impl VlessOutbound {
     async fn dial(&self, connector: &RoutedConnector) -> Result<BoxStream, ProxyError> {
-        let dispatcher = &connector.dispatcher;
-        let resolved = dispatcher
-            .resolve_endpoint(&self.server, self.strategy)
-            .await?;
-        let stream = dispatcher
-            .connect_stream(
-                self.stream.clone(),
-                self.server.clone(),
-                resolved,
-                connector.cancel.clone(),
-            )
+        let stream = connector
+            .connect_stream(self.stream.clone(), self.server.clone(), self.strategy)
             .await?;
         if let Some(encryption) = &self.encryption {
             let encrypted = timeout(self.client.handshake_timeout, encryption.handshake(stream))
@@ -425,20 +403,6 @@ impl Dispatcher {
         }
     }
 
-    /// Dial a transport endpoint before exchanging proxy protocol messages.
-    /// A DNS override does not replace the logical destination used for SNI or HTTP Host.
-    pub(crate) async fn connect_stream(
-        &self,
-        stream: Arc<MemoryStreamConfig>,
-        destination: Destination,
-        resolved_addr: Option<IpAddr>,
-        cancel: CancellationToken,
-    ) -> Result<BoxStream, ProxyError> {
-        let mut ctx = DialContext::new(destination, stream, cancel);
-        ctx.resolved_addr = resolved_addr;
-        self.dial_transport(ctx).await
-    }
-
     async fn dial_transport(&self, mut ctx: DialContext) -> Result<BoxStream, ProxyError> {
         ctx.timeout = self.dial_timeout;
         Ok(self.transports.dial(ctx).await.map_err(io::Error::other)?)
@@ -470,6 +434,40 @@ pub(crate) struct RoutedConnector {
     pub(crate) user_email: Option<String>,
     pub(crate) logger: Arc<Logger>,
     pub(crate) cancel: CancellationToken,
+}
+
+impl RoutedConnector {
+    /// Keep the logical destination for SNI/Host and the original source for PROXY.
+    async fn connect_stream(
+        &self,
+        stream: Arc<MemoryStreamConfig>,
+        destination: Destination,
+        strategy: DomainStrategy,
+    ) -> Result<BoxStream, ProxyError> {
+        let resolved = self
+            .dispatcher
+            .resolve_endpoint(&destination, strategy)
+            .await?;
+        let mut ctx = DialContext::new(destination, stream, self.cancel.clone());
+        ctx.resolved_addr = resolved;
+        if ctx
+            .stream_config
+            .finalmask
+            .tcp
+            .iter()
+            .any(|mask| mask.r#type == proxyprotocol::Config::full_name())
+        {
+            ctx.proxy_source = self.inbound.source.as_ref().and_then(|source| {
+                let ip = match source.address {
+                    Address::Ipv4(ip) => ip.into(),
+                    Address::Ipv6(ip) => ip.into(),
+                    _ => return None,
+                };
+                Some(SocketAddr::new(ip, source.port.get()))
+            });
+        }
+        self.dispatcher.dial_transport(ctx).await
+    }
 }
 
 #[async_trait]
@@ -582,9 +580,7 @@ impl RoutedConnector {
                 if port.get() != 0 {
                     target.port = *port;
                 }
-                let resolved_addr = self.dispatcher.resolve_endpoint(&target, *strategy).await?;
-                self.dispatcher
-                    .connect_stream(stream.clone(), target, resolved_addr, self.cancel.clone())
+                self.connect_stream(stream.clone(), target, *strategy)
                     .await?
             }
             OutboundHandler::Vless(vless) => {
@@ -620,17 +616,11 @@ impl RoutedConnector {
             }
             OutboundHandler::Trojan(trojan) => {
                 self.log(&original, outbound, AccessStatus::Accepted, None);
-                let resolved = self
-                    .dispatcher
-                    .resolve_endpoint(&trojan.server, trojan.strategy)
-                    .await?;
                 let stream = self
-                    .dispatcher
                     .connect_stream(
                         trojan.stream.clone(),
                         trojan.server.clone(),
-                        resolved,
-                        self.cancel.clone(),
+                        trojan.strategy,
                     )
                     .await?;
                 connect_trojan(stream, &trojan.client, target).await?
@@ -785,9 +775,6 @@ impl RoutedConnector {
                     strategy,
                     stream,
                 } => {
-                    if stream.protocol_name == "hysteria" {
-                        return Err(ProxyError::Unsupported("Freedom UDP over Hysteria"));
-                    }
                     self.log_from(&inbound, &original, outbound, AccessStatus::Accepted, None);
                     if let Some(address) = address {
                         target.address = address.clone();
@@ -795,10 +782,18 @@ impl RoutedConnector {
                     if port.get() != 0 {
                         target.port = *port;
                     }
-                    if let Some(ip) = self.dispatcher.resolve_endpoint(&target, *strategy).await? {
-                        target.address = ip.into();
-                    }
-                    let socket = dial_udp(&target).await?;
+                    // Go Freedom UDP uses the system packet socket under FinalMask,
+                    // independently of the stream carrier configured for TCP.
+                    let resolved = self.dispatcher.resolve_endpoint(&target, *strategy).await?;
+                    let mut ctx = DialContext::new(target, stream.clone(), self.cancel.clone());
+                    ctx.resolved_addr = resolved;
+                    let socket = stream
+                        .finalmask
+                        .udp_chain()
+                        .map_err(io::Error::other)?
+                        .dial(&ctx, ctx.destination.clone())
+                        .await
+                        .map_err(io::Error::other)?;
                     let session: Box<dyn UdpSession> = Box::new(FreedomUdp {
                         socket,
                         traffic: outbound.traffic.clone(),
@@ -892,7 +887,7 @@ impl RoutedConnector {
 }
 
 struct FreedomUdp {
-    socket: UdpSocket,
+    socket: PacketIo,
     traffic: Traffic,
 }
 

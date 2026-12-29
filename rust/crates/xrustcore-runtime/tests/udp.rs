@@ -750,3 +750,96 @@ async fn vless_udp443_policy_and_standalone_fallback_preserve_selected_outbound(
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn finalmask_mkcp_vless_udp_with_noise_salamander_and_remote_hop() {
+    timeout(LIMIT, async {
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = destination(echo.local_addr().unwrap());
+        let mut server = vless_server();
+        let masks = json!([
+            {"type":"noise","settings":{"noise":[{"type":"exp","packet":"<b 0xaaff><rd 8><c>"}]}},
+            {"type":"salamander","settings":{"password":"loopback-salamander"}},
+            {"type":"mkcp-legacy","settings":{"header":"srtp"}}
+        ]);
+        server["inbounds"][0]["streamSettings"] = json!({"network":"mkcp","udpMasks":masks});
+        let server = runtime(server);
+        server.start().await.unwrap();
+        let carrier = server.local_addrs()[0].addr;
+        // The configured port is occupied by a socket that never replies.
+        // A successful handshake proves hop chose the real mKCP endpoint.
+        let decoy = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut tunnel = vless_tunnel(decoy.local_addr().unwrap(), Value::Null);
+        tunnel["streamSettings"] = json!({
+            "network":"mkcp", "finalmask":{"udp":masks},
+            "udpMasks":[{"type":"udphop","settings":{
+                "mode":"perConnRemote", "remoteIPs":["127.0.0.1"],
+                "remotePorts":carrier.port()
+            }}]
+        });
+        let mut config = socks_config(true);
+        config["outbounds"] = json!([tunnel]);
+        let proxy = runtime(config.clone());
+        proxy.start().await.unwrap();
+        let (_control, reply) = associate(proxy.local_addrs()[0].addr, "udp:0.0.0.0:0").await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        echo_round_trip(&client, relay_addr(reply), &target, &echo, b"masked mKCP").await;
+        expect_no_packet(&decoy).await;
+        proxy.shutdown().await.unwrap();
+
+        config["outbounds"][0]["streamSettings"]["finalmask"]["udp"][1]["settings"]["password"] =
+            json!("different-password");
+        let wrong = runtime(config);
+        wrong.start().await.unwrap();
+        let (_control, reply) = associate(wrong.local_addrs()[0].addr, "udp:0.0.0.0:0").await;
+        client
+            .send_to(&frame(&target, b"wrong password"), relay_addr(reply))
+            .await
+            .unwrap();
+        expect_no_packet(&echo).await;
+        expect_no_packet(&client).await;
+        wrong.shutdown().await.unwrap();
+        server.shutdown().await.unwrap();
+        UdpSocket::bind(carrier).await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn finalmask_raw_udp_dokodemo_and_freedom() {
+    timeout(LIMIT, async {
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut remote = dokodemo_config("udp", echo.local_addr().unwrap().port());
+        let masks = json!([
+            {"type":"filter","settings":{"allowedSourceIPs":["127.0.0.1/32"]}},
+            {"type":"header-custom","settings":{"client":[{"type":"str","packet":"query"}],
+                                               "server":[{"type":"str","packet":"reply"}]}}
+        ]);
+        remote["inbounds"][0]["streamSettings"] = json!({"udpMasks":masks});
+        let remote = runtime(remote);
+        remote.start().await.unwrap();
+        let remote_addr = remote.local_addrs()[0].addr;
+        let mut local = dokodemo_config("udp", remote_addr.port());
+        local["outbounds"][0]["streamSettings"] = json!({"finalmask":{"udp":masks}});
+        let local = runtime(local);
+        local.start().await.unwrap();
+        let local_addr = local.local_addrs()[0].addr;
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let blocked = UdpSocket::bind("127.0.0.2:0").await.unwrap();
+        blocked.send_to(b"queryblocked", remote_addr).await.unwrap();
+        client.send_to(b"wrong prefix", remote_addr).await.unwrap();
+        expect_no_packet(&echo).await;
+        client.send_to(b"raw datagram", local_addr).await.unwrap();
+        let (payload, peer) = recv(&echo).await;
+        assert_eq!(payload, b"raw datagram");
+        echo.send_to(&payload, peer).await.unwrap();
+        assert_eq!(recv(&client).await, (payload, local_addr));
+        local.shutdown().await.unwrap();
+        remote.shutdown().await.unwrap();
+        UdpSocket::bind(local_addr).await.unwrap();
+        UdpSocket::bind(remote_addr).await.unwrap();
+    })
+    .await
+    .unwrap();
+}

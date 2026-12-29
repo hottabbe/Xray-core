@@ -359,6 +359,53 @@ async fn echo_udp(socket: &UdpSocket, payload: &[u8]) {
 }
 
 #[tokio::test]
+async fn finalmask_hysteria_carries_vless_udp_over_masked_quic() {
+    timeout(LIMIT, async {
+        let key = key();
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let masks = json!([
+            {"type":"noise","settings":{"noise":[{"type":"hex","packet":"aabb"}]}},
+            {"type":"salamander","settings":{"password":"loopback-salamander","packetSize":"512-1200"}}
+        ]);
+        let mut config = server(&key, json!([]), TOKEN);
+        config["inbounds"][0]["protocol"] = json!("vless");
+        config["inbounds"][0]["settings"] = json!({"clients":[{"id":ID}],"decryption":"none"});
+        config["inbounds"][0]["streamSettings"]["udpMasks"] = masks.clone();
+        let remote = runtime(config);
+        remote.start().await.unwrap();
+        let addr = remote.local_addrs()[0].addr;
+        let mut tunnel = outbound(addr, &key, TOKEN);
+        tunnel["protocol"] = json!("vless");
+        tunnel["settings"] = json!({"address":"127.0.0.1","port":addr.port(),"id":ID,"encryption":"none"});
+        tunnel["streamSettings"]["finalmask"] = json!({"udp":masks});
+        let mut mismatch = tunnel.clone();
+        mismatch["streamSettings"]["finalmask"]["udp"][1]["settings"]["password"] =
+            json!("different-password");
+        let mut ctx = context(addr, mismatch);
+        ctx.timeout = Duration::from_millis(400);
+        assert!(TransportRegistry::new().dial(ctx).await.is_err());
+
+        let local = runtime(json!({
+            "inbounds":[inbound("door","dokodemo-door",json!({
+                "address":"127.0.0.1","port":echo.local_addr().unwrap().port(),"network":"udp"
+            }))],
+            "outbounds":[tunnel]
+        }));
+        local.start().await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let payload = vec![0xdb; 1600];
+        client.send_to(&payload, local.local_addrs()[0].addr).await.unwrap();
+        echo_udp(&echo, &payload).await;
+        let mut response = [0; 2048];
+        let (size, _) = client.recv_from(&mut response).await.unwrap();
+        assert_eq!(&response[..size], payload);
+        local.shutdown().await.unwrap();
+        remote.shutdown().await.unwrap();
+        UdpSocket::bind(addr).await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn quic_datagrams_route_multiple_targets_and_chain_socks_and_dokodemo() {
     timeout(LIMIT, async {
         let key = key();

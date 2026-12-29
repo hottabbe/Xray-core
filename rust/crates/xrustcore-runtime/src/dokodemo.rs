@@ -1,12 +1,12 @@
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 
-use tokio::{io::copy_bidirectional, net::UdpSocket, sync::mpsc, task::JoinSet, time::timeout};
+use tokio::{io::copy_bidirectional, sync::mpsc, task::JoinSet, time::timeout};
 use xrustcore_apps::log::{Level, Logger};
 use xrustcore_buf::IdleTimeout;
 use xrustcore_core::{CancellationToken, ComponentResult};
 use xrustcore_net::{Address, Destination, Network, Port};
 use xrustcore_proxy::{BoxStream, Connector, ProxyError, udp::UdpConnector};
-use xrustcore_transport::PrefixedStream;
+use xrustcore_transport::{PrefixedStream, finalmask::PacketIo};
 
 use crate::{
     dispatch::{Dispatcher, RoutedConnector},
@@ -61,7 +61,7 @@ impl Dokodemo {
 }
 
 pub(crate) async fn serve_udp(
-    socket: UdpSocket,
+    socket: PacketIo,
     inbound: Arc<InboundConfig>,
     dispatcher: Arc<Dispatcher>,
     logger: Arc<Logger>,
@@ -129,7 +129,7 @@ async fn relay(
     connector: &RoutedConnector,
     target: Destination,
     idle: Duration,
-    socket: &UdpSocket,
+    socket: &PacketIo,
     source: SocketAddr,
     mut packets: mpsc::Receiver<Vec<u8>>,
     traffic: crate::stats::Traffic,

@@ -897,10 +897,14 @@ fn parse_stream(
     {
         return Err("unsupported stream endpoint or QUIC settings".into());
     }
-    if stream.protocol_name != "mkcp"
-        && (!stream.finalmask.tcp.is_empty() || !stream.finalmask.udp.is_empty())
-    {
-        return Err("unsupported stream FinalMask".into());
+    // Transport validators check UDP framing against their own MTU. For a
+    // TCP carrier, also validate the lists that the socket may never use.
+    if !matches!(stream.protocol_name.as_str(), "mkcp" | "hysteria") {
+        stream.finalmask.tcp_chain()?;
+        stream.finalmask.udp_chain()?;
+    }
+    if inbound && !stream.finalmask.udp.is_empty() {
+        stream.finalmask.udp_chain()?.validate_server()?;
     }
     match stream.protocol_name.as_str() {
         "websocket" | "httpupgrade" => stream.validate_upgrade_settings()?,

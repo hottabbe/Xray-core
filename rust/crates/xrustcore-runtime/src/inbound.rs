@@ -7,7 +7,6 @@ use std::{
 };
 
 use tokio::{
-    net::UdpSocket,
     sync::Mutex as AsyncMutex,
     task::JoinSet,
     time::{sleep, timeout},
@@ -34,6 +33,7 @@ use xrustcore_proxy::{
 use xrustcore_session::Inbound;
 use xrustcore_transport::{
     BoxStream, ListenContext, Listener, MemoryStreamConfig, StreamAddr, TransportError,
+    finalmask::PacketIo,
 };
 
 use crate::{
@@ -146,7 +146,7 @@ impl InboundConfig {
 
 enum BoundListener {
     Stream(Box<dyn Listener>),
-    Datagram(UdpSocket),
+    Datagram(PacketIo),
 }
 
 pub(crate) struct Listeners {
@@ -227,12 +227,14 @@ impl Listeners {
                             .as_ref()
                             .is_some_and(|socket| socket.v6only),
                     };
+                    let masks = inbound.stream.finalmask.udp_chain()?;
                     let socket = options.listen_udp(&endpoint).await.map_err(|error| {
                         format!(
                             "inbound {:?}: could not bind {endpoint}: {error}",
                             inbound.tag
                         )
                     })?;
+                    let socket = masks.wrap_server(socket)?;
                     addresses.push(BoundInbound {
                         tag: inbound.tag.clone(),
                         addr: socket.local_addr()?,

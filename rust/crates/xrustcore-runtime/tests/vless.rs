@@ -34,6 +34,8 @@ use xrustcore_transport::{
 mod encryption;
 #[path = "vless/fallback.rs"]
 mod fallback;
+#[path = "vless/finalmask.rs"]
+mod finalmask;
 #[path = "vless/hysteria.rs"]
 mod hysteria;
 #[path = "vless/mkcp.rs"]
