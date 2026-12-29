@@ -1,0 +1,52 @@
+name: XRustCore
+
+on:
+  push:
+    paths:
+      - "rust/**"
+      - "core/configpb/config.proto"
+      - ".github/workflows/rust.yml"
+  pull_request:
+    paths:
+      - "rust/**"
+      - "core/configpb/config.proto"
+      - ".github/workflows/rust.yml"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: rust
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Lint
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Test
+        run: cargo test --locked --workspace --all-targets
+      - name: Build release (glibc)
+        run: cargo build --locked --release --workspace
+      - name: Build release (musl)
+        run: cargo build --locked --release --workspace --target x86_64-unknown-linux-musl
+      - name: Check minimum supported Rust version
+        env:
+          MSRV: "1.100.0"
+        run: |
+          rustup toolchain install "$MSRV" --profile minimal --no-self-update
+          cargo +"$MSRV" check --locked --workspace --all-targets --all-features
+      - uses: taiki-e/install-action@cargo-audit
+      - name: Audit Cargo.lock
+        run: cargo audit

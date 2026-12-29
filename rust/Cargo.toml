@@ -1,0 +1,45 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/xrustcore-proto",
+    "crates/xrustcore-buf",
+    "crates/xrustcore-net",
+    "crates/xrustcore-session",
+    "crates/xrustcore-config",
+    "crates/xrustcore-core",
+    "crates/xrustcore-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MPL-2.0"
+publish = false
+
+[workspace.dependencies]
+xrustcore-core = { path = "crates/xrustcore-core" }
+
+# Reserved for M1. Members opt in to dependencies and features as needed.
+bytes = "1"
+clap = "4"
+prost = "0.14"
+serde = "1"
+serde_json = "1"
+smallvec = "1"
+thiserror = "2"
+tokio = "1"
+tracing = "0.1"
+
+[workspace.lints.cargo]
+unused_dependencies = "warn"
+# Remove this exception once all M1 reservations above have consumers.
+unused_workspace_dependencies = "allow"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"

@@ -40,6 +40,9 @@ errorgen
 # Build assets
 /build_assets/
 
+# Rust workspace build output
+/rust/target/
+
 # Output from dlv test
 **/debug.*
 
