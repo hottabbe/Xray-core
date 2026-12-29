@@ -1,5 +1,6 @@
-//! Tokio byte streams: RAW, WebSocket, HTTPUpgrade, gRPC, XHTTP and mKCP, with optional TLS.
+//! Tokio byte streams and the Chimera protocol/relay.
 
+pub mod chimera;
 mod config;
 mod grpc;
 mod http_common;
@@ -54,6 +55,8 @@ pub enum TransportError {
     HttpStatus(u16),
     #[error("HTTP/2 transport: {0}")]
     Http2(#[from] h2::Error),
+    #[error("Chimera: {0}")]
+    Chimera(&'static str),
     #[error("XHTTP transport: {0}")]
     Xhttp(#[from] hyper::Error),
     #[error("gRPC protocol: {0}")]

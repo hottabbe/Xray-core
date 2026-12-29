@@ -2182,15 +2182,18 @@ dependencies = [
  "h2",
  "http",
  "httparse",
+ "httpdate",
  "hyper",
  "hyper-util",
  "percent-encoding",
  "prost",
  "rcgen",
  "ring",
+ "rustix",
  "rustls",
  "rustls-native-certs",
  "rustls-pki-types",
+ "socket2",
  "subtle",
  "tempfile",
  "thiserror",
@@ -2205,6 +2208,7 @@ dependencies = [
  "xrustcore-proto",
  "xrustcore-session",
  "xrustcore-util",
+ "zeroize",
 ]
 
 [[package]]

@@ -175,7 +175,7 @@ pub(super) fn client(
     Ok((client, name))
 }
 
-pub(super) fn server(
+pub(crate) fn server(
     config: Config,
     require_client_certificate: bool,
 ) -> Result<ServerConfig, TransportError> {

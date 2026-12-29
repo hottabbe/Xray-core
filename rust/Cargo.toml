@@ -60,6 +60,7 @@ futures-util = { version = "0.3", default-features = false }
 getrandom = { version = "0.4", features = ["std"] }
 h2 = "0.4"
 http = "1"
+httpdate = "1"
 httparse = "1"
 hyper = { version = "1", default-features = false }
 hyper-util = { version = "0.1", default-features = false }
@@ -73,6 +74,7 @@ protox = "0.10"
 rcgen = "0.14"
 regex = "1"
 ring = "0.17"
+rustix = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 rustls-pki-types = { version = "1.16", features = ["std"] }
@@ -83,6 +85,7 @@ sha1 = { version = "0.11", default-features = false }
 sha2 = { version = "0.11", default-features = false }
 sha3 = { version = "0.11", default-features = false }
 smallvec = "1"
+socket2 = "0.6"
 subtle = { version = "2", default-features = false }
 tempfile = { version = "3", default-features = false }
 thiserror = "2"

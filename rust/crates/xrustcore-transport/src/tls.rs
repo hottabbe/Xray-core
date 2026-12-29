@@ -23,6 +23,7 @@ use crate::{
     TransportError, stream::with_budget,
 };
 
+pub(crate) use config::server as server_config;
 pub use verify::PeerVerification;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

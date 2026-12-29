@@ -4,15 +4,16 @@ use xrustcore_core::{DuplicateName, FactoryRegistry};
 
 use crate::{
     BoxStream, DialContext, ListenContext, Listener, StreamDialer, StreamListener, TransportError,
-    grpc::Grpc, mkcp::Mkcp, raw::RawTransport, unified_protocol_name, upgrade::Upgrade,
-    xhttp::Xhttp,
+    chimera::Chimera, grpc::Grpc, mkcp::Mkcp, raw::RawTransport, unified_protocol_name,
+    upgrade::Upgrade, xhttp::Xhttp,
 };
 
 pub trait Transport: StreamDialer + StreamListener {}
 
 impl<T: StreamDialer + StreamListener> Transport for T {}
 
-/// Instance-local registry with RAW, WebSocket, HTTPUpgrade, gRPC, XHTTP and mKCP built in.
+/// Instance-local registry. The Chimera endpoint validates outbound profiles
+/// and supports inbound HTTP/2 streams.
 pub struct TransportRegistry {
     raw: Arc<dyn Transport>,
     websocket: Arc<dyn Transport>,
@@ -20,6 +21,7 @@ pub struct TransportRegistry {
     grpc: Arc<dyn Transport>,
     xhttp: Arc<dyn Transport>,
     mkcp: Arc<dyn Transport>,
+    chimera: Arc<dyn Transport>,
     extensions: FactoryRegistry<dyn Transport>,
 }
 
@@ -38,6 +40,7 @@ impl TransportRegistry {
             grpc: Arc::new(Grpc::default()),
             xhttp: Arc::new(Xhttp::default()),
             mkcp: Arc::new(Mkcp::default()),
+            chimera: Arc::new(Chimera),
             extensions: FactoryRegistry::new(),
         }
     }
@@ -63,6 +66,7 @@ impl TransportRegistry {
             "grpc" => Some(Arc::clone(&self.grpc)),
             "xhttp" => Some(Arc::clone(&self.xhttp)),
             "mkcp" => Some(Arc::clone(&self.mkcp)),
+            "chimera" => Some(Arc::clone(&self.chimera)),
             name => self.extensions.get(name),
         }
     }
