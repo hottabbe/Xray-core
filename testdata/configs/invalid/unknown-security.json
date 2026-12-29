@@ -1,0 +1,12 @@
+{
+  "outbounds": [
+    {
+      "tag": "freedom-out",
+      "protocol": "freedom",
+      "streamSettings": {
+        "network": "raw",
+        "security": "fixture-security"
+      }
+    }
+  ]
+}

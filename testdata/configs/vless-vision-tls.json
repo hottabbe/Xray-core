@@ -1,0 +1,71 @@
+{
+  "inbounds": [
+    {
+      "tag": "vless-in",
+      "protocol": "vless",
+      "listen": "127.0.0.1",
+      "port": 11443,
+      "settings": {
+        "decryption": "none",
+        "clients": [
+          {
+            "id": "corpus-client",
+            "email": "client@corpus.test",
+            "level": 1
+          }
+        ],
+        "flow": "xtls-rprx-vision",
+        "fallbacks": [
+          {
+            "alpn": "http/1.1",
+            "dest": 18080,
+            "xver": 1
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "tls",
+        "tlsSettings": {
+          "minVersion": "1.3",
+          "maxVersion": "1.3",
+          "alpn": [
+            "h2",
+            "http/1.1"
+          ],
+          "certificates": [
+            {
+              "certificateFile": "corpus-cert.pem",
+              "keyFile": "corpus-key.pem"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "vless-out",
+      "protocol": "vless",
+      "settings": {
+        "address": "corpus.test",
+        "port": 443,
+        "id": "corpus-client",
+        "encryption": "none",
+        "flow": "xtls-rprx-vision-udp443"
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "tls",
+        "tlsSettings": {
+          "minVersion": "1.3",
+          "maxVersion": "1.3",
+          "serverName": "corpus.test"
+        }
+      }
+    }
+  ],
+  "env": {
+    "xray.location.cert": "testdata/configs/fixtures"
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "outbounds": [
+    {
+      "tag": "vless-out",
+      "protocol": "vless",
+      "settings": {
+        "address": "corpus.test",
+        "port": 443,
+        "id": "corpus-client",
+        "encryption": "mlkem768x25519plus.native.0rtt.hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
+      },
+      "streamSettings": {
+        "network": "xdrive",
+        "xdriveSettings": {
+          "service": "s3",
+          "remoteFolder": "corpus-segments",
+          "secrets": [
+            "fixture-id",
+            "fixture-value"
+          ],
+          "segmentBytes": 65536,
+          "flushIntervalMs": 40,
+          "s3": {
+            "endpoint": "https://objects.corpus.test",
+            "region": "fixture-region",
+            "bucket": "corpus",
+            "pathStyle": true
+          }
+        }
+      }
+    }
+  ]
+}

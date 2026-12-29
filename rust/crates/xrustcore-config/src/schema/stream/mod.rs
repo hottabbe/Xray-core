@@ -161,7 +161,10 @@ impl Stream {
             chimera.validate_tls(&security, &tls)?;
             transports.push(transport(
                 "chimera",
-                chimera.build().context("Failed to build Chimera config.")?,
+                chimera
+                    .build()
+                    .context("Failed to build Chimera config.")
+                    .context("Failed to build Chimera config.")?,
             ));
         }
         if let Some(kcp) = self.kcp_settings {

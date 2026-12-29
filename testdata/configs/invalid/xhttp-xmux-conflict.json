@@ -1,0 +1,23 @@
+{
+  "outbounds": [
+    {
+      "tag": "vless-out",
+      "protocol": "vless",
+      "settings": {
+        "address": "corpus.test",
+        "port": 443,
+        "id": "corpus-client",
+        "encryption": "none"
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "xhttpSettings": {
+          "xmux": {
+            "maxConnections": "1-2",
+            "maxConcurrency": "2-4"
+          }
+        }
+      }
+    }
+  ]
+}

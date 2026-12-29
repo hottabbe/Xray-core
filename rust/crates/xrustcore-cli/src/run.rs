@@ -182,6 +182,14 @@ fn config_error(err: ConfigError, paths: &str, sources: &[ConfigSource], dump: b
         ConfigError::JsonComments { error, .. } => {
             decode(&format!("failed to read config file > {error}"))
         }
+        ConfigError::JsonDecode {
+            location, message, ..
+        } => match (location.line, location.column) {
+            (Some(line), Some(col)) => decode(&format!(
+                "failed to read config file at line {line} char {col} > {message}"
+            )),
+            _ => decode(&format!("failed to read config file > {message}")),
+        },
         ConfigError::Parse {
             format,
             location,

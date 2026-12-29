@@ -1,0 +1,26 @@
+{
+  "inbounds": [
+    {
+      "tag": "shadowsocks-in",
+      "protocol": "shadowsocks",
+      "listen": "127.0.0.1",
+      "port": 11443,
+      "settings": {
+        "method": "2022-blake3-aes-128-gcm",
+        "password": "AAECAwQFBgcICQoLDA0ODw==",
+        "network": "tcp,udp",
+        "clients": [
+          {
+            "password": "EBESExQVFhcYGRobHB0eHw==",
+            "email": "ss@corpus.test",
+            "level": 1
+          },
+          {
+            "password": "ICEiIyQlJicoKSorLC0uLw==",
+            "email": "other@corpus.test"
+          }
+        ]
+      }
+    }
+  ]
+}

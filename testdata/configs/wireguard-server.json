@@ -1,0 +1,32 @@
+{
+  "inbounds": [
+    {
+      "tag": "wireguard-in",
+      "protocol": "wireguard",
+      "listen": "127.0.0.1",
+      "port": 11443,
+      "settings": {
+        "address": [
+          "192.0.2.1/24",
+          "2001:db8::1/64"
+        ],
+        "secretKey": "1212121212121212121212121212121212121212121212121212121212121212",
+        "noKernelTun": true,
+        "mtu": 1400,
+        "reserved": "AQID",
+        "peers": [
+          {
+            "publicKey": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+            "email": "wg@corpus.test",
+            "level": 2,
+            "allowedIPs": [
+              "192.0.2.2/32",
+              "2001:db8::2/128"
+            ],
+            "keepAlive": 25
+          }
+        ]
+      }
+    }
+  ]
+}

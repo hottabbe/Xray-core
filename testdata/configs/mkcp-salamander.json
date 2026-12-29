@@ -1,0 +1,35 @@
+{
+  "outbounds": [
+    {
+      "tag": "vless-out",
+      "protocol": "vless",
+      "settings": {
+        "address": "corpus.test",
+        "port": 443,
+        "id": "corpus-client",
+        "encryption": "none"
+      },
+      "streamSettings": {
+        "network": "kcp",
+        "kcpSettings": {
+          "mtu": 1200,
+          "tti": 30,
+          "uplinkCapacity": 4,
+          "downlinkCapacity": 8,
+          "cwndMultiplier": 2,
+          "maxSendingWindow": 9600
+        },
+        "finalmask": {
+          "udp": [
+            {
+              "type": "salamander",
+              "settings": {
+                "password": "fixture-salamander"
+              }
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

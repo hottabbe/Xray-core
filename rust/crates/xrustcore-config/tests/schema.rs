@@ -23,7 +23,7 @@ use xrustcore_proto::{
             DomainStrategy, chimera,
             finalmask::{fragment, mkcp, noise, proxyprotocol},
             headers::http,
-            kcp, raw, reality, splithttp, tls, websocket,
+            httpupgrade, kcp, raw, reality, splithttp, tls, websocket,
         },
     },
 };
@@ -338,7 +338,8 @@ fn freedom_migration_and_blackhole_follow_sender_semantics() {
         {"protocol":"freedom","targetStrategy":"UseIPv6","sendThrough":"192.0.2.1/24",
          "streamSettings":{"sockopt":{"tcpFastOpen":true,"domainStrategy":"UseIP"}},
          "settings":{"domainStrategy":"UseIPv4","proxyProtocol":2}},
-        {"protocol":"blackhole","streamSettings":{"network":"tcp"},"settings":{"response":{"type":"http"}}}
+        {"protocol":"blackhole","streamSettings":{"network":"tcp"},
+         "settings":{"response":{"type":"custom","customResponseData":"Zml4dHVyZQ=="}}}
     ]}));
     let first = sender(&config, 0);
     assert_eq!(first.via_cidr, "24");
@@ -358,7 +359,23 @@ fn freedom_migration_and_blackhole_follow_sender_semantics() {
     assert!(sender(&config, 1).stream_settings.is_none());
     let block: freedom::Config = unpack(&config.outbound[1].proxy_settings);
     assert_eq!(block.firewall[0].action(), freedom::RuleAction::Block);
-    assert_eq!(block.firewall[0].reply.as_ref().unwrap().r#type, "http");
+    let reply = block.firewall[0].reply.as_ref().unwrap();
+    assert_eq!(reply.r#type, "custom");
+    assert_eq!(reply.custom_response_data, b"fixture");
+}
+
+#[test]
+fn httpupgrade_can_be_selected_as_the_active_stream() {
+    let mut raw = fixture("httpupgrade-early-data.json");
+    raw.as_json_mut().unwrap()["outbounds"][0]["streamSettings"]["network"] = json!("httpupgrade");
+    let config = build_config(&raw).unwrap();
+    let stream = sender(&config, 0).stream_settings.unwrap();
+    assert_eq!(stream.protocol_name, "httpupgrade");
+    let transport: httpupgrade::Config = unpack(&stream.transport_settings[0].settings);
+    assert_eq!(transport.ed, 256);
+    assert_eq!(transport.path, "/upgrade");
+    assert_eq!(transport.host, "corpus.test");
+    assert_eq!(transport.header["X-Corpus"], "fixture");
 }
 
 #[test]

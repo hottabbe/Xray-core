@@ -8,8 +8,10 @@ use serde_json::{Map, Value};
 
 use crate::error::ConfigError;
 use crate::format::{ConfigFormat, FormatArg, STDIN_SOURCE};
+use crate::jsonc::strip_comments;
 use crate::parse::{decode_json, decode_toml, decode_yaml, json_type_name};
 use crate::platform::strict_json_from_env;
+use crate::schema::validate_source_schema;
 use crate::source::ConfigSource;
 use crate::value::{ConfigValue, RawProtobuf};
 
@@ -115,8 +117,8 @@ pub fn load_source(
 ///
 /// A single protobuf source is returned as [`ConfigValue::Protobuf`] without
 /// decoding. Multiple sources that include protobuf are rejected, matching Go's
-/// "Only one protobuf config file is allowed". Text sources are loaded and
-/// merged in order with `Override` semantics using each source name.
+/// "Only one protobuf config file is allowed". Text sources are decoded against
+/// the text schema individually before merging with `Override` semantics.
 pub fn load_sources(
     sources: &[ConfigSource],
     options: &LoadOptions,
@@ -144,18 +146,43 @@ pub fn load_sources(
         return Ok(ConfigValue::Json(Value::Object(Map::new())));
     };
     let first_bytes = read_source_bytes(&first_source.name, stdin)?;
-    let mut base = decode_bytes(
-        &first_bytes,
-        first_source.format,
-        &first_source.name,
-        options,
-    )?;
+    let mut base = decode_text_source(first_source, &first_bytes, options)?;
     for source in iter {
         let bytes = read_source_bytes(&source.name, stdin)?;
-        let value = decode_bytes(&bytes, source.format, &source.name, options)?;
+        let value = decode_text_source(source, &bytes, options)?;
         base.merge(value, &source.name)?;
     }
     Ok(base)
+}
+
+fn decode_text_source(
+    source: &ConfigSource,
+    bytes: &[u8],
+    options: &LoadOptions,
+) -> Result<ConfigValue, ConfigError> {
+    let value = decode_bytes(bytes, source.format, &source.name, options)?;
+    if let Some(json) = value.as_json() {
+        validate_source_schema(json, &source.name, || match source.format {
+            ConfigFormat::Json if options.strict_json => bytes.to_vec(),
+            // These bytes already passed decode_json with the same options.
+            ConfigFormat::Json => strip_comments(bytes).unwrap_or_default(),
+            ConfigFormat::Yaml | ConfigFormat::Toml => {
+                // Go decodes the JSON conversion; its offsets include sorted
+                // keys and encoding/json's HTML string escaping.
+                let mut json = json.clone();
+                json.sort_all_objects();
+                json.to_string()
+                    .replace('&', "\\u0026")
+                    .replace('<', "\\u003c")
+                    .replace('>', "\\u003e")
+                    .replace('\u{2028}', "\\u2028")
+                    .replace('\u{2029}', "\\u2029")
+                    .into_bytes()
+            }
+            ConfigFormat::Protobuf => Vec::new(),
+        })?;
+    }
+    Ok(value)
 }
 
 /// Loads and merges sources for `xray run -dump`, rejecting protobuf sources.

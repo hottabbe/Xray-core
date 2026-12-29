@@ -1,0 +1,28 @@
+{
+  "inbounds": [
+    {
+      "tag": "masque-in",
+      "protocol": "masque",
+      "listen": "127.0.0.1",
+      "port": 11443,
+      "settings": {
+        "address": [
+          "192.0.2.1/30"
+        ],
+        "clients": [
+          {
+            "email": "User@corpus.test",
+            "pass": "fixture-a"
+          },
+          {
+            "email": "user@corpus.test",
+            "pass": "fixture-b"
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "masque"
+      }
+    }
+  ]
+}

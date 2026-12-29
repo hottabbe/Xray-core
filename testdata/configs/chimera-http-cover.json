@@ -1,0 +1,63 @@
+{
+  "inbounds": [
+    {
+      "tag": "static",
+      "protocol": "vless",
+      "listen": "127.0.0.1",
+      "port": 11443,
+      "settings": {
+        "decryption": "none",
+        "clients": [
+          {
+            "id": "corpus-client",
+            "email": "client@corpus.test",
+            "level": 1
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "chimera",
+        "chimeraSettings": {
+          "host": "corpus.test",
+          "path": "/api/stream/",
+          "webRoot": "testdata/configs/fixtures/chimera-site",
+          "indexFile": "index.html",
+          "notFoundFile": "404.html",
+          "serverHeader": "oracle"
+        }
+      }
+    },
+    {
+      "tag": "redirect",
+      "protocol": "vless",
+      "listen": "127.0.0.1",
+      "port": 11444,
+      "settings": {
+        "decryption": "none",
+        "clients": [
+          {
+            "id": "corpus-client",
+            "email": "client@corpus.test",
+            "level": 1
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "chimera",
+        "chimeraSettings": {
+          "host": "corpus.test",
+          "path": "/api/stream/",
+          "redirectUrl": "https://cover.corpus.test/",
+          "serverHeader": "oracle"
+        }
+      }
+    }
+  ],
+  "observatory": {
+    "subjectSelector": [
+      "relay"
+    ],
+    "probeURL": "https://corpus.test/api/stream/probe/204",
+    "probeInterval": "45s"
+  }
+}

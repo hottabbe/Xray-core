@@ -1,0 +1,25 @@
+{
+  "outbounds": [
+    {
+      "tag": "vless-out",
+      "protocol": "vless",
+      "settings": {
+        "address": "corpus.test",
+        "port": 443,
+        "id": "corpus-client",
+        "encryption": "none"
+      },
+      "streamSettings": {
+        "network": "ws",
+        "wsSettings": {
+          "host": "corpus.test",
+          "path": "/socket?ed=128&fixture=1",
+          "heartbeatPeriod": 35,
+          "headers": {
+            "X-Corpus": "fixture"
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,60 @@
+{
+  "inbounds": [
+    {
+      "tag": "trojan-in",
+      "protocol": "trojan",
+      "listen": "127.0.0.1",
+      "port": 11443,
+      "settings": {
+        "clients": [
+          {
+            "password": "fixture-trojan",
+            "email": "trojan@corpus.test",
+            "level": 2
+          }
+        ],
+        "fallbacks": [
+          {
+            "path": "/status",
+            "dest": 18080
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "raw",
+        "security": "tls",
+        "tlsSettings": {
+          "minVersion": "1.2",
+          "maxVersion": "1.3",
+          "alpn": [
+            "http/1.1"
+          ],
+          "certificates": [
+            {
+              "certificate": [
+                "-----BEGIN CERTIFICATE-----",
+                "MIIBmTCCAT+gAwIBAgIUcsZuv244lavaC/c+zVyeARj7hK8wCgYIKoZIzj0EAwIw",
+                "FjEUMBIGA1UEAwwLY29ycHVzLnRlc3QwHhcNMjYxMjI5MTczNDQxWhcNMzYxMjI2",
+                "MTczNDQxWjAWMRQwEgYDVQQDDAtjb3JwdXMudGVzdDBZMBMGByqGSM49AgEGCCqG",
+                "SM49AwEHA0IABMcSut2e9j9k+PKl7F9qDBNTL96pF7s4I06hvt2KTDZJuUPaw87M",
+                "sEIE1nGSxYYCoE7YFHcXXpa6XnuWjRenAzSjazBpMB0GA1UdDgQWBBRvR5PCDLnX",
+                "St6mN6IFq41MYdtDZDAfBgNVHSMEGDAWgBRvR5PCDLnXSt6mN6IFq41MYdtDZDAP",
+                "BgNVHRMBAf8EBTADAQH/MBYGA1UdEQQPMA2CC2NvcnB1cy50ZXN0MAoGCCqGSM49",
+                "BAMCA0gAMEUCIAqNaggQZ1BulbObDv3IlW3ptTj3stbh4HrT8n9lNIASAiEAxghM",
+                "XJwU6jod/SwGu8zbMHy6nnvt5Nr46DJQvnhcemo=",
+                "-----END CERTIFICATE-----"
+              ],
+              "key": [
+                "-----BEGIN PRIVATE KEY-----",
+                "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgzmY8qUDJJH0tsQb0",
+                "CSf24FjWfTvX0mwmNCQeXufV0zGhRANCAATHErrdnvY/ZPjypexfagwTUy/eqRe7",
+                "OCNOob7dikw2SblD2sPOzLBCBNZxksWGAqBO2BR3F16Wul57lo0XpwM0",
+                "-----END PRIVATE KEY-----"
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

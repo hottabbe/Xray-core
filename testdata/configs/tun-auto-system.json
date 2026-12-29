@@ -1,0 +1,32 @@
+{
+  "inbounds": [
+    {
+      "tag": "tun-in",
+      "protocol": "tun",
+      "listen": null,
+      "port": null,
+      "settings": {
+        "name": "oracle-tun",
+        "desc": "Oracle fixture",
+        "guid": "B0CB4AE7-20BB-4EF9-87C1-CAFD33327AF9",
+        "gateway": [
+          "192.0.2.1/24",
+          "2001:db8::1/64"
+        ],
+        "dns": [
+          "192.0.2.53",
+          "2001:db8::53"
+        ],
+        "autoSystemRoutingTable": [
+          "198.51.100.0/24",
+          "2001:db8:1::/48"
+        ],
+        "autoSystemDnsToGateway": true,
+        "autoSystemWfpBlockLeak": [
+          "dns",
+          "udp/443"
+        ]
+      }
+    }
+  ]
+}

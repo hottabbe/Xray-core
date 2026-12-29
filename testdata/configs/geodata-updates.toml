@@ -1,0 +1,12 @@
+[geodata]
+cron = '30 3 * * *'
+outbound = 'direct'
+[[geodata.assets]]
+file = 'geoip.dat'
+url = 'https://assets.corpus.test/geoip.dat'
+[[geodata.assets]]
+file = 'geosite.dat'
+url = 'https://assets.corpus.test/geosite.dat'
+[[outbounds]]
+protocol = 'freedom'
+tag = 'direct'

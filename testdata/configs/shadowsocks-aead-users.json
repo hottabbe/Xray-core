@@ -1,0 +1,28 @@
+{
+  "inbounds": [
+    {
+      "tag": "shadowsocks-in",
+      "protocol": "shadowsocks",
+      "listen": "127.0.0.1",
+      "port": 11443,
+      "settings": {
+        "network": [
+          "tcp",
+          "udp"
+        ],
+        "users": [
+          {
+            "method": "aes-256-gcm",
+            "password": "fixture-a",
+            "email": "a@corpus.test"
+          },
+          {
+            "method": "chacha20-ietf-poly1305",
+            "password": "fixture-b",
+            "level": 2
+          }
+        ]
+      }
+    }
+  ]
+}

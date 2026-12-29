@@ -1,0 +1,33 @@
+{
+  "outbounds": [
+    {
+      "tag": "vless-out",
+      "protocol": "vless",
+      "settings": {
+        "address": "corpus.test",
+        "port": 443,
+        "id": "corpus-client",
+        "encryption": "none"
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "xhttpSettings": {
+          "host": "corpus.test",
+          "path": "/packets",
+          "mode": "packet-up",
+          "uplinkHTTPMethod": "GET",
+          "uplinkDataPlacement": "cookie",
+          "uplinkDataKey": "frame",
+          "xPaddingObfsMode": true,
+          "xPaddingBytes": "64-96",
+          "xPaddingPlacement": "query",
+          "sessionIDPlacement": "header",
+          "seqPlacement": "query",
+          "xmux": {
+            "maxConnections": "1-2"
+          }
+        }
+      }
+    }
+  ]
+}

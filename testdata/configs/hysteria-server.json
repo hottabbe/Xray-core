@@ -1,0 +1,58 @@
+{
+  "inbounds": [
+    {
+      "tag": "hysteria-in",
+      "protocol": "hysteria",
+      "listen": "127.0.0.1",
+      "port": 11443,
+      "settings": {
+        "version": 2,
+        "clients": [
+          {
+            "auth": "fixture-hy",
+            "email": "hy@corpus.test",
+            "level": 1
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "hysteria",
+        "hysteriaSettings": {
+          "version": 2,
+          "udpIdleTimeout": 25,
+          "masquerade": {
+            "type": "string",
+            "content": "fixture",
+            "headers": {
+              "Content-Type": "text/plain"
+            },
+            "statusCode": 200
+          }
+        },
+        "security": "tls",
+        "tlsSettings": {
+          "certificates": [
+            {
+              "certificateFile": "corpus-cert.pem",
+              "keyFile": "corpus-key.pem"
+            }
+          ],
+          "alpn": [
+            "h3"
+          ]
+        },
+        "finalmask": {
+          "quicParams": {
+            "congestion": "bbr",
+            "bbrProfile": "standard",
+            "keepAlivePeriod": 15,
+            "maxIdleTimeout": 50
+          }
+        }
+      }
+    }
+  ],
+  "env": {
+    "xray.location.cert": "testdata/configs/fixtures"
+  }
+}

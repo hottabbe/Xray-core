@@ -1,0 +1,66 @@
+{
+  "inbounds": [
+    {
+      "tag": "vless-in",
+      "protocol": "vless",
+      "listen": "127.0.0.1",
+      "port": 443,
+      "settings": {
+        "decryption": "none",
+        "clients": [
+          {
+            "id": "corpus-client",
+            "email": "client@corpus.test",
+            "level": 1
+          }
+        ],
+        "flow": "xtls-rprx-vision"
+      },
+      "streamSettings": {
+        "network": "raw",
+        "security": "reality",
+        "realitySettings": {
+          "target": "127.0.0.1:18443",
+          "serverNames": [
+            "corpus.test"
+          ],
+          "privateKey": "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo",
+          "shortIds": [
+            "",
+            "aabb"
+          ],
+          "maxTimeDiff": 5000,
+          "limitFallbackDownload": {
+            "afterBytes": 1024,
+            "bytesPerSec": 65536,
+            "burstBytesPerSec": 131072
+          }
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "vless-out",
+      "protocol": "vless",
+      "settings": {
+        "address": "corpus.test",
+        "port": 443,
+        "id": "corpus-client",
+        "encryption": "none",
+        "flow": "xtls-rprx-vision"
+      },
+      "streamSettings": {
+        "network": "raw",
+        "security": "reality",
+        "realitySettings": {
+          "fingerprint": "chrome",
+          "password": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+          "serverName": "corpus.test",
+          "shortId": "aabb",
+          "spiderX": "/test?p=1-2&x=3-4"
+        }
+      }
+    }
+  ]
+}

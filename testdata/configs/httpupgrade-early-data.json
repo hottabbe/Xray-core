@@ -1,0 +1,30 @@
+{
+  "outbounds": [
+    {
+      "tag": "vless-out",
+      "protocol": "vless",
+      "settings": {
+        "address": "corpus.test",
+        "port": 443,
+        "id": "corpus-client",
+        "encryption": "none"
+      },
+      "streamSettings": {
+        "httpupgradeSettings": {
+          "host": "corpus.test",
+          "path": "/upgrade?ed=256",
+          "headers": {
+            "X-Corpus": "fixture"
+          }
+        },
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "corpus.test",
+          "alpn": [
+            "http/1.1"
+          ]
+        }
+      }
+    }
+  ]
+}

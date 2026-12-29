@@ -1,0 +1,31 @@
+{
+  "outbounds": [
+    {
+      "tag": "freedom-out",
+      "protocol": "freedom",
+      "settings": {
+        "firewall": [
+          {
+            "action": "allow",
+            "ip": [
+              "192.0.2.0/24"
+            ],
+            "network": "tcp",
+            "port": "443,8000-8010"
+          },
+          {
+            "action": "block",
+            "ip": [
+              "2001:db8::/32"
+            ],
+            "delay": "2-5",
+            "logLevel": "debug",
+            "reply": {
+              "type": "http"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

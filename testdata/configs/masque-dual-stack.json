@@ -1,0 +1,75 @@
+{
+  "inbounds": [
+    {
+      "tag": "masque-in",
+      "protocol": "masque",
+      "listen": "127.0.0.1",
+      "port": 11443,
+      "settings": {
+        "address": [
+          "192.0.2.1/30",
+          "2001:db8::1/120"
+        ],
+        "mtu": 1400,
+        "clients": [
+          {
+            "email": "masque@corpus.test",
+            "pass": "fixture-masque"
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "masque",
+        "masqueSettings": {},
+        "security": "tls",
+        "tlsSettings": {
+          "certificates": [
+            {
+              "certificateFile": "corpus-cert.pem",
+              "keyFile": "corpus-key.pem"
+            }
+          ],
+          "alpn": [
+            "h2"
+          ]
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "masque-out",
+      "protocol": "masque",
+      "settings": {
+        "address": "corpus.test",
+        "port": 443,
+        "remoteDNS": [
+          "192.0.2.53",
+          "2001:db8::53"
+        ]
+      },
+      "streamSettings": {
+        "network": "masque",
+        "masqueSettings": {
+          "host": "corpus.test",
+          "path": "/ip{?target,ipproto}",
+          "user": "masque@corpus.test",
+          "pass": "fixture-masque",
+          "xmux": {
+            "maxConcurrency": "1-4"
+          }
+        },
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "corpus.test",
+          "alpn": [
+            "h2"
+          ]
+        }
+      }
+    }
+  ],
+  "env": {
+    "xray.location.cert": "testdata/configs/fixtures"
+  }
+}

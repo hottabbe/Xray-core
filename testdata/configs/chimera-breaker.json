@@ -1,0 +1,42 @@
+{
+  "outbounds": [
+    {
+      "tag": "vless-out",
+      "protocol": "vless",
+      "settings": {
+        "address": "corpus.test",
+        "port": 443,
+        "id": "corpus-client",
+        "encryption": "none"
+      },
+      "streamSettings": {
+        "network": "chimera",
+        "chimeraSettings": {
+          "host": "corpus.test",
+          "path": "/api/stream/?site=fixture",
+          "mode": "chimera-16kb",
+          "headers": {
+            "X-Corpus": "fixture"
+          },
+          "token": "fixture-token",
+          "maxHeaderBytes": 8192,
+          "openTimeoutMs": 4500,
+          "reuseTimeoutMs": 1500,
+          "tcpNotSentLowat": 4096,
+          "breakerPipeline": true,
+          "trafficProfile": "standard"
+        },
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "corpus.test",
+          "minVersion": "1.2",
+          "maxVersion": "1.2",
+          "fingerprint": "yandex",
+          "alpn": [
+            "h2"
+          ]
+        }
+      }
+    }
+  ]
+}

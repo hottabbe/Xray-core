@@ -1,0 +1,64 @@
+{
+  "outbounds": [
+    {
+      "tag": "direct-a",
+      "protocol": "freedom"
+    },
+    {
+      "tag": "direct-b",
+      "protocol": "freedom"
+    }
+  ],
+  "routing": {
+    "domainStrategy": "IPIfNonMatch",
+    "rules": [
+      {
+        "domain": [
+          "geosite:test@fixture",
+          "ext:corpus-site.dat:test@fixture"
+        ],
+        "attrs": {
+          ":method": "^GET$"
+        },
+        "balancerTag": "pool"
+      },
+      {
+        "ip": [
+          "geoip:test",
+          "ext:corpus-ip.dat:!test"
+        ],
+        "outboundTag": "direct-a"
+      }
+    ],
+    "balancers": [
+      {
+        "tag": "pool",
+        "selector": [
+          "direct-"
+        ],
+        "fallbackTag": "direct-a",
+        "strategy": {
+          "type": "leastLoad",
+          "settings": {
+            "expected": 1,
+            "maxRTT": "250ms",
+            "tolerance": 0.1
+          }
+        }
+      }
+    ]
+  },
+  "burstObservatory": {
+    "subjectSelector": [
+      "direct-"
+    ],
+    "pingConfig": {
+      "destination": "https://probe.corpus.test/204",
+      "connectivity": "https://probe.corpus.test/ready",
+      "interval": "30s",
+      "timeout": "3s",
+      "sampling": 3,
+      "httpMethod": "HEAD"
+    }
+  }
+}

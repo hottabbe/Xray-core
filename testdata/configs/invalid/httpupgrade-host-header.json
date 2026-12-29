@@ -1,0 +1,21 @@
+{
+  "outbounds": [
+    {
+      "tag": "vless-out",
+      "protocol": "vless",
+      "settings": {
+        "address": "corpus.test",
+        "port": 443,
+        "id": "corpus-client",
+        "encryption": "none"
+      },
+      "streamSettings": {
+        "httpupgradeSettings": {
+          "headers": {
+            "Host": "corpus.test"
+          }
+        }
+      }
+    }
+  ]
+}

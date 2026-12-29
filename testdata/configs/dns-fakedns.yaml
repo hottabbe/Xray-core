@@ -1,0 +1,28 @@
+dns:
+  tag: fixture-dns
+  queryStrategy: UseIP
+  disableFallbackIfMatch: true
+  serveStale: true
+  serveExpiredTTL: 45
+  hosts:
+    full:dual.corpus.test: [192.0.2.23, '2001:db8::23']
+  servers:
+    - address: fakedns
+      domains: &domains [domain:corpus.test]
+    - address: 'https://dns.corpus.test/dns-query'
+      domains: *domains
+      skipFallback: true
+      expectedIPs: [192.0.2.0/24, '2001:db8::/32']
+    - 192.0.2.53
+fakedns:
+  - ipPool: 198.18.0.0/16
+    poolSize: 128
+  - ipPool: '2001:db8:100::/48'
+    poolSize: 128
+inbounds:
+  - protocol: socks
+    listen: 127.0.0.1
+    port: 11082
+    sniffing:
+      enabled: true
+      destOverride: [fakedns]

@@ -1,4 +1,7 @@
-use std::{collections::HashSet, net::IpAddr};
+use std::{
+    collections::HashSet,
+    net::{IpAddr, Ipv6Addr},
+};
 
 use xrustcore_proto::xray::proxy::{hysteria, masque, tun, wireguard};
 use xrustcore_util::{Uuid, base64, fill_random};
@@ -24,11 +27,31 @@ pub(super) fn hysteria(s: Settings, client: bool) -> Result<TypedMessage> {
     Ok(TypedMessage::pack(&hysteria::ServerConfig { users }))
 }
 
-fn remote_dns(s: Settings) -> Result<Vec<String>> {
+fn remote_dns(s: Settings, protocol: &str) -> Result<Vec<String>> {
     let dns: Vec<String> = s.read("remoteDNS")?;
     for addr in &dns {
-        addr.parse::<IpAddr>()
-            .map_err(|_| invalid(format!("invalid \"remoteDNS\" {addr}")))?;
+        let scoped = addr
+            .split_once('%')
+            .is_some_and(|(ip, zone)| !zone.is_empty() && ip.parse::<Ipv6Addr>().is_ok());
+        if !scoped && addr.parse::<IpAddr>().is_err() {
+            let reason = match addr.find(['.', ':', '%']).map(|i| addr.as_bytes()[i]) {
+                Some(b'.') => {
+                    let rest = addr.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+                    if rest.is_empty() {
+                        "invalid IPv4 address".into()
+                    } else {
+                        format!("unexpected character (at {rest:?})")
+                    }
+                }
+                Some(b':') if addr.ends_with('%') => "zone must be a non-empty string".into(),
+                Some(b':') => "invalid IPv6 address".into(),
+                Some(b'%') => "missing IPv6 address".into(),
+                _ => "unable to parse IP".into(),
+            };
+            return Err(invalid(format!(
+                "{protocol}: invalid \"remoteDNS\" {addr} > ParseAddr({addr:?}): {reason}"
+            )));
+        }
     }
     Ok(dns)
 }
@@ -41,19 +64,25 @@ pub(super) fn masque(s: Settings, client: bool) -> Result<TypedMessage> {
         }
         return Ok(TypedMessage::pack(&masque::ClientConfig {
             server: Some(server),
-            remote_dns: remote_dns(s)?,
+            remote_dns: remote_dns(s, "MASQUE")?,
         }));
     }
     let mut emails = HashSet::new();
     let mut users = Vec::new();
     for user in s.users()? {
         let email = user.text("email")?;
-        if email.is_empty() || email.contains(':') || !emails.insert(email.to_lowercase()) {
-            return Err(invalid("MASQUE: invalid or duplicate \"email\""));
+        if email.is_empty() {
+            return Err(invalid("MASQUE: \"email\" is empty"));
+        }
+        if email.contains(':') {
+            return Err(invalid(format!("MASQUE: invalid \"email\" {email}")));
         }
         let pass = user.text("pass")?;
         if pass.is_empty() {
-            return Err(invalid("MASQUE: empty \"pass\""));
+            return Err(invalid(format!("MASQUE: \"pass\" of {email} is empty")));
+        }
+        if !emails.insert(email.to_lowercase()) {
+            return Err(invalid(format!("MASQUE: duplicate \"email\" {email}")));
         }
         users.push(user.user(TypedMessage::pack(&masque::Account {
             password: pass.into(),
@@ -159,7 +188,7 @@ pub(super) fn wireguard(s: Settings, is_client: bool) -> Result<TypedMessage> {
             mtu => mtu,
         },
         no_kernel_tun: s.read("noKernelTun")?,
-        dns: remote_dns(s)?,
+        dns: remote_dns(s, "WireGuard")?,
     }))
 }
 
