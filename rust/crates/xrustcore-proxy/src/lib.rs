@@ -1,8 +1,9 @@
 //! Wire codecs and asynchronous proxy handlers for Xray protocols.
 //!
 //! This crate contains framing and header codecs for VLESS, VMess, Trojan,
-//! SOCKS4/4a/5 and HTTP/1.x proxy messages, plus asynchronous SOCKS5/HTTP
-//! handlers and the connector abstraction.
+//! Shadowsocks legacy AEAD, Shadowsocks 2022 (SIP022), SOCKS4/4a/5 and
+//! HTTP/1.x proxy messages, plus asynchronous SOCKS5/HTTP handlers and the
+//! connector abstraction.
 
 #![cfg_attr(
     not(test),
@@ -11,6 +12,8 @@
 
 pub mod connector;
 pub mod http;
+pub mod shadowsocks;
+pub mod shadowsocks_2022;
 pub mod socks;
 pub mod trojan;
 pub mod vless;

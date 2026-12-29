@@ -46,6 +46,9 @@ aes = { version = "0.9", default-features = false }
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
 async-trait = "0.1"
 base64 = { version = "0.23", default-features = false, features = ["std"] }
+blake3 = { version = "1.8", default-features = false, features = ["std", "pure"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
+hkdf = { version = "0.13", default-features = false }
 bytes = "1"
 clap = "4"
 fastrand = "2"
