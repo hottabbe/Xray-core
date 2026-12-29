@@ -18,7 +18,7 @@ fn both_version_forms_report_the_workspace_release() {
 
 #[test]
 fn invalid_invocations_report_usage_on_stderr() {
-    for args in [&[][..], &["run"], &["version", "extra"]] {
+    for args in [&[][..], &["run", "-h"], &["version", "extra"]] {
         let output = Command::new(env!("CARGO_BIN_EXE_xrustcore"))
             .args(args)
             .output()

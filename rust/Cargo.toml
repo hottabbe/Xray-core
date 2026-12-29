@@ -8,6 +8,7 @@ members = [
     "crates/xrustcore-dns",
     "crates/xrustcore-geodata",
     "crates/xrustcore-router",
+    "crates/xrustcore-runtime",
     "crates/xrustcore-session",
     "crates/xrustcore-util",
     "crates/xrustcore-config",
@@ -26,13 +27,16 @@ license = "MPL-2.0"
 publish = false
 
 [workspace.dependencies]
+xrustcore-apps = { path = "crates/xrustcore-apps" }
 xrustcore-config = { path = "crates/xrustcore-config" }
 xrustcore-core = { path = "crates/xrustcore-core" }
 xrustcore-dns = { path = "crates/xrustcore-dns" }
 xrustcore-geodata = { path = "crates/xrustcore-geodata" }
 xrustcore-net = { path = "crates/xrustcore-net" }
 xrustcore-proto = { path = "crates/xrustcore-proto" }
+xrustcore-proxy = { path = "crates/xrustcore-proxy" }
 xrustcore-router = { path = "crates/xrustcore-router" }
+xrustcore-runtime = { path = "crates/xrustcore-runtime" }
 xrustcore-session = { path = "crates/xrustcore-session" }
 xrustcore-transport = { path = "crates/xrustcore-transport" }
 xrustcore-util = { path = "crates/xrustcore-util" }

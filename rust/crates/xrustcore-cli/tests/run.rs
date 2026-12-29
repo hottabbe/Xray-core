@@ -225,7 +225,6 @@ fn run_usage_and_flag_errors() {
         &["run", "-test", "config.json"],
         &["run", "-test=maybe"],
         &["run", "-unknown"],
-        &["run", "-test=false"],
     ] {
         let output = cli(dir.path()).args(args).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{args:?}");

@@ -1,0 +1,434 @@
+use std::{
+    collections::{HashMap, HashSet},
+    net::{IpAddr, Ipv4Addr},
+    sync::Arc,
+    time::Duration,
+};
+
+use xrustcore_apps::{
+    log::{DnsOutput, Level, LogConfig, LogOutput},
+    stats::StatsRegistry,
+};
+use xrustcore_net::{Address, Destination, ListenOptions, Network, Port};
+use xrustcore_proto::{
+    Name, TypedMessage,
+    xray::{
+        app::{
+            self, log::LogType, policy::system_policy::Stats, proxyman::ReceiverConfig,
+            proxyman::SenderConfig,
+        },
+        common::{
+            log::Severity,
+            net::{IpOrDomain, PortRange, ip_or_domain},
+        },
+        core::{Config, InboundHandlerConfig, OutboundHandlerConfig},
+        proxy::{freedom, http, socks},
+        transport::internet::{SocketConfig, StreamConfig, headers::noop::ConnectionConfig},
+    },
+};
+use xrustcore_proxy::{
+    http::server::HttpServerConfig,
+    socks::server::{SocksAuth, SocksServerConfig},
+};
+use xrustcore_transport::{MemoryStreamConfig, TransportSettings, unified_protocol_name};
+
+use crate::{
+    RuntimeError, SettingsResult,
+    dispatch::{Dispatcher, Outbound, OutboundHandler},
+    inbound::{InboundConfig, Protocol},
+    routing,
+    stats::Traffic,
+};
+
+pub(crate) struct RuntimeConfig {
+    pub(crate) inbounds: Vec<Arc<InboundConfig>>,
+    pub(crate) dispatcher: Arc<Dispatcher>,
+    pub(crate) log: LogConfig,
+    pub(crate) stats: Option<Arc<StatsRegistry>>,
+}
+
+impl RuntimeConfig {
+    pub(crate) fn parse(config: &Config) -> Result<Self, RuntimeError> {
+        let apps = Apps::parse(&config.app)?;
+        let stats = apps.stats.then(|| Arc::new(StatsRegistry::new()));
+        let system = apps
+            .policy
+            .as_ref()
+            .and_then(|policy| policy.system.as_ref())
+            .and_then(|system| system.stats)
+            .unwrap_or_default();
+        let mut inbounds = Vec::new();
+        let mut inbound_tags = HashSet::new();
+        for inbound in &config.inbound {
+            if !inbound.tag.is_empty() && !inbound_tags.insert(&inbound.tag) {
+                return Err(RuntimeError::Config(format!(
+                    "duplicate inbound tag {:?}",
+                    inbound.tag
+                )));
+            }
+            let config = scoped("inbound", &inbound.tag, || {
+                parse_inbound(inbound, apps.policy.as_ref(), stats.as_deref(), &system)
+            })?;
+            inbounds.push(Arc::new(config));
+        }
+        let mut outbounds = Vec::new();
+        let mut outbound_tags = HashMap::new();
+        let mut ordered_tags = Vec::new();
+        for outbound in &config.outbound {
+            if !outbound.tag.is_empty() {
+                if outbound_tags
+                    .insert(outbound.tag.clone(), outbounds.len())
+                    .is_some()
+                {
+                    return Err(RuntimeError::Config(format!(
+                        "duplicate outbound tag {:?}",
+                        outbound.tag
+                    )));
+                }
+                ordered_tags.push(outbound.tag.clone());
+            }
+            let parsed = scoped("outbound", &outbound.tag, || {
+                parse_outbound(outbound, stats.as_deref(), &system)
+            })?;
+            outbounds.push(parsed);
+        }
+        if !inbounds.is_empty() && outbounds.is_empty() {
+            return Err(RuntimeError::Config(
+                "proxy inbounds require at least one outbound".into(),
+            ));
+        }
+        let router = apps
+            .router
+            .map(|config| routing::compile(config, ordered_tags))
+            .transpose()?
+            .flatten();
+        Ok(Self {
+            dispatcher: Arc::new(Dispatcher::new(outbounds, outbound_tags, router)),
+            inbounds,
+            log: apps.log.unwrap_or_default(),
+            stats,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Apps {
+    log: Option<LogConfig>,
+    stats: bool,
+    policy: Option<app::policy::Config>,
+    router: Option<app::router::Config>,
+}
+
+impl Apps {
+    fn parse(apps: &[TypedMessage]) -> Result<Self, RuntimeError> {
+        let mut result = Self::default();
+        let mut types = HashSet::new();
+        for message in apps {
+            let name = message.r#type.as_str();
+            if !types.insert(name) {
+                return Err(RuntimeError::Config(format!(
+                    "duplicate application {name:?}"
+                )));
+            }
+            scoped("application", name, || {
+                match name {
+                    "xray.app.log.Config" => result.log = Some(parse_log(message.unpack()?)?),
+                    "xray.app.router.Config" => result.router = Some(message.unpack()?),
+                    "xray.app.policy.Config" => result.policy = Some(message.unpack()?),
+                    "xray.app.stats.Config" => {
+                        message.unpack::<app::stats::Config>()?;
+                        result.stats = true;
+                    }
+                    "xray.app.proxyman.InboundConfig" => {
+                        message.unpack::<app::proxyman::InboundConfig>()?;
+                    }
+                    "xray.app.proxyman.OutboundConfig" => {
+                        message.unpack::<app::proxyman::OutboundConfig>()?;
+                    }
+                    "xray.app.dispatcher.Config" => {
+                        message.unpack::<app::dispatcher::Config>()?;
+                    }
+                    // Apps outside the M2 data path are not started.
+                    _ => {}
+                }
+                Ok(())
+            })?;
+        }
+        Ok(result)
+    }
+}
+
+pub(crate) fn scoped<T>(
+    kind: &str,
+    name: &str,
+    parse: impl FnOnce() -> SettingsResult<T>,
+) -> Result<T, RuntimeError> {
+    parse().map_err(|error| RuntimeError::Config(format!("{kind} {name:?}: {error}")))
+}
+
+fn parse_log(config: app::log::Config) -> SettingsResult<LogConfig> {
+    fn output(kind: i32, path: String) -> SettingsResult<LogOutput> {
+        Ok(match LogType::try_from(kind)? {
+            LogType::None => LogOutput::Disabled,
+            LogType::Console => LogOutput::Stdout,
+            LogType::File => LogOutput::File(path.into()),
+            LogType::Event => return Err("unsupported event log output".into()),
+        })
+    }
+    let level = match Severity::try_from(config.error_log_level)? {
+        Severity::Unknown => Level::None,
+        Severity::Error => Level::Error,
+        Severity::Warning => Level::Warning,
+        Severity::Info => Level::Info,
+        Severity::Debug => Level::Debug,
+    };
+    Ok(LogConfig {
+        level,
+        access: output(config.access_log_type, config.access_log_path)?,
+        error: output(config.error_log_type, config.error_log_path)?,
+        dns: if config.enable_dns_log {
+            DnsOutput::Access
+        } else {
+            DnsOutput::Disabled
+        },
+        mask: config.mask_address.parse()?,
+    })
+}
+
+fn parse_inbound(
+    inbound: &InboundHandlerConfig,
+    policy: Option<&app::policy::Config>,
+    stats: Option<&StatsRegistry>,
+    system: &Stats,
+) -> SettingsResult<InboundConfig> {
+    let settings = inbound
+        .proxy_settings
+        .as_ref()
+        .ok_or("missing proxy_settings")?;
+    let protocol = match settings.r#type.as_str() {
+        "xray.proxy.socks.ServerConfig" => {
+            let config = settings.unpack::<socks::ServerConfig>()?;
+            if config.udp_enabled {
+                return Err("unsupported SOCKS UDP listener".into());
+            }
+            let mut server = SocksServerConfig {
+                auth: match socks::AuthType::try_from(config.auth_type)? {
+                    socks::AuthType::NoAuth => SocksAuth::None,
+                    socks::AuthType::Password => SocksAuth::UsernamePassword(config.accounts),
+                },
+                ..SocksServerConfig::default()
+            };
+            if let Some(timeout) = handshake(policy, config.user_level) {
+                server.handshake_timeout = timeout;
+            }
+            Protocol::Socks(server)
+        }
+        "xray.proxy.http.ServerConfig" => {
+            let config = settings.unpack::<http::ServerConfig>()?;
+            let mut server = HttpServerConfig {
+                accounts: config.accounts,
+                allow_transparent: config.allow_transparent,
+                ..HttpServerConfig::default()
+            };
+            if let Some(timeout) = handshake(policy, config.user_level) {
+                server.handshake_timeout = timeout;
+            }
+            Protocol::Http(server)
+        }
+        other => return Err(format!("unsupported inbound protocol {other:?}").into()),
+    };
+
+    let receiver = inbound
+        .receiver_settings
+        .as_ref()
+        .ok_or("missing receiver_settings")?
+        .unpack::<ReceiverConfig>()?;
+    if receiver.receive_original_destination {
+        return Err("unsupported original destination capture".into());
+    }
+    if receiver
+        .sniffing_settings
+        .is_some_and(|settings| settings.enabled)
+    {
+        return Err("unsupported inbound sniffing".into());
+    }
+    let address = match receiver.listen {
+        None => Address::Ipv4(Ipv4Addr::UNSPECIFIED),
+        Some(IpOrDomain {
+            address: Some(ip_or_domain::Address::Domain(domain)),
+        }) if domain == "localhost" => Address::Ipv4(Ipv4Addr::LOCALHOST),
+        Some(
+            address @ IpOrDomain {
+                address: Some(ip_or_domain::Address::Ip(_)),
+            },
+        ) => parse_address(address)?,
+        Some(_) => {
+            return Err("unsupported listen address: expected an IP literal or localhost".into());
+        }
+    };
+    let mut ports = receiver.port_list.ok_or("missing TCP listen ports")?;
+    if ports.range.is_empty() {
+        // The text schema encodes numeric port 0 as a present, empty list.
+        ports.range.push(PortRange::default());
+    }
+    let mut endpoints = Vec::new();
+    let mut seen = HashSet::new();
+    for range in ports.range {
+        let from = Port::try_from(range.from)?.get();
+        let to = Port::try_from(range.to)?.get();
+        if from > to {
+            return Err(format!("invalid TCP port range {from}-{to}").into());
+        }
+        for port in from..=to {
+            if seen.insert(port) {
+                endpoints.push(Destination::new(
+                    Network::Tcp,
+                    address.clone(),
+                    Port::new(port),
+                )?);
+            }
+        }
+    }
+    Ok(InboundConfig {
+        tag: inbound.tag.clone(),
+        protocol,
+        endpoints,
+        options: parse_stream(receiver.stream_settings, true)?,
+        traffic: Traffic::inbound(stats, &inbound.tag, system),
+    })
+}
+
+fn handshake(policy: Option<&app::policy::Config>, level: u32) -> Option<Duration> {
+    let timeout = policy?.level.get(&level)?.timeout.as_ref()?.handshake?;
+    Some(Duration::from_secs(timeout.value.into()))
+}
+
+fn parse_outbound(
+    outbound: &OutboundHandlerConfig,
+    stats: Option<&StatsRegistry>,
+    system: &Stats,
+) -> SettingsResult<Outbound> {
+    if let Some(sender) = &outbound.sender_settings {
+        let sender = sender.unpack::<SenderConfig>()?;
+        parse_stream(sender.stream_settings, false)?;
+        if sender.via.is_some() || !sender.via_cidr.is_empty() || sender.target_strategy != 0 {
+            return Err("unsupported outbound sendThrough or targetStrategy".into());
+        }
+    }
+    let settings = outbound
+        .proxy_settings
+        .as_ref()
+        .ok_or("missing proxy_settings")?;
+    if settings.r#type != freedom::Config::full_name() {
+        return Err(format!("unsupported outbound protocol {:?}", settings.r#type).into());
+    }
+    let config = settings.unpack::<freedom::Config>()?;
+    if config.domain_strategy != 0 || config.fragment.is_some() || !config.noises.is_empty() {
+        return Err("unsupported Freedom domain strategy, fragment or noises".into());
+    }
+    let handler = match config.firewall.as_slice() {
+        [] => {
+            let mut address = None;
+            let mut port = Port::default();
+            if let Some(override_) = config.destination_override {
+                let server = override_
+                    .server
+                    .ok_or("missing Freedom redirect endpoint")?;
+                address = server
+                    .address
+                    .map(parse_address)
+                    .transpose()?
+                    .filter(|addr| {
+                        !matches!(addr, Address::Ipv4(ip) if ip.is_unspecified())
+                            && !matches!(addr, Address::Ipv6(ip) if ip.is_unspecified())
+                    });
+                port = Port::try_from(server.port)?;
+            }
+            OutboundHandler::Freedom { address, port }
+        }
+        [rule]
+            if config.destination_override.is_none()
+                && rule.action == i32::from(freedom::RuleAction::Block)
+                && rule.networks.is_empty()
+                && rule.port_list.is_none()
+                && rule.ip.is_empty()
+                && rule.delay == Some(freedom::Range::default())
+                && rule.log_level == Some(Severity::Unknown.into())
+                && rule.reply.as_ref().is_none_or(|reply| {
+                    matches!(reply.r#type.as_str(), "" | "none")
+                        && reply.custom_response_data.is_empty()
+                }) =>
+        {
+            // Current Go and Rust schema builders encode blackhole as this rule.
+            OutboundHandler::Blackhole
+        }
+        _ => return Err(
+            "unsupported Freedom firewall or blackhole response (only immediate drop is supported)"
+                .into(),
+        ),
+    };
+    Ok(Outbound {
+        tag: outbound.tag.clone(),
+        handler,
+        traffic: Traffic::outbound(stats, &outbound.tag, system),
+    })
+}
+
+fn parse_stream(config: Option<StreamConfig>, inbound: bool) -> SettingsResult<ListenOptions> {
+    let config = config.unwrap_or_default();
+    if !matches!(config.security_type.as_str(), "" | "none") {
+        return Err(format!("unsupported security {:?}", config.security_type).into());
+    }
+    let protocol = unified_protocol_name(&config.protocol_name);
+    if protocol != "raw" {
+        return Err(format!("unsupported transport {protocol:?}").into());
+    }
+    let stream = MemoryStreamConfig::try_from(config)?;
+    if stream.address.is_some() || stream.port.get() != 0 || stream.quic_params.is_some() {
+        return Err("unsupported RAW stream endpoint or QUIC settings".into());
+    }
+    if !stream.finalmask.tcp.is_empty() || !stream.finalmask.udp.is_empty() {
+        return Err("unsupported RAW FinalMask".into());
+    }
+    if let Some(TransportSettings::Raw(raw)) = stream.transport_settings {
+        if raw.accept_proxy_protocol {
+            return Err("unsupported RAW acceptProxyProtocol".into());
+        }
+        if let Some(header) = raw.header_settings {
+            if header.r#type != ConnectionConfig::full_name() {
+                return Err("unsupported RAW header".into());
+            }
+            header.unpack::<ConnectionConfig>()?;
+        }
+    }
+    let socket = stream.sockopt.unwrap_or_default();
+    let ipv6_only = inbound && socket.v6only;
+    if socket
+        != (SocketConfig {
+            v6only: ipv6_only,
+            ..SocketConfig::default()
+        })
+    {
+        return Err("unsupported RAW sockopt".into());
+    }
+    Ok(ListenOptions { ipv6_only })
+}
+
+pub(crate) fn parse_ip(bytes: &[u8]) -> SettingsResult<IpAddr> {
+    match bytes {
+        [a, b, c, d] => Ok(IpAddr::from([*a, *b, *c, *d])),
+        _ => {
+            let octets: [u8; 16] = bytes
+                .try_into()
+                .map_err(|_| "expected 4 or 16 IP address bytes")?;
+            Ok(IpAddr::from(octets))
+        }
+    }
+}
+
+fn parse_address(address: IpOrDomain) -> SettingsResult<Address> {
+    match address.address.ok_or("missing IP or domain")? {
+        ip_or_domain::Address::Ip(ip) => Ok(Address::from(parse_ip(&ip)?)),
+        ip_or_domain::Address::Domain(domain) => Ok(Address::parse_host(&domain)?),
+    }
+}

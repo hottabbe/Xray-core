@@ -1,0 +1,385 @@
+use std::{net::SocketAddr, time::Duration};
+
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    task::JoinSet,
+    time::timeout,
+};
+use xrustcore_config::{ConfigValue, build_config};
+use xrustcore_proto::TypedMessage;
+use xrustcore_proxy::socks::{
+    Socks5ReplyCode, SocksCommand, SocksRequest, decode_reply, encode_request,
+};
+use xrustcore_runtime::{BoundInbound, Runtime};
+
+const LIMIT: Duration = Duration::from_secs(5);
+
+fn runtime(value: Value) -> Runtime {
+    Runtime::from_config_value(&ConfigValue::Json(value)).unwrap()
+}
+
+async fn listener() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").await.unwrap()
+}
+
+async fn socks(proxy: SocketAddr, auth: bool, target: &str) -> (TcpStream, Socks5ReplyCode) {
+    let mut client = TcpStream::connect(proxy).await.unwrap();
+    client.write_all(&[5, 2, 0, 2]).await.unwrap();
+    let mut method = [0; 2];
+    client.read_exact(&mut method).await.unwrap();
+    assert_eq!(method, [5, if auth { 2 } else { 0 }]);
+    if auth {
+        client.write_all(b"\x01\x04user\x04pass").await.unwrap();
+        client.read_exact(&mut method).await.unwrap();
+        assert_eq!(method, [1, 0]);
+    }
+    let mut request = Vec::new();
+    encode_request(
+        &SocksRequest {
+            command: SocksCommand::Connect,
+            destination: target.parse().unwrap(),
+        },
+        &mut request,
+    )
+    .unwrap();
+    client.write_all(&request).await.unwrap();
+    let mut reply = [0; 10];
+    client.read_exact(&mut reply).await.unwrap();
+    let (reply, _) = decode_reply(&reply).unwrap();
+    (client, reply.code)
+}
+
+async fn echo(stream: TcpStream) {
+    let (mut read, mut write) = stream.into_split();
+    tokio::io::copy(&mut read, &mut write).await.unwrap();
+    // Data in the reverse direction after EOF from the original client.
+    write.write_all(b"!").await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn socks_password_concurrent_connections_half_close_and_stats() {
+    timeout(LIMIT, async {
+        let target = listener().await;
+        let target_addr = target.local_addr().unwrap();
+        let runtime = runtime(json!({
+            "inbounds": [{
+                "tag":"socks", "listen":"localhost", "port":0, "protocol":"socks",
+                "settings":{"auth":"password","accounts":[{"user":"user","pass":"pass"}]},
+                "streamSettings":{"network":"tcp","security":"none","tcpSettings":{"header":{"type":"none"}}}
+            }],
+            "outbounds":[{"tag":"direct","protocol":"freedom"}],
+            "stats":{},
+            "policy":{"system":{
+                "statsInboundUplink":true, "statsInboundDownlink":true,
+                "statsOutboundUplink":true, "statsOutboundDownlink":true
+            }}
+        }));
+        runtime.start().await.unwrap();
+        let [bound]: [BoundInbound; 1] = runtime.local_addrs().try_into().unwrap();
+        assert_eq!(bound.tag, "socks");
+        let mut clients = JoinSet::new();
+        let mut origins = JoinSet::new();
+        for id in 0..8 {
+            clients.spawn(async move {
+                let (mut stream, status) = socks(bound.addr, true, &target_addr.to_string()).await;
+                assert_eq!(status, Socks5ReplyCode::Success);
+                stream.write_all(&[id]).await.unwrap();
+                stream.shutdown().await.unwrap();
+                let mut received = Vec::new();
+                stream.read_to_end(&mut received).await.unwrap();
+                assert_eq!(received, [id, b'!']);
+            });
+        }
+        for _ in 0..8 {
+            origins.spawn(echo(target.accept().await.unwrap().0));
+        }
+        while let Some(result) = clients.join_next().await {
+            result.unwrap();
+        }
+        while let Some(result) = origins.join_next().await {
+            result.unwrap();
+        }
+        let stats = runtime.stats().unwrap().snapshot();
+        assert_eq!(stats["outbound>>>direct>>>traffic>>>uplink"], 8);
+        assert_eq!(stats["outbound>>>direct>>>traffic>>>downlink"], 16);
+        assert!(stats["inbound>>>socks>>>traffic>>>uplink"] > 8);
+        assert!(stats["inbound>>>socks>>>traffic>>>downlink"] > 16);
+        runtime.shutdown().await.unwrap();
+        assert!(runtime.local_addrs().is_empty());
+        TcpListener::bind(bound.addr).await.unwrap();
+        runtime.close().await.unwrap();
+        assert!(runtime.start().await.is_err());
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn http_basic_connect_and_absolute_get() {
+    timeout(LIMIT, async {
+        let target = listener().await;
+        let addr = target.local_addr().unwrap();
+        let runtime = runtime(json!({
+            "inbounds":[{"listen":"127.0.0.1","port":0,"protocol":"http",
+                "settings":{"accounts":[{"user":"user","pass":"pass"}]}}],
+            "outbounds":[{"protocol":"freedom"}]
+        }));
+        runtime.start().await.unwrap();
+        let proxy = runtime.local_addrs()[0].addr;
+        let mut rejected = TcpStream::connect(proxy).await.unwrap();
+        rejected
+            .write_all(format!("CONNECT {addr} HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        rejected.read_to_end(&mut response).await.unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 407 "));
+
+        let origin = tokio::spawn(async move {
+            echo(target.accept().await.unwrap().0).await;
+            let mut plain = BufReader::new(target.accept().await.unwrap().0);
+            let head = read_head(&mut plain).await;
+            assert!(head.starts_with("GET /hello?q=1 HTTP/1.1\r\n"), "{head}");
+            assert!(!head.to_ascii_lowercase().contains("proxy-authorization"));
+            plain
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+                .await
+                .unwrap();
+        });
+        let auth = "Proxy-Authorization: Basic dXNlcjpwYXNz";
+        let mut tunnel = BufReader::new(TcpStream::connect(proxy).await.unwrap());
+        tunnel
+            .get_mut()
+            .write_all(
+                format!("CONNECT {addr} HTTP/1.1\r\nHost: {addr}\r\n{auth}\r\n\r\nping").as_bytes(),
+            )
+            .await
+            .unwrap();
+        assert!(read_head(&mut tunnel).await.starts_with("HTTP/1.1 200 "));
+        let mut ping = [0; 4];
+        tunnel.read_exact(&mut ping).await.unwrap();
+        assert_eq!(&ping, b"ping");
+        tunnel.get_mut().shutdown().await.unwrap();
+        let mut tail = Vec::new();
+        tunnel.read_to_end(&mut tail).await.unwrap();
+        assert_eq!(tail, b"!");
+
+        let mut client = TcpStream::connect(proxy).await.unwrap();
+        client
+            .write_all(
+                format!("GET http://{addr}/hello?q=1 HTTP/1.1\r\nHost: {addr}\r\n{auth}\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 200 "));
+        assert!(response.ends_with(b"\r\n\r\nhello"));
+        origin.await.unwrap();
+        runtime.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+async fn read_head(stream: &mut BufReader<TcpStream>) -> String {
+    let mut head = String::new();
+    loop {
+        let before = head.len();
+        assert_ne!(
+            stream.read_line(&mut head).await.unwrap(),
+            0,
+            "unexpected EOF"
+        );
+        if &head[before..] == "\r\n" {
+            return head;
+        }
+    }
+}
+
+#[tokio::test]
+async fn routing_cidr_port_network_and_tags_then_untagged_default() {
+    timeout(LIMIT, async {
+        let target = listener().await;
+        let destination = target.local_addr().unwrap();
+        let config = build_config(&ConfigValue::Json(json!({
+            "inbounds":[
+                {"listen":"127.0.0.1","port":0,"tag":"denied","protocol":"socks"},
+                {"listen":"127.0.0.1","port":0,"tag":"allowed","protocol":"socks"}
+            ],
+            "outbounds":[{"protocol":"freedom"},{"tag":"drop","protocol":"blackhole"}],
+            "routing":{"rules":[{
+                "inboundTag":["denied"],"ip":["127.0.0.0/8"],"source":["127.0.0.1"],
+                "port":destination.port(),"network":"tcp","outboundTag":"drop"
+            }]}
+        })))
+        .unwrap();
+        let runtime = Runtime::from_proto(&config).unwrap();
+        runtime.start().await.unwrap();
+        let addresses = runtime.local_addrs();
+        let (mut blocked, status) = socks(addresses[0].addr, false, &destination.to_string()).await;
+        assert_eq!(status, Socks5ReplyCode::GeneralFailure);
+        assert_eq!(blocked.read(&mut [0]).await.unwrap(), 0);
+        let (mut allowed, status) = socks(addresses[1].addr, false, &destination.to_string()).await;
+        assert_eq!(status, Socks5ReplyCode::Success);
+        // A single accepted upstream belongs to the allowed client.
+        allowed.write_all(b"allowed").await.unwrap();
+        let (mut socket, _) = target.accept().await.unwrap();
+        let mut bytes = [0; 7];
+        socket.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"allowed");
+        runtime.close().await.unwrap();
+        assert_eq!(allowed.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn domain_routes_round_robin_to_tagged_redirects_without_resolving_original_host() {
+    timeout(LIMIT, async {
+        let first = listener().await;
+        let second = listener().await;
+        let runtime = runtime(json!({
+            "inbounds":[{"listen":"127.0.0.1","port":0,"protocol":"socks"}],
+            "outbounds":[
+                {"protocol":"blackhole"},
+                {"tag":"direct-b","protocol":"freedom","settings":{"redirect":second.local_addr().unwrap().to_string()}},
+                {"tag":"direct-a","protocol":"freedom","settings":{"redirect":first.local_addr().unwrap().to_string()}}
+            ],
+            "routing":{
+                "rules":[{"domain":["full:loopback.invalid"],"balancerTag":"pool"}],
+                "balancers":[{"tag":"pool","selector":["direct-","direct-a"],"strategy":{"type":"roundRobin"}}]
+            }
+        }));
+        runtime.start().await.unwrap();
+        for (origin, payload) in [(&first, 1), (&second, 2), (&first, 3)] {
+            let (mut client, status) = socks(runtime.local_addrs()[0].addr, false, "loopback.invalid:80").await;
+            assert_eq!(status, Socks5ReplyCode::Success);
+            let (mut server, _) = origin.accept().await.unwrap();
+            server.write_all(&[payload]).await.unwrap();
+            assert_eq!(client.read_u8().await.unwrap(), payload);
+        }
+        let (_, status) = socks(runtime.local_addrs()[0].addr, false, "unmatched.invalid:80").await;
+        assert_eq!(status, Socks5ReplyCode::GeneralFailure);
+        runtime.close().await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn occupied_port_rolls_back_earlier_binds() {
+    timeout(LIMIT, async {
+        let occupied = listener().await;
+        let first = listener().await;
+        let port = first.local_addr().unwrap().port();
+        drop(first);
+        let runtime = runtime(json!({
+            "inbounds":[
+                {"listen":"127.0.0.1","port":port,"protocol":"socks"},
+                {"listen":"127.0.0.1","port":occupied.local_addr().unwrap().port(),"tag":"busy","protocol":"http"}
+            ],
+            "outbounds":[{"protocol":"freedom"}]
+        }));
+        let error = runtime.start().await.unwrap_err().to_string();
+        assert!(error.contains("could not bind") && error.contains("busy"), "{error}");
+        assert!(runtime.local_addrs().is_empty());
+        assert!(TcpListener::bind(("127.0.0.1", port)).await.is_ok());
+        runtime.close().await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn dropping_runtime_closes_active_handshakes_and_releases_port() {
+    timeout(LIMIT, async {
+        let runtime = runtime(json!({
+            "inbounds":[{"listen":"127.0.0.1","port":0,"protocol":"socks"}],
+            "outbounds":[{"protocol":"blackhole"}]
+        }));
+        runtime.start().await.unwrap();
+        let addr = runtime.local_addrs()[0].addr;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(&[5, 1, 0]).await.unwrap();
+        let mut reply = [0; 2];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, [5, 0]);
+        drop(runtime);
+        assert_eq!(stream.read(&mut reply).await.unwrap(), 0);
+        TcpListener::bind(addr).await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn unsupported_settings_fail_before_start() {
+    for (outbound, expected) in [
+        (
+            json!({"protocol":"freedom","streamSettings":{"security":"tls"}}),
+            "unsupported security",
+        ),
+        (
+            json!({"protocol":"freedom","streamSettings":{"network":"ws"}}),
+            "unsupported transport",
+        ),
+        (
+            json!({"protocol":"socks","settings":{"address":"127.0.0.1","port":1080}}),
+            "unsupported outbound protocol",
+        ),
+        (
+            json!({"protocol":"freedom","settings":{"firewall":[{"action":"block","ip":["127.0.0.1"]}]}}),
+            "unsupported Freedom firewall",
+        ),
+    ] {
+        let config = ConfigValue::Json(json!({"outbounds":[outbound]}));
+        let error = Runtime::from_config_value(&config)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains(expected), "{error}");
+    }
+    let config = ConfigValue::Json(json!({
+        "inbounds":[{"port":0,"protocol":"socks","settings":{"udp":true}}],
+        "outbounds":[{"protocol":"freedom"}]
+    }));
+    let error = Runtime::from_config_value(&config)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("unsupported SOCKS UDP"), "{error}");
+}
+
+#[test]
+fn malformed_proto_and_missing_route_target_fail_before_start() {
+    let mut config = build_config(&ConfigValue::Json(json!({
+        "outbounds":[{"tag":"direct","protocol":"freedom"}]
+    })))
+    .unwrap();
+    config.outbound[0].proxy_settings = Some(TypedMessage {
+        r#type: "xray.proxy.freedom.Config".into(),
+        value: vec![0x80],
+    });
+    let error = Runtime::from_proto(&config).err().unwrap().to_string();
+    assert!(error.contains("invalid protobuf payload"), "{error}");
+    let config = ConfigValue::Json(json!({
+        "outbounds":[{"tag":"direct","protocol":"freedom"}],
+        "routing":{"rules":[{"inboundTag":["one"],"outboundTag":"absent"}]}
+    }));
+    let error = Runtime::from_config_value(&config)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("unknown outbound tag \"absent\""), "{error}");
+
+    let config = ConfigValue::Json(json!({
+        "outbounds":[{"tag":"direct","protocol":"freedom"}],
+        "routing":{"rules":[{"network":"tcp","port":"","outboundTag":"direct"}]}
+    }));
+    let error = Runtime::from_config_value(&config)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("empty routing port list"), "{error}");
+}
