@@ -14,10 +14,12 @@ base64.workspace = true
 blake3 = { workspace = true, features = ["zeroize"] }
 chacha20poly1305 = { workspace = true, features = ["zeroize"] }
 ctr.workspace = true
+fastrand.workspace = true
 getrandom.workspace = true
 hkdf.workspace = true
 md-5.workspace = true
 ml-kem.workspace = true
+quinn-proto.workspace = true
 sha1.workspace = true
 sha2.workspace = true
 sha3.workspace = true
@@ -33,6 +35,7 @@ xrustcore-util.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["net", "rt"] }
