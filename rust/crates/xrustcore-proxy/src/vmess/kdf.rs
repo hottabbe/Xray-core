@@ -37,6 +37,8 @@ pub const KDF_SALT_CONST_VMESS_HEADER_PAYLOAD_LENGTH_AEAD_IV: &str =
     "VMess Header AEAD Nonce_Length";
 /// Constant appended to UUID bytes when deriving the 16-byte VMess command key.
 pub const VMESS_CMD_KEY_SALT: &str = "c48619fe-8f02-49e0-b9e9-edf763e17e21";
+/// KDF path for the `AuthenticatedLength` chunk-length AEAD key.
+pub const KDF_SALT_CONST_AUTHENTICATED_LENGTH: &str = "auth_len";
 
 const HMAC_BLOCK_SIZE: usize = 64;
 

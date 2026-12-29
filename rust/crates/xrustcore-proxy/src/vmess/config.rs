@@ -1,0 +1,523 @@
+//! VMess user, client and server configuration types.
+//!
+//! Conversions from `xray.proxy.vmess.{inbound,outbound}.Config` unpack the
+//! generic `xray.common.protocol.User.account` payload as
+//! `xray.proxy.vmess.Account`, parse UUIDs with Go `uuid.ParseString`
+//! semantics (`xrustcore_util::Uuid::parse_xray`) and map client security and
+//! experiment flags (`AuthenticatedLength`, `NoTerminationSignal`).
+
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+
+use xrustcore_net::{Address, AddressError, Destination, Network, Port};
+use xrustcore_proto::{
+    TypedMessageError,
+    xray::{
+        common::{
+            net::{IpOrDomain, ip_or_domain},
+            protocol::{SecurityType as ProtoSecurityType, User as ProtoUser},
+        },
+        proxy::vmess::{self as vmess_proto, inbound as proto_inbound, outbound as proto_outbound},
+    },
+};
+
+use super::replay::{
+    AUTH_ID_REPLAY_TTL_SECS, DEFAULT_REPLAY_CAPACITY, ReplayCache, SESSION_HISTORY_TTL_SECS,
+    VmessSessionId,
+};
+use super::{RequestOption, SecurityType, VmessError, cmd_key_from_bytes};
+use crate::{DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_RELAY_TIMEOUT};
+
+/// A configured VMess user.
+///
+/// VMess identifies users by a 16-byte UUID; `alterId` belongs to the removed
+/// legacy MD5 authentication and is intentionally absent.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VmessUser {
+    /// Raw 16-byte user UUID.
+    pub id: [u8; 16],
+    /// Optional account email label.
+    pub email: Option<String>,
+    /// User policy level.
+    pub level: u32,
+}
+
+impl VmessUser {
+    /// Creates a user from raw UUID bytes or a parsed [`super::Uuid`].
+    pub fn new(id: impl Into<[u8; 16]>) -> Self {
+        Self {
+            id: id.into(),
+            email: None,
+            level: 0,
+        }
+    }
+
+    /// Creates a user from a parsed UUID.
+    pub fn from_uuid(uuid: super::Uuid) -> Self {
+        Self::new(uuid.into_bytes())
+    }
+
+    /// Parses a user identifier with Go `uuid.ParseString` semantics.
+    pub fn parse(text: &str) -> Result<Self, VmessConfigError> {
+        Ok(Self::new(parse_vmess_id(text)?))
+    }
+
+    /// Sets the account email label.
+    pub fn with_email(mut self, email: impl Into<String>) -> Self {
+        self.email = Some(email.into());
+        self
+    }
+
+    /// Sets the user policy level.
+    pub fn with_level(mut self, level: u32) -> Self {
+        self.level = level;
+        self
+    }
+
+    /// Derives the 16-byte VMess command key (`MD5(uuid || salt)`).
+    pub fn cmd_key(&self) -> [u8; 16] {
+        cmd_key_from_bytes(&self.id)
+    }
+}
+
+#[derive(Debug)]
+struct ServerReplayState {
+    auth_ids: ReplayCache<[u8; 16]>,
+    sessions: ReplayCache<VmessSessionId>,
+}
+
+impl ServerReplayState {
+    fn new(capacity: usize) -> Self {
+        Self {
+            auth_ids: ReplayCache::new(capacity),
+            sessions: ReplayCache::new(capacity),
+        }
+    }
+}
+
+/// Shared AuthID and session replay state for a [`VmessServerConfig`].
+///
+/// Clones share the same replay maps, so a configuration cloned into
+/// per-connection tasks protects all accepted connections of one inbound.
+#[derive(Clone, Debug)]
+pub struct VmessReplay {
+    state: Arc<Mutex<ServerReplayState>>,
+    capacity: usize,
+}
+
+impl Default for VmessReplay {
+    fn default() -> Self {
+        Self::new(DEFAULT_REPLAY_CAPACITY)
+    }
+}
+
+impl VmessReplay {
+    /// Creates fresh replay caches with `capacity` entries per map.
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(ServerReplayState::new(capacity))),
+            capacity,
+        }
+    }
+
+    /// Configured maximum number of entries per replay map.
+    pub const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    fn state(&self) -> MutexGuard<'_, ServerReplayState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn accept_auth_id(&self, auth_id: [u8; 16], now: i64) -> bool {
+        self.state()
+            .auth_ids
+            .check_and_insert(auth_id, now, AUTH_ID_REPLAY_TTL_SECS)
+    }
+
+    fn accept_session(&self, session: VmessSessionId, now: i64) -> bool {
+        self.state()
+            .sessions
+            .check_and_insert(session, now, SESSION_HISTORY_TTL_SECS)
+    }
+}
+
+/// Configuration for [`super::handle_vmess`].
+///
+/// Cloning the configuration shares its AuthID and session replay caches, like
+/// a runtime inbound shared between accepted connections.
+#[derive(Clone, Debug)]
+pub struct VmessServerConfig {
+    /// Accepted users. Duplicate command keys resolve to the last entry,
+    /// matching Go's map-backed `AuthIDDecoderHolder`.
+    pub users: Vec<VmessUser>,
+    /// Budget for reading the request header, dialing the target and writing
+    /// the response header; each stage receives this budget separately.
+    pub handshake_timeout: Duration,
+    /// Maximum total relay time, including after a half-close.
+    pub relay_timeout: Duration,
+    /// Shared AuthID and session replay filters.
+    pub replay: VmessReplay,
+}
+
+impl Default for VmessServerConfig {
+    fn default() -> Self {
+        Self {
+            users: Vec::new(),
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            relay_timeout: DEFAULT_RELAY_TIMEOUT,
+            replay: VmessReplay::default(),
+        }
+    }
+}
+
+impl VmessServerConfig {
+    /// Creates a configuration with the given users and default timeouts.
+    pub fn new(users: impl IntoIterator<Item = VmessUser>) -> Self {
+        Self {
+            users: users.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Sets the handshake/dial/response stage budget.
+    pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout;
+        self
+    }
+
+    /// Sets the total relay budget.
+    pub fn with_relay_timeout(mut self, timeout: Duration) -> Self {
+        self.relay_timeout = timeout;
+        self
+    }
+
+    /// Replaces the replay caches with fresh caches of `capacity` entries per
+    /// map (AuthID and session). Zero capacity rejects every authenticated
+    /// connection (fail closed).
+    pub fn with_replay_capacity(mut self, capacity: usize) -> Self {
+        self.replay = VmessReplay::new(capacity);
+        self
+    }
+
+    /// Configured capacity of each replay cache.
+    pub const fn replay_capacity(&self) -> usize {
+        self.replay.capacity()
+    }
+
+    /// Records an AuthID and returns `true` if it was new within the window.
+    pub(crate) fn accept_auth_id(&self, auth_id: [u8; 16], now: i64) -> bool {
+        self.replay.accept_auth_id(auth_id, now)
+    }
+
+    /// Records a `(user, key, iv)` session and returns `true` if it was new.
+    pub(crate) fn accept_session(&self, session: VmessSessionId, now: i64) -> bool {
+        self.replay.accept_session(session, now)
+    }
+}
+
+/// Default client option bits matching Go VMess outbound for AES/ChaCha:
+/// `ChunkStream | ChunkMasking | GlobalPadding` (`0x0d`).
+pub const fn default_client_option() -> RequestOption {
+    RequestOption::from_bits(
+        RequestOption::CHUNK_STREAM.bits()
+            | RequestOption::CHUNK_MASKING.bits()
+            | RequestOption::GLOBAL_PADDING.bits(),
+    )
+}
+
+/// Configuration for [`super::connect_vmess`].
+#[derive(Clone, Debug)]
+pub struct VmessClientConfig {
+    /// Client user identity (only `id` is used on the wire).
+    pub user: VmessUser,
+    /// Body security type; [`SecurityType::Auto`] resolves like Go.
+    pub security: SecurityType,
+    /// Request option bits. Defaults to `ChunkStream | ChunkMasking |
+    /// GlobalPadding` like Go outbound for AES/ChaCha.
+    pub option: RequestOption,
+    /// Optional server dial endpoint parsed from the protobuf receiver.
+    pub server: Option<Destination>,
+    /// Budget for writing the request/early data and reading the response
+    /// header; each stage receives this budget separately.
+    pub handshake_timeout: Duration,
+    /// Omits the final empty body chunk on graceful shutdown (Go
+    /// `NoTerminationSignal` experiment).
+    pub no_termination_signal: bool,
+}
+
+impl Default for VmessClientConfig {
+    fn default() -> Self {
+        Self {
+            user: VmessUser::new([0; 16]),
+            security: SecurityType::Auto,
+            option: default_client_option(),
+            server: None,
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            no_termination_signal: false,
+        }
+    }
+}
+
+impl VmessClientConfig {
+    /// Creates a client configuration for raw UUID bytes or a parsed
+    /// [`super::Uuid`] with Go-compatible defaults.
+    pub fn new(id: impl Into<[u8; 16]>) -> Self {
+        Self {
+            user: VmessUser::new(id),
+            ..Self::default()
+        }
+    }
+
+    /// Creates a client configuration from a parsed UUID.
+    pub fn from_uuid(uuid: super::Uuid) -> Self {
+        Self::new(uuid.into_bytes())
+    }
+
+    /// Sets the body security type.
+    pub fn with_security(mut self, security: SecurityType) -> Self {
+        self.security = security;
+        self
+    }
+
+    /// Sets the full request option bitmask.
+    pub fn with_option(mut self, option: RequestOption) -> Self {
+        self.option = option;
+        self
+    }
+
+    /// Enables or disables SHAKE128 chunk-size masking (`ChunkMasking`).
+    pub fn with_chunk_masking(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.option.insert(RequestOption::CHUNK_MASKING);
+        } else {
+            self.option.remove(RequestOption::CHUNK_MASKING);
+        }
+        self
+    }
+
+    /// Enables or disables `GlobalPadding` (requires chunk masking).
+    pub fn with_global_padding(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.option.insert(RequestOption::GLOBAL_PADDING);
+        } else {
+            self.option.remove(RequestOption::GLOBAL_PADDING);
+        }
+        self
+    }
+
+    /// Enables or disables the `AuthenticatedLength` option bit.
+    pub fn with_authenticated_length(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.option.insert(RequestOption::AUTHENTICATED_LENGTH);
+        } else {
+            self.option.remove(RequestOption::AUTHENTICATED_LENGTH);
+        }
+        self
+    }
+
+    /// Sets the optional server dial endpoint.
+    pub fn with_server(mut self, server: Destination) -> Self {
+        self.server = Some(server);
+        self
+    }
+
+    /// Sets the handshake stage budget.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout;
+        self
+    }
+
+    /// Enables or disables Go's `NoTerminationSignal` behavior.
+    pub fn with_no_termination_signal(mut self, enabled: bool) -> Self {
+        self.no_termination_signal = enabled;
+        self
+    }
+
+    /// Returns the raw user UUID bytes.
+    pub const fn id(&self) -> &[u8; 16] {
+        &self.user.id
+    }
+
+    /// Resolves `AUTO`/validates the requested security type.
+    pub fn resolved_security(&self) -> Result<SecurityType, VmessError> {
+        self.security.resolve()
+    }
+}
+
+/// Errors returned when converting protobuf VMess configuration.
+#[derive(Debug, thiserror::Error)]
+pub enum VmessConfigError {
+    /// A user's `account` field was absent.
+    #[error("VMess user is missing an account")]
+    MissingAccount,
+    /// The account payload failed type checking or protobuf decoding.
+    #[error("invalid VMess user account: {0}")]
+    Account(#[from] TypedMessageError),
+    /// The client configuration has no `receiver` endpoint.
+    #[error("VMess client config is missing a server endpoint")]
+    MissingServer,
+    /// The client receiver has no `user`.
+    #[error("VMess server endpoint is missing a user")]
+    MissingUser,
+    /// The client receiver has no address.
+    #[error("VMess server endpoint is missing an address")]
+    MissingAddress,
+    /// An IP address payload had a length other than 4 or 16 bytes.
+    #[error("invalid VMess server endpoint IP address length {0}")]
+    InvalidIpLength(usize),
+    /// The endpoint address was malformed.
+    #[error("invalid VMess server endpoint address: {0}")]
+    Address(#[from] AddressError),
+    /// The endpoint port was zero or outside the `u16` range.
+    #[error("invalid VMess server endpoint port {0}")]
+    InvalidPort(u32),
+    /// The account ID/UUID text was invalid.
+    #[error("invalid VMess user ID {0:?}")]
+    InvalidId(String),
+    /// The protobuf security enum value is not defined.
+    #[error("unsupported VMess security type {0}")]
+    UnsupportedSecurity(i32),
+}
+
+impl TryFrom<&proto_inbound::Config> for VmessServerConfig {
+    type Error = VmessConfigError;
+
+    fn try_from(config: &proto_inbound::Config) -> Result<Self, Self::Error> {
+        let users = config
+            .user
+            .iter()
+            .map(vmess_user_from_proto)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self::new(users))
+    }
+}
+
+impl TryFrom<proto_inbound::Config> for VmessServerConfig {
+    type Error = VmessConfigError;
+
+    fn try_from(config: proto_inbound::Config) -> Result<Self, Self::Error> {
+        Self::try_from(&config)
+    }
+}
+
+impl TryFrom<&proto_outbound::Config> for VmessClientConfig {
+    type Error = VmessConfigError;
+
+    fn try_from(config: &proto_outbound::Config) -> Result<Self, Self::Error> {
+        let receiver = config
+            .receiver
+            .as_ref()
+            .ok_or(VmessConfigError::MissingServer)?;
+        let proto_user = receiver
+            .user
+            .as_ref()
+            .ok_or(VmessConfigError::MissingUser)?;
+        let account_message = proto_user
+            .account
+            .as_ref()
+            .ok_or(VmessConfigError::MissingAccount)?;
+        let account: vmess_proto::Account = account_message.unpack()?;
+        let id = parse_vmess_id(&account.id)?;
+
+        let security = match account.security_settings.as_ref() {
+            None => SecurityType::Auto,
+            Some(settings) => match ProtoSecurityType::try_from(settings.r#type) {
+                Ok(ProtoSecurityType::Unknown) => SecurityType::Unknown,
+                Ok(ProtoSecurityType::Auto) => SecurityType::Auto,
+                Ok(ProtoSecurityType::Aes128Gcm) => SecurityType::Aes128Gcm,
+                Ok(ProtoSecurityType::Chacha20Poly1305) => SecurityType::ChaCha20Poly1305,
+                Err(_) => return Err(VmessConfigError::UnsupportedSecurity(settings.r#type)),
+            },
+        };
+
+        let address = receiver
+            .address
+            .as_ref()
+            .ok_or(VmessConfigError::MissingAddress)?;
+        let address = parse_proto_address(address)?;
+        let port = u16::try_from(receiver.port)
+            .map_err(|_| VmessConfigError::InvalidPort(receiver.port))?;
+        if port == 0 {
+            return Err(VmessConfigError::InvalidPort(0));
+        }
+        let server = Destination::new(Network::Tcp, address, Port::new(port))?;
+
+        let mut user = VmessUser::new(id);
+        user.level = proto_user.level;
+        if !proto_user.email.is_empty() {
+            user.email = Some(proto_user.email.clone());
+        }
+
+        let mut option = default_client_option();
+        if account.tests_enabled.contains("AuthenticatedLength") {
+            option.insert(RequestOption::AUTHENTICATED_LENGTH);
+        }
+        let no_termination_signal = account.tests_enabled.contains("NoTerminationSignal");
+
+        Ok(Self {
+            user,
+            security,
+            option,
+            server: Some(server),
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            no_termination_signal,
+        })
+    }
+}
+
+impl TryFrom<proto_outbound::Config> for VmessClientConfig {
+    type Error = VmessConfigError;
+
+    fn try_from(config: proto_outbound::Config) -> Result<Self, Self::Error> {
+        Self::try_from(&config)
+    }
+}
+
+fn parse_vmess_id(text: &str) -> Result<[u8; 16], VmessConfigError> {
+    xrustcore_util::Uuid::parse_xray(text)
+        .map(|uuid| *uuid.as_bytes())
+        .map_err(|_| VmessConfigError::InvalidId(text.to_owned()))
+}
+
+fn vmess_user_from_proto(user: &ProtoUser) -> Result<VmessUser, VmessConfigError> {
+    let account = user
+        .account
+        .as_ref()
+        .ok_or(VmessConfigError::MissingAccount)?;
+    let account: vmess_proto::Account = account.unpack()?;
+    let id = parse_vmess_id(&account.id)?;
+    let mut parsed = VmessUser::new(id);
+    parsed.level = user.level;
+    if !user.email.is_empty() {
+        parsed.email = Some(user.email.clone());
+    }
+    Ok(parsed)
+}
+
+fn parse_proto_address(address: &IpOrDomain) -> Result<Address, VmessConfigError> {
+    match address.address.as_ref() {
+        Some(ip_or_domain::Address::Ip(bytes)) => parse_ip_bytes(bytes),
+        Some(ip_or_domain::Address::Domain(domain)) => {
+            Address::parse_host(domain).map_err(VmessConfigError::from)
+        }
+        None => Err(VmessConfigError::MissingAddress),
+    }
+}
+
+fn parse_ip_bytes(bytes: &[u8]) -> Result<Address, VmessConfigError> {
+    match bytes {
+        [a, b, c, d] => Ok(Address::from(IpAddr::V4(Ipv4Addr::new(*a, *b, *c, *d)))),
+        _ => {
+            let octets: [u8; 16] = bytes
+                .try_into()
+                .map_err(|_| VmessConfigError::InvalidIpLength(bytes.len()))?;
+            Ok(Address::from(IpAddr::V6(Ipv6Addr::from(octets))))
+        }
+    }
+}

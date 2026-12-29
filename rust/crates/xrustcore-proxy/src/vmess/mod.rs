@@ -11,15 +11,23 @@
 //! - chunk-size encoders/decoders (plain and SHAKE128 masking) with padding
 //!   length generation.
 //!
-//! Stateful body chunk streaming (AEAD chunk writer/reader, global padding
-//! application, authenticated length and packet framing), replay tracking,
-//! drainer, sessions and network I/O are intentionally left for the full
-//! VMess runtime slice.
+//! Stateful body chunk streaming ([`VmessBodyReader`], [`VmessBodyWriter`],
+//! [`VmessStream`]), bounded AuthID/session replay tracking ([`ReplayCache`],
+//! [`VmessServerConfig`]), request/response handshake sessions and
+//! asynchronous TCP server/client handlers ([`handle_vmess`], [`serve_vmess`],
+//! [`connect_vmess`]) are included as well. UDP packet framing, mux/XUDP, the
+//! legacy drainer and runtime integration are left for later slices.
 
 mod aead;
+pub mod body;
 mod chunk;
+pub mod client;
+pub mod config;
 mod header;
 mod kdf;
+pub mod replay;
+pub mod server;
+pub mod stream;
 
 use std::ops::BitOr;
 
@@ -30,9 +38,20 @@ pub use aead::{
     AUTH_ID_LEN, AuthIdData, CONNECTION_NONCE_LEN, create_auth_id, decode_auth_id,
     open_aead_request_header, seal_aead_request_header, validate_auth_id_time,
 };
+pub use body::{
+    AEAD_TAG_LEN, DecodedChunkSize, MAX_CHUNK_SIZE, VmessBodyKeys, VmessBodyReader, VmessBodyWriter,
+};
 pub use chunk::{
     CHUNK_SIZE_BYTES, ChunkSizeDecoder, ChunkSizeEncoder, MAX_PADDING_LEN, PaddingLengthGenerator,
     PlainChunkSizeParser, ShakeSizeParser,
+};
+pub use client::{
+    VmessHandshakeInputs, connect_vmess, connect_vmess_with_early_data, connect_vmess_with_inputs,
+    connect_vmess_with_inputs_and_early_data,
+};
+pub use config::{
+    VmessClientConfig, VmessConfigError, VmessReplay, VmessServerConfig, VmessUser,
+    default_client_option,
 };
 pub use header::{
     BODY_IV_LEN, BODY_KEY_LEN, MUX_DOMAIN, RequestHeader, ResponseHeader, authenticate,
@@ -43,17 +62,48 @@ pub use header::{
 pub use kdf::{
     KDF_SALT_CONST_AEAD_RESP_HEADER_LEN_IV, KDF_SALT_CONST_AEAD_RESP_HEADER_LEN_KEY,
     KDF_SALT_CONST_AEAD_RESP_HEADER_PAYLOAD_IV, KDF_SALT_CONST_AEAD_RESP_HEADER_PAYLOAD_KEY,
-    KDF_SALT_CONST_AUTH_ID_ENCRYPTION_KEY, KDF_SALT_CONST_VMESS_AEAD_KDF,
-    KDF_SALT_CONST_VMESS_HEADER_PAYLOAD_AEAD_IV, KDF_SALT_CONST_VMESS_HEADER_PAYLOAD_AEAD_KEY,
+    KDF_SALT_CONST_AUTH_ID_ENCRYPTION_KEY, KDF_SALT_CONST_AUTHENTICATED_LENGTH,
+    KDF_SALT_CONST_VMESS_AEAD_KDF, KDF_SALT_CONST_VMESS_HEADER_PAYLOAD_AEAD_IV,
+    KDF_SALT_CONST_VMESS_HEADER_PAYLOAD_AEAD_KEY,
     KDF_SALT_CONST_VMESS_HEADER_PAYLOAD_LENGTH_AEAD_IV,
     KDF_SALT_CONST_VMESS_HEADER_PAYLOAD_LENGTH_AEAD_KEY, VMESS_CMD_KEY_SALT, chacha20_poly1305_key,
     cmd_key, cmd_key_from_bytes, kdf, kdf16, response_body_iv, response_body_key,
 };
+pub use replay::{
+    AUTH_ID_REPLAY_TTL_SECS, DEFAULT_REPLAY_CAPACITY, ReplayCache, SESSION_HISTORY_TTL_SECS,
+    VmessSessionId,
+};
+pub use server::{handle_vmess, serve_vmess};
+pub use stream::{VmessReadHalf, VmessStream, VmessWriteHalf};
+
+pub(crate) fn unix_timestamp_secs() -> Result<i64, VmessError> {
+    let duration = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| VmessError::ClockUnavailable)?;
+    i64::try_from(duration.as_secs()).map_err(|_| VmessError::ClockUnavailable)
+}
 
 /// VMess protocol version byte.
 pub const VMESS_VERSION: u8 = 1;
 /// AuthID timestamp acceptance window in seconds.
 pub const AUTH_ID_TIME_WINDOW: i64 = 120;
+
+/// Maximum plaintext request header size: fixed fields (38), port + address
+/// (up to 2 + 1 + 1 + 255), 15 bytes padding and the 4-byte FNV-1a checksum.
+pub const MAX_REQUEST_PLAINTEXT_HEADER_LEN: usize = 38 + 2 + 1 + 1 + 255 + 15 + 4;
+/// Maximum AEAD request header wire size (AuthID + length block + nonce +
+/// ciphertext and tag).
+pub const MAX_REQUEST_HEADER_LEN: usize = AUTH_ID_LEN
+    + (2 + AEAD_TAG_LEN)
+    + CONNECTION_NONCE_LEN
+    + MAX_REQUEST_PLAINTEXT_HEADER_LEN
+    + AEAD_TAG_LEN;
+/// Maximum plaintext response header accepted by the client (header byte,
+/// option, command id/length and up to 255 bytes of opaque command data).
+pub const MAX_RESPONSE_PLAINTEXT_HEADER_LEN: usize = 4 + 255;
+/// Maximum AEAD response header wire size accepted by the client.
+pub const MAX_RESPONSE_HEADER_LEN: usize =
+    (2 + AEAD_TAG_LEN) + MAX_RESPONSE_PLAINTEXT_HEADER_LEN + AEAD_TAG_LEN;
 
 /// VMess security type (`protocol.SecurityType`).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -78,6 +128,48 @@ impl SecurityType {
     /// Reports whether body ciphers are defined for this security type.
     pub const fn is_supported(self) -> bool {
         matches!(self, Self::Aes128Gcm | Self::ChaCha20Poly1305)
+    }
+
+    /// Resolves client-side `AUTO` like Go
+    /// `protocol.SecurityConfig.GetSecurityType`: AES-128-GCM when AES-GCM
+    /// hardware support is detected, ChaCha20-Poly1305 otherwise.
+    ///
+    /// Wire headers always carry the resolved type; Go servers reject `AUTO`
+    /// and `UNKNOWN` (legacy `NONE`/`ZERO` cipher suites were removed from
+    /// upstream Xray and are not part of the current proto).
+    pub fn resolve(self) -> Result<Self, VmessError> {
+        match self {
+            Self::Auto => {
+                if has_aes_gcm_hardware_support() {
+                    Ok(Self::Aes128Gcm)
+                } else {
+                    Ok(Self::ChaCha20Poly1305)
+                }
+            }
+            Self::Aes128Gcm | Self::ChaCha20Poly1305 => Ok(self),
+            Self::Unknown => Err(VmessError::UnsupportedSecurity(self.as_u8())),
+        }
+    }
+}
+
+/// Mirrors Go `protocol.HasAESGCMHardwareSupport` for the common targets.
+pub fn has_aes_gcm_hardware_support() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        std::arch::is_x86_feature_detected!("aes")
+            && std::arch::is_x86_feature_detected!("pclmulqdq")
+            && std::arch::is_x86_feature_detected!("sse4.1")
+            && std::arch::is_x86_feature_detected!("ssse3")
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        (std::arch::is_aarch64_feature_detected!("aes")
+            && std::arch::is_aarch64_feature_detected!("pmull"))
+            || cfg!(target_os = "macos")
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        false
     }
 }
 
@@ -268,8 +360,8 @@ pub enum VmessError {
     /// The request header padding exceeds the 4-bit length field.
     #[error("VMess header padding of {0} bytes exceeds the 15-byte limit")]
     PaddingTooLarge(usize),
-    /// The plaintext request header does not fit into the 16-bit length field.
-    #[error("VMess request header of {0} bytes exceeds the 65535-byte limit")]
+    /// The header does not fit the 16-bit length field or the protocol limit.
+    #[error("VMess header of {0} bytes exceeds the protocol limit")]
     HeaderTooLarge(usize),
     /// The FNV-1a checksum at the end of the request header did not match.
     #[error("VMess header checksum mismatch: expected {expected:#010x}, got {actual:#010x}")]
@@ -289,6 +381,33 @@ pub enum VmessError {
     /// AEAD authentication or decryption failed.
     #[error("VMess AEAD operation failed: {0}")]
     Aead(&'static str),
+    /// The AuthID was already seen within the replay window.
+    #[error("VMess auth ID replay detected")]
+    AuthIdReplay,
+    /// The `(user, bodyKey, bodyIV)` session triple was already seen.
+    #[error("VMess session replay detected")]
+    SessionReplay,
+    /// A request option combination is not supported by the body codec.
+    #[error("invalid VMess option: {0}")]
+    InvalidOption(&'static str),
+    /// A body chunk exceeds the 8192-byte wire limit.
+    #[error("VMess chunk exceeds the 8192-byte wire limit ({0} bytes)")]
+    ChunkTooLarge(usize),
+    /// A decoded chunk size is smaller than the AEAD tag plus padding.
+    #[error("invalid VMess chunk size {0}")]
+    InvalidChunkSize(usize),
+    /// Body chunk framing/state error.
+    #[error("invalid VMess chunk stream: {0}")]
+    InvalidChunk(&'static str),
+    /// The 16-bit chunk nonce counter was exhausted.
+    #[error("VMess AEAD nonce counter overflow")]
+    NonceOverflow,
+    /// The OS random source failed.
+    #[error("OS random source failed")]
+    RandomSource,
+    /// The system clock is unavailable or outside the supported range.
+    #[error("system clock is unavailable")]
+    ClockUnavailable,
     /// An address field is invalid or cannot be represented on the wire.
     #[error(transparent)]
     Address(AddressError),

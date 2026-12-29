@@ -346,20 +346,7 @@ pub fn decode_response_header(
     let length_cipher = input
         .get(..AEAD_LENGTH_CIPHERTEXT_LEN)
         .ok_or(VmessError::Truncated)?;
-    let length_key = kdf16(
-        response_body_key,
-        &[KDF_SALT_CONST_AEAD_RESP_HEADER_LEN_KEY.as_bytes()],
-    );
-    let length_nonce = kdf12(&kdf(
-        response_body_iv,
-        &[KDF_SALT_CONST_AEAD_RESP_HEADER_LEN_IV.as_bytes()],
-    ));
-    let length_plain = aes_gcm_decrypt(&length_key, &length_nonce, length_cipher, b"")
-        .map_err(|()| VmessError::Aead("response header length"))?;
-    let length = match length_plain.as_slice() {
-        [high, low] => usize::from(u16::from_be_bytes([*high, *low])),
-        _ => return Err(VmessError::Aead("response header length")),
-    };
+    let length = open_response_header_length(response_body_key, response_body_iv, length_cipher)?;
 
     let payload_len = length
         .checked_add(AEAD_TAG_LEN)
@@ -371,6 +358,46 @@ pub fn decode_response_header(
         .get(AEAD_LENGTH_CIPHERTEXT_LEN..payload_end)
         .ok_or(VmessError::Truncated)?;
 
+    let payload =
+        open_response_header_payload(response_body_key, response_body_iv, payload_cipher)?;
+    let (header, _) = decode_response_header_plain(&payload, expected_response_header)?;
+    Ok((header, payload_end))
+}
+
+/// Decrypts the 18-byte AEAD response header length block.
+pub(crate) fn open_response_header_length(
+    response_body_key: &[u8; 16],
+    response_body_iv: &[u8; 16],
+    length_cipher: &[u8],
+) -> Result<usize, VmessError> {
+    if length_cipher.len() != AEAD_LENGTH_CIPHERTEXT_LEN {
+        return Err(VmessError::Truncated);
+    }
+    let length_key = kdf16(
+        response_body_key,
+        &[KDF_SALT_CONST_AEAD_RESP_HEADER_LEN_KEY.as_bytes()],
+    );
+    let length_nonce = kdf12(&kdf(
+        response_body_iv,
+        &[KDF_SALT_CONST_AEAD_RESP_HEADER_LEN_IV.as_bytes()],
+    ));
+    let length_plain = aes_gcm_decrypt(&length_key, &length_nonce, length_cipher, b"")
+        .map_err(|()| VmessError::Aead("response header length"))?;
+    match length_plain.as_slice() {
+        [high, low] => Ok(usize::from(u16::from_be_bytes([*high, *low]))),
+        _ => Err(VmessError::Aead("response header length")),
+    }
+}
+
+/// Decrypts the AEAD response header payload block (ciphertext + tag).
+pub(crate) fn open_response_header_payload(
+    response_body_key: &[u8; 16],
+    response_body_iv: &[u8; 16],
+    payload_cipher: &[u8],
+) -> Result<Vec<u8>, VmessError> {
+    if payload_cipher.len() < AEAD_TAG_LEN {
+        return Err(VmessError::Truncated);
+    }
     let payload_key = kdf16(
         response_body_key,
         &[KDF_SALT_CONST_AEAD_RESP_HEADER_PAYLOAD_KEY.as_bytes()],
@@ -379,11 +406,8 @@ pub fn decode_response_header(
         response_body_iv,
         &[KDF_SALT_CONST_AEAD_RESP_HEADER_PAYLOAD_IV.as_bytes()],
     ));
-    let payload = aes_gcm_decrypt(&payload_key, &payload_nonce, payload_cipher, b"")
-        .map_err(|()| VmessError::Aead("response header payload"))?;
-
-    let (header, _) = decode_response_header_plain(&payload, expected_response_header)?;
-    Ok((header, payload_end))
+    aes_gcm_decrypt(&payload_key, &payload_nonce, payload_cipher, b"")
+        .map_err(|()| VmessError::Aead("response header payload"))
 }
 
 fn take_u8(input: &mut &[u8]) -> Result<u8, VmessError> {

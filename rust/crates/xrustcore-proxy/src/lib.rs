@@ -2,9 +2,9 @@
 //!
 //! This crate contains framing and header codecs for VLESS, VMess, Trojan,
 //! Shadowsocks legacy AEAD, Shadowsocks 2022 (SIP022), SOCKS4/4a/5 and
-//! HTTP/1.x proxy messages, plus asynchronous SOCKS5/HTTP/VLESS/Trojan and
-//! Shadowsocks (legacy AEAD and SIP022) TCP handlers, VLESS Encryption, pure
-//! XTLS Vision primitives and the connector abstraction.
+//! HTTP/1.x proxy messages, plus asynchronous SOCKS5/HTTP/VLESS/VMess/Trojan
+//! and Shadowsocks (legacy AEAD and SIP022) TCP handlers, VLESS Encryption,
+//! pure XTLS Vision primitives and the connector abstraction.
 
 #![cfg_attr(
     not(test),
@@ -45,6 +45,12 @@ pub use vless::{
     ProxyProtocolVersion, VlessMuxClient, VlessUdpStream, connect_vless_mux,
     connect_vless_mux_with_options, connect_vless_udp, handle_vless_with_fallback,
     handle_vless_with_fallback_connector,
+};
+pub use vmess::{
+    VmessBodyKeys, VmessBodyReader, VmessBodyWriter, VmessClientConfig, VmessConfigError,
+    VmessHandshakeInputs, VmessReplay, VmessServerConfig, VmessStream, VmessUser, connect_vmess,
+    connect_vmess_with_early_data, connect_vmess_with_inputs,
+    connect_vmess_with_inputs_and_early_data, default_client_option, handle_vmess, serve_vmess,
 };
 
 use std::{future::Future, time::Duration};

@@ -181,6 +181,49 @@ pub fn open_aead_request_header(
         .ok_or(VmessError::Truncated)?;
     let connection_nonce: [u8; CONNECTION_NONCE_LEN] =
         nonce_slice.try_into().map_err(|_| VmessError::Truncated)?;
+    let length = open_aead_request_header_length_with_nonce(
+        cmd_key,
+        auth_id,
+        &connection_nonce,
+        length_cipher,
+    )?;
+
+    let payload_offset = AEAD_LENGTH_CIPHERTEXT_LEN + CONNECTION_NONCE_LEN;
+    let payload_len = length
+        .checked_add(AEAD_TAG_LEN)
+        .ok_or(VmessError::Truncated)?;
+    let payload_end = payload_offset
+        .checked_add(payload_len)
+        .ok_or(VmessError::Truncated)?;
+    let payload_cipher = input
+        .get(payload_offset..payload_end)
+        .ok_or(VmessError::Truncated)?;
+    let payload =
+        open_aead_request_header_payload(cmd_key, auth_id, &connection_nonce, payload_cipher)?;
+
+    Ok((payload, payload_end))
+}
+
+/// Decrypts the request header authenticated-length block (18 bytes) with an
+/// explicit connection nonce. Used by streaming server header decoding.
+pub(crate) fn open_aead_request_header_length(
+    cmd_key: &[u8; 16],
+    auth_id: &[u8; AUTH_ID_LEN],
+    connection_nonce: &[u8; CONNECTION_NONCE_LEN],
+    length_cipher: &[u8],
+) -> Result<usize, VmessError> {
+    if length_cipher.len() != AEAD_LENGTH_CIPHERTEXT_LEN {
+        return Err(VmessError::Truncated);
+    }
+    open_aead_request_header_length_with_nonce(cmd_key, auth_id, connection_nonce, length_cipher)
+}
+
+fn open_aead_request_header_length_with_nonce(
+    cmd_key: &[u8; 16],
+    auth_id: &[u8; AUTH_ID_LEN],
+    connection_nonce: &[u8; CONNECTION_NONCE_LEN],
+    length_cipher: &[u8],
+) -> Result<usize, VmessError> {
     let auth_id_bytes: &[u8] = &auth_id[..];
     let nonce_bytes: &[u8] = &connection_nonce[..];
 
@@ -202,22 +245,22 @@ pub fn open_aead_request_header(
     ));
     let length_plain = aes_gcm_decrypt(&length_key, &length_nonce, length_cipher, auth_id_bytes)
         .map_err(|()| VmessError::Aead("request header length"))?;
-    let length = match length_plain.as_slice() {
-        [high, low] => usize::from(u16::from_be_bytes([*high, *low])),
-        _ => return Err(VmessError::Aead("request header length")),
-    };
+    match length_plain.as_slice() {
+        [high, low] => Ok(usize::from(u16::from_be_bytes([*high, *low]))),
+        _ => Err(VmessError::Aead("request header length")),
+    }
+}
 
-    let payload_offset = AEAD_LENGTH_CIPHERTEXT_LEN + CONNECTION_NONCE_LEN;
-    let payload_len = length
-        .checked_add(AEAD_TAG_LEN)
-        .ok_or(VmessError::Truncated)?;
-    let payload_end = payload_offset
-        .checked_add(payload_len)
-        .ok_or(VmessError::Truncated)?;
-    let payload_cipher = input
-        .get(payload_offset..payload_end)
-        .ok_or(VmessError::Truncated)?;
-
+/// Decrypts the request header payload AEAD block with an explicit connection
+/// nonce. `payload_cipher` includes the trailing 16-byte tag.
+pub(crate) fn open_aead_request_header_payload(
+    cmd_key: &[u8; 16],
+    auth_id: &[u8; AUTH_ID_LEN],
+    connection_nonce: &[u8; CONNECTION_NONCE_LEN],
+    payload_cipher: &[u8],
+) -> Result<Vec<u8>, VmessError> {
+    let auth_id_bytes: &[u8] = &auth_id[..];
+    let nonce_bytes: &[u8] = &connection_nonce[..];
     let payload_key = kdf16(
         cmd_key,
         &[
@@ -234,10 +277,8 @@ pub fn open_aead_request_header(
             nonce_bytes,
         ],
     ));
-    let payload = aes_gcm_decrypt(&payload_key, &payload_nonce, payload_cipher, auth_id_bytes)
-        .map_err(|()| VmessError::Aead("request header payload"))?;
-
-    Ok((payload, payload_end))
+    aes_gcm_decrypt(&payload_key, &payload_nonce, payload_cipher, auth_id_bytes)
+        .map_err(|()| VmessError::Aead("request header payload"))
 }
 
 pub(super) fn kdf12(full: &[u8; 32]) -> [u8; 12] {
