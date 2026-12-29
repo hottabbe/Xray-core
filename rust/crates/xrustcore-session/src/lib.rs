@@ -113,6 +113,13 @@ impl Attributes {
         self.0.get(name)?.downcast_ref()
     }
 
+    /// Iterates over attributes whose stored value has type `T`.
+    pub fn iter<T: Any>(&self) -> impl Iterator<Item = (&str, &T)> {
+        self.0
+            .iter()
+            .filter_map(|(name, value)| Some((name.as_str(), value.downcast_ref()?)))
+    }
+
     /// Removes an attribute and reports whether it existed.
     pub fn remove(&mut self, name: &str) -> bool {
         self.0.remove(name).is_some()

@@ -962,6 +962,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "xrustcore-router"
+version = "0.1.0"
+dependencies = [
+ "fastrand",
+ "regex",
+ "thiserror",
+ "xrustcore-geodata",
+ "xrustcore-net",
+ "xrustcore-session",
+]
+
+[[package]]
 name = "xrustcore-session"
 version = "0.1.0"
 dependencies = [

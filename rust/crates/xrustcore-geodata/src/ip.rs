@@ -59,6 +59,12 @@ impl GeoIpMatcher {
 
     /// Test a single address. IPv4-mapped IPv6 addresses use the IPv4 set.
     pub fn contains(&self, ip: IpAddr) -> bool {
+        self.contains_with_inversion(ip, false)
+    }
+
+    /// Toggle the configured inversion for this query. An absent family
+    /// still never matches.
+    pub fn contains_with_inversion(&self, ip: IpAddr, invert: bool) -> bool {
         let (ranges, address) = match ip.to_canonical() {
             IpAddr::V4(ip) => (&self.ipv4, u128::from(ip.to_bits())),
             IpAddr::V6(ip) => (&self.ipv6, ip.to_bits()),
@@ -67,7 +73,7 @@ impl GeoIpMatcher {
         let matched = ranges
             .get(index)
             .is_some_and(|range| range.first <= address);
-        !ranges.is_empty() && (matched != self.reverse_match)
+        !ranges.is_empty() && (matched ^ self.reverse_match ^ invert)
     }
 }
 

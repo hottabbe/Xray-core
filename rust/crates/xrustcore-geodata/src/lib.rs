@@ -7,6 +7,7 @@ use std::collections::{HashMap, hash_map::Entry};
 use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use prost::Message;
 use thiserror::Error;
@@ -68,7 +69,7 @@ pub enum MatcherError {
 /// Named GeoIP matchers. Codes are compared case-insensitively in ASCII.
 #[derive(Debug, Default)]
 pub struct GeoIpDb {
-    matchers: HashMap<String, GeoIpMatcher>,
+    matchers: HashMap<String, Arc<GeoIpMatcher>>,
 }
 
 impl GeoIpDb {
@@ -97,14 +98,16 @@ impl GeoIpDb {
     }
 
     pub fn get(&self, code: &str) -> Option<&GeoIpMatcher> {
-        self.matchers.get(normalize_ascii(code).as_ref())
+        self.matchers
+            .get(normalize_ascii(code).as_ref())
+            .map(Arc::as_ref)
     }
 }
 
 /// Named GeoSite matchers. Codes are compared case-insensitively in ASCII.
 #[derive(Debug, Default)]
 pub struct GeoSiteDb {
-    matchers: HashMap<String, GeoSiteMatcher>,
+    matchers: HashMap<String, Arc<GeoSiteMatcher>>,
 }
 
 impl GeoSiteDb {
@@ -127,7 +130,9 @@ impl GeoSiteDb {
     }
 
     pub fn get(&self, code: &str) -> Option<&GeoSiteMatcher> {
-        self.matchers.get(normalize_ascii(code).as_ref())
+        self.matchers
+            .get(normalize_ascii(code).as_ref())
+            .map(Arc::as_ref)
     }
 }
 
@@ -171,6 +176,22 @@ impl GeoData {
         self.site.get(code)
     }
 
+    /// Share a compiled entry without retaining the whole database.
+    pub fn shared_geoip(&self, code: &str) -> Option<Arc<GeoIpMatcher>> {
+        self.ip
+            .matchers
+            .get(normalize_ascii(code).as_ref())
+            .cloned()
+    }
+
+    /// Share a compiled entry without retaining the whole database.
+    pub fn shared_geosite(&self, code: &str) -> Option<Arc<GeoSiteMatcher>> {
+        self.site
+            .matchers
+            .get(normalize_ascii(code).as_ref())
+            .cloned()
+    }
+
     pub fn contains_geoip(&self, code: &str, ip: IpAddr) -> bool {
         self.geoip(code).is_some_and(|matcher| matcher.contains(ip))
     }
@@ -197,7 +218,7 @@ fn compile_entries<T, M>(
     dataset: &'static str,
     entries: impl Iterator<Item = (String, T)>,
     compile: impl Fn(T) -> Result<M, MatcherError>,
-) -> Result<HashMap<String, M>, GeoDataError> {
+) -> Result<HashMap<String, Arc<M>>, GeoDataError> {
     let mut matchers = HashMap::new();
     for (index, (mut code, patterns)) in entries.enumerate() {
         if code.is_empty() {
@@ -217,7 +238,7 @@ fn compile_entries<T, M>(
                     code: entry.key().clone(),
                     source,
                 })?;
-                entry.insert(matcher);
+                entry.insert(Arc::new(matcher));
             }
         }
     }

@@ -61,12 +61,17 @@ impl GeoSiteMatcher {
     /// Match an ASCII DNS name with case folding. A final dot is significant;
     /// pass internationalized names as ASCII (Punycode).
     pub fn contains(&self, domain: &str) -> bool {
+        self.contains_with_inversion(domain, false)
+    }
+
+    /// Optionally invert membership, without matching invalid or empty names.
+    pub fn contains_with_inversion(&self, domain: &str, invert: bool) -> bool {
         if !is_domain(domain) {
             return false;
         }
         let domain = normalize_ascii(domain);
         let domain = domain.as_ref();
-        self.full.contains(domain)
+        let matched = self.full.contains(domain)
             || self.suffixes.contains(domain)
             || domain
                 .match_indices('.')
@@ -75,7 +80,8 @@ impl GeoSiteMatcher {
                 .substrings
                 .iter()
                 .any(|pattern| domain.contains(pattern))
-            || self.regexes.iter().any(|pattern| pattern.is_match(domain))
+            || self.regexes.iter().any(|pattern| pattern.is_match(domain));
+        matched != invert
     }
 }
 
