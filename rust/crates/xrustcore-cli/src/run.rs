@@ -1,4 +1,4 @@
-use std::{ffi::OsString, io, path::Path};
+use std::{ffi::OsString, fmt::Display, io, path::Path};
 
 use serde::Serialize;
 use serde_json::ser::{PrettyFormatter, Serializer};
@@ -7,6 +7,7 @@ use xrustcore_config::{
     build_config_with_env, discover_sources, dump_config, load_sources, merge_sources,
     validate_run_file_extension,
 };
+use xrustcore_runtime::Runtime;
 
 use super::{CliError, CliResult, bad_flag, next_flag, write_line};
 
@@ -61,10 +62,6 @@ pub(super) fn execute(mut args: &[OsString]) -> CliResult {
             "unexpected argument {extra:?} (use -c for each config file)\n{USAGE}"
         )));
     }
-    if !dump && !test {
-        return Err(CliError::Usage(USAGE.into()));
-    }
-
     let discovery = Discovery::from_env(files, dir);
     let sources = discover_sources(&discovery, format)
         .map_err(|err| config_error(err, &discovery.files.join(" "), &[], dump))?;
@@ -95,9 +92,53 @@ pub(super) fn execute(mut args: &[OsString]) -> CliResult {
         .map_err(|err| CliError::Failure(format!("failed to write output: {err}")))
     } else {
         let config = load_sources(&sources, &options, &mut stdin).map_err(fail)?;
-        build_config_with_env(&config).map_err(fail)?;
-        write_line("Configuration OK.")
+        let built = build_config_with_env(&config).map_err(fail)?;
+        drop(stdin);
+        if test {
+            return write_line("Configuration OK.");
+        }
+        let runtime = Runtime::from_proto(&built.config).map_err(start_error)?;
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(start_error)?
+            .block_on(serve(runtime))
     }
+}
+
+fn start_error(error: impl Display) -> CliError {
+    CliError::Config {
+        message: format!("Failed to start: {error}"),
+        dump: false,
+    }
+}
+
+async fn serve(runtime: Runtime) -> CliResult {
+    #[cfg(unix)]
+    let (mut interrupt, mut terminate) = {
+        use tokio::signal::unix::{SignalKind, signal};
+        (
+            signal(SignalKind::interrupt()).map_err(start_error)?,
+            signal(SignalKind::terminate()).map_err(start_error)?,
+        )
+    };
+
+    runtime.start().await.map_err(start_error)?;
+    #[cfg(unix)]
+    tokio::select! {
+        _ = interrupt.recv() => {},
+        _ = terminate.recv() => {},
+    }
+    #[cfg(not(unix))]
+    let interrupt = tokio::signal::ctrl_c().await;
+
+    runtime
+        .shutdown()
+        .await
+        .map_err(|error| CliError::Failure(format!("Failed to shut down: {error}")))?;
+    #[cfg(not(unix))]
+    interrupt.map_err(|error| CliError::Failure(format!("Failed to receive Ctrl-C: {error}")))?;
+    Ok(())
 }
 
 fn config_error(err: ConfigError, paths: &str, sources: &[ConfigSource], dump: bool) -> CliError {
