@@ -896,6 +896,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "xrustcore-dns"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "tokio",
+ "xrustcore-net",
+ "xrustcore-util",
+]
+
+[[package]]
 name = "xrustcore-mux"
 version = "0.1.0"
 dependencies = [
