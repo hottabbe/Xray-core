@@ -1,0 +1,179 @@
+//! Named counters for traffic and other statistics.
+
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicI64, Ordering},
+    },
+};
+
+#[derive(Debug, Default)]
+pub struct Counter(AtomicI64);
+
+impl Counter {
+    pub fn value(&self) -> i64 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// Sets the value and returns its previous value.
+    pub fn set(&self, value: i64) -> i64 {
+        self.0.swap(value, Ordering::Relaxed)
+    }
+
+    /// Adds a signed delta and returns the new value (wrapping on overflow).
+    pub fn add(&self, delta: i64) -> i64 {
+        self.0
+            .fetch_add(delta, Ordering::Relaxed)
+            .wrapping_add(delta)
+    }
+}
+
+#[derive(Default)]
+pub struct StatsRegistry {
+    counters: RwLock<BTreeMap<String, Arc<Counter>>>,
+}
+
+impl StatsRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, name: &str) -> Option<Arc<Counter>> {
+        self.counters
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .cloned()
+    }
+
+    /// Returns a shared handle, creating a zero counter if needed.
+    pub fn get_or_register(&self, name: &str) -> Arc<Counter> {
+        self.with_counter(name, Arc::clone)
+    }
+
+    /// Adds to a named counter, creating it if needed. For repeated updates,
+    /// cache the handle returned by `get_or_register`.
+    pub fn add(&self, name: &str, delta: i64) -> i64 {
+        self.with_counter(name, |counter| counter.add(delta))
+    }
+
+    fn with_counter<T>(&self, name: &str, action: impl FnOnce(&Arc<Counter>) -> T) -> T {
+        {
+            let counters = self.counters.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(counter) = counters.get(name) {
+                return action(counter);
+            }
+        }
+        let mut counters = self.counters.write().unwrap_or_else(|e| e.into_inner());
+        action(counters.entry(name.to_owned()).or_default())
+    }
+
+    /// Captures the current names and individually reads their atomic values.
+    pub fn snapshot(&self) -> BTreeMap<String, i64> {
+        self.counters
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(name, counter)| (name.clone(), counter.value()))
+            .collect()
+    }
+
+    /// Detaches a counter; outstanding handles still refer to that counter.
+    pub fn remove(&self, name: &str) -> Option<Arc<Counter>> {
+        self.counters
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name)
+    }
+
+    /// Detaches all counters without invalidating outstanding handles.
+    pub fn clear(&self) {
+        self.counters
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Direction {
+    Uplink,
+    Downlink,
+}
+
+impl Direction {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Uplink => "uplink",
+            Self::Downlink => "downlink",
+        }
+    }
+}
+
+pub fn inbound_traffic(tag: &str, direction: Direction) -> String {
+    format!("inbound>>>{tag}>>>traffic>>>{}", direction.name())
+}
+
+pub fn outbound_traffic(tag: &str, direction: Direction) -> String {
+    format!("outbound>>>{tag}>>>traffic>>>{}", direction.name())
+}
+
+pub fn user_traffic(email: &str, direction: Direction) -> String {
+    format!("user>>>{email}>>>traffic>>>{}", direction.name())
+}
+
+pub fn user_online(email: &str) -> String {
+    format!("user>>>{email}>>>online")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use super::{Direction::*, *};
+
+    #[test]
+    fn names_match_xray() {
+        assert_eq!(
+            inbound_traffic("in", Uplink),
+            "inbound>>>in>>>traffic>>>uplink"
+        );
+        assert_eq!(
+            outbound_traffic("out", Downlink),
+            "outbound>>>out>>>traffic>>>downlink"
+        );
+        assert_eq!(user_traffic("u@x", Uplink), "user>>>u@x>>>traffic>>>uplink");
+        assert_eq!(user_online("u@x"), "user>>>u@x>>>online");
+    }
+
+    #[test]
+    fn concurrent_increments_share_one_counter() {
+        let stats = StatsRegistry::new();
+        thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let counter = stats.get_or_register("traffic");
+                    for _ in 0..1_000 {
+                        counter.add(1);
+                    }
+                });
+            }
+        });
+        assert_eq!(stats.snapshot(), [("traffic".to_owned(), 8_000)].into());
+    }
+
+    #[test]
+    fn removing_does_not_invalidate_handles_and_new_counters_start_at_zero() {
+        let stats = StatsRegistry::new();
+        assert_eq!(stats.add("traffic", i64::MAX), i64::MAX);
+        let old = stats.remove("traffic").unwrap();
+        assert!(stats.get("traffic").is_none());
+        assert_eq!(old.add(1), i64::MIN);
+        assert_eq!(old.set(0), i64::MIN);
+        assert_eq!(stats.add("traffic", 1), 1);
+        stats.clear();
+        assert!(stats.snapshot().is_empty());
+        assert_eq!(old.value(), 0);
+    }
+}
