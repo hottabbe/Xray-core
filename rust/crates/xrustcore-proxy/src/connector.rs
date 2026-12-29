@@ -62,6 +62,8 @@ pub enum ProxyError {
     #[error(transparent)]
     Vless(#[from] crate::vless::VlessError),
     #[error(transparent)]
+    Trojan(#[from] crate::trojan::TrojanError),
+    #[error(transparent)]
     Fallback(#[from] crate::vless::FallbackError),
     #[error(transparent)]
     Mux(#[from] xrustcore_mux::MuxSessionError),

@@ -1,0 +1,330 @@
+//! Asynchronous Trojan server handler.
+//!
+//! The handler works on an already accepted stream (plain TCP, or a stream
+//! wrapped in TLS/REALITY by the transport layer) and implements the plain
+//! TCP command of Go `proxy/trojan/server.go`:
+//!
+//! 1. Read `hash[56] || CRLF || command || SOCKS address/port || CRLF`
+//!    incrementally under the handshake timeout, preserving any early data
+//!    that arrived together with the header.
+//! 2. Authenticate the 56-byte hash against all configured users in constant
+//!    time, then decode and validate the rest with the synchronous codec.
+//! 3. Dial the requested TCP destination through [`Connector`] and relay both
+//!    directions with half-close support.
+//!
+//! Invalid protocol prefixes and unknown users can optionally be forwarded to
+//! a configured fallback table (SNI/ALPN/path selection, PROXY protocol v1/v2)
+//! matching Go Trojan fallback behavior. The UDP command is parsed and
+//! rejected explicitly; it is deferred to a later track.
+
+use std::{sync::Arc, time::Duration};
+
+use super::config::{TrojanServerConfig, TrojanUser};
+use super::{PASSWORD_HASH_LEN, RequestHeader, TrojanCommand, TrojanError, decode_request_header};
+use crate::{
+    Connector, ProxyError, timed,
+    vless::fallback::{
+        DirectFallbackConnector, FallbackConfig, FallbackConnector, FallbackMetadata,
+        FallbackRequest,
+    },
+};
+use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional};
+
+/// Maximum encoded size of a Trojan request header.
+///
+/// hash (56) + CRLF (2) + command (1) + address type (1) + domain length (1) +
+/// domain (255) + port (2) + CRLF (2) = 320 bytes.
+pub const MAX_REQUEST_HEADER_LEN: usize = PASSWORD_HASH_LEN + 2 + 1 + 1 + 1 + 255 + 2 + 2;
+
+/// Handles one Trojan client connection without fallback metadata.
+///
+/// This is equivalent to [`handle_trojan_with_fallback`] with empty SNI,
+/// empty ALPN and no peer/local addresses. If `config.fallbacks` is empty no
+/// fallback is attempted. Listener ownership and per-connection task
+/// management stay with the caller; dropping the returned future closes both
+/// streams and cancels any in-flight dial.
+pub async fn handle_trojan<S, C>(
+    stream: S,
+    connector: Arc<C>,
+    config: &TrojanServerConfig,
+) -> Result<(), ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    C: Connector + ?Sized + 'static,
+{
+    handle_trojan_with_fallback(stream, connector, config, FallbackMetadata::new()).await
+}
+
+/// Handles one Trojan client connection with fallback matching metadata.
+///
+/// Fallback targets are dialed through the supplied connector for TCP targets
+/// and through the system Unix dialer for Unix-domain targets. See
+/// [`handle_trojan_with_fallback_connector`] to supply a separate fallback
+/// dialer.
+pub async fn handle_trojan_with_fallback<S, C>(
+    stream: S,
+    connector: Arc<C>,
+    config: &TrojanServerConfig,
+    meta: FallbackMetadata,
+) -> Result<(), ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    C: Connector + ?Sized + 'static,
+{
+    let direct = DirectFallbackConnector::new(Arc::clone(&connector));
+    handle_trojan_with_fallback_connector(stream, connector, config, &direct, meta).await
+}
+
+/// Like [`handle_trojan_with_fallback`], but dials fallback targets through
+/// the supplied [`FallbackConnector`].
+pub async fn handle_trojan_with_fallback_connector<S, C>(
+    mut stream: S,
+    connector: Arc<C>,
+    config: &TrojanServerConfig,
+    fallback_connector: &dyn FallbackConnector,
+    meta: FallbackMetadata,
+) -> Result<(), ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    C: Connector + ?Sized + 'static,
+{
+    let allow_fallback = !config.fallbacks.is_empty();
+    let outcome = timed(
+        config.handshake_timeout,
+        "Trojan handshake",
+        read_request_header(&mut stream, &config.users, allow_fallback),
+    )
+    .await?;
+
+    let (header, user_index, early_data) = match outcome {
+        HeaderOutcome::Trojan {
+            header,
+            user_index,
+            early_data,
+        } => (header, user_index, early_data),
+        HeaderOutcome::Fallback { buffered } => {
+            let request = FallbackRequest::from_http_preface(&meta.name, &meta.alpn, &buffered);
+            let selected = config.fallbacks.select(&request)?;
+            return relay_fallback(
+                &mut stream,
+                buffered,
+                selected,
+                fallback_connector,
+                &meta,
+                config.handshake_timeout,
+                config.relay_timeout,
+            )
+            .await;
+        }
+    };
+
+    // Keep the matched user lookup explicit: the decoder authenticated against
+    // that entry and future runtime integration will use its email/level.
+    let _user = config
+        .users
+        .get(user_index)
+        .ok_or(ProxyError::Authentication)?;
+
+    match header.command {
+        TrojanCommand::Tcp => {}
+        TrojanCommand::Udp => return Err(ProxyError::Unsupported("Trojan UDP")),
+    }
+
+    let mut target = timed(
+        config.handshake_timeout,
+        "dial",
+        connector.connect(header.destination),
+    )
+    .await?;
+
+    timed(config.relay_timeout, "relay", async {
+        if !early_data.is_empty() {
+            target.write_all(&early_data).await?;
+            target.flush().await?;
+        }
+        copy_bidirectional(&mut stream, &mut target).await?;
+        Ok::<(), ProxyError>(())
+    })
+    .await
+}
+
+async fn relay_fallback<S>(
+    stream: &mut S,
+    buffered: Vec<u8>,
+    fallback: &FallbackConfig,
+    connector: &dyn FallbackConnector,
+    meta: &FallbackMetadata,
+    handshake_timeout: Duration,
+    relay_timeout: Duration,
+) -> Result<(), ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let mut target = timed(
+        handshake_timeout,
+        "fallback dial",
+        connector.connect(&fallback.target),
+    )
+    .await?;
+
+    let proxy_header = fallback.xver.encode_header(meta.source, meta.local);
+    let mut initial = Vec::with_capacity(proxy_header.len().saturating_add(buffered.len()));
+    initial.extend_from_slice(&proxy_header);
+    initial.extend_from_slice(&buffered);
+
+    timed(relay_timeout, "fallback relay", async {
+        if !initial.is_empty() {
+            target.write_all(&initial).await?;
+            target.flush().await?;
+        }
+        copy_bidirectional(stream, &mut target).await?;
+        Ok::<(), ProxyError>(())
+    })
+    .await
+}
+
+enum HeaderOutcome {
+    Trojan {
+        header: RequestHeader,
+        user_index: usize,
+        early_data: Vec<u8>,
+    },
+    Fallback {
+        buffered: Vec<u8>,
+    },
+}
+
+/// Incrementally reads and authenticates one Trojan request header.
+///
+/// Fragmented reads are accepted up to [`MAX_REQUEST_HEADER_LEN`]. Bytes after
+/// the header are returned as early data. Non-hexadecimal hash prefixes, a
+/// wrong first separator, and unknown hashes trigger fallback when allowed;
+/// malformed commands/addresses and a bad trailing CRLF are hard errors (like
+/// Go `ConnReader.ParseHeader`). Missing bytes on EOF return
+/// [`TrojanError::Truncated`].
+async fn read_request_header<S>(
+    stream: &mut S,
+    users: &[TrojanUser],
+    allow_fallback: bool,
+) -> Result<HeaderOutcome, ProxyError>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut buffer = Vec::with_capacity(MAX_REQUEST_HEADER_LEN);
+    let mut chunk = [0u8; 128];
+    let mut eof = false;
+
+    loop {
+        // A Trojan password hash is strictly 56 lowercase hex ASCII bytes.
+        // Seeing anything else early (for example an HTTP or TLS probe) means
+        // the stream cannot be a valid Trojan request, so fallback/reject
+        // without waiting for 58 bytes.
+        let hash_prefix_len = buffer.len().min(PASSWORD_HASH_LEN);
+        if buffer[..hash_prefix_len]
+            .iter()
+            .any(|byte| !is_lower_hex(*byte))
+        {
+            return invalid_protocol(buffer, allow_fallback, TrojanError::InvalidHashHex);
+        }
+
+        // Go checks first[56] == '\r' before looking up the user. A mismatch
+        // is a non-Trojan stream and may use fallback; a valid first byte of
+        // CRLF followed by malformed data is handled by the codec below.
+        if buffer.len() > PASSWORD_HASH_LEN && buffer.get(PASSWORD_HASH_LEN) != Some(&b'\r') {
+            return invalid_protocol(buffer, allow_fallback, TrojanError::InvalidCrlf);
+        }
+
+        if buffer.len() >= PASSWORD_HASH_LEN {
+            let candidate: [u8; PASSWORD_HASH_LEN] = buffer
+                .get(..PASSWORD_HASH_LEN)
+                .and_then(|slice| slice.try_into().ok())
+                .ok_or(TrojanError::Truncated)?;
+            match find_user_index(users, &candidate) {
+                Some(user_index) => {
+                    if buffer.len() >= PASSWORD_HASH_LEN + 2 {
+                        match decode_request_header(&buffer, &users[user_index].hash) {
+                            Ok((header, consumed)) => {
+                                let early_data =
+                                    buffer.get(consumed..).unwrap_or_default().to_vec();
+                                return Ok(HeaderOutcome::Trojan {
+                                    header,
+                                    user_index,
+                                    early_data,
+                                });
+                            }
+                            Err(TrojanError::Truncated) => {
+                                if eof || buffer.len() >= MAX_REQUEST_HEADER_LEN {
+                                    return Err(TrojanError::Truncated.into());
+                                }
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                }
+                None => {
+                    if allow_fallback {
+                        return Ok(HeaderOutcome::Fallback { buffered: buffer });
+                    }
+                    return Err(ProxyError::Authentication);
+                }
+            }
+        }
+
+        if eof {
+            if allow_fallback && !buffer.is_empty() {
+                return Ok(HeaderOutcome::Fallback { buffered: buffer });
+            }
+            return Err(TrojanError::Truncated.into());
+        }
+
+        if buffer.len() >= MAX_REQUEST_HEADER_LEN {
+            return Err(TrojanError::Truncated.into());
+        }
+        let remaining = MAX_REQUEST_HEADER_LEN.saturating_sub(buffer.len());
+        let limit = remaining.min(chunk.len());
+        let read = stream.read(&mut chunk[..limit]).await?;
+        if read == 0 {
+            eof = true;
+        } else {
+            buffer.extend_from_slice(&chunk[..read]);
+        }
+    }
+}
+
+fn invalid_protocol(
+    buffered: Vec<u8>,
+    allow_fallback: bool,
+    error: TrojanError,
+) -> Result<HeaderOutcome, ProxyError> {
+    if allow_fallback {
+        Ok(HeaderOutcome::Fallback { buffered })
+    } else {
+        Err(error.into())
+    }
+}
+
+/// Finds the last configured user whose hash matches `candidate`.
+///
+/// Every configured user is compared with `subtle::ConstantTimeEq`; the index
+/// is selected branchlessly with `ConditionallySelectable`, so comparison work
+/// does not reveal where (or whether) a match occurred.
+fn find_user_index(users: &[TrojanUser], candidate: &[u8; PASSWORD_HASH_LEN]) -> Option<usize> {
+    let mut found = Choice::from(0u8);
+    let mut matched_index = 0u32;
+    for (index, user) in users.iter().enumerate() {
+        let matches = candidate[..].ct_eq(&user.hash[..]);
+        let index = u32::try_from(index).unwrap_or(u32::MAX);
+        matched_index = u32::conditional_select(&matched_index, &index, matches);
+        found |= matches;
+    }
+    if bool::from(found) {
+        usize::try_from(matched_index).ok()
+    } else {
+        None
+    }
+}
+
+fn is_lower_hex(byte: u8) -> bool {
+    matches!(byte, b'0'..=b'9' | b'a'..=b'f')
+}

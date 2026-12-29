@@ -22,6 +22,11 @@ pub mod vless;
 pub mod vmess;
 
 pub use connector::{AsyncStream, BoxStream, Connector, DirectConnector, ProxyError};
+pub use trojan::{
+    MAX_REQUEST_HEADER_LEN, TrojanClientConfig, TrojanConfigError, TrojanServerConfig, TrojanUser,
+    connect_trojan, connect_trojan_with_early_data, handle_trojan, handle_trojan_with_fallback,
+    handle_trojan_with_fallback_connector,
+};
 pub use vless::{
     DirectFallbackConnector, DirectUdpConnector, FallbackConfig, FallbackConnector, FallbackError,
     FallbackMetadata, FallbackRequest, FallbackTable, FallbackTarget, ProxyMuxConnector,

@@ -1,4 +1,4 @@
-//! Pure wire codecs for the Trojan proxy protocol.
+//! Trojan wire codecs, configuration and asynchronous TCP handlers.
 //!
 //! The codecs follow Go `proxy/trojan/protocol.go`:
 //!
@@ -11,6 +11,22 @@
 //!
 //! Decoders operate on byte slices, never allocate from untrusted lengths and
 //! return the number of consumed bytes so callers can retain trailing data.
+//!
+//! [`server::handle_trojan`] and [`client::connect_trojan`] implement the
+//! asynchronous TCP handler and handshake helper on top of these codecs. TLS
+//! is layered outside the handler; UDP relay and runtime integration remain
+//! future work.
+
+mod client;
+mod config;
+mod server;
+
+pub use client::{connect_trojan, connect_trojan_with_early_data};
+pub use config::{TrojanClientConfig, TrojanConfigError, TrojanServerConfig, TrojanUser};
+pub use server::{
+    MAX_REQUEST_HEADER_LEN, handle_trojan, handle_trojan_with_fallback,
+    handle_trojan_with_fallback_connector,
+};
 
 use sha2::{Digest, Sha224};
 use xrustcore_net::{AddressCodec, AddressError, Destination, Network};
