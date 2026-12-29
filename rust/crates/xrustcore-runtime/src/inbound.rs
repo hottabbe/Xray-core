@@ -18,6 +18,7 @@ use xrustcore_proxy::{
     DirectConnector, ProxyError,
     http::server::{HttpServerConfig, handle_http},
     socks::server::{SocksServerConfig, SocksUdpConfig, handle_socks5, handle_socks5_with_udp},
+    trojan::{TrojanServerConfig, handle_trojan_with_fallback_connector},
     vless::{
         VlessServerConfig,
         encryption::Server,
@@ -55,6 +56,7 @@ pub(crate) enum Protocol {
         fallbacks: FallbackTable,
         udp_idle: Duration,
     },
+    Trojan(TrojanServerConfig),
     Dokodemo(Dokodemo),
 }
 
@@ -69,6 +71,7 @@ impl Protocol {
             Self::Socks { server, .. } => server.handshake_timeout,
             Self::Http(config) => config.handshake_timeout,
             Self::Vless { server, .. } => server.handshake_timeout,
+            Self::Trojan(server) => server.handshake_timeout,
             Self::Dokodemo(config) => config.dial_timeout,
         }
     }
@@ -104,6 +107,7 @@ impl InboundConfig {
                     Protocol::Socks { .. } => "socks",
                     Protocol::Http(_) => "http",
                     Protocol::Vless { .. } => "vless",
+                    Protocol::Trojan(_) => "trojan",
                     Protocol::Dokodemo(_) => "dokodemo-door",
                 }
                 .into(),
@@ -405,6 +409,13 @@ async fn serve(
                     }
                 }
                 Protocol::Http(config) => handle_http(stream, connector, config).await,
+                Protocol::Trojan(server) => {
+                    let metadata = fallback_metadata(&stream, peer, local);
+                    let direct = DirectFallbackConnector::new(Arc::new(DirectConnector {
+                        connect_timeout: server.handshake_timeout,
+                    }));
+                    handle_trojan_with_fallback_connector(stream, connector, server, &direct, metadata).await
+                }
                 Protocol::Vless { server, decryption, fallbacks, udp_idle } => {
                     let mut server = server.as_ref().clone();
                     server.mux.cancel = Some(cancel.clone());
@@ -412,15 +423,7 @@ async fn serve(
                         connector.clone(), peer, *udp_idle,
                     )));
                     if !fallbacks.is_empty() {
-                        let (name, alpn) = stream.tls_info().map_or(("", ""), |info| {
-                            let alpn = info.alpn
-                                .and_then(|protocol| std::str::from_utf8(protocol).ok());
-                            (info.server_name.unwrap_or_default(), alpn.unwrap_or_default())
-                        });
-                        let metadata = FallbackMetadata::new()
-                            .with_name(name)
-                            .with_alpn(alpn)
-                            .with_addresses(Some(peer), local);
+                        let metadata = fallback_metadata(&stream, peer, local);
                         // Go dials fallback services directly, outside the outbound dispatcher.
                         let direct = DirectFallbackConnector::new(Arc::new(DirectConnector {
                             connect_timeout: server.handshake_timeout,
@@ -456,6 +459,26 @@ async fn serve(
             format_args!("inbound {:?} client {peer}: {error}", inbound.tag),
         );
     }
+}
+
+fn fallback_metadata(
+    stream: &BoxStream,
+    peer: SocketAddr,
+    local: Option<SocketAddr>,
+) -> FallbackMetadata {
+    let (name, alpn) = stream.tls_info().map_or(("", ""), |info| {
+        let alpn = info
+            .alpn
+            .and_then(|protocol| std::str::from_utf8(protocol).ok());
+        (
+            info.server_name.unwrap_or_default(),
+            alpn.unwrap_or_default(),
+        )
+    });
+    FallbackMetadata::new()
+        .with_name(name)
+        .with_alpn(alpn)
+        .with_addresses(Some(peer), local)
 }
 
 pub(crate) fn endpoint(network: Network, addr: SocketAddr) -> Destination {

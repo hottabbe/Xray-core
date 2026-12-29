@@ -426,7 +426,7 @@ pub fn http_request_path(first: &[u8]) -> Option<String> {
 }
 
 /// Whether a fragmented HTTP preface could still contain a matchable path.
-pub(super) fn http_request_path_incomplete(first: &[u8]) -> bool {
+pub(crate) fn http_request_path_incomplete(first: &[u8]) -> bool {
     first.len() < 64
         && http_path_candidate(first)
             .is_some_and(|candidate| !candidate.iter().any(|byte| is_path_delimiter(*byte)))
@@ -533,7 +533,7 @@ impl FallbackTable {
         self.names.is_empty()
     }
 
-    pub(super) fn has_path(&self) -> bool {
+    pub(crate) fn has_path(&self) -> bool {
         self.has_path
     }
 
@@ -684,7 +684,7 @@ async fn connect_unix(path: &str) -> Result<BoxStream, ProxyError> {
     }
 }
 
-pub(super) async fn relay_fallback<S>(
+pub(crate) async fn relay_fallback<S>(
     stream: &mut S,
     buffered: Vec<u8>,
     fallback: &FallbackConfig,

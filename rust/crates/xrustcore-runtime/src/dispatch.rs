@@ -16,6 +16,7 @@ use xrustcore_proto::xray::{
 };
 use xrustcore_proxy::{
     BoxStream, Connector, ProxyError,
+    trojan::{TrojanClientConfig, connect_trojan},
     udp::{UdpConnector, UdpSession},
     vless::{
         VlessClientConfig,
@@ -39,7 +40,15 @@ pub(crate) enum OutboundHandler {
         stream: Arc<MemoryStreamConfig>,
     },
     Vless(Box<VlessOutbound>),
+    Trojan(Box<TrojanOutbound>),
     Blackhole,
+}
+
+pub(crate) struct TrojanOutbound {
+    pub(crate) server: Destination,
+    pub(crate) client: TrojanClientConfig,
+    pub(crate) strategy: DomainStrategy,
+    pub(crate) stream: Arc<MemoryStreamConfig>,
 }
 
 pub(crate) struct VlessOutbound {
@@ -287,6 +296,23 @@ impl Connector for RoutedConnector {
                     result => result?,
                 }
             }
+            OutboundHandler::Trojan(trojan) => {
+                self.log(&target, outbound, AccessStatus::Accepted, None);
+                let resolved = self
+                    .dispatcher
+                    .resolve_endpoint(&trojan.server, trojan.strategy)
+                    .await?;
+                let stream = self
+                    .dispatcher
+                    .connect_stream(
+                        trojan.stream.clone(),
+                        trojan.server.clone(),
+                        resolved,
+                        self.cancel.clone(),
+                    )
+                    .await?;
+                connect_trojan(stream, &trojan.client, target).await?
+            }
         };
         Ok(outbound.traffic.wrap(result))
     }
@@ -425,6 +451,7 @@ impl UdpConnector for RoutedConnector {
                     };
                     Ok(Some(Box::new(session) as Box<dyn UdpSession>))
                 }
+                OutboundHandler::Trojan(_) => Err(ProxyError::Unsupported("Trojan UDP")),
             }
         };
         tokio::select! {

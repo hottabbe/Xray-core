@@ -23,7 +23,7 @@ use xrustcore_proto::{
             protocol::User,
         },
         core::{Config, InboundHandlerConfig, OutboundHandlerConfig},
-        proxy::{dokodemo, freedom, http, socks, vless},
+        proxy::{dokodemo, freedom, http, socks, trojan, vless},
         transport::internet::{
             DomainStrategy, HappyEyeballsConfig, SocketConfig, StreamConfig,
             headers::noop::ConnectionConfig, tls,
@@ -33,6 +33,7 @@ use xrustcore_proto::{
 use xrustcore_proxy::{
     http::server::HttpServerConfig,
     socks::server::{SocksAuth, SocksServerConfig},
+    trojan::{TrojanClientConfig, TrojanServerConfig},
     vless::{
         VlessClientConfig, VlessServerConfig, VlessUser,
         encryption::{Client, EncryptionConfig, Server},
@@ -46,7 +47,7 @@ use xrustcore_util::PlatformEnv;
 
 use crate::{
     RuntimeError, SettingsResult,
-    dispatch::{Dispatcher, Outbound, OutboundHandler, VlessOutbound},
+    dispatch::{Dispatcher, Outbound, OutboundHandler, TrojanOutbound, VlessOutbound},
     dns,
     dokodemo::Dokodemo,
     geo::GeoAssets,
@@ -286,6 +287,14 @@ fn parse_inbound(
             Protocol::Http(server)
         }
         "xray.proxy.vless.inbound.Config" => parse_vless_inbound(settings.unpack()?, policy)?,
+        "xray.proxy.trojan.ServerConfig" => {
+            let mut server =
+                TrojanServerConfig::try_from(settings.unpack::<trojan::ServerConfig>()?)?;
+            if let Some(timeout) = handshake(policy, 0) {
+                server.handshake_timeout = timeout;
+            }
+            Protocol::Trojan(server)
+        }
         "xray.proxy.dokodemo.Config" => {
             Protocol::Dokodemo(parse_dokodemo(settings.unpack()?, policy)?)
         }
@@ -439,6 +448,23 @@ fn parse_outbound(
         "xray.proxy.freedom.Config" => parse_freedom(settings.unpack()?, socket_strategy, stream)?,
         "xray.proxy.vless.outbound.Config" => {
             parse_vless_outbound(settings.unpack()?, socket_strategy, stream, policy)?
+        }
+        "xray.proxy.trojan.ClientConfig" => {
+            let mut client =
+                TrojanClientConfig::try_from(settings.unpack::<trojan::ClientConfig>()?)?;
+            let server = client
+                .server
+                .take()
+                .ok_or("missing Trojan server endpoint")?;
+            if let Some(timeout) = handshake(policy, client.user.level) {
+                client.handshake_timeout = timeout;
+            }
+            OutboundHandler::Trojan(Box::new(TrojanOutbound {
+                server,
+                client,
+                strategy: DomainStrategy::try_from(socket_strategy.unwrap_or_default())?,
+                stream: Arc::new(stream),
+            }))
         }
         other => return Err(format!("unsupported outbound protocol {other:?}").into()),
     };

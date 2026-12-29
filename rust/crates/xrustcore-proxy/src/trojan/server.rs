@@ -17,15 +17,15 @@
 //! matching Go Trojan fallback behavior. The UDP command is parsed and
 //! rejected explicitly; it is deferred to a later track.
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use super::config::{TrojanServerConfig, TrojanUser};
 use super::{PASSWORD_HASH_LEN, RequestHeader, TrojanCommand, TrojanError, decode_request_header};
 use crate::{
     Connector, ProxyError, timed,
     vless::fallback::{
-        DirectFallbackConnector, FallbackConfig, FallbackConnector, FallbackMetadata,
-        FallbackRequest,
+        DirectFallbackConnector, FallbackConnector, FallbackMetadata, FallbackRequest,
+        http_request_path_incomplete, relay_fallback,
     },
 };
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
@@ -90,11 +90,24 @@ where
     C: Connector + ?Sized + 'static,
 {
     let allow_fallback = !config.fallbacks.is_empty();
-    let outcome = timed(
-        config.handshake_timeout,
-        "Trojan handshake",
-        read_request_header(&mut stream, &config.users, allow_fallback),
-    )
+    let outcome = timed(config.handshake_timeout, "Trojan handshake", async {
+        let mut outcome = read_request_header(&mut stream, &config.users, allow_fallback).await?;
+        if let HeaderOutcome::Fallback { buffered } = &mut outcome
+            && config.fallbacks.has_path()
+        {
+            // Give a fragmented HTTP request line the same bounded path lookup as VLESS.
+            let mut chunk = [0; 64];
+            while buffered.len() < 18 || http_request_path_incomplete(buffered) {
+                let limit = chunk.len() - buffered.len();
+                let n = stream.read(&mut chunk[..limit]).await?;
+                if n == 0 {
+                    break;
+                }
+                buffered.extend_from_slice(&chunk[..n]);
+            }
+        }
+        Ok::<_, ProxyError>(outcome)
+    })
     .await?;
 
     let (header, user_index, early_data) = match outcome {
@@ -144,41 +157,6 @@ where
             target.flush().await?;
         }
         copy_bidirectional(&mut stream, &mut target).await?;
-        Ok::<(), ProxyError>(())
-    })
-    .await
-}
-
-async fn relay_fallback<S>(
-    stream: &mut S,
-    buffered: Vec<u8>,
-    fallback: &FallbackConfig,
-    connector: &dyn FallbackConnector,
-    meta: &FallbackMetadata,
-    handshake_timeout: Duration,
-    relay_timeout: Duration,
-) -> Result<(), ProxyError>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
-{
-    let mut target = timed(
-        handshake_timeout,
-        "fallback dial",
-        connector.connect(&fallback.target),
-    )
-    .await?;
-
-    let proxy_header = fallback.xver.encode_header(meta.source, meta.local);
-    let mut initial = Vec::with_capacity(proxy_header.len().saturating_add(buffered.len()));
-    initial.extend_from_slice(&proxy_header);
-    initial.extend_from_slice(&buffered);
-
-    timed(relay_timeout, "fallback relay", async {
-        if !initial.is_empty() {
-            target.write_all(&initial).await?;
-            target.flush().await?;
-        }
-        copy_bidirectional(stream, &mut target).await?;
         Ok::<(), ProxyError>(())
     })
     .await

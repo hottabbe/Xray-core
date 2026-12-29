@@ -333,6 +333,9 @@ fn trojan_user(s: Settings) -> Result<User> {
 }
 
 pub(super) fn trojan_out(s: Settings) -> Result<TypedMessage> {
+    if !s.text("flow")?.is_empty() {
+        return Err(invalid("unsupported Trojan outbound flow"));
+    }
     if s.read::<u16>("port")? == 0 {
         return Err(invalid("Invalid Trojan port."));
     }

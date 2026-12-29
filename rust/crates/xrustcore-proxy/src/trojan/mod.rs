@@ -14,8 +14,7 @@
 //!
 //! [`server::handle_trojan`] and [`client::connect_trojan`] implement the
 //! asynchronous TCP handler and handshake helper on top of these codecs. TLS
-//! is layered outside the handler; UDP relay and runtime integration remain
-//! future work.
+//! is layered outside the handler; UDP relay remains future work.
 
 mod client;
 mod config;
