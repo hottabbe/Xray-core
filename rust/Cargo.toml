@@ -24,6 +24,9 @@ xrustcore-core = { path = "crates/xrustcore-core" }
 bytes = "1"
 clap = "4"
 prost = "0.14"
+prost-build = { version = "0.14", default-features = false }
+prost-reflect = "0.16"
+protox = "0.10"
 serde = "1"
 serde_json = "1"
 smallvec = "1"
