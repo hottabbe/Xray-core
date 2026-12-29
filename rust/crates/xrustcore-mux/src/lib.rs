@@ -29,3 +29,4 @@ pub use server::{MuxServer, serve_mux};
 pub use session::{
     AsyncStream, BoxStream, MuxCloseReason, MuxConnector, MuxOptions, MuxSessionError, MuxStream,
 };
+pub use tokio_util::sync::CancellationToken;

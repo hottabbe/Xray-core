@@ -1,7 +1,8 @@
-//! VLESS wire codecs, UUID helpers, and plain TCP/UDP client/server handlers.
+//! VLESS wire codecs, UUID helpers, and plain TCP/UDP/Mux handlers.
 
 pub mod client;
 mod encoding;
+pub mod mux;
 pub mod server;
 mod uuid;
 
@@ -11,5 +12,9 @@ pub use encoding::{
     VLESS_VERSION, VlessError, XRV_FLOW, decode_request_header, decode_response_header,
     decode_udp_packet, encode_request_header, encode_response_header, encode_udp_packet,
 };
+pub use mux::{
+    ProxyMuxConnector, VlessMuxClient, connect_vless_mux, connect_vless_mux_with_options,
+};
 pub use server::{VlessServerConfig, VlessUser, handle_vless};
 pub use uuid::{Uuid, UuidError};
+pub use xrustcore_mux::{MuxClient, MuxOptions, MuxSessionError, MuxStream};

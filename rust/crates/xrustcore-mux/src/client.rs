@@ -118,7 +118,7 @@ impl<S> MuxClient<S> {
 
 impl<S> MuxClient<S>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     /// Wraps one connected stream (for example a TCP or TLS stream).
     ///

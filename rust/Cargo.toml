@@ -32,6 +32,7 @@ xrustcore-config = { path = "crates/xrustcore-config" }
 xrustcore-core = { path = "crates/xrustcore-core" }
 xrustcore-dns = { path = "crates/xrustcore-dns" }
 xrustcore-geodata = { path = "crates/xrustcore-geodata" }
+xrustcore-mux = { path = "crates/xrustcore-mux" }
 xrustcore-net = { path = "crates/xrustcore-net" }
 xrustcore-proto = { path = "crates/xrustcore-proto" }
 xrustcore-proxy = { path = "crates/xrustcore-proxy" }

@@ -17,6 +17,8 @@ use super::{
 };
 use crate::{DEFAULT_HANDSHAKE_TIMEOUT, ProxyError, timed};
 
+pub use super::mux::{VlessMuxClient, connect_vless_mux, connect_vless_mux_with_options};
+
 /// Client configuration for a plain VLESS connection.
 #[derive(Clone, Debug)]
 pub struct VlessClientConfig {
@@ -236,7 +238,7 @@ where
     Ok(VlessUdpStream { stream })
 }
 
-async fn read_response_header<S>(stream: &mut S) -> Result<(), ProxyError>
+pub(super) async fn read_response_header<S>(stream: &mut S) -> Result<(), ProxyError>
 where
     S: AsyncRead + Unpin,
 {

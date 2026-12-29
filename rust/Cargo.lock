@@ -1844,6 +1844,7 @@ dependencies = [
  "sha3",
  "thiserror",
  "tokio",
+ "xrustcore-mux",
  "xrustcore-net",
  "xrustcore-proto",
  "xrustcore-transport",

@@ -19,6 +19,7 @@ sha2.workspace = true
 sha3.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "time"] }
+xrustcore-mux.workspace = true
 xrustcore-net.workspace = true
 xrustcore-proto.workspace = true
 xrustcore-transport.workspace = true

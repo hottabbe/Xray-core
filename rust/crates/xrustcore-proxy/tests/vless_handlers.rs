@@ -544,12 +544,6 @@ async fn vless_server_rejects_malformed_addons() {
 #[tokio::test]
 async fn vless_server_rejects_unsupported_commands_and_flows() {
     let target: Destination = "tcp:127.0.0.1:9".parse().unwrap();
-    let mux_destination = Destination::new(
-        Network::Tcp,
-        Address::Domain("v1.mux.cool".into()),
-        Port::default(),
-    )
-    .unwrap();
     let rvs_destination = Destination::new(
         Network::Tcp,
         Address::Domain("v1.rvs.cool".into()),
@@ -561,14 +555,6 @@ async fn vless_server_rejects_unsupported_commands_and_flows() {
         seed: Vec::new(),
     };
     let cases = [
-        (
-            encode_header(&RequestHeader {
-                command: RequestCommand::Mux,
-                destination: mux_destination,
-                ..tcp_header(&user_id(), target.clone())
-            }),
-            "VLESS mux",
-        ),
         (
             encode_header(&RequestHeader {
                 command: RequestCommand::Rvs,

@@ -7,6 +7,8 @@ use xrustcore_net::{Destination, DialOptions, SocketError, dial_tcp};
 
 pub use xrustcore_transport::{AsyncStream, BoxStream};
 
+pub use crate::vless::mux::ProxyMuxConnector;
+
 /// Opens a stream to a logical destination. Dropping the future cancels the dial.
 #[async_trait]
 pub trait Connector: Send + Sync {
@@ -59,4 +61,6 @@ pub enum ProxyError {
     Http(#[from] crate::http::HttpError),
     #[error(transparent)]
     Vless(#[from] crate::vless::VlessError),
+    #[error(transparent)]
+    Mux(#[from] xrustcore_mux::MuxSessionError),
 }

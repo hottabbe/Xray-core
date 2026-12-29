@@ -1,4 +1,4 @@
-//! Asynchronous plain VLESS TCP and UDP server handler.
+//! Asynchronous plain VLESS TCP, UDP and Mux server handler.
 //!
 //! This handler implements the non-Vision, non-encrypted VLESS paths over an
 //! already accepted stream. TLS/REALITY transports wrap the stream outside
@@ -15,11 +15,13 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional, split},
     net::{UdpSocket, lookup_host},
 };
+use xrustcore_mux::{MuxOptions, serve_mux};
 use xrustcore_net::{Address, AddressError, Destination, Network, SocketError};
 
 use super::{
     Addons, MAX_ADDONS_LEN, MAX_UDP_PAYLOAD, RequestCommand, RequestHeader, ResponseHeader,
     VLESS_VERSION, VlessError, decode_request_header, encode_response_header, encode_udp_packet,
+    mux::{PrefixedStream, ProxyMuxConnector},
     uuid::Uuid,
 };
 use crate::{Connector, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_RELAY_TIMEOUT, ProxyError, timed};
@@ -94,8 +96,14 @@ pub struct VlessServerConfig {
     /// Budget for request parsing, dialing the target, and writing the
     /// response header; each stage receives this budget separately.
     pub handshake_timeout: Duration,
-    /// Maximum total relay time, including after a half-close.
+    /// Maximum total relay time, including after a half-close (TCP/UDP).
     pub relay_timeout: Duration,
+    /// Options for mux.cool carriers accepted with the Mux command (`0x03`).
+    ///
+    /// Defaults to [`MuxOptions::server_default`] (`idle_timeout` 60 s, no
+    /// keepalive). Supports stream limits, queue budgets, keepalive and
+    /// cancellation.
+    pub mux: MuxOptions,
 }
 
 impl Default for VlessServerConfig {
@@ -104,6 +112,7 @@ impl Default for VlessServerConfig {
             users: Vec::new(),
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             relay_timeout: DEFAULT_RELAY_TIMEOUT,
+            mux: MuxOptions::server_default(),
         }
     }
 }
@@ -115,6 +124,12 @@ impl VlessServerConfig {
             users: users.into_iter().collect(),
             ..Self::default()
         }
+    }
+
+    /// Sets the mux.cool server options.
+    pub fn with_mux_options(mut self, mux: MuxOptions) -> Self {
+        self.mux = mux;
+        self
     }
 }
 
@@ -130,18 +145,23 @@ impl VlessServerConfig {
 ///   sends the VLESS response header, and relays length-prefixed packets
 ///   between the stream and that socket. Client stream EOF, errors and the
 ///   total `relay_timeout` close both directions; UDP has no half-close.
+/// - Mux sends the VLESS response header and serves the `mux.cool` carrier
+///   through [`ProxyMuxConnector`] using [`VlessServerConfig::mux`]. Bytes
+///   that arrived together with the request header are fed to the mux reader
+///   first. UDP/XUDP mux targets are rejected per stream with an `End(Error)`
+///   frame while TCP logical streams keep working; the carrier runs until
+///   EOF, idle timeout, cancellation or protocol/I/O error.
 ///
-/// Mux, Rvs and all non-empty flows are rejected before dialing. Drop the
-/// future to cancel the session; both streams are then closed and no
-/// background tasks remain.
+/// Rvs and all non-empty flows are rejected before dialing. Drop the future to
+/// cancel the session; streams and background mux tasks are then closed.
 pub async fn handle_vless<S, C>(
     mut stream: S,
     connector: Arc<C>,
     config: &VlessServerConfig,
 ) -> Result<(), ProxyError>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
-    C: Connector + ?Sized,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    C: Connector + ?Sized + 'static,
 {
     let (request, user, early_data) = timed(
         config.handshake_timeout,
@@ -191,7 +211,13 @@ where
             )
             .await
         }
-        RequestCommand::Mux => Err(ProxyError::Unsupported("VLESS mux")),
+        RequestCommand::Mux => {
+            write_response_header(&mut stream, config).await?;
+            let stream = PrefixedStream::new(early_data, stream);
+            let mux_connector = Arc::new(ProxyMuxConnector::new(connector));
+            serve_mux(stream, mux_connector, config.mux.clone()).await?;
+            Ok(())
+        }
         RequestCommand::Rvs => Err(ProxyError::Unsupported("VLESS reverse")),
     }
 }
