@@ -64,6 +64,10 @@ pub enum ProxyError {
     #[error(transparent)]
     Trojan(#[from] crate::trojan::TrojanError),
     #[error(transparent)]
+    Shadowsocks(#[from] crate::shadowsocks::ShadowsocksError),
+    #[error(transparent)]
+    Shadowsocks2022(#[from] crate::shadowsocks_2022::Shadowsocks2022Error),
+    #[error(transparent)]
     Fallback(#[from] crate::vless::FallbackError),
     #[error(transparent)]
     Mux(#[from] xrustcore_mux::MuxSessionError),

@@ -69,6 +69,89 @@ pub struct DecodedServerResponse {
     pub reader: StreamReader,
 }
 
+/// Parsed fixed-length server response header chunk
+/// (`type || timestamp || echoed client salt || initial payload length`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DecodedServerFixedHeader {
+    /// Server timestamp in seconds from the fixed header.
+    pub timestamp: u64,
+    /// Declared initial response payload length.
+    pub initial_payload_len: usize,
+}
+
+fn parse_server_fixed_header(
+    reader: &mut StreamReader,
+    method: CipherMethod,
+    client_salt: &[u8],
+    fixed_cipher: &[u8],
+    now: i64,
+) -> Result<DecodedServerFixedHeader, Shadowsocks2022Error> {
+    check_salt(method, client_salt)?;
+    let salt_len = method.key_salt_length();
+    let fixed_plain_len = 1 + 8 + salt_len + 2;
+    let fixed_cipher_len = fixed_plain_len + AEAD_TAG_SIZE;
+    let fixed_cipher = fixed_cipher
+        .get(..fixed_cipher_len)
+        .ok_or(Shadowsocks2022Error::PacketTooShort)?;
+    let fixed_plain = reader.open_raw(fixed_cipher)?;
+    if fixed_plain.len() != fixed_plain_len {
+        return Err(Shadowsocks2022Error::Authentication);
+    }
+    let header_type = *fixed_plain
+        .first()
+        .ok_or(Shadowsocks2022Error::Authentication)?;
+    if header_type != HEADER_TYPE_SERVER {
+        return Err(Shadowsocks2022Error::BadHeaderType(header_type));
+    }
+    let timestamp_bytes = fixed_plain
+        .get(1..9)
+        .ok_or(Shadowsocks2022Error::Authentication)?;
+    let timestamp = u64::from_be_bytes(
+        timestamp_bytes
+            .try_into()
+            .map_err(|_| Shadowsocks2022Error::Authentication)?,
+    );
+    validate_timestamp(timestamp, now)?;
+    let echoed_salt = fixed_plain
+        .get(9..9 + salt_len)
+        .ok_or(Shadowsocks2022Error::Authentication)?;
+    if echoed_salt != client_salt {
+        return Err(Shadowsocks2022Error::BadRequestSalt);
+    }
+    let length_bytes = fixed_plain
+        .get(9 + salt_len..11 + salt_len)
+        .ok_or(Shadowsocks2022Error::Authentication)?;
+    let [high, low] = length_bytes
+        .try_into()
+        .map_err(|_| Shadowsocks2022Error::Authentication)?;
+    let initial_payload_len = usize::from(u16::from_be_bytes([high, low]));
+    Ok(DecodedServerFixedHeader {
+        timestamp,
+        initial_payload_len,
+    })
+}
+
+/// Decodes only the fixed-length server response header chunk, returning the
+/// server timestamp and declared initial payload length without requiring the
+/// optional initial payload chunk.
+///
+/// This is a streaming helper for async clients; [`decode_server_response`]
+/// can be used once the initial payload (if any) is available.
+pub fn decode_server_fixed_header(
+    method: CipherMethod,
+    psk: &[u8],
+    client_salt: &[u8],
+    server_salt: &[u8],
+    fixed_cipher: &[u8],
+    now: i64,
+) -> Result<DecodedServerFixedHeader, Shadowsocks2022Error> {
+    check_psk(method, psk)?;
+    check_salt(method, client_salt)?;
+    check_salt(method, server_salt)?;
+    let mut reader = StreamReader::new(method, psk, server_salt)?;
+    parse_server_fixed_header(&mut reader, method, client_salt, fixed_cipher, now)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_client_request_inner(
     method: CipherMethod,
@@ -176,6 +259,80 @@ pub fn encode_client_request(
     )
 }
 
+/// Parsed fixed-length client request header chunk
+/// (`type || timestamp || variable header length`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DecodedClientFixedHeader {
+    /// Client timestamp in seconds from the fixed header.
+    pub timestamp: u64,
+    /// Declared variable header length.
+    pub var_header_len: usize,
+}
+
+fn parse_client_fixed_header(
+    reader: &mut StreamReader,
+    fixed_cipher: &[u8],
+    now: i64,
+) -> Result<DecodedClientFixedHeader, Shadowsocks2022Error> {
+    let fixed_cipher_len = REQUEST_HEADER_FIXED_CHUNK_LENGTH + AEAD_TAG_SIZE;
+    let fixed_cipher = fixed_cipher
+        .get(..fixed_cipher_len)
+        .ok_or(Shadowsocks2022Error::PacketTooShort)?;
+    let fixed_plain = reader.open_raw(fixed_cipher)?;
+    if fixed_plain.len() != REQUEST_HEADER_FIXED_CHUNK_LENGTH {
+        return Err(Shadowsocks2022Error::Authentication);
+    }
+    let header_type = *fixed_plain
+        .first()
+        .ok_or(Shadowsocks2022Error::Authentication)?;
+    if header_type != HEADER_TYPE_CLIENT {
+        return Err(Shadowsocks2022Error::BadHeaderType(header_type));
+    }
+    let timestamp_bytes = fixed_plain
+        .get(1..9)
+        .ok_or(Shadowsocks2022Error::Authentication)?;
+    let timestamp = u64::from_be_bytes(
+        timestamp_bytes
+            .try_into()
+            .map_err(|_| Shadowsocks2022Error::Authentication)?,
+    );
+    validate_timestamp(timestamp, now)?;
+    let length_bytes = fixed_plain
+        .get(9..REQUEST_HEADER_FIXED_CHUNK_LENGTH)
+        .ok_or(Shadowsocks2022Error::Authentication)?;
+    let [high, low] = length_bytes
+        .try_into()
+        .map_err(|_| Shadowsocks2022Error::Authentication)?;
+    let var_header_len = usize::from(u16::from_be_bytes([high, low]));
+    if var_header_len == 0 {
+        return Err(Shadowsocks2022Error::InvalidRequest);
+    }
+    Ok(DecodedClientFixedHeader {
+        timestamp,
+        var_header_len,
+    })
+}
+
+/// Decodes only the fixed-length client request header chunk
+/// (`type || timestamp || variable header length`), returning its timestamp
+/// and variable header length without requiring the variable header chunk.
+///
+/// This is a streaming helper for async servers; full request validation is
+/// still performed by [`decode_client_request`] or
+/// [`decode_client_request_with_user_psk`] once the variable header arrives.
+pub fn decode_client_fixed_header(
+    method: CipherMethod,
+    psk: &[u8],
+    salt: &[u8],
+    fixed_cipher: &[u8],
+    now: i64,
+) -> Result<DecodedClientFixedHeader, Shadowsocks2022Error> {
+    check_psk(method, psk)?;
+    check_salt(method, salt)?;
+    let mut reader = StreamReader::new(method, psk, salt)?;
+    parse_client_fixed_header(&mut reader, fixed_cipher, now)
+}
+
 struct DecodedRequestBody {
     timestamp: u64,
     destination: Destination,
@@ -198,23 +355,9 @@ fn decode_request_body(
         .get(..fixed_cipher_len)
         .ok_or(Shadowsocks2022Error::PacketTooShort)?;
     let mut reader = StreamReader::new(method, psk, salt)?;
-    let fixed_plain = reader.open_raw(fixed_cipher)?;
-    if fixed_plain.len() != REQUEST_HEADER_FIXED_CHUNK_LENGTH {
-        return Err(Shadowsocks2022Error::Authentication);
-    }
-    if fixed_plain[0] != HEADER_TYPE_CLIENT {
-        return Err(Shadowsocks2022Error::BadHeaderType(fixed_plain[0]));
-    }
-    let timestamp = u64::from_be_bytes(
-        fixed_plain[1..9]
-            .try_into()
-            .map_err(|_| Shadowsocks2022Error::Authentication)?,
-    );
-    validate_timestamp(timestamp, now)?;
-    let var_header_len = usize::from(u16::from_be_bytes([fixed_plain[9], fixed_plain[10]]));
-    if var_header_len == 0 {
-        return Err(Shadowsocks2022Error::InvalidRequest);
-    }
+    let fixed = parse_client_fixed_header(&mut reader, fixed_cipher, now)?;
+    let timestamp = fixed.timestamp;
+    let var_header_len = fixed.var_header_len;
     let var_cipher_len = var_header_len
         .checked_add(AEAD_TAG_SIZE)
         .ok_or(Shadowsocks2022Error::PacketTooShort)?;
@@ -409,27 +552,9 @@ pub fn decode_server_response(
     let server_salt = &input[..salt_len];
     let fixed_cipher = &input[salt_len..header_len];
     let mut reader = StreamReader::new(method, psk, server_salt)?;
-    let fixed_plain = reader.open_raw(fixed_cipher)?;
-    if fixed_plain.len() != fixed_plain_len {
-        return Err(Shadowsocks2022Error::Authentication);
-    }
-    if fixed_plain[0] != HEADER_TYPE_SERVER {
-        return Err(Shadowsocks2022Error::BadHeaderType(fixed_plain[0]));
-    }
-    let timestamp = u64::from_be_bytes(
-        fixed_plain[1..9]
-            .try_into()
-            .map_err(|_| Shadowsocks2022Error::Authentication)?,
-    );
-    validate_timestamp(timestamp, now)?;
-    let echoed_salt = &fixed_plain[9..9 + salt_len];
-    if echoed_salt != client_salt {
-        return Err(Shadowsocks2022Error::BadRequestSalt);
-    }
-    let initial_len = usize::from(u16::from_be_bytes([
-        fixed_plain[9 + salt_len],
-        fixed_plain[10 + salt_len],
-    ]));
+    let fixed = parse_server_fixed_header(&mut reader, method, client_salt, fixed_cipher, now)?;
+    let timestamp = fixed.timestamp;
+    let initial_len = fixed.initial_payload_len;
     let mut consumed = header_len;
     let mut initial_payload = Vec::new();
     if initial_len > 0 {

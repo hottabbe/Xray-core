@@ -12,19 +12,34 @@
 //! - UDP client/server packet headers and payloads for AES and ChaCha methods;
 //! - timestamp validation, replay sliding window and salt replay filter.
 //!
-//! Runtime session management (UDP session maps/transitions, relay forwarding,
-//! multi-user state machines, TCP connection dispatch, RST/SO_LINGER behaviour)
-//! and network I/O are intentionally left to the proxy runtime slices.
+//! Asynchronous TCP handlers ([`handle_shadowsocks_2022`]/
+//! [`serve_shadowsocks_2022`]) and client helpers ([`connect_shadowsocks_2022`])
+//! cover single-user and multi-user identity-PSK (EIH) streams with timestamp
+//! validation, a shared salt replay filter, lazy server responses and
+//! half-close. UDP session management, relay inbound forwarding, RST/SO_LINGER
+//! signalling and runtime integration remain deferred to later slices.
 
 mod aead;
+mod async_io;
+mod client;
+mod config;
 mod kdf;
 mod packet;
 mod replay;
+mod server;
 mod stream;
 
 use xrustcore_net::{AddressCodec, AddressError, Destination, Network};
 
 pub use aead::{DecodedStreamChunk, StreamReader, StreamWriter, increment_nonce};
+pub use client::{
+    Shadowsocks2022Stream, connect_shadowsocks_2022, connect_shadowsocks_2022_with_config,
+    connect_shadowsocks_2022_with_config_and_early_data, connect_shadowsocks_2022_with_early_data,
+};
+pub use config::{
+    Shadowsocks2022ClientConfig, Shadowsocks2022ConfigError, Shadowsocks2022ServerConfig,
+    Shadowsocks2022User,
+};
 pub use kdf::{
     decrypt_eih, decrypt_udp_eih, derive_identity_subkey, derive_session_subkey,
     derive_user_psk_hash, encrypt_eih, encrypt_udp_eih, parse_key, parse_psk_list,
@@ -34,10 +49,12 @@ pub use packet::{
     decode_server_udp_packet, encode_client_udp_packet, encode_server_udp_packet,
 };
 pub use replay::{SaltReplayFilter, SlidingWindow};
+pub use server::{handle_shadowsocks_2022, serve_shadowsocks_2022};
 pub use stream::{
-    DecodedClientRequest, DecodedServerResponse, decode_client_request,
-    decode_client_request_with_user_psk, decode_server_response, encode_client_request,
-    encode_server_response,
+    DecodedClientFixedHeader, DecodedClientRequest, DecodedServerFixedHeader,
+    DecodedServerResponse, decode_client_fixed_header, decode_client_request,
+    decode_client_request_with_user_psk, decode_server_fixed_header, decode_server_response,
+    encode_client_request, encode_server_response,
 };
 
 /// Cipher method name for AES-128-GCM.

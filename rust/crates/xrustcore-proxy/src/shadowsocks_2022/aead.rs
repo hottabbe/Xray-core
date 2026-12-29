@@ -374,6 +374,30 @@ impl StreamReader {
         &self.session.nonce
     }
 
+    /// Decrypts the next 18-byte length block at the current nonce without
+    /// advancing the reader state and returns the declared payload length.
+    ///
+    /// A zero-length chunk is rejected with [`Shadowsocks2022Error::InvalidRequest`],
+    /// matching Go `StreamReader`.
+    pub fn peek_chunk_payload_len(&self, input: &[u8]) -> Result<usize, Shadowsocks2022Error> {
+        let length_cipher = input
+            .get(..LENGTH_BLOCK_LEN)
+            .ok_or(Shadowsocks2022Error::Truncated)?;
+        let length_plain = self
+            .session
+            .cipher
+            .open_at(&self.session.nonce, length_cipher)?;
+        let [high, low] = length_plain
+            .as_slice()
+            .try_into()
+            .map_err(|_| Shadowsocks2022Error::Authentication)?;
+        let payload_len = usize::from(u16::from_be_bytes([high, low]));
+        if payload_len == 0 {
+            return Err(Shadowsocks2022Error::InvalidRequest);
+        }
+        Ok(payload_len)
+    }
+
     /// Decrypts one chunk from the start of `input`, appends plaintext to
     /// `output`, and returns consumed/plaintext lengths. A zero-length chunk
     /// is rejected (`InvalidRequest`), matching Go `StreamReader`. On error,

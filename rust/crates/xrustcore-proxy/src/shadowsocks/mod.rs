@@ -1,7 +1,7 @@
-//! Pure wire codecs for legacy Shadowsocks AEAD (SIP004).
+//! Legacy Shadowsocks AEAD (SIP004) wire codecs and asynchronous TCP handlers.
 //!
-//! This module follows Go `proxy/shadowsocks/config.go`, `protocol.go` and
-//! `common/crypto/auth.go`:
+//! This module follows Go `proxy/shadowsocks/config.go`, `protocol.go`,
+//! `server.go`, `client.go` and `common/crypto/auth.go`:
 //!
 //! - supported ciphers: `aes-128-gcm`, `aes-256-gcm`, `chacha20-poly1305`
 //!   (aliases `aead_*`, `chacha20-ietf-poly1305`) and
@@ -14,18 +14,34 @@
 //! - UDP packet: clear salt/IV followed by `AEAD(SOCKS address/port || payload)`
 //!   using the all-zero nonce.
 //!
-//! All codecs are synchronous, deterministic and operate on byte slices; they
-//! never generate salts, log passwords or perform network I/O.
+//! The pure chunk/packet codecs are synchronous and deterministic (callers pass
+//! salts and keys explicitly). [`handle_shadowsocks`]/[`serve_shadowsocks`] and
+//! [`connect_shadowsocks`] add asynchronous TCP handlers and a transparent
+//! encrypting/decrypting stream wrapper with random salt generation, multi-user
+//! method/password selection, timeouts and half-close support. UDP relay and
+//! runtime integration remain deferred.
 
 mod aead;
+mod async_io;
+mod client;
+mod config;
 mod packet;
+mod server;
 mod stream;
 
 use md5::{Digest, Md5};
 use sha1::Sha1;
 use xrustcore_net::AddressError;
 
+pub use client::{
+    ShadowsocksStream, connect_shadowsocks, connect_shadowsocks_with_config,
+    connect_shadowsocks_with_config_and_early_data, connect_shadowsocks_with_early_data,
+};
+pub use config::{
+    ShadowsocksClientConfig, ShadowsocksConfigError, ShadowsocksServerConfig, ShadowsocksUser,
+};
 pub use packet::{DecodedUdpPacket, decode_udp_packet, encode_udp_packet};
+pub use server::{MAX_REQUEST_HEADER_LEN, handle_shadowsocks, serve_shadowsocks};
 pub use stream::{
     AeadStreamReader, AeadStreamWriter, DecodedChunk, DecodedTcpRequest, decode_tcp_request_header,
     encode_tcp_request_header,

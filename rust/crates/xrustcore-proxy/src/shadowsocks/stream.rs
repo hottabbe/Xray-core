@@ -191,6 +191,35 @@ impl AeadStreamReader {
         self.nonce.current()
     }
 
+    /// Decrypts the next 18-byte length block at the current nonce without
+    /// advancing the reader state and returns the declared payload length.
+    ///
+    /// Returns `Ok(None)` when the authenticated length is zero (end-of-stream
+    /// chunk), and rejects payload lengths above [`MAX_CHUNK_PAYLOAD`].
+    pub fn peek_chunk_payload_len(&self, input: &[u8]) -> Result<Option<usize>, ShadowsocksError> {
+        let length_block_len = 2 + TAG_LEN;
+        let length_cipher = input
+            .get(..length_block_len)
+            .ok_or(ShadowsocksError::Truncated)?;
+        let length_plain = self.cipher.open(self.nonce.current(), length_cipher)?;
+        let [high, low] = length_plain
+            .as_slice()
+            .try_into()
+            .map_err(|_| ShadowsocksError::Authentication)?;
+        let length = u16::from_be_bytes([high, low]);
+        if length == 0 {
+            return Ok(None);
+        }
+        let payload_len = usize::from(length);
+        if payload_len > MAX_CHUNK_PAYLOAD {
+            return Err(ShadowsocksError::ChunkTooLarge {
+                length: payload_len,
+                max: MAX_CHUNK_PAYLOAD,
+            });
+        }
+        Ok(Some(payload_len))
+    }
+
     /// Decrypts one chunk from the start of `input`, appending plaintext to
     /// `output`. On any error neither `output` nor the nonce state changes.
     pub fn open_chunk(

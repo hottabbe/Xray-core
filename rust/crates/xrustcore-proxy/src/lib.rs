@@ -2,9 +2,9 @@
 //!
 //! This crate contains framing and header codecs for VLESS, VMess, Trojan,
 //! Shadowsocks legacy AEAD, Shadowsocks 2022 (SIP022), SOCKS4/4a/5 and
-//! HTTP/1.x proxy messages, plus asynchronous SOCKS5/HTTP/VLESS/Trojan proxy
-//! handlers, VLESS Encryption, pure XTLS Vision primitives and the connector
-//! abstraction.
+//! HTTP/1.x proxy messages, plus asynchronous SOCKS5/HTTP/VLESS/Trojan and
+//! Shadowsocks (legacy AEAD and SIP022) TCP handlers, VLESS Encryption, pure
+//! XTLS Vision primitives and the connector abstraction.
 
 #![cfg_attr(
     not(test),
@@ -22,6 +22,18 @@ pub mod vless;
 pub mod vmess;
 
 pub use connector::{AsyncStream, BoxStream, Connector, DirectConnector, ProxyError};
+pub use shadowsocks::{
+    ShadowsocksClientConfig, ShadowsocksConfigError, ShadowsocksServerConfig, ShadowsocksStream,
+    ShadowsocksUser, connect_shadowsocks, connect_shadowsocks_with_config,
+    connect_shadowsocks_with_config_and_early_data, connect_shadowsocks_with_early_data,
+    handle_shadowsocks, serve_shadowsocks,
+};
+pub use shadowsocks_2022::{
+    Shadowsocks2022ClientConfig, Shadowsocks2022ConfigError, Shadowsocks2022ServerConfig,
+    Shadowsocks2022Stream, Shadowsocks2022User, connect_shadowsocks_2022,
+    connect_shadowsocks_2022_with_config, connect_shadowsocks_2022_with_config_and_early_data,
+    connect_shadowsocks_2022_with_early_data, handle_shadowsocks_2022, serve_shadowsocks_2022,
+};
 pub use trojan::{
     MAX_REQUEST_HEADER_LEN, TrojanClientConfig, TrojanConfigError, TrojanServerConfig, TrojanUser,
     connect_trojan, connect_trojan_with_early_data, handle_trojan, handle_trojan_with_fallback,
