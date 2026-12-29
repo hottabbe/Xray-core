@@ -1,0 +1,7 @@
+{
+  "outbounds":[{
+    "protocol":"vless",
+    "settings":{"address":"127.0.0.1","port":443,"id":"oracle-mux","encryption":"none",
+      "multiplex":{"hrayNoUdpMux":true,"xudpMaxInnerConns":4}}
+  }]
+}

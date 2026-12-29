@@ -1,0 +1,38 @@
+{
+  "inbounds": [
+    {
+      "tag":"vless-in","listen":"127.0.0.1","port":11083,"protocol":"vless",
+      "settings":{"decryption":"none","clients":[{"id":"7ac4c931-134f-4380-930d-e3b003600b29"}]},
+      "streamSettings":{"network":"ws","wsSettings":{"path":"/socket?ed=1024"}}
+    },
+    {
+      "tag":"vmess-in","listen":"127.0.0.1","port":11084,"protocol":"vmess",
+      "settings":{"clients":[{"id":"7ac4c931-134f-4380-930d-e3b003600b29"}]}
+    },
+    {
+      "tag":"trojan-in","listen":"127.0.0.1","port":11085,"protocol":"trojan",
+      "settings":{"clients":[{"password":"fixture-only"}]}
+    }
+  ],
+  "outbounds": [
+    {"tag":"direct","protocol":"freedom"},
+    {
+      "tag":"grpc-vless","protocol":"vless",
+      "settings":{"address":"127.0.0.1","port":11443,"id":"7ac4c931-134f-4380-930d-e3b003600b29","encryption":"none"},
+      "streamSettings":{"network":"grpc","grpcSettings":{"serviceName":"oracle-grpc","multiMode":true}}
+    },
+    {
+      "tag":"kcp-vmess","protocol":"vmess",
+      "settings":{"address":"127.0.0.1","port":11084,"id":"7ac4c931-134f-4380-930d-e3b003600b29","security":"aes-128-gcm"},
+      "streamSettings":{"network":"mkcp","kcpSettings":{"mtu":1350,"tti":30}}
+    },
+    {
+      "tag":"xhttp-trojan","protocol":"trojan",
+      "settings":{"address":"entry.example.test","port":443,"password":"fixture-only"},
+      "streamSettings":{
+        "network":"xhttp","security":"tls","tlsSettings":{"serverName":"entry.example.test","alpn":["h2"]},
+        "xhttpSettings":{"host":"entry.example.test","path":"/oracle","mode":"stream-up"}
+      }
+    }
+  ]
+}

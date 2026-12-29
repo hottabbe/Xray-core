@@ -1,0 +1,321 @@
+[
+  {
+    "name": "address/socks/ipv4",
+    "input": {
+      "destination": "tcp:192.0.2.1:443"
+    },
+    "hex": "01c000020101bb",
+    "output": {
+      "destination": "tcp:192.0.2.1:443"
+    }
+  },
+  {
+    "name": "address/socks/ipv6",
+    "input": {
+      "destination": "udp:[2001:db8::1]:53"
+    },
+    "hex": "0420010db80000000000000000000000010035",
+    "output": {
+      "destination": "udp:[2001:db8::1]:53"
+    }
+  },
+  {
+    "name": "address/socks/domain",
+    "input": {
+      "destination": "tcp:entry.example.test:8443"
+    },
+    "hex": "0312656e7472792e6578616d706c652e7465737420fb",
+    "output": {
+      "destination": "tcp:entry.example.test:8443"
+    }
+  },
+  {
+    "name": "address/socks/mapped-ipv4",
+    "input": {
+      "destination": "udp:[::ffff:192.0.2.1]:5300"
+    },
+    "hex": "01c000020114b4",
+    "output": {
+      "destination": "udp:192.0.2.1:5300"
+    }
+  },
+  {
+    "name": "address/vless-vmess/ipv4",
+    "input": {
+      "destination": "tcp:192.0.2.1:443"
+    },
+    "hex": "01bb01c0000201",
+    "output": {
+      "destination": "tcp:192.0.2.1:443"
+    }
+  },
+  {
+    "name": "address/vless-vmess/ipv6",
+    "input": {
+      "destination": "udp:[2001:db8::1]:53"
+    },
+    "hex": "00350320010db8000000000000000000000001",
+    "output": {
+      "destination": "udp:[2001:db8::1]:53"
+    }
+  },
+  {
+    "name": "address/vless-vmess/domain",
+    "input": {
+      "destination": "tcp:entry.example.test:8443"
+    },
+    "hex": "20fb0212656e7472792e6578616d706c652e74657374",
+    "output": {
+      "destination": "tcp:entry.example.test:8443"
+    }
+  },
+  {
+    "name": "address/vless-vmess/mapped-ipv4",
+    "input": {
+      "destination": "udp:[::ffff:192.0.2.1]:5300"
+    },
+    "hex": "14b401c0000201",
+    "output": {
+      "destination": "udp:192.0.2.1:5300"
+    }
+  },
+  {
+    "name": "vless/request/tcp-domain",
+    "input": {
+      "command": 1,
+      "destination": "tcp:entry.test:443",
+      "flow": "xtls-rprx-vision",
+      "uuid": "7ac4c931-134f-4380-930d-e3b003600b29",
+      "version": 0
+    },
+    "hex": "007ac4c931134f4380930de3b003600b29120a1078746c732d727072782d766973696f6e0101bb020a656e7472792e74657374"
+  },
+  {
+    "name": "vless/request/udp-ipv4",
+    "input": {
+      "command": 2,
+      "destination": "udp:192.0.2.53:53",
+      "flow": "",
+      "uuid": "7ac4c931-134f-4380-930d-e3b003600b29",
+      "version": 0
+    },
+    "hex": "007ac4c931134f4380930de3b003600b290002003501c0000235"
+  },
+  {
+    "name": "vless/request/tcp-ipv6",
+    "input": {
+      "command": 1,
+      "destination": "tcp:[2001:db8::1]:8443",
+      "flow": "",
+      "uuid": "7ac4c931-134f-4380-930d-e3b003600b29",
+      "version": 0
+    },
+    "hex": "007ac4c931134f4380930de3b003600b29000120fb0320010db8000000000000000000000001"
+  },
+  {
+    "name": "vless/request/mux",
+    "input": {
+      "command": 3,
+      "flow": "",
+      "uuid": "7ac4c931-134f-4380-930d-e3b003600b29",
+      "version": 0
+    },
+    "hex": "007ac4c931134f4380930de3b003600b290003"
+  },
+  {
+    "name": "vless/response/no-addons",
+    "input": {
+      "flow": "",
+      "version": 0
+    },
+    "hex": "0000"
+  },
+  {
+    "name": "vless/udp/two-packets",
+    "input": {
+      "payloads_hex": [
+        "0001ff",
+        "6f7261636c65"
+      ]
+    },
+    "hex": "00030001ff00066f7261636c65"
+  },
+  {
+    "name": "mux.cool/new",
+    "input": {
+      "destination": "tcp:entry.test:8443",
+      "option": 0,
+      "session_id": 4660,
+      "status": 1
+    },
+    "hex": "0013123401000120fb020a656e7472792e74657374"
+  },
+  {
+    "name": "mux.cool/keep",
+    "input": {
+      "option": 0,
+      "session_id": 4660,
+      "status": 2
+    },
+    "hex": "000412340200"
+  },
+  {
+    "name": "mux.cool/end",
+    "input": {
+      "option": 0,
+      "session_id": 4660,
+      "status": 3
+    },
+    "hex": "000412340300"
+  },
+  {
+    "name": "mux.cool/end-error",
+    "input": {
+      "option": 2,
+      "session_id": 4660,
+      "status": 3
+    },
+    "hex": "000412340302"
+  },
+  {
+    "name": "mux.cool/keep-alive",
+    "input": {
+      "option": 0,
+      "session_id": 0,
+      "status": 4
+    },
+    "hex": "000400000400"
+  },
+  {
+    "name": "xudp/new",
+    "input": {
+      "global_id_hex": "0123456789abcdef",
+      "initial_destination": "udp:dns.test:53",
+      "packet_destination": "udp:dns.test:53",
+      "payload_hex": "01ff"
+    },
+    "hex": "0019000001010200350208646e732e746573740123456789abcdef000201ff",
+    "output": {
+      "destination": "udp:dns.test:53",
+      "global_id_hex": "0123456789abcdef",
+      "option": 1,
+      "session_id": 0,
+      "status": 1
+    }
+  },
+  {
+    "name": "xudp/keep-with-target",
+    "input": {
+      "packet_destination": "udp:[2001:db8::2]:5353",
+      "payload_hex": "6e657874"
+    },
+    "hex": "0018000002010214e90320010db800000000000000000000000200046e657874",
+    "output": {
+      "destination": "udp:[2001:db8::2]:5353",
+      "option": 1,
+      "session_id": 0,
+      "status": 2
+    }
+  },
+  {
+    "name": "xudp/keep-without-target",
+    "input": {
+      "payload_hex": "73616d65"
+    },
+    "hex": "000400000201000473616d65",
+    "output": {
+      "option": 1,
+      "session_id": 0,
+      "status": 2
+    }
+  },
+  {
+    "name": "uuid/canonical",
+    "input": {
+      "text": "7AC4C931-134F-4380-930D-E3B003600B29"
+    },
+    "hex": "7ac4c931134f4380930de3b003600b29",
+    "output": {
+      "uuid": "7ac4c931-134f-4380-930d-e3b003600b29"
+    }
+  },
+  {
+    "name": "uuid/compact",
+    "input": {
+      "text": "7ac4c931134f4380930de3b003600b29"
+    },
+    "hex": "7ac4c931134f4380930de3b003600b29",
+    "output": {
+      "uuid": "7ac4c931-134f-4380-930d-e3b003600b29"
+    }
+  },
+  {
+    "name": "uuid/name-v5",
+    "input": {
+      "text": "oracle-xray"
+    },
+    "hex": "948ec16f562c5843b4f841fad6d0dd0d",
+    "output": {
+      "uuid": "948ec16f-562c-5843-b4f8-41fad6d0dd0d"
+    }
+  },
+  {
+    "name": "uuid/utf8-name-v5",
+    "input": {
+      "text": "оракул"
+    },
+    "hex": "9cb1dc452a0750148e25522efd549439",
+    "output": {
+      "uuid": "9cb1dc45-2a07-5014-8e25-522efd549439"
+    }
+  },
+  {
+    "name": "base64/encode",
+    "input": {
+      "payload_hex": "00fbff0a"
+    },
+    "hex": "6261736536343a4150762f43673d3d",
+    "output": {
+      "text": "base64:APv/Cg=="
+    }
+  },
+  {
+    "name": "base64/decode-prefixed",
+    "input": {
+      "text": "base64:APv/Cg=="
+    },
+    "hex": "00fbff0a"
+  },
+  {
+    "name": "base64/decode-bare",
+    "input": {
+      "text": "APv/Cg=="
+    },
+    "hex": "00fbff0a"
+  },
+  {
+    "name": "vmess/chunk-size/plain",
+    "input": {
+      "sizes": [
+        0,
+        1,
+        1024,
+        8192
+      ]
+    },
+    "hex": "0000000104002000"
+  },
+  {
+    "name": "vmess/chunk-size/shake-mask",
+    "input": {
+      "iv_hex": "000102030405060708090a0b0c0d0e0f",
+      "sizes": [
+        0,
+        1,
+        1024,
+        8192
+      ]
+    },
+    "hex": "98481947da85e670"
+  }
+]

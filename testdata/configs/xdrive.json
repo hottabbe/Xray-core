@@ -1,0 +1,11 @@
+{
+  "outbounds":[{
+    "tag":"drive","protocol":"vless",
+    "settings":{"address":"127.0.0.1","port":11444,"id":"oracle-xdrive",
+      "encryption":"mlkem768x25519plus.native.1rtt.hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+      "multiplex":{"maxInnerConns":8}},
+    "streamSettings":{"network":"xdrive","xdriveSettings":{
+      "service":"local","remoteFolder":"oracle-xdrive","segmentBytes":65536
+    }}
+  }]
+}

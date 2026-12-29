@@ -1,0 +1,15 @@
+{
+  "inbounds": [
+    {"tag":"ss-in","listen":"127.0.0.1","port":11087,"protocol":"shadowsocks",
+     "settings":{"method":"aes-128-gcm","password":"fixture-only","network":"tcp,udp"}},
+    {"tag":"ss2022-in","listen":"127.0.0.1","port":11088,"protocol":"shadowsocks",
+     "settings":{"method":"2022-blake3-aes-128-gcm","password":"AAECAwQFBgcICQoLDA0ODw==","network":"tcp,udp"}}
+  ],
+  "outbounds": [
+    {"tag":"direct","protocol":"freedom"},
+    {"tag":"ss-out","protocol":"shadowsocks",
+     "settings":{"address":"127.0.0.1","port":11087,"method":"aes-128-gcm","password":"fixture-only"}},
+    {"tag":"ss2022-out","protocol":"shadowsocks",
+     "settings":{"address":"127.0.0.1","port":11088,"method":"2022-blake3-aes-128-gcm","password":"AAECAwQFBgcICQoLDA0ODw=="}}
+  ]
+}

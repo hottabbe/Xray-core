@@ -1,0 +1,37 @@
+log:
+  loglevel: warning
+inbounds:
+  - tag: socks-in
+    listen: 127.0.0.1
+    port: 11080
+    protocol: socks
+    settings:
+      auth: password
+      accounts: [{user: oracle, pass: fixture-only}]
+      udp: true
+  - tag: http-in
+    listen: 127.0.0.1
+    port: 11081
+    protocol: http
+    settings:
+      accounts: [{user: oracle, pass: fixture-only}]
+outbounds:
+  - tag: direct
+    protocol: freedom
+  - tag: upstream-http
+    protocol: http
+    settings:
+      address: 127.0.0.1
+      port: 11091
+      user: oracle
+      pass: fixture-only
+  - tag: upstream-socks
+    protocol: socks
+    settings:
+      address: 127.0.0.1
+      port: 11090
+routing:
+  rules:
+    - inboundTag: [http-in]
+      domain: ["full:example.test"]
+      outboundTag: upstream-http

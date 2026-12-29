@@ -1,0 +1,15 @@
+{
+  "env":{"xray.hray.uplink.kibps":"1024","xray.hray.icmp.reject443":"true"},
+  "inbounds":[{"tag":"tun-in","protocol":"tun","settings":{
+    "name":"oracle0","mtu":1400,"gateway":["192.0.2.1/24","2001:db8::1/64"],"dns":["192.0.2.53"],
+    "guid":"b5dce1ad-b310-44ad-9155-77b7ca2ce9fa"
+  }}],
+  "outbounds":[{"tag":"wg","protocol":"wireguard","settings":{
+    "secretKey":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+    "address":["192.0.2.2/32"],"noKernelTun":true,
+    "peers":[{
+      "publicKey":"hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=","endpoint":"192.0.2.3:51820",
+      "allowedIPs":["0.0.0.0/0","::/0"],"keepAlive":25
+    }]
+  }}]
+}
