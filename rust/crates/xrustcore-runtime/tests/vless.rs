@@ -1,0 +1,483 @@
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+use rcgen::{CertifiedKey, KeyPair, generate_simple_self_signed};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    task::JoinSet,
+    time::timeout,
+};
+use xrustcore_config::ConfigValue;
+use xrustcore_net::Destination;
+use xrustcore_proto::{TypedMessage, xray::transport::internet::tls};
+use xrustcore_proxy::{
+    socks::{Socks5ReplyCode, SocksCommand, SocksRequest, decode_reply, encode_request},
+    vless::{VlessClientConfig, connect_vless},
+};
+use xrustcore_runtime::Runtime;
+use xrustcore_session::CancellationToken;
+use xrustcore_transport::{DialContext, StreamConfig, TransportError, TransportRegistry};
+
+const ID: &str = "66ad4540-b58c-4ad2-9926-ea63445a9b57";
+const OTHER_ID: &str = "892b967b-7207-453d-8a3c-efdab9f50bcf";
+const NAME: &str = "vless.runtime.test";
+const LIMIT: Duration = Duration::from_secs(8);
+
+fn inbound(tag: &str, protocol: &str) -> Value {
+    let mut handler = json!({"tag": tag, "listen": "localhost", "port": 0, "protocol": protocol});
+    if protocol == "vless" {
+        handler["settings"] = json!({
+            "decryption": "none",
+            "clients": [{"id": ID, "email": "primary"}, {"id": OTHER_ID, "level": 1}]
+        });
+    }
+    handler
+}
+
+fn outbound(addr: SocketAddr) -> Value {
+    json!({
+        "tag": "tunnel", "protocol": "vless",
+        "settings": {
+            "address": addr.ip().to_string(), "port": addr.port(),
+            "id": ID, "encryption": "none", "email": "remote", "level": 1,
+            "multiplex": {"hrayNoUdpMux": true}
+        }
+    })
+}
+
+fn runtime(value: Value) -> Runtime {
+    Runtime::from_config_value(&ConfigValue::Json(value)).unwrap()
+}
+
+async fn listener() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").await.unwrap()
+}
+
+async fn echo(listener: TcpListener, count: usize) {
+    let mut tasks = JoinSet::new();
+    for _ in 0..count {
+        let (socket, _) = listener.accept().await.unwrap();
+        tasks.spawn(async move {
+            let (mut read, mut write) = socket.into_split();
+            tokio::io::copy(&mut read, &mut write).await.unwrap();
+            // Prove the downlink stays open after uplink EOF.
+            write.write_all(b"!").await.unwrap();
+        });
+    }
+    while let Some(task) = tasks.join_next().await {
+        task.unwrap();
+    }
+}
+
+async fn round_trip<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, payload: &[u8]) {
+    stream.write_all(payload).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut response = vec![0; payload.len()];
+    stream.read_exact(&mut response).await.unwrap();
+    assert_eq!(response, payload);
+    stream.shutdown().await.unwrap();
+    response.clear();
+    stream.read_to_end(&mut response).await.unwrap();
+    assert_eq!(response, b"!");
+}
+
+async fn vless_dial<S: AsyncRead + AsyncWrite + Unpin + Send>(
+    stream: S,
+    id: &str,
+    target: Destination,
+) -> S {
+    connect_vless(stream, &VlessClientConfig::new(id.parse().unwrap()), target)
+        .await
+        .unwrap()
+}
+
+async fn socks_dial(proxy: SocketAddr, target: Destination) -> (TcpStream, Socks5ReplyCode) {
+    let mut client = TcpStream::connect(proxy).await.unwrap();
+    client.write_all(&[5, 1, 0]).await.unwrap();
+    assert_eq!(client.read_u16().await.unwrap(), 0x0500);
+    let mut request = Vec::new();
+    encode_request(
+        &SocksRequest {
+            command: SocksCommand::Connect,
+            destination: target,
+        },
+        &mut request,
+    )
+    .unwrap();
+    client.write_all(&request).await.unwrap();
+    let mut reply = [0; 10];
+    client.read_exact(&mut reply).await.unwrap();
+    (client, decode_reply(&reply).unwrap().0.code)
+}
+
+#[tokio::test]
+async fn raw_inbound_auth_concurrency_half_close_and_shutdown() {
+    timeout(LIMIT, async {
+        let runtime = runtime(json!({
+            "inbounds": [inbound("incoming", "vless")],
+            "outbounds": [{"protocol": "freedom"}]
+        }));
+        runtime.start().await.unwrap();
+        let bound = &runtime.local_addrs()[0];
+        assert_eq!(bound.tag, "incoming");
+        let proxy = bound.addr;
+        let origin = listener().await;
+        let target: Destination = origin.local_addr().unwrap().to_string().parse().unwrap();
+
+        let mut rejected = TcpStream::connect(proxy).await.unwrap();
+        rejected.write_all(&[0; 17]).await.unwrap();
+        assert_eq!(rejected.read(&mut [0]).await.unwrap(), 0);
+
+        let mut tasks = JoinSet::new();
+        tasks.spawn(echo(origin, 6));
+        for id in 0..6 {
+            let target = target.clone();
+            tasks.spawn(async move {
+                let stream = TcpStream::connect(proxy).await.unwrap();
+                let user = if id % 2 == 0 { ID } else { OTHER_ID };
+                round_trip(vless_dial(stream, user, target).await, &[id]).await;
+            });
+        }
+        while let Some(task) = tasks.join_next().await {
+            task.unwrap();
+        }
+        let mut pending = TcpStream::connect(proxy).await.unwrap();
+        pending.write_all(&[0]).await.unwrap();
+        runtime.shutdown().await.unwrap();
+        match pending.read(&mut [0]).await {
+            Ok(n) => assert_eq!(n, 0),
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset),
+        }
+        assert!(runtime.local_addrs().is_empty());
+        TcpListener::bind(proxy).await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+fn identity() -> CertifiedKey<KeyPair> {
+    generate_simple_self_signed(vec![NAME.into()]).unwrap()
+}
+
+fn tls_server(identity: &CertifiedKey<KeyPair>) -> Value {
+    let cert = identity.cert.pem();
+    let key = identity.signing_key.serialize_pem();
+    json!({
+        "security": "tls",
+        "tlsSettings": {
+            "minVersion": "1.2", "maxVersion": "1.2", "rejectUnknownSni": true,
+            "certificates": [{"certificate": cert.lines().collect::<Vec<_>>(),
+                              "key": key.lines().collect::<Vec<_>>()}]
+        }
+    })
+}
+
+async fn tls_dial(
+    addr: SocketAddr,
+    identity: &CertifiedKey<KeyPair>,
+) -> Result<xrustcore_transport::BoxStream, TransportError> {
+    let config = TypedMessage::pack(&tls::Config {
+        server_name: NAME.into(),
+        disable_system_root: true,
+        certificate: vec![tls::Certificate {
+            usage: tls::certificate::Usage::AuthorityVerify.into(),
+            certificate: identity.cert.der().to_vec(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let stream = StreamConfig {
+        security_type: config.r#type.clone(),
+        security_settings: vec![config],
+        ..Default::default()
+    }
+    .try_into()
+    .unwrap();
+    TransportRegistry::new()
+        .dial(DialContext::new(
+            addr.to_string().parse().unwrap(),
+            Arc::new(stream),
+            CancellationToken::new(),
+        ))
+        .await
+}
+
+#[tokio::test]
+async fn tls_inbound_survives_untrusted_and_stalled_handshakes() {
+    timeout(LIMIT, async {
+        let key = identity();
+        let mut inbound = inbound("secure", "vless");
+        inbound["streamSettings"] = tls_server(&key);
+        let runtime = runtime(json!({
+            "inbounds": [inbound],
+            "outbounds": [{"protocol": "freedom"}],
+            "policy": {"levels": {"0": {"handshake": 1}}}
+        }));
+        runtime.start().await.unwrap();
+        let proxy = runtime.local_addrs()[0].addr;
+        let mut stalled = TcpStream::connect(proxy).await.unwrap();
+        stalled.write_all(&[22, 3, 1, 0, 80]).await.unwrap();
+        assert!(matches!(
+            tls_dial(proxy, &identity()).await,
+            Err(TransportError::TlsHandshake(_))
+        ));
+        let origin = listener().await;
+        let target = origin.local_addr().unwrap().to_string().parse().unwrap();
+        let client = async {
+            let stream = tls_dial(proxy, &key).await.unwrap();
+            assert!(stream.tls_info().is_some());
+            round_trip(vless_dial(stream, ID, target).await, b"TLS payload").await;
+        };
+        tokio::join!(echo(origin, 1), client);
+        assert_eq!(stalled.read(&mut [0]).await.unwrap(), 0);
+        runtime.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn socks_http_and_vless_chain_with_routing_and_blackhole() {
+    timeout(LIMIT, async {
+        let origin = listener().await;
+        let port = origin.local_addr().unwrap().port();
+        let remote = runtime(json!({
+            "inbounds": [inbound("remote", "vless")],
+            "dns": {"hosts": {NAME: "127.0.0.1"}},
+            "outbounds": [{"protocol": "freedom", "settings": {"domainStrategy": "ForceIP"}}]
+        }));
+        remote.start().await.unwrap();
+        // The domain is only known to the remote runtime's resolver. A successful
+        // tunnel proves the outbound forwarded it rather than resolving it locally.
+        let local = runtime(json!({
+            "inbounds": [inbound("socks", "socks"), inbound("http", "http"),
+                         inbound("vless", "vless"), inbound("other", "socks")],
+            "outbounds": [{"protocol": "blackhole"},
+                          outbound(remote.local_addrs()[0].addr),
+                          {"tag": "direct", "protocol": "freedom"}],
+            "routing": {
+                "balancers": [{"tag": "pick-tunnel", "selector": ["tunnel"]}],
+                "rules": [
+                    {"inboundTag": ["socks", "http", "vless"], "domain": [format!("full:{NAME}")],
+                     "port": port.to_string(), "network": "tcp", "balancerTag": "pick-tunnel"},
+                    {"inboundTag": ["other"], "ip": ["127.0.0.0/8"], "outboundTag": "direct"}
+                ]
+            }
+        }));
+        local.start().await.unwrap();
+        let addrs = local.local_addrs();
+        let literal: Destination = origin.local_addr().unwrap().to_string().parse().unwrap();
+        let domain: Destination = format!("{NAME}:{port}").parse().unwrap();
+        let clients = async {
+            let (_, status) = socks_dial(addrs[0].addr, literal.clone()).await;
+            assert_ne!(status, Socks5ReplyCode::Success);
+            let (stream, status) = socks_dial(addrs[0].addr, domain.clone()).await;
+            assert_eq!(status, Socks5ReplyCode::Success);
+            round_trip(stream, b"socks -> VLESS").await;
+
+            let mut http = BufReader::new(TcpStream::connect(addrs[1].addr).await.unwrap());
+            http.write_all(
+                format!("CONNECT {NAME}:{port} HTTP/1.1\r\nHost: {NAME}:{port}\r\n\r\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+            let mut line = String::new();
+            http.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("HTTP/1.1 200 "), "{line:?}");
+            while line != "\r\n" {
+                line.clear();
+                assert_ne!(http.read_line(&mut line).await.unwrap(), 0);
+            }
+            round_trip(http, b"http -> VLESS").await;
+
+            let vless = TcpStream::connect(addrs[2].addr).await.unwrap();
+            round_trip(
+                vless_dial(vless, ID, domain.clone()).await,
+                b"VLESS -> VLESS",
+            )
+            .await;
+            let (_, status) = socks_dial(addrs[3].addr, domain).await;
+            assert_ne!(status, Socks5ReplyCode::Success);
+            let (stream, status) = socks_dial(addrs[3].addr, literal).await;
+            assert_eq!(status, Socks5ReplyCode::Success);
+            round_trip(stream, b"direct").await;
+        };
+        tokio::join!(echo(origin, 4), clients);
+        local.shutdown().await.unwrap();
+        remote.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn tls_outbound_verifies_the_server_and_uses_its_logical_address_for_sni() {
+    timeout(LIMIT, async {
+        let origin = listener().await;
+        let target: Destination = origin.local_addr().unwrap().to_string().parse().unwrap();
+        let key = identity();
+        let mut secure = inbound("secure", "vless");
+        secure["streamSettings"] = tls_server(&key);
+        let remote = runtime(json!({
+            "inbounds": [secure],
+            "outbounds": [{"protocol": "freedom"}]
+        }));
+        remote.start().await.unwrap();
+
+        let mut outbound = outbound(remote.local_addrs()[0].addr);
+        outbound["settings"]["address"] = json!(NAME);
+        outbound["streamSettings"] = json!({
+            "security": "tls",
+            "sockopt": {"domainStrategy": "ForceIP"},
+            "tlsSettings": {"disableSystemRoot": true, "certificates": [{
+                "usage": "verify", "certificate": identity().cert.pem().lines().collect::<Vec<_>>()
+            }]}
+        });
+        let mut config = json!({
+            "inbounds": [inbound("socks", "socks")],
+            "dns": {"hosts": {NAME: "127.0.0.1"}},
+            "outbounds": [outbound],
+        });
+        let untrusted = runtime(config.clone());
+        untrusted.start().await.unwrap();
+        let (_, status) = socks_dial(untrusted.local_addrs()[0].addr, target.clone()).await;
+        assert_ne!(status, Socks5ReplyCode::Success);
+        untrusted.shutdown().await.unwrap();
+
+        config["outbounds"][0]["streamSettings"]["tlsSettings"]["certificates"][0]["certificate"] =
+            json!(key.cert.pem().lines().collect::<Vec<_>>());
+        let trusted = runtime(config);
+        trusted.start().await.unwrap();
+        let client = async {
+            let (stream, status) = socks_dial(trusted.local_addrs()[0].addr, target).await;
+            assert_eq!(status, Socks5ReplyCode::Success);
+            round_trip(stream, b"TLS outbound").await;
+        };
+        tokio::join!(echo(origin, 1), client);
+        trusted.shutdown().await.unwrap();
+        remote.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn outbound_handles_bad_response_timeout_and_shutdown() {
+    timeout(LIMIT, async {
+        let remote = listener().await;
+        let local = runtime(json!({
+            "inbounds": [inbound("socks", "socks")],
+            "outbounds": [outbound(remote.local_addr().unwrap())],
+            "policy": {"levels": {"1": {"handshake": 1}}}
+        }));
+        local.start().await.unwrap();
+        let proxy = local.local_addrs()[0].addr;
+        let target: Destination = "127.0.0.1:4321".parse().unwrap();
+        let requests = async {
+            for _ in 0..2 {
+                let (_, status) = socks_dial(proxy, target.clone()).await;
+                assert_ne!(status, Socks5ReplyCode::Success);
+            }
+        };
+        let responses = async {
+            for response in [Some(1), None] {
+                let (mut stream, _) = remote.accept().await.unwrap();
+                stream.read_exact(&mut [0; 26]).await.unwrap();
+                if let Some(version) = response {
+                    stream.write_u8(version).await.unwrap();
+                }
+                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            }
+        };
+        tokio::join!(requests, responses);
+
+        let mut client = TcpStream::connect(proxy).await.unwrap();
+        client.write_all(&[5, 1, 0]).await.unwrap();
+        assert_eq!(client.read_u16().await.unwrap(), 0x0500);
+        let mut request = Vec::new();
+        encode_request(
+            &SocksRequest {
+                command: SocksCommand::Connect,
+                destination: target,
+            },
+            &mut request,
+        )
+        .unwrap();
+        client.write_all(&request).await.unwrap();
+        let (mut stream, _) = remote.accept().await.unwrap();
+        stream.read_exact(&mut [0; 26]).await.unwrap();
+        local.shutdown().await.unwrap();
+        assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        TcpListener::bind(proxy).await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn vless_config_reports_unsupported_options() {
+    let config = json!({
+        "inbounds": [inbound("incoming", "vless")],
+        "outbounds": [outbound("127.0.0.1:9000".parse().unwrap())]
+    });
+    let encrypted_in = format!("mlkem768x25519plus.native.600s.{}", "A".repeat(43));
+    let encrypted_out = format!("mlkem768x25519plus.native.1rtt.{}", "A".repeat(43));
+    for (path, value, expected) in [
+        (
+            "/inbounds/0/settings/clients/0/flow",
+            json!("xtls-rprx-vision"),
+            "unsupported VLESS flow",
+        ),
+        (
+            "/inbounds/0/settings/decryption",
+            json!(encrypted_in),
+            "unsupported VLESS encryption",
+        ),
+        (
+            "/inbounds/0/settings/fallbacks",
+            json!([{"dest": 8080}]),
+            "unsupported VLESS fallbacks",
+        ),
+        (
+            "/outbounds/0/settings/flow",
+            json!("xtls-rprx-vision"),
+            "unsupported VLESS flow",
+        ),
+        (
+            "/outbounds/0/settings/encryption",
+            json!(encrypted_out),
+            "unsupported VLESS encryption",
+        ),
+        (
+            "/outbounds/0/settings/multiplex",
+            json!({"maxInnerConns": 4}),
+            "unsupported VLESS multiplex",
+        ),
+        (
+            "/outbounds/0/settings/port",
+            json!(0),
+            "VLESS server port must be nonzero",
+        ),
+        (
+            "/outbounds/0/sendThrough",
+            json!("127.0.0.1"),
+            "unsupported outbound sendThrough",
+        ),
+        (
+            "/outbounds/0/protocol",
+            json!("unknown"),
+            "unknown config id",
+        ),
+    ] {
+        let mut config = config.clone();
+        let (parent, key) = path.rsplit_once('/').unwrap();
+        config.pointer_mut(parent).unwrap()[key] = value;
+        let error = Runtime::from_config_value(&ConfigValue::Json(config))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains(expected), "{path}: {error}");
+    }
+}
