@@ -126,7 +126,9 @@ impl StreamListener for RawTransport {
 /// Runs after optional TLS, within the same accept slot and deadline.
 #[async_trait]
 pub(crate) trait Acceptor: Send + Sync {
-    async fn accept(&self, stream: BoxStream) -> Result<BoxStream, TransportError>;
+    /// Multiplexers take ownership of the socket and deliver logical streams
+    /// through their own listener. One-to-one upgrades return the new stream.
+    async fn accept(&self, stream: BoxStream) -> Result<Option<BoxStream>, TransportError>;
 }
 
 pub(crate) async fn listen(
@@ -260,7 +262,7 @@ impl BoundSocket {
 
 struct AcceptState {
     socket: BoundSocket,
-    handshakes: JoinSet<Result<BoxStream, TransportError>>,
+    handshakes: JoinSet<Result<Option<BoxStream>, TransportError>>,
 }
 
 struct RawListener {
@@ -333,7 +335,9 @@ impl Listener for RawListener {
                     return Err(TransportError::Cancelled);
                 }
                 Some(result) = state.handshakes.join_next(), if !state.handshakes.is_empty() => {
-                    return result?;
+                    if let Some(stream) = result?? {
+                        return Ok(stream);
+                    }
                 }
                 stream = state.socket.accept(), if state.handshakes.len() < MAX_HANDSHAKES => {
                     if self.server.is_none() && self.upgrade.is_none() {
@@ -352,7 +356,7 @@ impl Listener for RawListener {
                             };
                             match upgrade {
                                 Some(upgrade) => upgrade.accept(stream).await,
-                                None => Ok(stream),
+                                None => Ok(Some(stream)),
                             }
                         }).await
                     });

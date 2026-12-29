@@ -32,42 +32,14 @@ use tokio_util::sync::PollSender;
 
 use super::{Settings, Socket, connect, io_error, with_budget};
 use crate::{
-    AsyncStream, BoxStream, DialContext, StreamAddr, TransportError,
-    tls::{TlsInfo, TlsVersion},
+    AsyncStream, BoxStream, DialContext, StreamAddr, TransportError, http_common::Metadata,
+    tls::TlsInfo,
 };
 
 const CHUNK: usize = 64 * 1024;
 const MAX_MESSAGE: usize = 4 * 1024 * 1024;
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 type Ws = WebSocketStream<Socket>;
-
-struct Metadata {
-    peer: Option<StreamAddr>,
-    local: Option<StreamAddr>,
-    tls: Option<Negotiated>,
-}
-
-struct Negotiated {
-    version: TlsVersion,
-    alpn: Option<Vec<u8>>,
-    server_name: Option<String>,
-    resumed: bool,
-}
-
-impl Metadata {
-    fn from_socket(socket: &Socket) -> Self {
-        Self {
-            peer: socket.peer_addr().ok().flatten(),
-            local: socket.local_addr().ok().flatten(),
-            tls: socket.tls_info().map(|info| Negotiated {
-                version: info.version,
-                alpn: info.alpn.map(<[u8]>::to_vec),
-                server_name: info.server_name.map(str::to_owned),
-                resumed: info.resumed,
-            }),
-        }
-    }
-}
 
 #[derive(Default)]
 struct State {
@@ -314,13 +286,7 @@ impl AsyncStream for Stream {
         Ok(self.state.metadata.get().and_then(|m| m.local.clone()))
     }
     fn tls_info(&self) -> Option<TlsInfo<'_>> {
-        let tls = self.state.metadata.get()?.tls.as_ref()?;
-        Some(TlsInfo {
-            version: tls.version,
-            alpn: tls.alpn.as_deref(),
-            server_name: tls.server_name.as_deref(),
-            resumed: tls.resumed,
-        })
+        self.state.metadata.get()?.tls_info()
     }
 }
 

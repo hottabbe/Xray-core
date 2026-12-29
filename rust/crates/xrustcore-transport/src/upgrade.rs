@@ -12,12 +12,13 @@ use tokio::{io::AsyncWriteExt, time::Instant};
 use xrustcore_core::async_trait;
 use xrustcore_proto::{
     Name,
-    xray::transport::internet::{HappyEyeballsConfig, SocketConfig, httpupgrade, websocket as ws},
+    xray::transport::internet::{httpupgrade, websocket as ws},
 };
 
 use crate::{
     BoxStream, DialContext, ListenContext, Listener, MemoryStreamConfig, SecurityType,
-    StreamDialer, StreamListener, TransportError, TransportSettings, raw, stream::with_budget, tls,
+    StreamDialer, StreamListener, TransportError, TransportSettings, http_common::take_xff, raw,
+    stream::with_budget, tls,
 };
 use handshake::Socket;
 
@@ -96,20 +97,6 @@ impl Upgrade {
     }
 }
 
-// Consume HTTP-only sockopts before asking RAW to validate the rest.
-// Build emits this default HappyEyeballsConfig even for XFF alone.
-fn take_xff(opts: &mut SocketConfig) -> Vec<String> {
-    let default = HappyEyeballsConfig {
-        interleave: 1,
-        max_concurrent_try: 4,
-        ..Default::default()
-    };
-    if opts.happy_eyeballs.as_ref() == Some(&default) {
-        opts.happy_eyeballs = None;
-    }
-    std::mem::take(&mut opts.trusted_x_forwarded_for)
-}
-
 #[async_trait]
 impl StreamDialer for Upgrade {
     async fn dial(&self, mut ctx: DialContext) -> Result<BoxStream, TransportError> {
@@ -156,7 +143,7 @@ async fn connect(
     }
     let stream = raw::dial_raw(ctx, sockopt.as_ref()).await?;
     let mut stream = match client {
-        Some(client) => client.connect_http1(stream).await?,
+        Some(client) => client.connect_alpn(stream, b"http/1.1").await?,
         None => stream,
     };
     stream.write_all(request.bytes.as_bytes()).await?;
@@ -187,7 +174,7 @@ impl StreamListener for Upgrade {
 
 #[async_trait]
 impl raw::Acceptor for Settings {
-    async fn accept(&self, stream: BoxStream) -> Result<BoxStream, TransportError> {
+    async fn accept(&self, stream: BoxStream) -> Result<Option<BoxStream>, TransportError> {
         if let Some(alpn) = stream.tls_info().and_then(|info| info.alpn)
             && alpn != b"http/1.1"
         {
@@ -195,10 +182,10 @@ impl raw::Acceptor for Settings {
         }
         let mut socket = Socket::new(stream);
         let early = socket.accept(self).await?;
-        Ok(match self.protocol {
+        Ok(Some(match self.protocol {
             Upgrade::HttpUpgrade => Box::new(socket),
             Upgrade::WebSocket => websocket::server(socket, self.heartbeat, Bytes::from(early)),
-        })
+        }))
     }
 }
 

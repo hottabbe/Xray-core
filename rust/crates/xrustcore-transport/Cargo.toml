@@ -9,9 +9,11 @@ publish.workspace = true
 [dependencies]
 bytes.workspace = true
 futures-util = { workspace = true, features = ["std", "sink"] }
+h2.workspace = true
 http.workspace = true
 httparse.workspace = true
 percent-encoding.workspace = true
+prost.workspace = true
 ring.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
@@ -33,6 +35,7 @@ xrustcore-util.workspace = true
 [dev-dependencies]
 rcgen.workspace = true
 tempfile = { workspace = true, features = ["getrandom"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

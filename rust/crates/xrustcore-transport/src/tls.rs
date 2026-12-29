@@ -222,6 +222,7 @@ impl CachedClient {
 pub(crate) struct Client {
     connector: TlsConnector,
     name: ServerName<'static>,
+    pub(crate) explicit_name: bool,
 }
 
 impl Client {
@@ -235,13 +236,14 @@ impl Client {
     }
 
     /// Constrain ALPN per connection without cloning the TLS config or losing its cache.
-    pub(crate) async fn connect_http1(
+    pub(crate) async fn connect_alpn(
         self,
         stream: BoxStream,
+        protocol: &[u8],
     ) -> Result<BoxStream, TransportError> {
         let stream = self
             .connector
-            .with_alpn(vec![b"http/1.1".to_vec()])
+            .with_alpn(vec![protocol.to_vec()])
             .connect(self.name, stream)
             .await
             .map_err(TransportError::TlsHandshake)?;
@@ -280,6 +282,7 @@ impl Client {
         Ok(Self {
             connector: cached.connector.clone(),
             name,
+            explicit_name: cached.name.is_some(),
         })
     }
 

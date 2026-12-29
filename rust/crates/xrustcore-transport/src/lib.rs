@@ -1,6 +1,8 @@
-//! Tokio byte streams: RAW, WebSocket and HTTPUpgrade, with optional TLS.
+//! Tokio byte streams: RAW, WebSocket, HTTPUpgrade and gRPC, with optional TLS.
 
 mod config;
+mod grpc;
+mod http_common;
 pub mod raw;
 mod registry;
 mod stream;
@@ -46,8 +48,16 @@ pub enum TransportError {
     TlsHandshake(#[source] io::Error),
     #[error("HTTP upgrade failed: {0}")]
     Upgrade(&'static str),
-    #[error("HTTP upgrade rejected: HTTP {0}")]
+    #[error("HTTP request rejected: HTTP {0}")]
     HttpStatus(u16),
+    #[error("HTTP/2 transport: {0}")]
+    Http2(#[from] h2::Error),
+    #[error("gRPC protocol: {0}")]
+    Grpc(&'static str),
+    #[error("truncated gRPC message")]
+    GrpcTruncated,
+    #[error("gRPC status {code}: {message}")]
+    GrpcStatus { code: u32, message: String },
     #[error("transport task failed: {0}")]
     Task(#[from] tokio::task::JoinError),
     #[error("invalid stream address: {0}")]
