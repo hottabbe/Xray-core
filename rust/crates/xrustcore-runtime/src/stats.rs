@@ -9,7 +9,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use xrustcore_apps::stats::{Counter, Direction, StatsRegistry, inbound_traffic, outbound_traffic};
 use xrustcore_proto::xray::app::policy::system_policy::Stats;
 use xrustcore_proxy::{AsyncStream, BoxStream};
-use xrustcore_transport::{StreamAddr, tls::TlsInfo};
+use xrustcore_transport::{HysteriaDatagram, HysteriaIdentity, StreamAddr, tls::TlsInfo};
 
 #[derive(Clone)]
 pub(crate) struct Traffic {
@@ -126,5 +126,13 @@ impl AsyncStream for Counted {
 
     fn tls_info(&self) -> Option<TlsInfo<'_>> {
         self.stream.tls_info()
+    }
+
+    fn hysteria_datagram(&self) -> Option<HysteriaDatagram> {
+        self.stream.hysteria_datagram()
+    }
+
+    fn hysteria_identity(&self) -> Option<&HysteriaIdentity> {
+        self.stream.hysteria_identity()
     }
 }

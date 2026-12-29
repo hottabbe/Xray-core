@@ -112,7 +112,12 @@ impl Client {
             .map_err(io::Error::other)?
             .await?;
         let stop = CancellationToken::new();
-        let link = Link::new(conn.clone(), rate, local, Some(stop.clone().drop_guard()))?;
+        let link = Arc::new(Link::new(
+            conn.clone(),
+            rate,
+            local,
+            Some(stop.clone().drop_guard()),
+        )?);
         let (mut driver, mut sender) = h3::client::builder()
             .max_field_section_size(MAX_HEADERS)
             .send_grease(false)

@@ -15,7 +15,10 @@ use xrustcore_core::async_trait;
 use xrustcore_net::{AddressFamilyPreference, Destination, DialOptions, DomainStrategy};
 use xrustcore_session::CancellationToken;
 
-use crate::{HysteriaDatagram, MemoryStreamConfig, TransportError, tls::TlsInfo};
+use crate::{
+    HysteriaDatagram, HysteriaIdentity, HysteriaValidator, MemoryStreamConfig, TransportError,
+    tls::TlsInfo,
+};
 
 /// Serve buffered input before reading the underlying stream. Writes go
 /// directly to the underlying stream.
@@ -136,6 +139,8 @@ pub struct ListenContext {
     /// Go's proxy supplies a validator even with an empty user list. `Some`
     /// enables Hysteria UDP; a nonempty list takes precedence over config.auth.
     pub hysteria_users: Option<Vec<String>>,
+    /// If supplied, supersedes both the token list and shared auth and enables DATAGRAM.
+    pub hysteria_validator: Option<HysteriaValidator>,
 }
 
 impl ListenContext {
@@ -150,6 +155,7 @@ impl ListenContext {
             cancel,
             handshake_timeout: DialOptions::default().connect_timeout,
             hysteria_users: None,
+            hysteria_validator: None,
         }
     }
 }
@@ -172,6 +178,11 @@ pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {
         None
     }
 
+    /// Authenticated proxy identity, shared by every stream and datagram session.
+    fn hysteria_identity(&self) -> Option<&HysteriaIdentity> {
+        None
+    }
+
     /// Negotiated TLS metadata for secured streams.
     fn tls_info(&self) -> Option<TlsInfo<'_>> {
         None
@@ -191,6 +202,10 @@ impl AsyncStream for BoxStream {
 
     fn hysteria_datagram(&self) -> Option<HysteriaDatagram> {
         (**self).hysteria_datagram()
+    }
+
+    fn hysteria_identity(&self) -> Option<&HysteriaIdentity> {
+        (**self).hysteria_identity()
     }
 
     fn tls_info(&self) -> Option<TlsInfo<'_>> {

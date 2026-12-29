@@ -18,7 +18,7 @@ use std::{io, time::Duration};
 pub use config::{
     FinalMask, MemoryStreamConfig, StreamConfig, TransportSettings, unified_protocol_name,
 };
-pub use hysteria::HysteriaDatagram;
+pub use hysteria::{HysteriaDatagram, HysteriaIdentity, HysteriaValidator};
 pub use registry::{Transport, TransportRegistry};
 pub use stream::{
     AsyncStream, BoxStream, DialContext, ListenContext, Listener, PrefixedStream, StreamAddr,

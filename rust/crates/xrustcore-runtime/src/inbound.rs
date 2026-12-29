@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     io,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
@@ -17,6 +18,7 @@ use xrustcore_net::{Destination, ListenOptions, Network, Port};
 use xrustcore_proxy::{
     DirectConnector, ProxyError,
     http::server::{HttpServerConfig, handle_http},
+    hysteria::{HysteriaServerConfig, handle_hysteria, handle_hysteria_udp},
     shadowsocks::{ShadowsocksServerConfig, handle_shadowsocks},
     shadowsocks_2022::{Shadowsocks2022ServerConfig, handle_shadowsocks_2022},
     socks::server::{SocksServerConfig, SocksUdpConfig, handle_socks5, handle_socks5_with_udp},
@@ -62,6 +64,7 @@ pub(crate) enum Protocol {
     },
     Vmess(VmessServerConfig),
     Trojan(TrojanServerConfig),
+    Hysteria(Box<HysteriaInbound>),
     Shadowsocks(ShadowsocksServerConfig),
     Shadowsocks2022(Shadowsocks2022ServerConfig),
     Dokodemo(Dokodemo),
@@ -72,6 +75,11 @@ pub(crate) struct SocksUdpSettings {
     pub(crate) idle_timeout: Duration,
 }
 
+pub(crate) struct HysteriaInbound {
+    pub(crate) server: HysteriaServerConfig,
+    pub(crate) levels: HashMap<u32, (Duration, Duration)>,
+}
+
 impl Protocol {
     fn handshake_timeout(&self) -> Duration {
         match self {
@@ -80,6 +88,7 @@ impl Protocol {
             Self::Vless { server, .. } => server.handshake_timeout,
             Self::Vmess(server) => server.handshake_timeout,
             Self::Trojan(server) => server.handshake_timeout,
+            Self::Hysteria(inbound) => inbound.server.handshake_timeout,
             Self::Shadowsocks(server) => server.handshake_timeout,
             Self::Shadowsocks2022(server) => server.handshake_timeout,
             Self::Dokodemo(config) => config.dial_timeout,
@@ -121,12 +130,14 @@ impl InboundConfig {
                     Protocol::Vless { .. } => "vless",
                     Protocol::Vmess(_) => "vmess",
                     Protocol::Trojan(_) => "trojan",
+                    Protocol::Hysteria(_) => "hysteria",
                     Protocol::Shadowsocks(_) | Protocol::Shadowsocks2022(_) => "shadowsocks",
                     Protocol::Dokodemo(_) => "dokodemo-door",
                 }
                 .into(),
                 ..Inbound::default()
             },
+            user_email: None,
             logger,
             cancel,
         }
@@ -181,6 +192,9 @@ impl Listeners {
                         self.cancel.clone(),
                     );
                     ctx.handshake_timeout = inbound.protocol.handshake_timeout();
+                    if let Protocol::Hysteria(hysteria) = &inbound.protocol {
+                        hysteria.server.configure_listener(&mut ctx);
+                    }
                     let listener = dispatcher.transports.listen(ctx).await.map_err(|error| {
                         format!(
                             "inbound {:?}: could not bind {endpoint}: {error}",
@@ -395,14 +409,22 @@ async fn serve(
         Ok(Some(StreamAddr::Ip(addr))) => Some(addr),
         _ => None,
     };
-    let connector = Arc::new(inbound.connector(
+    let datagram = stream.hysteria_datagram().is_some();
+    let identity = stream.hysteria_identity();
+    let mut connector = inbound.connector(
         dispatcher,
         logger.clone(),
         cancel.clone(),
-        Network::Tcp,
+        if datagram { Network::Udp } else { Network::Tcp },
         peer,
         local,
-    ));
+    );
+    let level = identity.map_or(0, |identity| identity.level);
+    if let Some(identity) = identity {
+        connector.user_email = identity.email.clone();
+        connector.inbound.vless_route = Some(Port::new(identity.vless_route));
+    }
+    let connector = Arc::new(connector);
     let stream = inbound.traffic.wrap(stream);
     let result = tokio::select! {
         biased;
@@ -424,6 +446,24 @@ async fn serve(
                 }
                 Protocol::Http(config) => handle_http(stream, connector, config).await,
                 Protocol::Vmess(server) => handle_vmess(stream, connector, server).await,
+                Protocol::Hysteria(hysteria) => {
+                    let (handshake_timeout, relay_timeout) = hysteria
+                        .levels
+                        .get(&level)
+                        .copied()
+                        .unwrap_or((hysteria.server.handshake_timeout, hysteria.server.relay_timeout));
+                    let config = HysteriaServerConfig {
+                        handshake_timeout,
+                        relay_timeout,
+                        ..HysteriaServerConfig::default()
+                    };
+                    if datagram {
+                        let udp = RoutedMuxUdp::hysteria(connector, peer, relay_timeout);
+                        handle_hysteria_udp(stream, &udp, &config).await
+                    } else {
+                        handle_hysteria(stream, connector, &config).await
+                    }
+                }
                 Protocol::Shadowsocks(server) => handle_shadowsocks(stream, connector, server).await,
                 Protocol::Shadowsocks2022(server) => handle_shadowsocks_2022(stream, connector, server).await,
                 Protocol::Trojan(server) => {

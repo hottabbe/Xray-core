@@ -282,6 +282,10 @@ impl HysteriaUdpSession {
 #[async_trait]
 impl UdpSession for HysteriaUdpSession {
     async fn send(&self, payload: &[u8]) -> Result<(), ProxyError> {
+        // A local packet outside the wire limits must not close the association.
+        if !(1..=MAX_UDP_PAYLOAD).contains(&payload.len()) {
+            return Ok(());
+        }
         self.packets.send(&self.default_addr, payload).await
     }
 

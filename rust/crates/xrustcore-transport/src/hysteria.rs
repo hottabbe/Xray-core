@@ -27,6 +27,17 @@ use congestion::Rate;
 pub use datagram::HysteriaDatagram;
 use masquerade::Masquerade;
 
+/// Identity returned by the proxy's validator after HTTP/3 authentication.
+#[derive(Clone, Debug)]
+pub struct HysteriaIdentity {
+    pub email: Option<String>,
+    pub level: u32,
+    pub vless_route: u16,
+}
+
+/// Authorize an incoming token without retaining it in stream metadata.
+pub type HysteriaValidator = Arc<dyn Fn(&str) -> Option<HysteriaIdentity> + Send + Sync>;
+
 const AUTH: &str = "hysteria-auth";
 const UDP: &str = "hysteria-udp";
 const RX: &str = "hysteria-cc-rx";

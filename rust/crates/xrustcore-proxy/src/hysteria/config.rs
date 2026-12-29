@@ -1,7 +1,7 @@
 //! Proxy protobufs select a server endpoint or a list of accounts. The
 //! outbound token and the inbound fallback token belong to the transport.
 
-use std::{fmt, net::Ipv6Addr, time::Duration};
+use std::{fmt, net::Ipv6Addr, sync::Arc, time::Duration};
 
 use subtle::ConstantTimeEq;
 use xrustcore_net::{Address, AddressError, Destination, Network, Port};
@@ -12,7 +12,7 @@ use xrustcore_proto::{
         proxy::hysteria::{self as proto, account::Account},
     },
 };
-use xrustcore_transport::ListenContext;
+use xrustcore_transport::{HysteriaIdentity, ListenContext};
 use xrustcore_util::Uuid;
 
 use crate::{DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_RELAY_TIMEOUT};
@@ -195,12 +195,23 @@ impl HysteriaServerConfig {
     /// Equivalent to Go's `ListenerContext`: even an empty validator enables
     /// DATAGRAM and falls back to the transport's configured auth token.
     pub fn configure_listener(&self, ctx: &mut ListenContext) {
-        ctx.hysteria_users = Some(self.users.iter().map(|user| user.auth.clone()).collect());
+        ctx.hysteria_users = self.users.is_empty().then(Vec::new);
+        ctx.hysteria_validator = if self.users.is_empty() {
+            None
+        } else {
+            let config = self.clone();
+            Some(Arc::new(move |auth| {
+                let (user, vless_route) = config.validate(auth)?;
+                Some(HysteriaIdentity {
+                    email: user.email.clone(),
+                    level: user.level,
+                    vless_route,
+                })
+            }))
+        };
     }
 
-    /// Static Go account lookup and VlessRoute from the presented UUID. The
-    /// current transport accepts only exact configured tokens and does not
-    /// expose the presented token to the stream handler.
+    /// Static Go account lookup and VlessRoute from the presented UUID.
     pub fn validate(&self, auth: &str) -> Option<(&HysteriaUser, u16)> {
         let candidate = account_id(auth);
         self.users.iter().rev().find_map(|user| {

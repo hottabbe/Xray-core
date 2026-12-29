@@ -22,6 +22,7 @@ use xrustcore_proto::xray::{
 };
 use xrustcore_proxy::{
     AsyncStream, BoxStream, Connector, ProxyError,
+    hysteria::{HysteriaClientConfig, connect_hysteria, connect_hysteria_udp},
     shadowsocks::{ShadowsocksClientConfig, connect_shadowsocks_with_config},
     shadowsocks_2022::{Shadowsocks2022ClientConfig, connect_shadowsocks_2022_with_config},
     trojan::{TrojanClientConfig, connect_trojan},
@@ -56,6 +57,7 @@ pub(crate) enum OutboundHandler {
     Vless(Box<VlessOutbound>),
     Vmess(Box<VmessOutbound>),
     Trojan(Box<TrojanOutbound>),
+    Hysteria(Box<HysteriaOutbound>),
     Shadowsocks(Box<ShadowsocksOutbound>),
     Blackhole,
 }
@@ -65,6 +67,33 @@ pub(crate) struct TrojanOutbound {
     pub(crate) client: TrojanClientConfig,
     pub(crate) strategy: DomainStrategy,
     pub(crate) stream: Arc<MemoryStreamConfig>,
+}
+
+pub(crate) struct HysteriaOutbound {
+    pub(crate) server: Destination,
+    pub(crate) client: HysteriaClientConfig,
+    pub(crate) strategy: DomainStrategy,
+    pub(crate) stream: Arc<MemoryStreamConfig>,
+}
+
+impl HysteriaOutbound {
+    async fn dial(
+        &self,
+        connector: &RoutedConnector,
+        datagram: bool,
+    ) -> Result<BoxStream, ProxyError> {
+        let dispatcher = &connector.dispatcher;
+        let mut ctx = DialContext::new(
+            self.server.clone(),
+            self.stream.clone(),
+            connector.cancel.clone(),
+        );
+        ctx.resolved_addr = dispatcher
+            .resolve_endpoint(&self.server, self.strategy)
+            .await?;
+        ctx.hysteria_datagram = datagram;
+        dispatcher.dial_transport(ctx).await
+    }
 }
 
 pub(crate) struct VmessOutbound {
@@ -327,6 +356,10 @@ impl Dispatcher {
     ) -> Result<BoxStream, ProxyError> {
         let mut ctx = DialContext::new(destination, stream, cancel);
         ctx.resolved_addr = resolved_addr;
+        self.dial_transport(ctx).await
+    }
+
+    async fn dial_transport(&self, mut ctx: DialContext) -> Result<BoxStream, ProxyError> {
         ctx.timeout = self.dial_timeout;
         Ok(self.transports.dial(ctx).await.map_err(io::Error::other)?)
     }
@@ -346,6 +379,7 @@ pub(crate) struct RoutedConnector {
     pub(crate) dispatcher: Arc<Dispatcher>,
     pub(crate) sniffing: Arc<Sniffing>,
     pub(crate) inbound: Inbound,
+    pub(crate) user_email: Option<String>,
     pub(crate) logger: Arc<Logger>,
     pub(crate) cancel: CancellationToken,
 }
@@ -421,6 +455,7 @@ impl RoutedConnector {
         };
         let context = RouteContext {
             inbound: Some(&self.inbound),
+            user: self.user_email.as_deref(),
             outbound: Some(&session),
             content: Some(&content),
             ..RouteContext::default()
@@ -512,6 +547,11 @@ impl RoutedConnector {
                     .await?;
                 connect_trojan(stream, &trojan.client, target).await?
             }
+            OutboundHandler::Hysteria(hysteria) => {
+                self.log(&original, outbound, AccessStatus::Accepted, None);
+                connect_hysteria(hysteria.dial(self, false).await?, &hysteria.client, target)
+                    .await?
+            }
             OutboundHandler::Vmess(vmess) => {
                 self.log(&original, outbound, AccessStatus::Accepted, None);
                 let resolved = self
@@ -580,7 +620,7 @@ impl RoutedConnector {
             status,
             reason,
             detour: Some(&format!("{} -> {}", inbound.tag, outbound.tag)),
-            email: None,
+            email: self.user_email.as_deref(),
         });
     }
 }
@@ -633,6 +673,7 @@ impl RoutedConnector {
             };
             let context = RouteContext {
                 inbound: Some(&inbound),
+                user: self.user_email.as_deref(),
                 outbound: Some(&session),
                 content: Some(&content),
                 ..RouteContext::default()
@@ -717,6 +758,12 @@ impl RoutedConnector {
                         .await?;
                         VlessUdp::standalone(stream, target, traffic)
                     };
+                    Ok(Some(Box::new(session) as Box<dyn UdpSession>))
+                }
+                OutboundHandler::Hysteria(hysteria) => {
+                    self.log_from(&inbound, &original, outbound, AccessStatus::Accepted, None);
+                    let stream = hysteria.dial(self, true).await?;
+                    let session = connect_hysteria_udp(outbound.traffic.wrap(stream), target)?;
                     Ok(Some(Box::new(session) as Box<dyn UdpSession>))
                 }
                 OutboundHandler::Trojan(_) => Err(ProxyError::Unsupported("Trojan UDP")),

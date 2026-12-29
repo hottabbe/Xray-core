@@ -23,7 +23,8 @@ use super::{
     datagram::Sessions, padding, parameters, socket::Socket, stream::Link, token, udp,
 };
 use crate::{
-    BoxStream, ListenContext, Listener, StreamAddr, StreamListener, TransportError, raw, tls,
+    BoxStream, HysteriaIdentity, HysteriaValidator, ListenContext, Listener, StreamAddr,
+    StreamListener, TransportError, raw, tls,
 };
 
 pub(super) type RequestStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
@@ -33,6 +34,7 @@ struct Server {
     settings: Settings,
     config: ServerConfig,
     users: Option<Vec<HeaderValue>>,
+    validator: Option<HysteriaValidator>,
     local: SocketAddr,
     cancel: CancellationToken,
     budget: Duration,
@@ -72,19 +74,24 @@ impl Server {
                 "Hysteria bind requires an IP",
             ));
         }
-        let users = ctx
-            .hysteria_users
-            .map(|values| {
-                values
-                    .iter()
-                    .map(|s| token(s))
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .transpose()?;
-        if users
-            .as_ref()
-            .is_some_and(|v| v.iter().any(HeaderValue::is_empty))
-            || (users.as_ref().is_none_or(Vec::is_empty) && settings.auth.is_empty())
+        let validator = ctx.hysteria_validator;
+        let users = if validator.is_some() {
+            None
+        } else {
+            ctx.hysteria_users
+                .map(|values| {
+                    values
+                        .iter()
+                        .map(|s| token(s))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .transpose()?
+        };
+        if validator.is_none()
+            && (users
+                .as_ref()
+                .is_some_and(|v| v.iter().any(HeaderValue::is_empty))
+                || (users.as_ref().is_none_or(Vec::is_empty) && settings.auth.is_empty()))
         {
             return Err(TransportError::InvalidConfig(
                 "Hysteria server requires nonempty auth or users",
@@ -111,6 +118,7 @@ impl Server {
             settings,
             config,
             users,
+            validator,
             local,
             cancel: cancel.clone(),
             budget: ctx.handshake_timeout,
@@ -163,14 +171,14 @@ impl Server {
         config.transport_config(self.settings.transport(true, &rate));
         let (link, h3) = timeout(self.budget, async {
             let conn = incoming.accept_with(Arc::new(config))?.await?;
-            let link = Link::new(conn, rate, self.local, None)?;
+            let mut link = Link::new(conn, rate, self.local, None)?;
             let mut http = h3::server::builder()
                 .max_field_section_size(MAX_HEADERS)
                 .send_grease(false)
                 .build(h3_quinn::Connection::new(link.conn.clone()))
                 .await?;
-            self.authenticate(&link, &mut http).await?;
-            Ok::<_, TransportError>((link, http))
+            link.identity = self.authenticate(&link, &mut http).await?;
+            Ok::<_, TransportError>((Arc::new(link), http))
         })
         .await
         .map_err(|_| TransportError::TimedOut(self.budget))??;
@@ -182,34 +190,45 @@ impl Server {
         tokio::select! {
             _ = link.conn.closed() => (),
             () = self.streams(&link) => (),
-            () = sessions.run(&link.conn, Some(context)), if self.users.is_some() => (),
+            () = sessions.run(&link.conn, Some(context)), if self.datagrams_enabled() => (),
         }
         drop(h3);
         Ok(())
     }
 
-    fn authorized(&self, req: &Request<()>) -> bool {
+    fn datagrams_enabled(&self) -> bool {
+        self.validator.is_some() || self.users.is_some()
+    }
+
+    // Shared-token authorization succeeds without a proxy identity.
+    fn authorize(&self, req: &Request<()>) -> Option<Option<HysteriaIdentity>> {
         if req.method() != Method::POST
             || req.uri().path() != "/auth"
             || req.uri().authority().map(|v| v.as_str()) != Some("hysteria")
         {
-            return false;
+            return None;
         }
         let mut values = req.headers().get_all(AUTH).iter();
-        let Some(value) = values.next() else {
-            return false;
-        };
+        let value = values.next()?;
         if values.next().is_some() || value.is_empty() {
-            return false;
+            return None;
+        }
+        if let Some(validator) = &self.validator {
+            return validator(str::from_utf8(value.as_bytes()).ok()?).map(Some);
         }
         let matches = |v: &HeaderValue| bool::from(v.as_bytes().ct_eq(value.as_bytes()));
-        match &self.users {
+        let authorized = match &self.users {
             Some(users) if !users.is_empty() => users.iter().any(matches),
             _ => matches(&self.settings.auth),
-        }
+        };
+        authorized.then_some(None)
     }
 
-    async fn authenticate(&self, link: &Arc<Link>, http: &mut Http3) -> Result<(), TransportError> {
+    async fn authenticate(
+        &self,
+        link: &Link,
+        http: &mut Http3,
+    ) -> Result<Option<HysteriaIdentity>, TransportError> {
         let mut pending = FuturesUnordered::new();
         loop {
             tokio::select! {
@@ -217,15 +236,15 @@ impl Server {
                     let Some(resolver) = next? else { return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()) };
                     pending.push(async {
                         let (req, mut stream) = resolver.resolve_request().await?;
-                        if self.authorized(&req) {
+                        if let Some(identity) = self.authorize(&req) {
                             let response = Response::builder().status(AUTH_OK)
-                                .header(UDP, if self.users.is_some() {"true"} else {"false"})
+                                .header(UDP, if self.datagrams_enabled() {"true"} else {"false"})
                                 .header(RX, self.settings.quic.brutal_down)
                                 .header(PADDING, padding())
                                 .body(()).map_err(io::Error::other)?;
                             stream.send_response(response).await?;
                             stream.finish().await?;
-                            Ok::<_, TransportError>(Some(req))
+                            Ok::<_, TransportError>(Some((req, identity)))
                         } else {
                             if let Ok(_permit) = self.covers.try_acquire() {
                                 self.settings.masq.serve(req, &mut stream, link.conn.remote_address().ip()).await?;
@@ -235,9 +254,9 @@ impl Server {
                     });
                 }
                 Some(result) = pending.next(), if !pending.is_empty() => {
-                    if let Ok(Some(req)) = result {
+                    if let Ok(Some((req, identity))) = result {
                         self.settings.authenticated(&link.conn, &link.rate, req.headers());
-                        return Ok(());
+                        return Ok(identity);
                     }
                 }
             }

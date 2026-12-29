@@ -24,7 +24,8 @@ use xrustcore_proto::{
         },
         core::{Config, InboundHandlerConfig, OutboundHandlerConfig},
         proxy::{
-            dokodemo, freedom, http, shadowsocks, shadowsocks_2022, socks, trojan, vless, vmess,
+            dokodemo, freedom, http, hysteria as hysteria_proxy, shadowsocks, shadowsocks_2022,
+            socks, trojan, vless, vmess,
         },
         transport::internet::{
             DomainStrategy, HappyEyeballsConfig, SocketConfig, StreamConfig,
@@ -34,6 +35,7 @@ use xrustcore_proto::{
 };
 use xrustcore_proxy::{
     http::server::HttpServerConfig,
+    hysteria::{HysteriaClientConfig, HysteriaServerConfig},
     shadowsocks::{ShadowsocksClientConfig, ShadowsocksServerConfig},
     shadowsocks_2022::{Shadowsocks2022ClientConfig, Shadowsocks2022ServerConfig},
     socks::server::{SocksAuth, SocksServerConfig},
@@ -53,13 +55,13 @@ use xrustcore_util::PlatformEnv;
 use crate::{
     RuntimeError, SettingsResult,
     dispatch::{
-        Dispatcher, Outbound, OutboundHandler, ShadowsocksClient, ShadowsocksOutbound,
-        TrojanOutbound, VlessOutbound, VmessOutbound,
+        Dispatcher, HysteriaOutbound, Outbound, OutboundHandler, ShadowsocksClient,
+        ShadowsocksOutbound, TrojanOutbound, VlessOutbound, VmessOutbound,
     },
     dns,
     dokodemo::Dokodemo,
     geo::GeoAssets,
-    inbound::{InboundConfig, Protocol, SocksUdpSettings},
+    inbound::{HysteriaInbound, InboundConfig, Protocol, SocksUdpSettings},
     mux_pool::{MuxPool, VlessMux},
     routing,
     stats::Traffic,
@@ -321,6 +323,24 @@ fn parse_inbound(
             }
             Protocol::Trojan(server)
         }
+        "xray.proxy.hysteria.ServerConfig" => {
+            let mut server =
+                HysteriaServerConfig::try_from(settings.unpack::<hysteria_proxy::ServerConfig>()?)?;
+            if let Some(timeout) = handshake(policy, 0) {
+                server.handshake_timeout = timeout;
+            }
+            server.relay_timeout = connection_idle(policy, 0);
+            let levels = server
+                .users
+                .iter()
+                .map(|user| {
+                    let level = user.level;
+                    let handshake = handshake(policy, level).unwrap_or(server.handshake_timeout);
+                    (level, (handshake, connection_idle(policy, level)))
+                })
+                .collect();
+            Protocol::Hysteria(Box::new(HysteriaInbound { server, levels }))
+        }
         "xray.proxy.shadowsocks.ServerConfig" => {
             let config = settings.unpack::<shadowsocks::ServerConfig>()?;
             validate_shadowsocks_network(&config.network)?;
@@ -372,7 +392,14 @@ fn parse_inbound(
             return Err("unsupported listen address: expected an IP literal or localhost".into());
         }
     };
-    let stream = parse_stream(receiver.stream_settings, true)?;
+    let hysteria = match &protocol {
+        Protocol::Hysteria(inbound) if !inbound.server.users.is_empty() => {
+            HysteriaMode::ProxyWithUsers
+        }
+        Protocol::Hysteria(_) => HysteriaMode::Proxy,
+        _ => HysteriaMode::Transport,
+    };
+    let stream = parse_stream(receiver.stream_settings, true, hysteria)?;
     let network = if matches!(stream.protocol_name.as_str(), "mkcp" | "hysteria") {
         if matches!(&protocol, Protocol::Dokodemo(config) if config.udp) {
             return Err(format!(
@@ -526,11 +553,16 @@ fn parse_outbound(
             return Err("unsupported outbound sendThrough or targetStrategy".into());
         }
     }
-    let stream = parse_stream(stream, false)?;
     let settings = outbound
         .proxy_settings
         .as_ref()
         .ok_or("missing proxy_settings")?;
+    let hysteria = if settings.r#type == "xray.proxy.hysteria.ClientConfig" {
+        HysteriaMode::Proxy
+    } else {
+        HysteriaMode::Transport
+    };
+    let stream = parse_stream(stream, false, hysteria)?;
     let handler = match settings.r#type.as_str() {
         "xray.proxy.freedom.Config" => parse_freedom(settings.unpack()?, socket_strategy, stream)?,
         "xray.proxy.vless.outbound.Config" => {
@@ -573,6 +605,23 @@ fn parse_outbound(
                 client.handshake_timeout = timeout;
             }
             OutboundHandler::Trojan(Box::new(TrojanOutbound {
+                server,
+                client,
+                strategy: DomainStrategy::try_from(socket_strategy.unwrap_or_default())?,
+                stream: Arc::new(stream),
+            }))
+        }
+        "xray.proxy.hysteria.ClientConfig" => {
+            let mut client =
+                HysteriaClientConfig::try_from(settings.unpack::<hysteria_proxy::ClientConfig>()?)?;
+            let server = client
+                .server
+                .take()
+                .ok_or("missing Hysteria server endpoint")?;
+            if let Some(timeout) = handshake(policy, 0) {
+                client.handshake_timeout = timeout;
+            }
+            OutboundHandler::Hysteria(Box::new(HysteriaOutbound {
                 server,
                 client,
                 strategy: DomainStrategy::try_from(socket_strategy.unwrap_or_default())?,
@@ -810,9 +859,23 @@ fn parse_vless_user(user: User, account: &vless::Account) -> SettingsResult<Vles
     Ok(parsed)
 }
 
-fn parse_stream(config: Option<StreamConfig>, inbound: bool) -> SettingsResult<MemoryStreamConfig> {
+#[derive(PartialEq)]
+enum HysteriaMode {
+    Transport,
+    Proxy,
+    ProxyWithUsers,
+}
+
+fn parse_stream(
+    config: Option<StreamConfig>,
+    inbound: bool,
+    hysteria: HysteriaMode,
+) -> SettingsResult<MemoryStreamConfig> {
     let config = config.unwrap_or_default();
     let protocol = unified_protocol_name(&config.protocol_name);
+    if hysteria != HysteriaMode::Transport && protocol != "hysteria" {
+        return Err("not hysteria transport".into());
+    }
     if !matches!(
         protocol,
         "raw" | "websocket" | "httpupgrade" | "grpc" | "xhttp" | "mkcp" | "hysteria"
@@ -851,14 +914,11 @@ fn parse_stream(config: Option<StreamConfig>, inbound: bool) -> SettingsResult<M
         "hysteria" => {
             let tls = tls.ok_or("Hysteria transport requires security: tls")?;
             stream.validate_hysteria_settings()?;
-            // The stream handlers use a shared transport token. Per-user
-            // authorization and native datagrams belong to the Hysteria proxy.
-            match &stream.transport_settings {
-                Some(TransportSettings::Typed(settings))
-                    if !settings.unpack::<hysteria::Config>()?.auth.is_empty() => {}
-                _ => {
-                    return Err("Hysteria transport requires nonempty hysteriaSettings.auth".into());
-                }
+            if hysteria != HysteriaMode::ProxyWithUsers
+                && !matches!(&stream.transport_settings, Some(TransportSettings::Typed(settings))
+                    if !settings.unpack::<hysteria::Config>()?.auth.is_empty())
+            {
+                return Err("Hysteria transport requires nonempty hysteriaSettings.auth".into());
             }
             if inbound
                 && !tls.certificate.iter().any(|cert| {

@@ -90,9 +90,7 @@ pub(crate) fn compile(
 }
 
 fn parse_rule(rule: router::RoutingRule, geo: &mut GeoAssets<'_>) -> SettingsResult<RuleConfig> {
-    if !rule.user_email.is_empty()
-        || !rule.attributes.is_empty()
-        || rule.vless_route_list.is_some()
+    if !rule.attributes.is_empty()
         || !rule.process.is_empty()
         || rule.webhook.is_some()
         || !rule.local_os.is_empty()
@@ -119,6 +117,8 @@ fn parse_rule(rule: router::RoutingRule, geo: &mut GeoAssets<'_>) -> SettingsRes
     Ok(RuleConfig {
         conditions: Conditions {
             inbound_tag: rule.inbound_tag,
+            user: rule.user_email,
+            vless_route: ports(rule.vless_route_list)?,
             protocol: rule.protocol,
             domain: rule
                 .domain

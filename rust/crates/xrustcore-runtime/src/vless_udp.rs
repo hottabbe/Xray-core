@@ -113,12 +113,13 @@ impl UdpSession for VlessUdp {
     }
 }
 
-/// One adapter per accepted VLESS carrier. Each mux flow gets a bounded set
-/// of independently routed target sessions, including destinations from Keep.
+/// One adapter per VLESS carrier or Hysteria DATAGRAM session. Each flow
+/// gets a bounded set of independently routed target sessions.
 pub(crate) struct RoutedMuxUdp {
     connector: Arc<RoutedConnector>,
     peer: SocketAddr,
     idle: Duration,
+    max_payload: usize,
     flows: Arc<Semaphore>,
     targets: Arc<Semaphore>,
 }
@@ -129,8 +130,20 @@ impl RoutedMuxUdp {
             connector,
             peer,
             idle,
+            max_payload: xrustcore_mux::MAX_XUDP_PAYLOAD,
             flows: Arc::new(Semaphore::new(MAX_FLOWS_PER_CARRIER)),
             targets: Arc::new(Semaphore::new(MAX_TARGETS_PER_CARRIER)),
+        }
+    }
+
+    pub(crate) fn hysteria(
+        connector: Arc<RoutedConnector>,
+        peer: SocketAddr,
+        idle: Duration,
+    ) -> Self {
+        Self {
+            max_payload: xrustcore_proxy::hysteria::udp::MAX_UDP_PAYLOAD,
+            ..Self::new(connector, peer, idle)
         }
     }
 }
@@ -145,12 +158,13 @@ impl xrustcore_mux::UdpConnector for RoutedMuxUdp {
             .flows
             .clone()
             .try_acquire_owned()
-            .map_err(|_| MuxSessionError::Connect("VLESS XUDP flow limit reached".into()))?;
+            .map_err(|_| MuxSessionError::Connect("UDP flow limit reached".into()))?;
         let (reply_tx, reply_rx) = mpsc::channel(PACKET_QUEUE);
         Ok(Box::new(RoutedFlow {
             connector: self.connector.clone(),
             peer: self.peer,
             idle: self.idle,
+            max_payload: self.max_payload,
             targets: self.targets.clone(),
             state: Mutex::default(),
             reply_tx,
@@ -173,6 +187,7 @@ struct RoutedFlow {
     connector: Arc<RoutedConnector>,
     peer: SocketAddr,
     idle: Duration,
+    max_payload: usize,
     targets: Arc<Semaphore>,
     state: Mutex<Targets>,
     reply_tx: mpsc::Sender<Reply>,
@@ -204,6 +219,7 @@ impl xrustcore_mux::UdpSession for RoutedFlow {
                 connector: self.connector.clone(),
                 peer: self.peer,
                 idle: self.idle,
+                max_payload: self.max_payload,
                 target: target.clone(),
                 replies: self.reply_tx.clone(),
                 packets: rx,
@@ -216,7 +232,8 @@ impl xrustcore_mux::UdpSession for RoutedFlow {
                     result = worker.relay() => {
                         if let Err(error) = result {
                             let _ = worker.connector.logger.log(Level::Debug, format_args!(
-                                "VLESS XUDP target {}: {error}", worker.target,
+                                "{} UDP target {}: {error}",
+                                worker.connector.inbound.name, worker.target,
                             ));
                         }
                     }
@@ -237,10 +254,7 @@ impl xrustcore_mux::UdpSession for RoutedFlow {
                 }
             };
             if let Some((payload, source)) = timeout(self.idle, activity).await.map_err(|_| {
-                MuxSessionError::Io(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "VLESS XUDP flow idle",
-                ))
+                MuxSessionError::Io(io::Error::new(io::ErrorKind::TimedOut, "UDP flow idle"))
             })? {
                 let size = payload.len().min(buf.len());
                 buf[..size].copy_from_slice(&payload[..size]);
@@ -254,6 +268,7 @@ struct TargetWorker {
     connector: Arc<RoutedConnector>,
     peer: SocketAddr,
     idle: Duration,
+    max_payload: usize,
     target: Destination,
     replies: mpsc::Sender<Reply>,
     packets: mpsc::Receiver<Vec<u8>>,
@@ -269,7 +284,7 @@ impl TargetWorker {
         else {
             return Ok(());
         };
-        let mut reply = [0; xrustcore_mux::MAX_XUDP_PAYLOAD + 1];
+        let mut reply = vec![0; self.max_payload + 1];
         loop {
             let activity = async {
                 tokio::select! {
@@ -279,7 +294,7 @@ impl TargetWorker {
                     }
                     result = session.recv_from(&mut reply) => {
                         let (size, source) = result?;
-                        if (1..=xrustcore_mux::MAX_XUDP_PAYLOAD).contains(&size) && self.replies.capacity() > 0 {
+                        if (1..=self.max_payload).contains(&size) && self.replies.capacity() > 0 {
                             let _ = self.replies.try_send((reply[..size].to_vec(), source));
                         }
                     }

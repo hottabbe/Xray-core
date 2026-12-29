@@ -16,13 +16,14 @@ use xrustcore_session::CancellationToken;
 
 use super::{HysteriaDatagram, Rate, datagram::Session};
 use crate::{
-    AsyncStream, BoxStream, StreamAddr, TransportError,
+    AsyncStream, BoxStream, HysteriaIdentity, StreamAddr, TransportError,
     tls::{TlsInfo, TlsVersion},
 };
 
 pub(super) struct Link {
     pub(super) conn: Connection,
     pub(super) rate: Arc<Rate>,
+    pub(super) identity: Option<HysteriaIdentity>,
     local: SocketAddr,
     sni: Option<String>,
     // Eviction from the client pool must not interrupt an active stream.
@@ -35,19 +36,20 @@ impl Link {
         rate: Arc<Rate>,
         local: SocketAddr,
         driver: Option<DropGuard>,
-    ) -> Result<Arc<Self>, TransportError> {
+    ) -> Result<Self, TransportError> {
         let data = conn
             .handshake_data()
             .and_then(|d| d.downcast::<HandshakeData>().ok())
             .filter(|data| data.protocol.as_deref() == Some(b"h3"))
             .ok_or(TransportError::InvalidConfig("QUIC did not negotiate h3"))?;
-        Ok(Arc::new(Self {
+        Ok(Self {
             conn,
             rate,
+            identity: None,
             local,
             sni: data.server_name,
             _driver: driver,
-        }))
+        })
     }
 
     pub(super) fn tcp(
@@ -135,6 +137,9 @@ impl AsyncStream for Stream {
             Io::Udp(session) => Some(session.info(&self.link.conn)),
             _ => None,
         }
+    }
+    fn hysteria_identity(&self) -> Option<&HysteriaIdentity> {
+        self.link.identity.as_ref()
     }
 }
 
