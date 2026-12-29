@@ -1,20 +1,28 @@
-//! Asynchronous SOCKS5 CONNECT server.
+//! Asynchronous SOCKS5 CONNECT and UDP ASSOCIATE server.
 
-use std::{collections::HashMap, io, net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    io,
+    net::{Ipv4Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional};
-use xrustcore_net::{Address, AddressError, Destination, Port, SocketError};
+use xrustcore_net::{Address, AddressError, Port, SocketError};
 use xrustcore_transport::StreamAddr;
 
 use super::{
     AUTH_METHOD_NO_ACCEPTABLE, AUTH_VERSION, MAX_CREDENTIAL_LEN, MAX_DOMAIN_LEN, SOCKS5_VERSION,
     Socks5ReplyCode, SocksAuthMethod, SocksAuthStatus, SocksCommand, SocksError, SocksReply,
-    decode_auth, decode_request, encode_reply,
+    SocksRequest, decode_auth, decode_request, encode_reply,
 };
 use crate::{
     Connector, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_RELAY_TIMEOUT, ProxyError,
-    http::constant_time_eq, timed,
+    http::constant_time_eq, timed, udp::UdpConnector,
 };
+
+mod udp;
 
 /// Required client authentication method.
 #[derive(Clone, Default)]
@@ -44,10 +52,9 @@ impl Default for SocksServerConfig {
     }
 }
 
-/// Handles one SOCKS5 client. Drop the future to cancel the session and close
-/// its streams. BIND and UDP ASSOCIATE are rejected before dialing.
+/// Handles one SOCKS5 CONNECT client. Drop the future to close its streams.
 pub async fn handle_socks5<S, C>(
-    mut stream: S,
+    stream: S,
     connector: Arc<C>,
     config: &SocksServerConfig,
 ) -> Result<(), ProxyError>
@@ -55,10 +62,51 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send,
     C: Connector + ?Sized,
 {
-    let dest = timed(config.handshake_timeout, "SOCKS handshake", async {
+    handle(stream, connector, config, None).await
+}
+
+/// UDP ASSOCIATE options. By default the relay binds the control connection's
+/// local address, on an ephemeral port.
+#[derive(Clone, Copy)]
+pub struct SocksUdpConfig {
+    /// UDP relay bind address. Its port is ignored.
+    pub local: SocketAddr,
+    /// TCP peer, used to identify the client if the request supplies no IP.
+    pub peer: SocketAddr,
+    /// Time without accepted request packets or delivered replies.
+    pub idle_timeout: Duration,
+}
+
+/// Handles CONNECT or UDP ASSOCIATE. The caller supplies actual control
+/// connection endpoints; UDP sockets and flows are owned by the handler.
+pub async fn handle_socks5_with_udp<S, C>(
+    stream: S,
+    connector: Arc<C>,
+    config: &SocksServerConfig,
+    udp_connector: Arc<dyn UdpConnector>,
+    udp_config: SocksUdpConfig,
+) -> Result<(), ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    C: Connector + ?Sized,
+{
+    handle(stream, connector, config, Some((udp_connector, udp_config))).await
+}
+
+async fn handle<S, C>(
+    mut stream: S,
+    connector: Arc<C>,
+    config: &SocksServerConfig,
+    udp: Option<(Arc<dyn UdpConnector>, SocksUdpConfig)>,
+) -> Result<(), ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    C: Connector + ?Sized,
+{
+    let request = timed(config.handshake_timeout, "SOCKS handshake", async {
         authenticate(&mut stream, &config.auth).await?;
-        match read_destination(&mut stream).await {
-            Ok(dest) => Ok(dest),
+        match read_request(&mut stream, udp.is_some()).await {
+            Ok(request) => Ok(request),
             Err(error) => {
                 let code = match &error {
                     ProxyError::Socks(SocksError::UnknownCommand(_)) => {
@@ -76,7 +124,25 @@ where
     })
     .await?;
 
-    let dial = timed(config.handshake_timeout, "dial", connector.connect(dest)).await;
+    if let Some((connector, options)) = udp
+        && request.command == SocksCommand::UdpAssociate
+    {
+        return udp::associate(
+            &mut stream,
+            connector,
+            options,
+            config.handshake_timeout,
+            request.destination,
+        )
+        .await;
+    }
+
+    let dial = timed(
+        config.handshake_timeout,
+        "dial",
+        connector.connect(request.destination),
+    )
+    .await;
     let (code, bound) = match &dial {
         Ok(target) => (Socks5ReplyCode::Success, target.local_addr().ok().flatten()),
         Err(error) => (dial_reply(error), None),
@@ -163,16 +229,19 @@ async fn read_credentials(
     Ok(decode_auth(&frame[..end]).ok().map(|(auth, _)| auth))
 }
 
-async fn read_destination(
+async fn read_request(
     stream: &mut (impl AsyncRead + Unpin),
-) -> Result<Destination, ProxyError> {
+    udp_enabled: bool,
+) -> Result<SocksRequest, ProxyError> {
     let mut frame = [0; 7 + MAX_DOMAIN_LEN];
     stream.read_exact(&mut frame[..3]).await?;
     let [version, command, reserved] = [frame[0], frame[1], frame[2]];
     if version != SOCKS5_VERSION {
         return Err(SocksError::InvalidVersion(version).into());
     }
-    if command != SocksCommand::Connect.as_u8() {
+    if !(command == SocksCommand::Connect.as_u8()
+        || udp_enabled && command == SocksCommand::UdpAssociate.as_u8())
+    {
         return Err(SocksError::UnknownCommand(command).into());
     }
     if reserved != 0 {
@@ -191,7 +260,7 @@ async fn read_destination(
     let end = start + address_len + 2;
     stream.read_exact(&mut frame[start..end]).await?;
     let (request, _) = decode_request(&frame[..end])?;
-    Ok(request.destination)
+    Ok(request)
 }
 
 async fn send_reply(

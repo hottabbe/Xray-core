@@ -8,8 +8,9 @@ publish.workspace = true
 
 [dependencies]
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 xrustcore-apps.workspace = true
+xrustcore-buf.workspace = true
 xrustcore-config.workspace = true
 xrustcore-core.workspace = true
 xrustcore-dns.workspace = true

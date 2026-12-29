@@ -23,7 +23,7 @@ sha2.workspace = true
 sha3.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 x25519-dalek.workspace = true
 xrustcore-mux.workspace = true
 xrustcore-net.workspace = true

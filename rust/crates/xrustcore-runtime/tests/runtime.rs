@@ -336,15 +336,6 @@ fn unsupported_settings_fail_before_start() {
             .to_string();
         assert!(error.contains(expected), "{error}");
     }
-    let config = ConfigValue::Json(json!({
-        "inbounds":[{"port":0,"protocol":"socks","settings":{"udp":true}}],
-        "outbounds":[{"protocol":"freedom"}]
-    }));
-    let error = Runtime::from_config_value(&config)
-        .err()
-        .unwrap()
-        .to_string();
-    assert!(error.contains("unsupported SOCKS UDP"), "{error}");
 }
 
 #[test]

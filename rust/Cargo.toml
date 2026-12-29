@@ -28,6 +28,7 @@ publish = false
 
 [workspace.dependencies]
 xrustcore-apps = { path = "crates/xrustcore-apps" }
+xrustcore-buf = { path = "crates/xrustcore-buf" }
 xrustcore-config = { path = "crates/xrustcore-config" }
 xrustcore-core = { path = "crates/xrustcore-core" }
 xrustcore-dns = { path = "crates/xrustcore-dns" }

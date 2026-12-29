@@ -1,14 +1,21 @@
-use std::{collections::HashMap, io, net::IpAddr, sync::Arc};
+use std::{
+    collections::HashMap,
+    io,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
+use tokio::{net::UdpSocket, time::timeout};
 use xrustcore_apps::log::{AccessRecord, AccessStatus, Logger};
 use xrustcore_core::{CancellationToken, async_trait};
 use xrustcore_dns::{DnsClient, DomainStrategy as Query};
-use xrustcore_net::{Address, Destination, Port};
+use xrustcore_net::{Address, Destination, DialOptions, Network, Port, dial_udp};
 use xrustcore_proto::xray::{
     app::router::config::DomainStrategy as RoutingStrategy, transport::internet::DomainStrategy,
 };
 use xrustcore_proxy::{
     BoxStream, Connector, ProxyError,
+    udp::{UdpConnector, UdpSession},
     vless::{VlessClientConfig, connect_vless},
 };
 use xrustcore_router::{RouteContext, Router};
@@ -230,8 +237,18 @@ impl RoutedConnector {
         status: AccessStatus,
         reason: Option<&str>,
     ) {
-        let from = self
-            .inbound
+        self.log_from(&self.inbound, target, outbound, status, reason);
+    }
+
+    fn log_from(
+        &self,
+        inbound: &Inbound,
+        target: &Destination,
+        outbound: &Outbound,
+        status: AccessStatus,
+        reason: Option<&str>,
+    ) {
+        let from = inbound
             .source
             .as_ref()
             .map(ToString::to_string)
@@ -241,8 +258,109 @@ impl RoutedConnector {
             to: &target.to_string(),
             status,
             reason,
-            detour: Some(&format!("{} -> {}", self.inbound.tag, outbound.tag)),
+            detour: Some(&format!("{} -> {}", inbound.tag, outbound.tag)),
             email: None,
         });
+    }
+}
+
+#[async_trait]
+impl UdpConnector for RoutedConnector {
+    async fn connect_udp(
+        &self,
+        source: SocketAddr,
+        mut target: Destination,
+    ) -> Result<Option<Box<dyn UdpSession>>, ProxyError> {
+        if target.network != Network::Udp {
+            return Err(ProxyError::Unsupported(
+                "UDP connector requires a UDP destination",
+            ));
+        }
+        let mut inbound = self.inbound.clone();
+        inbound.source = Some(crate::inbound::endpoint(Network::Udp, source));
+        let operation = async {
+            let context = RouteContext {
+                inbound: Some(&inbound),
+                ..RouteContext::default()
+            }
+            .with_target(&target);
+            let outbound = self
+                .dispatcher
+                .select(context)
+                .await
+                .ok_or_else(|| io::Error::other("no outbound selected"))?;
+            match &outbound.handler {
+                OutboundHandler::Blackhole => {
+                    self.log_from(
+                        &inbound,
+                        &target,
+                        outbound,
+                        AccessStatus::Rejected,
+                        Some("blackhole"),
+                    );
+                    Ok(None)
+                }
+                OutboundHandler::Freedom {
+                    address,
+                    port,
+                    strategy,
+                    ..
+                } => {
+                    self.log_from(&inbound, &target, outbound, AccessStatus::Accepted, None);
+                    if let Some(address) = address {
+                        target.address = address.clone();
+                    }
+                    if port.get() != 0 {
+                        target.port = *port;
+                    }
+                    if let Some(ip) = self.dispatcher.resolve_endpoint(&target, *strategy).await? {
+                        target.address = ip.into();
+                    }
+                    let socket = dial_udp(&target).await?;
+                    let session: Box<dyn UdpSession> = Box::new(FreedomUdp {
+                        socket,
+                        traffic: outbound.traffic.clone(),
+                    });
+                    Ok(Some(session))
+                }
+                OutboundHandler::Vless { .. } => {
+                    let reason = "VLESS UDP outbound is not supported";
+                    self.log_from(
+                        &inbound,
+                        &target,
+                        outbound,
+                        AccessStatus::Rejected,
+                        Some(reason),
+                    );
+                    Err(ProxyError::Unsupported(reason))
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "UDP dial cancelled").into()),
+            result = timeout(DialOptions::default().connect_timeout, operation) => {
+                result.map_err(|_| ProxyError::Timeout("UDP dial"))?
+            }
+        }
+    }
+}
+
+struct FreedomUdp {
+    socket: UdpSocket,
+    traffic: Traffic,
+}
+
+#[async_trait]
+impl UdpSession for FreedomUdp {
+    async fn send(&self, payload: &[u8]) -> Result<(), ProxyError> {
+        self.traffic.written(self.socket.send(payload).await?);
+        Ok(())
+    }
+
+    async fn recv(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr), ProxyError> {
+        let (size, source) = self.socket.recv_from(buffer).await?;
+        self.traffic.read(size);
+        Ok((size, source))
     }
 }

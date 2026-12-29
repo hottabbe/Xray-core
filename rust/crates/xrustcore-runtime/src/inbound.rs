@@ -1,21 +1,22 @@
 use std::{
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use tokio::{
+    net::UdpSocket,
     sync::Mutex as AsyncMutex,
     task::JoinSet,
     time::{sleep, timeout},
 };
 use xrustcore_apps::log::{Level, LogConfig, Logger};
 use xrustcore_core::{CancellationToken, Component, ComponentResult, async_trait};
-use xrustcore_net::{Destination, Network, Port};
+use xrustcore_net::{Destination, ListenOptions, Network, Port};
 use xrustcore_proxy::{
     http::server::{HttpServerConfig, handle_http},
-    socks::server::{SocksServerConfig, handle_socks5},
+    socks::server::{SocksServerConfig, SocksUdpConfig, handle_socks5, handle_socks5_with_udp},
     vless::{VlessServerConfig, handle_vless},
 };
 use xrustcore_session::Inbound;
@@ -27,6 +28,7 @@ use crate::{
     BoundInbound,
     config::RuntimeConfig,
     dispatch::{Dispatcher, RoutedConnector},
+    dokodemo::{self, Dokodemo},
     stats::Traffic,
 };
 
@@ -35,17 +37,27 @@ const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 const MAX_CONNECTIONS_PER_LISTENER: usize = 1024;
 
 pub(crate) enum Protocol {
-    Socks(SocksServerConfig),
+    Socks {
+        server: SocksServerConfig,
+        udp: Option<SocksUdpSettings>,
+    },
     Http(HttpServerConfig),
     Vless(VlessServerConfig),
+    Dokodemo(Dokodemo),
+}
+
+pub(crate) struct SocksUdpSettings {
+    pub(crate) bind_ip: Option<IpAddr>,
+    pub(crate) idle_timeout: Duration,
 }
 
 impl Protocol {
     fn handshake_timeout(&self) -> Duration {
         match self {
-            Self::Socks(config) => config.handshake_timeout,
+            Self::Socks { server, .. } => server.handshake_timeout,
             Self::Http(config) => config.handshake_timeout,
             Self::Vless(config) => config.handshake_timeout,
+            Self::Dokodemo(config) => config.dial_timeout,
         }
     }
 }
@@ -56,6 +68,44 @@ pub(crate) struct InboundConfig {
     pub(crate) endpoints: Vec<Destination>,
     pub(crate) stream: Arc<MemoryStreamConfig>,
     pub(crate) traffic: Traffic,
+}
+
+impl InboundConfig {
+    pub(crate) fn connector(
+        &self,
+        dispatcher: Arc<Dispatcher>,
+        logger: Arc<Logger>,
+        cancel: CancellationToken,
+        network: Network,
+        peer: SocketAddr,
+        local: Option<SocketAddr>,
+    ) -> RoutedConnector {
+        let local = local.map(|addr| endpoint(network, addr));
+        RoutedConnector {
+            dispatcher,
+            inbound: Inbound {
+                source: Some(endpoint(network, peer)),
+                local: local.clone(),
+                gateway: local,
+                tag: self.tag.clone(),
+                name: match self.protocol {
+                    Protocol::Socks { .. } => "socks",
+                    Protocol::Http(_) => "http",
+                    Protocol::Vless(_) => "vless",
+                    Protocol::Dokodemo(_) => "dokodemo-door",
+                }
+                .into(),
+                ..Inbound::default()
+            },
+            logger,
+            cancel,
+        }
+    }
+}
+
+enum BoundListener {
+    Tcp(Box<dyn Listener>),
+    Udp(UdpSocket),
 }
 
 pub(crate) struct Listeners {
@@ -101,28 +151,59 @@ impl Component for Listeners {
         let mut addresses = Vec::new();
         for inbound in &self.inbounds {
             for endpoint in &inbound.endpoints {
-                let mut ctx = ListenContext::new(
-                    endpoint.clone(),
-                    inbound.stream.clone(),
-                    self.cancel.clone(),
-                );
-                ctx.handshake_timeout = inbound.protocol.handshake_timeout();
-                let listener = dispatcher.transports.listen(ctx).await.map_err(|error| {
-                    format!(
-                        "inbound {:?}: could not bind {endpoint}: {error}",
-                        inbound.tag
-                    )
-                })?;
-                let addr = match listener.local_addr() {
-                    StreamAddr::Ip(addr) => *addr,
-                    #[cfg(unix)]
-                    StreamAddr::Unix(_) => return Err("expected a TCP listen address".into()),
-                };
-                addresses.push(BoundInbound {
-                    tag: inbound.tag.clone(),
-                    addr,
-                });
-                listeners.push((listener, inbound.clone()));
+                let mut udp_port = endpoint.port;
+                if !matches!(&inbound.protocol, Protocol::Dokodemo(config) if !config.tcp) {
+                    let mut ctx = ListenContext::new(
+                        endpoint.clone(),
+                        inbound.stream.clone(),
+                        self.cancel.clone(),
+                    );
+                    ctx.handshake_timeout = inbound.protocol.handshake_timeout();
+                    let listener = dispatcher.transports.listen(ctx).await.map_err(|error| {
+                        format!(
+                            "inbound {:?}: could not bind {endpoint}: {error}",
+                            inbound.tag
+                        )
+                    })?;
+                    let addr = match listener.local_addr() {
+                        StreamAddr::Ip(addr) => *addr,
+                        #[cfg(unix)]
+                        StreamAddr::Unix(_) => return Err("expected a TCP listen address".into()),
+                    };
+                    udp_port = Port::new(addr.port());
+                    addresses.push(BoundInbound {
+                        tag: inbound.tag.clone(),
+                        addr,
+                        network: Network::Tcp,
+                    });
+                    listeners.push((BoundListener::Tcp(listener), inbound.clone()));
+                }
+                if matches!(&inbound.protocol, Protocol::Dokodemo(config) if config.udp) {
+                    let endpoint = Destination {
+                        network: Network::Udp,
+                        address: endpoint.address.clone(),
+                        port: udp_port,
+                    };
+                    let options = ListenOptions {
+                        ipv6_only: inbound
+                            .stream
+                            .sockopt
+                            .as_ref()
+                            .is_some_and(|socket| socket.v6only),
+                    };
+                    let socket = options.listen_udp(&endpoint).await.map_err(|error| {
+                        format!(
+                            "inbound {:?}: could not bind {endpoint}: {error}",
+                            inbound.tag
+                        )
+                    })?;
+                    addresses.push(BoundInbound {
+                        tag: inbound.tag.clone(),
+                        addr: socket.local_addr()?,
+                        network: Network::Udp,
+                    });
+                    listeners.push((BoundListener::Udp(socket), inbound.clone()));
+                }
             }
         }
         let log = self
@@ -135,13 +216,18 @@ impl Component for Listeners {
             Arc::new(Logger::new(log).map_err(|error| format!("could not open log: {error}"))?);
         let mut tasks = self.tasks.lock().await;
         for (listener, inbound) in listeners {
-            tasks.spawn(accept_loop(
-                listener,
-                inbound,
-                dispatcher.clone(),
-                logger.clone(),
-                self.cancel.clone(),
-            ));
+            let (dispatcher, logger, cancel) =
+                (dispatcher.clone(), logger.clone(), self.cancel.clone());
+            tasks.spawn(async move {
+                match listener {
+                    BoundListener::Tcp(listener) => {
+                        accept_loop(listener, inbound, dispatcher, logger, cancel).await
+                    }
+                    BoundListener::Udp(socket) => {
+                        dokodemo::serve_udp(socket, inbound, dispatcher, logger, cancel).await
+                    }
+                }
+            });
         }
         *self
             .addresses
@@ -244,36 +330,39 @@ async fn serve(
         }
     };
     let local = match stream.local_addr() {
-        Ok(Some(StreamAddr::Ip(addr))) => Some(endpoint(addr)),
+        Ok(Some(StreamAddr::Ip(addr))) => Some(addr),
         _ => None,
     };
-    let connector = Arc::new(RoutedConnector {
+    let connector = Arc::new(inbound.connector(
         dispatcher,
-        inbound: Inbound {
-            source: Some(endpoint(peer)),
-            local: local.clone(),
-            gateway: local,
-            tag: inbound.tag.clone(),
-            name: match &inbound.protocol {
-                Protocol::Socks(_) => "socks",
-                Protocol::Http(_) => "http",
-                Protocol::Vless(_) => "vless",
-            }
-            .into(),
-            ..Inbound::default()
-        },
-        logger: logger.clone(),
-        cancel: cancel.clone(),
-    });
+        logger.clone(),
+        cancel.clone(),
+        Network::Tcp,
+        peer,
+        local,
+    ));
     let stream = inbound.traffic.wrap(stream);
     let result = tokio::select! {
         biased;
         () = cancel.cancelled() => return,
         result = async {
             match &inbound.protocol {
-                Protocol::Socks(config) => handle_socks5(stream, connector, config).await,
+                Protocol::Socks { server, udp } => {
+                    if let Some(udp) = udp
+                        && let Some(local) = udp.bind_ip.map(|ip| SocketAddr::new(ip, 0)).or(local)
+                    {
+                        handle_socks5_with_udp(stream, connector.clone(), server, connector, SocksUdpConfig {
+                            local,
+                            peer,
+                            idle_timeout: udp.idle_timeout,
+                        }).await
+                    } else {
+                        handle_socks5(stream, connector, server).await
+                    }
+                }
                 Protocol::Http(config) => handle_http(stream, connector, config).await,
                 Protocol::Vless(config) => handle_vless(stream, connector, config).await,
+                Protocol::Dokodemo(config) => config.serve_tcp(stream, &connector).await,
             }
         } => result,
     };
@@ -285,10 +374,10 @@ async fn serve(
     }
 }
 
-fn endpoint(addr: SocketAddr) -> Destination {
+pub(crate) fn endpoint(network: Network, addr: SocketAddr) -> Destination {
     Destination {
-        network: Network::Tcp,
-        address: addr.ip().into(),
+        network,
+        address: addr.ip().to_canonical().into(),
         port: Port::new(addr.port()),
     }
 }
