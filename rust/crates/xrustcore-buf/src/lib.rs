@@ -1,4 +1,14 @@
-//! Buffer sizing for the future pooled buffers, `MultiBuf` and copy engine.
+//! Recyclable byte buffers and bounded Tokio I/O primitives.
+
+mod io;
+mod multi;
+mod pool;
+mod wrappers;
+
+pub use io::{Link, copy};
+pub use multi::MultiBuf;
+pub use pool::{FrozenBuf, Pool, PooledBuf};
+pub use wrappers::{ByteCounters, Counted, IdleTimeout};
 
 /// Capacity in bytes of a regular buffer, matching `common/buf.Size`.
 pub const BUFFER_SIZE: usize = 8 * 1024;
