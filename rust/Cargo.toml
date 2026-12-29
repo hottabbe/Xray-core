@@ -4,6 +4,7 @@ members = [
     "crates/xrustcore-proto",
     "crates/xrustcore-buf",
     "crates/xrustcore-net",
+    "crates/xrustcore-dns",
     "crates/xrustcore-session",
     "crates/xrustcore-util",
     "crates/xrustcore-config",
@@ -21,6 +22,7 @@ publish = false
 
 [workspace.dependencies]
 xrustcore-core = { path = "crates/xrustcore-core" }
+xrustcore-dns = { path = "crates/xrustcore-dns" }
 xrustcore-net = { path = "crates/xrustcore-net" }
 xrustcore-session = { path = "crates/xrustcore-session" }
 xrustcore-util = { path = "crates/xrustcore-util" }
