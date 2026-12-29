@@ -4,6 +4,7 @@ members = [
     "crates/xrustcore-proto",
     "crates/xrustcore-buf",
     "crates/xrustcore-net",
+    "crates/xrustcore-transport",
     "crates/xrustcore-dns",
     "crates/xrustcore-geodata",
     "crates/xrustcore-router",
@@ -32,6 +33,7 @@ xrustcore-net = { path = "crates/xrustcore-net" }
 xrustcore-proto = { path = "crates/xrustcore-proto" }
 xrustcore-router = { path = "crates/xrustcore-router" }
 xrustcore-session = { path = "crates/xrustcore-session" }
+xrustcore-transport = { path = "crates/xrustcore-transport" }
 xrustcore-util = { path = "crates/xrustcore-util" }
 
 # Reserved for M1. Members opt in to dependencies and features as needed.

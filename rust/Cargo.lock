@@ -984,6 +984,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "xrustcore-transport"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "xrustcore-core",
+ "xrustcore-net",
+ "xrustcore-proto",
+ "xrustcore-session",
+]
+
+[[package]]
 name = "xrustcore-util"
 version = "0.1.0"
 dependencies = [

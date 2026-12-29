@@ -1,4 +1,4 @@
-use std::{io, net::SocketAddr};
+use std::{future::Future, io, net::SocketAddr};
 
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, UdpSocket};
@@ -32,7 +32,7 @@ pub async fn listen_udp(bind: &Destination) -> Result<UdpSocket, SocketError> {
 impl ListenOptions {
     /// Binds a TCP listener, using `SO_REUSEADDR` on Unix.
     pub async fn listen_tcp(&self, bind: &Destination) -> Result<TcpListener, SocketError> {
-        self.listen(bind, Network::Tcp, async |address| {
+        self.listen(bind, Network::Tcp, |address| async move {
             let socket = self.socket(address, Type::STREAM, Protocol::TCP)?;
             // Windows SO_REUSEADDR may allow another listener to take over the port.
             #[cfg(unix)]
@@ -46,7 +46,7 @@ impl ListenOptions {
 
     /// Binds an unconnected UDP socket for `send_to`/`recv_from`.
     pub async fn listen_udp(&self, bind: &Destination) -> Result<UdpSocket, SocketError> {
-        self.listen(bind, Network::Udp, async |address| {
+        self.listen(bind, Network::Udp, |address| async move {
             let socket = self.socket(address, Type::DGRAM, Protocol::UDP)?;
             socket.bind(&address.into())?;
             UdpSocket::from_std(socket.into())
@@ -54,11 +54,11 @@ impl ListenOptions {
         .await
     }
 
-    async fn listen<T>(
+    async fn listen<T, F: Future<Output = io::Result<T>>>(
         &self,
         bind: &Destination,
         network: Network,
-        attempt: impl AsyncFnMut(SocketAddr) -> io::Result<T>,
+        attempt: impl FnMut(SocketAddr) -> F,
     ) -> Result<T, SocketError> {
         let addresses = resolve(bind, network, false).await?;
         if addresses.is_empty() {
