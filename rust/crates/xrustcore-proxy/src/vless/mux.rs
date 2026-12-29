@@ -8,15 +8,20 @@
 
 use std::{
     io,
+    net::SocketAddr,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
 };
 
 use async_trait::async_trait;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
+    net::{UdpSocket, lookup_host},
+};
 use xrustcore_mux::{
-    BoxStream as MuxBoxStream, MuxClient, MuxConnector, MuxOptions, MuxSessionError,
+    BoxStream as MuxBoxStream, BoxUdpSession, MuxClient, MuxConnector, MuxOptions, MuxSessionError,
+    UdpConnector, UdpSession,
 };
 use xrustcore_net::{Address, Destination, Network, Port};
 
@@ -67,6 +72,159 @@ impl<C: Connector + ?Sized> MuxConnector for ProxyMuxConnector<C> {
             .map_err(|error| MuxSessionError::Connect(error.to_string()))?;
         let boxed: MuxBoxStream = Box::new(stream);
         Ok(boxed)
+    }
+}
+
+/// Direct (local OS socket) UDP connector for VLESS mux XUDP sessions.
+///
+/// Opens one IPv4 and, when available, one IPv6 wildcard UDP socket per XUDP
+/// flow. `send_to` resolves domains with the system resolver and sends via
+/// the matching address-family socket; `recv_from` reports the source address
+/// so the mux server can put it into the reply frame metadata. This mirrors
+/// the direct UDP path used by the plain VLESS UDP handler and is intended as
+/// the default adapter for loopback and local direct UDP proxying; runtime
+/// policy (firewall/routing/DNS strategy) can supply its own [`UdpConnector`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DirectUdpConnector;
+
+impl DirectUdpConnector {
+    /// Creates a direct UDP connector.
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+struct DirectUdpSession {
+    v4: UdpSocket,
+    v6: Option<UdpSocket>,
+}
+
+#[async_trait]
+impl UdpConnector for DirectUdpConnector {
+    async fn connect_udp(
+        &self,
+        initial_target: Destination,
+    ) -> Result<BoxUdpSession, MuxSessionError> {
+        if initial_target.network != Network::Udp {
+            return Err(MuxSessionError::UnsupportedNetwork(initial_target.network));
+        }
+        let v4 = UdpSocket::bind("0.0.0.0:0")
+            .await
+            .map_err(MuxSessionError::Io)?;
+        let v6 = UdpSocket::bind("[::]:0").await.ok();
+        Ok(Box::new(DirectUdpSession { v4, v6 }))
+    }
+}
+
+fn udp_source_destination(address: SocketAddr) -> Result<Destination, MuxSessionError> {
+    Destination::new(
+        Network::Udp,
+        Address::from(address.ip()),
+        Port::new(address.port()),
+    )
+    .map_err(|error| MuxSessionError::Protocol(format!("invalid UDP source address: {error}")))
+}
+
+impl DirectUdpSession {
+    async fn send_socket(&self, address: SocketAddr, payload: &[u8]) -> io::Result<usize> {
+        match address {
+            SocketAddr::V4(_) => self.v4.send_to(payload, address).await,
+            SocketAddr::V6(_) => match &self.v6 {
+                Some(v6) => v6.send_to(payload, address).await,
+                None => Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "IPv6 UDP socket is unavailable",
+                )),
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl UdpSession for DirectUdpSession {
+    async fn send_to(&self, target: &Destination, payload: &[u8]) -> Result<(), MuxSessionError> {
+        if target.network != Network::Udp {
+            return Err(MuxSessionError::UnsupportedNetwork(target.network));
+        }
+        let port = target.port.get();
+        match &target.address {
+            Address::Ipv4(ip) => {
+                let address = SocketAddr::new((*ip).into(), port);
+                self.v4
+                    .send_to(payload, address)
+                    .await
+                    .map(|_| ())
+                    .map_err(MuxSessionError::Io)
+            }
+            Address::Ipv6(ip) => {
+                let address = SocketAddr::new((*ip).into(), port);
+                self.send_socket(address, payload)
+                    .await
+                    .map(|_| ())
+                    .map_err(MuxSessionError::Io)
+            }
+            Address::Domain(host) => {
+                let mut addresses = lookup_host((host.as_str(), port))
+                    .await
+                    .map_err(MuxSessionError::Io)?;
+                let mut last_error = None;
+                for address in addresses.by_ref() {
+                    match self.send_socket(address, payload).await {
+                        Ok(_) => return Ok(()),
+                        Err(error) => last_error = Some(error),
+                    }
+                }
+                Err(match last_error {
+                    Some(error) => MuxSessionError::Io(error),
+                    None => MuxSessionError::Connect(format!(
+                        "UDP destination {host}:{port} resolved to no addresses"
+                    )),
+                })
+            }
+            Address::Unix(_) => Err(MuxSessionError::Connect(
+                "Unix-domain UDP destination is not supported".into(),
+            )),
+        }
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, Destination), MuxSessionError> {
+        match &self.v6 {
+            Some(v6) => loop {
+                tokio::select! {
+                    biased;
+                    result = self.v4.readable() => {
+                        result.map_err(MuxSessionError::Io)?;
+                        match self.v4.try_recv_from(buf) {
+                            Ok((length, source)) => {
+                                return Ok((length, udp_source_destination(source)?));
+                            }
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                            Err(error) => return Err(MuxSessionError::Io(error)),
+                        }
+                    }
+                    result = v6.readable() => {
+                        result.map_err(MuxSessionError::Io)?;
+                        match v6.try_recv_from(buf) {
+                            Ok((length, source)) => {
+                                return Ok((length, udp_source_destination(source)?));
+                            }
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                            Err(error) => return Err(MuxSessionError::Io(error)),
+                        }
+                    }
+                }
+            },
+            None => loop {
+                self.v4.readable().await.map_err(MuxSessionError::Io)?;
+                match self.v4.try_recv_from(buf) {
+                    Ok((length, source)) => {
+                        return Ok((length, udp_source_destination(source)?));
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(error) => return Err(MuxSessionError::Io(error)),
+                }
+            },
+        }
     }
 }
 

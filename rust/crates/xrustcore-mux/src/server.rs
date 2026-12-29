@@ -12,23 +12,60 @@ use xrustcore_net::{Destination, Network};
 use crate::frame::{FrameOption, MAX_FRAME_PAYLOAD_SIZE, SessionStatus};
 use crate::session::{
     Carrier, InboundChunk, MuxCloseReason, MuxConnector, MuxOptions, MuxSessionError, OwnedFrame,
-    RemoteState, SessionEntry, StreamFailure, encode_data_frame, encode_end_frame, enqueue_data,
-    idle_task, keepalive_task, read_frame, send_end_best_effort, send_end_once, writer_task,
+    RemoteState, SessionEntry, SessionKind, StreamFailure, encode_data_frame, encode_end_frame,
+    enqueue_data, enqueue_datagram, idle_task, keepalive_task, read_frame, send_end_best_effort,
+    send_end_once, writer_task,
 };
+use crate::udp::{UdpConnector, XudpManager, new_udp_manager, start_udp_server_session};
 
 /// Server-side mux.cool handler.
 ///
-/// Holds the target [`MuxConnector`] and [`MuxOptions`]; call [`Self::serve`]
-/// for each accepted underlying stream.
+/// Holds the target [`MuxConnector`], optional [`UdpConnector`] for
+/// UDP/XUDP sessions, and [`MuxOptions`]; call [`Self::serve`] for each
+/// accepted underlying stream. XUDP GlobalID associations are shared across
+/// carriers served by the same `MuxServer` instance until they expire.
 pub struct MuxServer<C: MuxConnector + ?Sized + 'static> {
     connector: Arc<C>,
+    udp_connector: Option<Arc<dyn UdpConnector>>,
+    xudp: Arc<XudpManager>,
     options: MuxOptions,
 }
 
 impl<C: MuxConnector + ?Sized + 'static> MuxServer<C> {
-    /// Creates a server handler using the supplied connector and options.
+    /// Creates a server handler using the supplied TCP connector and options.
+    ///
+    /// UDP/XUDP `New` frames are rejected with `End(Error)` until a
+    /// [`UdpConnector`] is supplied via [`Self::with_udp_connector`] or
+    /// [`Self::new_with_udp`].
     pub fn new(connector: Arc<C>, options: MuxOptions) -> Self {
-        Self { connector, options }
+        let xudp = new_udp_manager(&options);
+        Self {
+            connector,
+            udp_connector: None,
+            xudp,
+            options,
+        }
+    }
+
+    /// Creates a server handler with both TCP and UDP connectors.
+    pub fn new_with_udp(
+        connector: Arc<C>,
+        udp_connector: Arc<dyn UdpConnector>,
+        options: MuxOptions,
+    ) -> Self {
+        let xudp = new_udp_manager(&options);
+        Self {
+            connector,
+            udp_connector: Some(udp_connector),
+            xudp,
+            options,
+        }
+    }
+
+    /// Installs or replaces the UDP/XUDP connector.
+    pub fn with_udp_connector(mut self, udp_connector: Arc<dyn UdpConnector>) -> Self {
+        self.udp_connector = Some(udp_connector);
+        self
     }
 
     /// Serves one mux.cool carrier until clean EOF, idle timeout, cancellation
@@ -37,7 +74,14 @@ impl<C: MuxConnector + ?Sized + 'static> MuxServer<C> {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        serve_mux(stream, Arc::clone(&self.connector), self.options.clone()).await
+        serve_mux_inner(
+            stream,
+            Arc::clone(&self.connector),
+            self.udp_connector.clone(),
+            self.options.clone(),
+            Arc::clone(&self.xudp),
+        )
+        .await
     }
 }
 
@@ -47,10 +91,47 @@ impl<C: MuxConnector + ?Sized + 'static> MuxServer<C> {
 /// go through one bounded writer queue. Returns `Ok(())` on clean peer EOF,
 /// idle timeout or external cancellation, and an error on malformed frames,
 /// carrier I/O failures or protocol violations.
+///
+/// This helper has no UDP connector: UDP/XUDP `New` frames are rejected with
+/// `End(Error)` per session while TCP streams continue. Use
+/// [`serve_mux_with_udp`] for UDP support.
 pub async fn serve_mux<S, C>(
     stream: S,
     connector: Arc<C>,
     options: MuxOptions,
+) -> Result<(), MuxSessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    C: MuxConnector + ?Sized + 'static,
+{
+    let xudp = new_udp_manager(&options);
+    serve_mux_inner(stream, connector, None, options, xudp).await
+}
+
+/// Serves one mux.cool carrier with TCP and UDP/XUDP connectors.
+///
+/// XUDP GlobalID associations are scoped to this carrier and dropped when the
+/// future completes; use [`MuxServer`] to share them across carriers.
+pub async fn serve_mux_with_udp<S, C>(
+    stream: S,
+    connector: Arc<C>,
+    udp_connector: Arc<dyn UdpConnector>,
+    options: MuxOptions,
+) -> Result<(), MuxSessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    C: MuxConnector + ?Sized + 'static,
+{
+    let xudp = new_udp_manager(&options);
+    serve_mux_inner(stream, connector, Some(udp_connector), options, xudp).await
+}
+
+async fn serve_mux_inner<S, C>(
+    stream: S,
+    connector: Arc<C>,
+    udp_connector: Option<Arc<dyn UdpConnector>>,
+    options: MuxOptions,
+    xudp: Arc<XudpManager>,
 ) -> Result<(), MuxSessionError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -92,7 +173,9 @@ where
         match read {
             Ok(Some(frame)) => {
                 carrier.touch_activity();
-                if let Err(error) = dispatch_server_frame(&carrier, &connector, frame).await {
+                if let Err(error) =
+                    dispatch_server_frame(&carrier, &connector, &udp_connector, &xudp, frame).await
+                {
                     let reason = match &error {
                         MuxSessionError::Codec(codec) => {
                             MuxCloseReason::Protocol(codec.to_string())
@@ -177,6 +260,8 @@ impl Drop for ServeGuard {
 async fn dispatch_server_frame<C>(
     carrier: &Arc<Carrier>,
     connector: &Arc<C>,
+    udp_connector: &Option<Arc<dyn UdpConnector>>,
+    xudp: &Arc<XudpManager>,
     frame: OwnedFrame,
 ) -> Result<(), MuxSessionError>
 where
@@ -190,25 +275,34 @@ where
                     "New frame is missing its target".into(),
                 ));
             };
+            if target.network == Network::Udp {
+                return start_udp_server_session(
+                    carrier,
+                    udp_connector.as_ref(),
+                    xudp,
+                    metadata.session_id,
+                    &target,
+                    metadata.global_id,
+                    payload,
+                )
+                .await;
+            }
             if target.network != Network::Tcp {
-                // UDP/XUDP routing is deferred in this layer: reject the
-                // logical session explicitly without closing the carrier.
-                let bytes = encode_end_frame(metadata.session_id, true)?;
-                let _ = carrier.send_frame_bytes(bytes).await;
-                return Ok(());
+                return Err(MuxSessionError::UnsupportedNetwork(target.network));
             }
             // Go aborts a previous session using the same wire ID before
             // admitting the replacement; take_session does that.
             let _ = carrier.take_session(metadata.session_id);
-            let (entry, rx) = match carrier.insert_server_session(metadata.session_id) {
-                Ok(value) => value,
-                Err(MuxSessionError::StreamLimit(_)) => {
-                    let bytes = encode_end_frame(metadata.session_id, true)?;
-                    let _ = carrier.send_frame_bytes(bytes).await;
-                    return Ok(());
-                }
-                Err(error) => return Err(error),
-            };
+            let (entry, rx) =
+                match carrier.insert_server_session(metadata.session_id, SessionKind::Tcp) {
+                    Ok(value) => value,
+                    Err(MuxSessionError::StreamLimit(_)) => {
+                        let bytes = encode_end_frame(metadata.session_id, true)?;
+                        let _ = carrier.send_frame_bytes(bytes).await;
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                };
             let task_carrier = Arc::clone(carrier);
             let task_connector = Arc::clone(connector);
             let task_entry = Arc::clone(&entry);
@@ -228,6 +322,14 @@ where
             let Some(entry) = carrier.get_session(metadata.session_id) else {
                 return Ok(());
             };
+            if entry.is_udp() {
+                if let Some(data) = payload
+                    && !data.is_empty()
+                {
+                    let _ = enqueue_datagram(carrier, &entry, data, metadata.target).await;
+                }
+                return Ok(());
+            }
             if metadata.target.is_some() {
                 return Err(MuxSessionError::Protocol(
                     "Keep frame with a UDP target on a TCP mux stream".into(),
@@ -244,6 +346,19 @@ where
             let Some(entry) = carrier.get_session(metadata.session_id) else {
                 return Ok(());
             };
+            if entry.is_udp() {
+                if metadata.option.contains(FrameOption::ERROR) {
+                    entry.set_remote_error(StreamFailure::new(
+                        io::ErrorKind::ConnectionReset,
+                        "peer ended mux UDP session with error",
+                    ));
+                } else {
+                    entry.set_remote_end();
+                }
+                carrier.remove_session(metadata.session_id, &entry);
+                entry.cancel.cancel();
+                return Ok(());
+            }
             if metadata.option.contains(FrameOption::ERROR) {
                 entry.set_remote_error(StreamFailure::new(
                     io::ErrorKind::ConnectionReset,

@@ -14,7 +14,8 @@ pub use encoding::{
     decode_udp_packet, encode_request_header, encode_response_header, encode_udp_packet,
 };
 pub use mux::{
-    ProxyMuxConnector, VlessMuxClient, connect_vless_mux, connect_vless_mux_with_options,
+    DirectUdpConnector, ProxyMuxConnector, VlessMuxClient, connect_vless_mux,
+    connect_vless_mux_with_options,
 };
 pub use server::{VlessServerConfig, VlessUser, handle_vless};
 pub use uuid::{Uuid, UuidError};

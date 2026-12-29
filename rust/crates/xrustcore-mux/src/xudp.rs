@@ -129,7 +129,12 @@ impl XudpPacketWriter {
     }
 }
 
-fn validate_payload(payload: &[u8]) -> Result<(), MuxError> {
+/// Validates one XUDP datagram payload.
+///
+/// Matches Go's `common/xudp.PacketWriter` limit: empty payloads and payloads
+/// larger than [`MAX_XUDP_PAYLOAD`] (7526 bytes, leaving room for metadata and
+/// the two-byte length prefix inside an 8192-byte mux payload) are rejected.
+pub fn validate_xudp_payload(payload: &[u8]) -> Result<(), MuxError> {
     if payload.is_empty() {
         return Err(MuxError::EmptyPayload);
     }
@@ -137,4 +142,8 @@ fn validate_payload(payload: &[u8]) -> Result<(), MuxError> {
         return Err(MuxError::PacketTooLarge(payload.len()));
     }
     Ok(())
+}
+
+fn validate_payload(payload: &[u8]) -> Result<(), MuxError> {
+    validate_xudp_payload(payload)
 }

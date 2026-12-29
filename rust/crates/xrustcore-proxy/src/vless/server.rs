@@ -15,7 +15,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional, split},
     net::{UdpSocket, lookup_host},
 };
-use xrustcore_mux::{MuxOptions, serve_mux};
+use xrustcore_mux::{MuxOptions, UdpConnector, serve_mux, serve_mux_with_udp};
 use xrustcore_net::{Address, AddressError, Destination, Network, SocketError};
 
 use super::{
@@ -88,7 +88,7 @@ impl VlessUser {
 }
 
 /// Configuration for [`handle_vless`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct VlessServerConfig {
     /// Accepted users. Later entries win when processed UUID keys collide,
     /// matching Go's map-backed `MemoryValidator`.
@@ -101,9 +101,29 @@ pub struct VlessServerConfig {
     /// Options for mux.cool carriers accepted with the Mux command (`0x03`).
     ///
     /// Defaults to [`MuxOptions::server_default`] (`idle_timeout` 60 s, no
-    /// keepalive). Supports stream limits, queue budgets, keepalive and
-    /// cancellation.
+    /// keepalive). Supports stream limits, queue budgets, keepalive,
+    /// cancellation and UDP/XUDP policies (`hray_no_udp_mux`,
+    /// `xudp_proxy_udp_443`).
     pub mux: MuxOptions,
+    /// Optional UDP connector used for VLESS Mux XUDP/UDP datagrams.
+    ///
+    /// When `None`, UDP `New` frames are rejected with `End(Error)` while TCP
+    /// mux streams continue (the previous behavior). Set this to
+    /// [`super::mux::DirectUdpConnector`] or a runtime UDP connector to enable
+    /// datagram proxying through mux.
+    pub udp_connector: Option<Arc<dyn UdpConnector>>,
+}
+
+impl std::fmt::Debug for VlessServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VlessServerConfig")
+            .field("users", &self.users)
+            .field("handshake_timeout", &self.handshake_timeout)
+            .field("relay_timeout", &self.relay_timeout)
+            .field("mux", &self.mux)
+            .field("udp_connector", &self.udp_connector.is_some())
+            .finish()
+    }
 }
 
 impl Default for VlessServerConfig {
@@ -113,6 +133,7 @@ impl Default for VlessServerConfig {
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             relay_timeout: DEFAULT_RELAY_TIMEOUT,
             mux: MuxOptions::server_default(),
+            udp_connector: None,
         }
     }
 }
@@ -129,6 +150,12 @@ impl VlessServerConfig {
     /// Sets the mux.cool server options.
     pub fn with_mux_options(mut self, mux: MuxOptions) -> Self {
         self.mux = mux;
+        self
+    }
+
+    /// Configures the UDP connector used for XUDP/UDP mux sessions.
+    pub fn with_udp_connector(mut self, connector: Arc<dyn UdpConnector>) -> Self {
+        self.udp_connector = Some(connector);
         self
     }
 }
@@ -215,7 +242,20 @@ where
             write_response_header(&mut stream, config).await?;
             let stream = PrefixedStream::new(early_data, stream);
             let mux_connector = Arc::new(ProxyMuxConnector::new(connector));
-            serve_mux(stream, mux_connector, config.mux.clone()).await?;
+            match &config.udp_connector {
+                Some(udp_connector) => {
+                    serve_mux_with_udp(
+                        stream,
+                        mux_connector,
+                        Arc::clone(udp_connector),
+                        config.mux.clone(),
+                    )
+                    .await?;
+                }
+                None => {
+                    serve_mux(stream, mux_connector, config.mux.clone()).await?;
+                }
+            }
             Ok(())
         }
         RequestCommand::Rvs => Err(ProxyError::Unsupported("VLESS reverse")),
