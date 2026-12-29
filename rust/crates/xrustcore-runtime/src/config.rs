@@ -33,7 +33,10 @@ use xrustcore_proto::{
 use xrustcore_proxy::{
     http::server::HttpServerConfig,
     socks::server::{SocksAuth, SocksServerConfig},
-    vless::{VlessClientConfig, VlessServerConfig, VlessUser},
+    vless::{
+        VlessClientConfig, VlessServerConfig, VlessUser,
+        encryption::{Client, EncryptionConfig, Server},
+    },
 };
 use xrustcore_transport::{
     MemoryStreamConfig, SecurityType, TransportError, TransportSettings, unified_protocol_name,
@@ -274,9 +277,7 @@ fn parse_inbound(
             }
             Protocol::Http(server)
         }
-        "xray.proxy.vless.inbound.Config" => {
-            Protocol::Vless(parse_vless_inbound(settings.unpack()?, policy)?)
-        }
+        "xray.proxy.vless.inbound.Config" => parse_vless_inbound(settings.unpack()?, policy)?,
         "xray.proxy.dokodemo.Config" => {
             Protocol::Dokodemo(parse_dokodemo(settings.unpack()?, policy)?)
         }
@@ -495,22 +496,30 @@ fn parse_freedom(
 fn parse_vless_inbound(
     config: vless::inbound::Config,
     policy: Option<&app::policy::Config>,
-) -> SettingsResult<VlessServerConfig> {
-    plain_vless_encryption(&config.decryption)?;
+) -> SettingsResult<Protocol> {
+    let decryption = EncryptionConfig::from_inbound(&config)?
+        .map(Server::new)
+        .transpose()?;
     if !config.fallbacks.is_empty() {
         return Err("unsupported VLESS fallbacks".into());
     }
     let users = config
         .users
         .into_iter()
-        .map(parse_vless_user)
+        .map(|user| {
+            let account = vless_account(&user)?;
+            if !matches!(account.encryption.as_str(), "" | "none") {
+                return Err("VLESS encryption belongs to inbound decryption, not to a user".into());
+            }
+            parse_vless_user(user, &account)
+        })
         .collect::<SettingsResult<Vec<_>>>()?;
     let mut server = VlessServerConfig::new(users);
     // The inbound handshake starts before the user is known (Go uses level 0).
     if let Some(timeout) = handshake(policy, 0) {
         server.handshake_timeout = timeout;
     }
-    Ok(server)
+    Ok(Protocol::Vless { server, decryption })
 }
 
 fn parse_vless_outbound(
@@ -531,7 +540,12 @@ fn parse_vless_outbound(
     if port.get() == 0 {
         return Err("VLESS server port must be nonzero".into());
     }
-    let user = parse_vless_user(server.user.ok_or("missing VLESS server user")?)?;
+    let user = server.user.ok_or("missing VLESS server user")?;
+    let account = vless_account(&user)?;
+    let user = parse_vless_user(user, &account)?;
+    let encryption = EncryptionConfig::from_account(&account)?
+        .map(Client::new)
+        .transpose()?;
     let mut client = VlessClientConfig {
         user,
         ..VlessClientConfig::default()
@@ -544,15 +558,19 @@ fn parse_vless_outbound(
         strategy: DomainStrategy::try_from(socket_strategy.unwrap_or_default())?,
         stream: Arc::new(stream),
         client,
+        encryption,
     })
 }
 
-fn parse_vless_user(user: User) -> SettingsResult<VlessUser> {
-    let account = user
+fn vless_account(user: &User) -> SettingsResult<vless::Account> {
+    Ok(user
         .account
+        .as_ref()
         .ok_or("missing VLESS user account")?
-        .unpack::<vless::Account>()?;
-    plain_vless_encryption(&account.encryption)?;
+        .unpack()?)
+}
+
+fn parse_vless_user(user: User, account: &vless::Account) -> SettingsResult<VlessUser> {
     if !account.flow.is_empty() {
         return Err(format!("unsupported VLESS flow {:?}", account.flow).into());
     }
@@ -567,13 +585,6 @@ fn parse_vless_user(user: User) -> SettingsResult<VlessUser> {
         parsed = parsed.with_email(user.email);
     }
     Ok(parsed)
-}
-
-fn plain_vless_encryption(value: &str) -> SettingsResult<()> {
-    if !matches!(value, "" | "none") {
-        return Err("unsupported VLESS encryption (only \"none\" is supported)".into());
-    }
-    Ok(())
 }
 
 fn parse_stream(config: Option<StreamConfig>, inbound: bool) -> SettingsResult<MemoryStreamConfig> {

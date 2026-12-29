@@ -1,0 +1,461 @@
+use std::sync::Arc;
+
+use tokio::net::UdpSocket;
+use xrustcore_net::{Network, Port};
+use xrustcore_proto::xray::app::proxyman::SenderConfig;
+use xrustcore_proxy::{
+    DirectConnector,
+    socks::{SocksCommand, SocksRequest, encode_request},
+    vless::{
+        VlessServerConfig, VlessUser, connect_vless_mux, connect_vless_udp,
+        encryption::{Client, EncryptionConfig, EncryptionError, Server},
+        handle_vless,
+    },
+};
+
+use super::{
+    AsyncReadExt, AsyncWriteExt, ConfigValue, Destination, ID, LIMIT, NAME, OTHER_ID, Runtime,
+    Socks5ReplyCode, TcpListener, TcpStream, TypedMessage, Value, VlessClientConfig,
+    build_config_with_env, connect_vless, echo, grpc_json, identity, inbound, json, listener,
+    outbound, round_trip, runtime, socks_dial, socks_handshake, timeout, tls_dial, tls_server,
+    transport_dial, upgrade_json, upgrade_round_trip, vless_dial,
+};
+
+// Public test vectors only: `xray x25519 -i` with bytes [7; 32] and [8; 32].
+const PRIVATE_KEY: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
+const PUBLIC_KEY: &str = "E75P6uryBMf9M1j8nAByGIHRdCeBKCJ-xnTzf3_pe20";
+const WRONG_PUBLIC_KEY: &str = "MdSras7slhE3kXA3k25gcW-sVzr-lNnahKgCBEjfwRI";
+
+fn settings(mode: &str, time: &str, key: &str) -> String {
+    format!("mlkem768x25519plus.{mode}.{time}.100-35-35.{key}")
+}
+
+fn client(raw: &str) -> Client {
+    Client::new(EncryptionConfig::parse_client(raw).unwrap().unwrap()).unwrap()
+}
+
+fn encrypted_inbound(decryption: &str, stream: Value) -> Value {
+    let mut incoming = inbound("encrypted", "vless");
+    incoming["settings"]["decryption"] = json!(decryption);
+    incoming["streamSettings"] = stream;
+    incoming
+}
+
+#[tokio::test]
+async fn encrypted_inbound_survives_bad_sessions_and_resumes_for_both_users() {
+    timeout(LIMIT, async {
+        let decryption = settings("random", "600s", PRIVATE_KEY);
+        let runtime = runtime(json!({
+            "inbounds": [encrypted_inbound(&decryption, json!({}))],
+            "outbounds": [{"protocol": "freedom"}],
+            "policy": {"levels": {"0": {"handshake": 1}}}
+        }));
+        runtime.start().await.unwrap();
+        let proxy = runtime.local_addrs()[0].addr;
+        let origin = listener().await;
+        let target: Destination = origin.local_addr().unwrap().to_string().parse().unwrap();
+
+        let wrong_key = client(&settings("random", "1rtt", WRONG_PUBLIC_KEY));
+        assert!(
+            wrong_key
+                .handshake(TcpStream::connect(proxy).await.unwrap())
+                .await
+                .is_err()
+        );
+        let client = client(&settings("random", "0rtt", PUBLIC_KEY));
+        let stream = client
+            .handshake(TcpStream::connect(proxy).await.unwrap())
+            .await
+            .unwrap();
+        assert!(!stream.is_resumed());
+        let unknown_user =
+            VlessClientConfig::new("d1cec0b3-2b44-475f-ad71-6623b8f34876".parse().unwrap());
+        assert!(
+            connect_vless(stream, &unknown_user, target.clone())
+                .await
+                .is_err()
+        );
+
+        let mut stalled = TcpStream::connect(proxy).await.unwrap();
+        stalled.write_u8(0).await.unwrap();
+        let requests = async {
+            for id in [ID, OTHER_ID] {
+                let stream = client
+                    .handshake(TcpStream::connect(proxy).await.unwrap())
+                    .await
+                    .unwrap();
+                assert!(stream.is_resumed());
+                round_trip(
+                    vless_dial(stream, id, target.clone()).await,
+                    b"encrypted echo",
+                )
+                .await;
+            }
+        };
+        tokio::join!(echo(origin, 2), requests);
+        assert_eq!(stalled.read(&mut [0]).await.unwrap(), 0);
+
+        let mut pending = TcpStream::connect(proxy).await.unwrap();
+        pending.write_u8(0).await.unwrap();
+        runtime.shutdown().await.unwrap();
+        match pending.read(&mut [0]).await {
+            Ok(n) => assert_eq!(n, 0),
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset),
+        }
+        assert!(runtime.local_addrs().is_empty());
+        TcpListener::bind(proxy).await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn encrypted_inbound_accepts_udp_and_tcp_mux() {
+    timeout(LIMIT, async {
+        let decryption = settings("native", "0s", PRIVATE_KEY);
+        let runtime = runtime(json!({
+            "inbounds": [encrypted_inbound(&decryption, json!({}))],
+            "outbounds": [{"protocol": "freedom"}]
+        }));
+        runtime.start().await.unwrap();
+        let proxy = runtime.local_addrs()[0].addr;
+        let client = client(&settings("native", "1rtt", PUBLIC_KEY));
+        let user = VlessClientConfig::new(ID.parse().unwrap());
+        let udp_origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = udp_origin.local_addr().unwrap();
+        let udp_target = Destination::new(
+            Network::Udp,
+            endpoint.ip().into(),
+            Port::new(endpoint.port()),
+        )
+        .unwrap();
+        let udp = async {
+            let stream = client
+                .handshake(TcpStream::connect(proxy).await.unwrap())
+                .await
+                .unwrap();
+            let mut session = connect_vless_udp(stream, &user, udp_target).await.unwrap();
+            session.send_packet(b"encrypted datagram").await.unwrap();
+            let mut data = [0; 64];
+            let (n, peer) = udp_origin.recv_from(&mut data).await.unwrap();
+            udp_origin.send_to(&data[..n], peer).await.unwrap();
+            assert_eq!(session.recv_packet().await.unwrap(), b"encrypted datagram");
+            session.shutdown().await.unwrap();
+        };
+        let origin = listener().await;
+        let target: Destination = origin.local_addr().unwrap().to_string().parse().unwrap();
+        let mux = async {
+            let stream = client
+                .handshake(TcpStream::connect(proxy).await.unwrap())
+                .await
+                .unwrap();
+            let carrier = connect_vless_mux(stream, &user).await.unwrap();
+            let first = carrier.open_stream(target.clone()).await.unwrap();
+            let second = carrier.open_stream(target).await.unwrap();
+            tokio::join!(round_trip(first, b"first"), round_trip(second, b"second"));
+            carrier.shutdown().await;
+        };
+        tokio::join!(echo(origin, 2), udp, mux);
+        runtime.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn encrypted_vless_over_raw_tls_ws_httpupgrade_and_grpc() {
+    for (network, secure, mode) in [
+        ("raw", false, "native"),
+        ("raw", true, "xorpub"),
+        ("ws", true, "random"),
+        ("httpupgrade", true, "xorpub"),
+        ("grpc", false, "random"),
+        ("grpc", true, "native"),
+    ] {
+        timeout(LIMIT, encrypted_transport_round_trip(network, secure, mode))
+            .await
+            .unwrap_or_else(|_| panic!("encrypted {network}, TLS={secure}, mode={mode} timed out"));
+    }
+}
+
+async fn encrypted_transport_round_trip(network: &str, secure: bool, mode: &str) {
+    let key = identity();
+    let mut server_stream = match network {
+        "raw" => json!({"network": "raw"}),
+        "grpc" => grpc_json("encrypted/tunnel", true),
+        _ => upgrade_json(network, "/encrypted", NAME),
+    };
+    let mut client_stream = server_stream.clone();
+    if matches!(network, "ws" | "httpupgrade") {
+        client_stream = upgrade_json(network, "/encrypted?ed=128", NAME);
+    }
+    let mut socks = inbound("socks", "socks");
+    if secure {
+        let mut security = tls_server(&key);
+        socks["streamSettings"] = security.clone();
+        if network == "grpc" {
+            security["tlsSettings"]["alpn"] = json!(["h2"]);
+        }
+        server_stream
+            .as_object_mut()
+            .unwrap()
+            .extend(security.as_object().unwrap().clone());
+        client_stream["security"] = json!("tls");
+        client_stream["tlsSettings"] = json!({
+            "serverName": NAME, "disableSystemRoot": true, "alpn": ["h2"],
+            "certificates": [{"usage": "verify",
+                "certificate": key.cert.pem().lines().collect::<Vec<_>>()}]
+        });
+    }
+    let decryption = settings(mode, "600s", PRIVATE_KEY);
+    let remote = runtime(json!({
+        "inbounds": [encrypted_inbound(&decryption, server_stream)],
+        "outbounds": [{"protocol": "freedom"}]
+    }));
+    remote.start().await.unwrap();
+    let proxy = remote.local_addrs()[0].addr;
+    let encryption = settings(mode, "0rtt", PUBLIC_KEY);
+    let mut tunnel = outbound(proxy);
+    tunnel["settings"]["encryption"] = json!(encryption);
+    tunnel["streamSettings"] = client_stream;
+    let config = ConfigValue::Json(json!({"inbounds": [socks], "outbounds": [tunnel]}));
+    let built = build_config_with_env(&config).unwrap();
+    let sender = built.config.outbound[0]
+        .sender_settings
+        .as_ref()
+        .unwrap()
+        .unpack::<SenderConfig>()
+        .unwrap();
+    let transport = sender.stream_settings.unwrap();
+    let local = Runtime::from_config_value(&config).unwrap();
+    local.start().await.unwrap();
+    let socks = local.local_addrs()[0].addr;
+    let origin = listener().await;
+    let target: Destination = origin.local_addr().unwrap().to_string().parse().unwrap();
+
+    let direct = async {
+        let client = client(&encryption);
+        for resumed in [false, true] {
+            let stream = transport_dial(proxy, transport.clone()).await.unwrap();
+            let stream = client.handshake(stream).await.unwrap();
+            assert_eq!(stream.is_resumed(), resumed);
+            let stream = vless_dial(stream, OTHER_ID, target.clone()).await;
+            if network == "ws" {
+                upgrade_round_trip(stream, network).await;
+            } else {
+                round_trip(stream, &vec![0x5a; 20_000]).await;
+            }
+        }
+    };
+    let via_socks = async {
+        for _ in 0..2 {
+            if secure {
+                let mut stream = tls_dial(socks, &key).await.unwrap();
+                assert_eq!(
+                    socks_handshake(&mut stream, target.clone()).await,
+                    Socks5ReplyCode::Success
+                );
+                if network == "ws" {
+                    upgrade_round_trip(stream, network).await;
+                } else {
+                    round_trip(stream, b"encrypted outbound over TLS").await;
+                }
+            } else {
+                let (stream, status) = socks_dial(socks, target.clone()).await;
+                assert_eq!(status, Socks5ReplyCode::Success);
+                round_trip(stream, b"encrypted outbound").await;
+            }
+        }
+    };
+    tokio::join!(echo(origin, 4), direct, via_socks);
+    local.shutdown().await.unwrap();
+    remote.shutdown().await.unwrap();
+    TcpListener::bind(socks).await.unwrap();
+    TcpListener::bind(proxy).await.unwrap();
+}
+
+#[tokio::test]
+async fn encrypted_outbound_reuses_ticket_and_redials_on_ticket_rejection() {
+    timeout(LIMIT, async {
+        let peer = listener().await;
+        let mut tunnel = outbound(peer.local_addr().unwrap());
+        tunnel["settings"]["encryption"] = json!(settings("native", "0rtt", PUBLIC_KEY));
+        let runtime = runtime(json!({
+            "inbounds": [inbound("socks", "socks")],
+            "outbounds": [tunnel],
+            "policy": {"levels": {"1": {"handshake": 2}}}
+        }));
+        runtime.start().await.unwrap();
+        let proxy = runtime.local_addrs()[0].addr;
+        let origin = listener().await;
+        let target: Destination = origin.local_addr().unwrap().to_string().parse().unwrap();
+        let requests = async {
+            for _ in 0..4 {
+                let (stream, status) = socks_dial(proxy, target.clone()).await;
+                assert_eq!(status, Socks5ReplyCode::Success);
+                round_trip(stream, b"echo after handshake").await;
+            }
+        };
+        let decryption = settings("native", "600s", PRIVATE_KEY);
+        let peer = async {
+            let config = VlessServerConfig::new([VlessUser::new(ID.parse().unwrap())]);
+            // Replace the server's ticket store between the second and third SOCKS request.
+            for restart in [false, true] {
+                let server = Server::new(
+                    EncryptionConfig::parse_server(&decryption)
+                        .unwrap()
+                        .unwrap(),
+                )
+                .unwrap();
+                if restart {
+                    let (stream, _) = peer.accept().await.unwrap();
+                    assert!(matches!(
+                        server.handshake(stream).await,
+                        Err(EncryptionError::ExpiredTicket)
+                    ));
+                }
+                for resumed in [false, true] {
+                    let (stream, _) = peer.accept().await.unwrap();
+                    let stream = server.handshake(stream).await.unwrap();
+                    assert_eq!(stream.is_resumed(), resumed);
+                    handle_vless(stream, Arc::new(DirectConnector::default()), &config)
+                        .await
+                        .unwrap();
+                }
+            }
+        };
+        tokio::join!(echo(origin, 4), requests, peer);
+        runtime.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn encrypted_outbound_timeout_and_shutdown_close_pending_dials() {
+    timeout(LIMIT, async {
+        let peer = listener().await;
+        let mut tunnel = outbound(peer.local_addr().unwrap());
+        tunnel["settings"]["encryption"] = json!(settings("native", "1rtt", PUBLIC_KEY));
+        let runtime = runtime(json!({
+            "inbounds": [inbound("socks", "socks")],
+            "outbounds": [tunnel],
+            "policy": {"levels": {"1": {"handshake": 1}}}
+        }));
+        runtime.start().await.unwrap();
+        let proxy = runtime.local_addrs()[0].addr;
+        let target: Destination = "127.0.0.1:9000".parse().unwrap();
+        let stalled = async {
+            let (mut stream, _) = peer.accept().await.unwrap();
+            stream.read_u8().await.unwrap();
+            stream.read_to_end(&mut Vec::new()).await.unwrap();
+        };
+        let ((_, reply), ()) = tokio::join!(socks_dial(proxy, target.clone()), stalled);
+        assert_ne!(reply, Socks5ReplyCode::Success);
+
+        let cancelled = async {
+            let mut client = TcpStream::connect(proxy).await.unwrap();
+            client.write_all(&[5, 1, 0]).await.unwrap();
+            assert_eq!(client.read_u16().await.unwrap(), 0x0500);
+            let mut request = Vec::new();
+            encode_request(
+                &SocksRequest {
+                    command: SocksCommand::Connect,
+                    destination: target,
+                },
+                &mut request,
+            )
+            .unwrap();
+            client.write_all(&request).await.unwrap();
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        };
+        let shutdown = async {
+            let (mut stream, _) = peer.accept().await.unwrap();
+            stream.read_u8().await.unwrap();
+            runtime.shutdown().await.unwrap();
+            stream.read_to_end(&mut Vec::new()).await.unwrap();
+        };
+        tokio::join!(cancelled, shutdown);
+        TcpListener::bind(proxy).await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn encryption_config_rejects_bad_keys_padding_and_vision_before_start() {
+    let decryption = settings("native", "0s", PRIVATE_KEY);
+    let mut tunnel = outbound("127.0.0.1:9000".parse().unwrap());
+    tunnel["settings"]["encryption"] = json!(settings("native", "1rtt", PUBLIC_KEY));
+    let config = json!({
+        "inbounds": [encrypted_inbound(&decryption, json!({}))],
+        "outbounds": [tunnel]
+    });
+    for (pointer, value, expected) in [
+        (
+            "/inbounds/0/settings/decryption",
+            json!("mlkem768x25519plus.native.0s.short"),
+            "missing \"decryption\" key",
+        ),
+        (
+            "/inbounds/0/settings/decryption",
+            json!(format!(
+                "mlkem768x25519plus.native.0s.99-35-35.{PRIVATE_KEY}"
+            )),
+            "first padding length",
+        ),
+        (
+            "/outbounds/0/settings/encryption",
+            json!(format!(
+                "mlkem768x25519plus.native.1rtt.100-34-34.{PUBLIC_KEY}"
+            )),
+            "first padding length",
+        ),
+        (
+            "/outbounds/0/settings/encryption",
+            json!(settings(
+                "native",
+                "1rtt",
+                &format!("{}__8", "____".repeat(394))
+            )),
+            "invalid ML-KEM-768 encapsulation key",
+        ),
+        (
+            "/inbounds/0/settings/clients/0/flow",
+            json!("xtls-rprx-vision"),
+            "unsupported VLESS flow",
+        ),
+        (
+            "/outbounds/0/settings/flow",
+            json!("xtls-rprx-vision"),
+            "unsupported VLESS flow",
+        ),
+        (
+            "/inbounds/0/settings/fallbacks",
+            json!([{"dest": 8080}]),
+            "can not be used together",
+        ),
+    ] {
+        let mut config = config.clone();
+        let (parent, key) = pointer.rsplit_once('/').unwrap();
+        config.pointer_mut(parent).unwrap()[key] = value;
+        let error = Runtime::from_config_value(&ConfigValue::Json(config))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains(expected), "{pointer}: {error}");
+    }
+
+    // Loaded protobuf bypasses the text parser; bad split fields still fail.
+    let mut built = build_config_with_env(&ConfigValue::Json(config))
+        .unwrap()
+        .config;
+    let inbound = built.inbound[0].proxy_settings.as_mut().unwrap();
+    let mut settings = inbound
+        .unpack::<xrustcore_proto::xray::proxy::vless::inbound::Config>()
+        .unwrap();
+    settings.xor_mode = 3;
+    *inbound = TypedMessage::pack(&settings);
+    let error = Runtime::from_proto(&built).err().unwrap().to_string();
+    assert!(error.contains("invalid xorMode"), "{error}");
+}

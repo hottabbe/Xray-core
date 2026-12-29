@@ -96,6 +96,20 @@ pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {
 
 pub type BoxStream = Box<dyn AsyncStream>;
 
+impl AsyncStream for BoxStream {
+    fn peer_addr(&self) -> io::Result<Option<StreamAddr>> {
+        (**self).peer_addr()
+    }
+
+    fn local_addr(&self) -> io::Result<Option<StreamAddr>> {
+        (**self).local_addr()
+    }
+
+    fn tls_info(&self) -> Option<TlsInfo<'_>> {
+        (**self).tls_info()
+    }
+}
+
 /// Time the entire operation, not just the final socket or handshake step.
 /// An already cancelled context takes precedence over a zero budget.
 pub(crate) async fn with_budget<T>(

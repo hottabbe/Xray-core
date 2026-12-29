@@ -15,9 +15,10 @@ use xrustcore_apps::log::{Level, LogConfig, Logger};
 use xrustcore_core::{CancellationToken, Component, ComponentResult, async_trait};
 use xrustcore_net::{Destination, ListenOptions, Network, Port};
 use xrustcore_proxy::{
+    ProxyError,
     http::server::{HttpServerConfig, handle_http},
     socks::server::{SocksServerConfig, SocksUdpConfig, handle_socks5, handle_socks5_with_udp},
-    vless::{VlessServerConfig, handle_vless},
+    vless::{VlessServerConfig, encryption::Server, handle_vless},
 };
 use xrustcore_session::Inbound;
 use xrustcore_transport::{
@@ -42,7 +43,10 @@ pub(crate) enum Protocol {
         udp: Option<SocksUdpSettings>,
     },
     Http(HttpServerConfig),
-    Vless(VlessServerConfig),
+    Vless {
+        server: VlessServerConfig,
+        decryption: Option<Server>,
+    },
     Dokodemo(Dokodemo),
 }
 
@@ -56,7 +60,7 @@ impl Protocol {
         match self {
             Self::Socks { server, .. } => server.handshake_timeout,
             Self::Http(config) => config.handshake_timeout,
-            Self::Vless(config) => config.handshake_timeout,
+            Self::Vless { server, .. } => server.handshake_timeout,
             Self::Dokodemo(config) => config.dial_timeout,
         }
     }
@@ -91,7 +95,7 @@ impl InboundConfig {
                 name: match self.protocol {
                     Protocol::Socks { .. } => "socks",
                     Protocol::Http(_) => "http",
-                    Protocol::Vless(_) => "vless",
+                    Protocol::Vless { .. } => "vless",
                     Protocol::Dokodemo(_) => "dokodemo-door",
                 }
                 .into(),
@@ -361,7 +365,18 @@ async fn serve(
                     }
                 }
                 Protocol::Http(config) => handle_http(stream, connector, config).await,
-                Protocol::Vless(config) => handle_vless(stream, connector, config).await,
+                Protocol::Vless { server, decryption } => {
+                    let stream: BoxStream = if let Some(decryption) = decryption {
+                        let decrypted = timeout(server.handshake_timeout, decryption.handshake(stream))
+                            .await
+                            .map_err(|_| ProxyError::Timeout("VLESS encryption handshake"))?
+                            .map_err(io::Error::from)?;
+                        Box::new(decrypted)
+                    } else {
+                        stream
+                    };
+                    handle_vless(stream, connector, server).await
+                }
                 Protocol::Dokodemo(config) => config.serve_tcp(stream, &connector).await,
             }
         } => result,

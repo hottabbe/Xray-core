@@ -16,7 +16,10 @@ use xrustcore_proto::xray::{
 use xrustcore_proxy::{
     BoxStream, Connector, ProxyError,
     udp::{UdpConnector, UdpSession},
-    vless::{VlessClientConfig, connect_vless},
+    vless::{
+        VlessClientConfig, connect_vless,
+        encryption::{Client, EncryptionError},
+    },
 };
 use xrustcore_router::{RouteContext, Router};
 use xrustcore_session::Inbound;
@@ -36,6 +39,7 @@ pub(crate) enum OutboundHandler {
         strategy: DomainStrategy,
         stream: Arc<MemoryStreamConfig>,
         client: VlessClientConfig,
+        encryption: Option<Client>,
     },
     Blackhole,
 }
@@ -210,19 +214,47 @@ impl Connector for RoutedConnector {
                 strategy,
                 stream,
                 client,
+                encryption,
             } => {
                 self.log(&target, outbound, AccessStatus::Accepted, None);
                 let resolved_addr = self.dispatcher.resolve_endpoint(server, *strategy).await?;
-                let stream = self
-                    .dispatcher
-                    .connect_stream(
-                        stream.clone(),
-                        server.clone(),
-                        resolved_addr,
-                        self.cancel.clone(),
-                    )
-                    .await?;
-                connect_vless(stream, client, target).await?
+                let connect = |target| async {
+                    let stream = self
+                        .dispatcher
+                        .connect_stream(
+                            stream.clone(),
+                            server.clone(),
+                            resolved_addr,
+                            self.cancel.clone(),
+                        )
+                        .await?;
+                    let stream: BoxStream = if let Some(encryption) = encryption {
+                        let encrypted =
+                            timeout(client.handshake_timeout, encryption.handshake(stream))
+                                .await
+                                .map_err(|_| ProxyError::Timeout("VLESS encryption handshake"))?
+                                .map_err(io::Error::from)?;
+                        Box::new(encrypted)
+                    } else {
+                        stream
+                    };
+                    connect_vless(stream, client, target).await
+                };
+                match connect(target.clone()).await {
+                    Err(ProxyError::Io(error))
+                        if matches!(
+                            error
+                                .get_ref()
+                                .and_then(|e| e.downcast_ref::<EncryptionError>()),
+                            Some(EncryptionError::NewHandshake)
+                        ) =>
+                    {
+                        // The client has discarded the rejected ticket. Only the VLESS
+                        // header was sent, so a fresh transport can retry before relay.
+                        connect(target).await?
+                    }
+                    result => result?,
+                }
             }
         };
         Ok(outbound.traffic.wrap(result))

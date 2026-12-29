@@ -30,6 +30,9 @@ use xrustcore_transport::{
     TransportError, TransportRegistry,
 };
 
+#[path = "vless/encryption.rs"]
+mod encryption;
+
 const ID: &str = "66ad4540-b58c-4ad2-9926-ea63445a9b57";
 const OTHER_ID: &str = "892b967b-7207-453d-8a3c-efdab9f50bcf";
 const NAME: &str = "vless.runtime.test";
@@ -1049,18 +1052,11 @@ fn vless_config_reports_unsupported_options() {
         "inbounds": [inbound("incoming", "vless")],
         "outbounds": [outbound("127.0.0.1:9000".parse().unwrap())]
     });
-    let encrypted_in = format!("mlkem768x25519plus.native.600s.{}", "A".repeat(43));
-    let encrypted_out = format!("mlkem768x25519plus.native.1rtt.{}", "A".repeat(43));
     for (path, value, expected) in [
         (
             "/inbounds/0/settings/clients/0/flow",
             json!("xtls-rprx-vision"),
             "unsupported VLESS flow",
-        ),
-        (
-            "/inbounds/0/settings/decryption",
-            json!(encrypted_in),
-            "unsupported VLESS encryption",
         ),
         (
             "/inbounds/0/settings/fallbacks",
@@ -1071,11 +1067,6 @@ fn vless_config_reports_unsupported_options() {
             "/outbounds/0/settings/flow",
             json!("xtls-rprx-vision"),
             "unsupported VLESS flow",
-        ),
-        (
-            "/outbounds/0/settings/encryption",
-            json!(encrypted_out),
-            "unsupported VLESS encryption",
         ),
         (
             "/outbounds/0/settings/multiplex",
