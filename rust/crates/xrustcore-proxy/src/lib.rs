@@ -21,7 +21,7 @@ pub mod vmess;
 
 pub use connector::{AsyncStream, BoxStream, Connector, DirectConnector, ProxyError};
 pub use vless::{
-    ProxyMuxConnector, VlessMuxClient, VlessUdpStream, connect_vless_mux,
+    DirectUdpConnector, ProxyMuxConnector, VlessMuxClient, VlessUdpStream, connect_vless_mux,
     connect_vless_mux_with_options, connect_vless_udp,
 };
 

@@ -48,6 +48,30 @@ pub trait MuxConnector: Send + Sync {
     async fn connect(&self, dest: Destination) -> Result<BoxStream, MuxSessionError>;
 }
 
+/// Policy for UDP/443 when routed through mux/XUDP (`xudpProxyUDP443` in Go).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum XudpProxyUdp443 {
+    /// Reject UDP/443 through mux with a policy error (Go default).
+    #[default]
+    Reject,
+    /// Allow UDP/443 through mux/XUDP.
+    Allow,
+    /// Signal that UDP/443 must bypass mux (Go `skip`).
+    Skip,
+}
+
+impl XudpProxyUdp443 {
+    /// Parses the Go/Hray configuration string.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "" | "reject" => Some(Self::Reject),
+            "allow" => Some(Self::Allow),
+            "skip" => Some(Self::Skip),
+            _ => None,
+        }
+    }
+}
+
 /// Configuration for [`crate::MuxClient`] and [`crate::serve_mux`].
 #[derive(Clone, Debug)]
 pub struct MuxOptions {
@@ -67,6 +91,21 @@ pub struct MuxOptions {
     pub connect_timeout: Option<Duration>,
     /// Optional parent cancellation token; dropping/cancelling it closes the carrier.
     pub cancel: Option<CancellationToken>,
+    /// Hray `hrayNoUdpMux`: forbid opening UDP/XUDP sessions through mux.
+    ///
+    /// In Go/Hray this flag makes the outbound skip mux for UDP (so UDP uses a
+    /// separate connection); at this crate boundary it is reported as
+    /// [`MuxSessionError::UdpMuxDisabled`] so callers can take the non-mux path.
+    /// TCP mux streams are unaffected.
+    pub hray_no_udp_mux: bool,
+    /// Go/Hray `xudpProxyUDP443` policy for UDP/443 through mux.
+    pub xudp_proxy_udp_443: XudpProxyUdp443,
+    /// How long a detached server-side XUDP GlobalID association is retained
+    /// before the lazy sweep expires it (Go `XUDPManager` uses one minute).
+    pub xudp_expire: Duration,
+    /// Sweep interval for detached server-side XUDP associations. The sweep
+    /// task is only armed while the association table is non-empty.
+    pub xudp_sweep_interval: Duration,
 }
 
 impl Default for MuxOptions {
@@ -80,6 +119,10 @@ impl Default for MuxOptions {
             keepalive_interval: None,
             connect_timeout: None,
             cancel: None,
+            hray_no_udp_mux: false,
+            xudp_proxy_udp_443: XudpProxyUdp443::Reject,
+            xudp_expire: Duration::from_secs(60),
+            xudp_sweep_interval: Duration::from_secs(60),
         }
     }
 }
@@ -132,6 +175,18 @@ pub enum MuxSessionError {
     /// Opening the target stream failed or timed out.
     #[error("mux target connect failed: {0}")]
     Connect(String),
+    /// Hray `hrayNoUdpMux` forbids UDP/XUDP sessions through mux.
+    #[error("UDP over mux is disabled by hrayNoUdpMux; use a separate UDP path")]
+    UdpMuxDisabled,
+    /// `xudpProxyUDP443=reject` (Go default) rejected UDP/443.
+    #[error("XUDP policy rejected UDP/443 traffic")]
+    Udp443Rejected,
+    /// `xudpProxyUDP443=skip` requires UDP/443 to bypass mux.
+    #[error("XUDP policy skipped UDP/443 traffic (bypass mux)")]
+    Udp443Skipped,
+    /// A UDP datagram was empty or exceeded the XUDP payload limit.
+    #[error("invalid UDP datagram: {0}")]
+    InvalidDatagram(String),
 }
 
 impl MuxSessionError {
@@ -222,6 +277,12 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SessionKind {
+    Tcp,
+    Udp,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Limits {
     pub(crate) max_streams: usize,
@@ -231,10 +292,14 @@ pub(crate) struct Limits {
     pub(crate) idle_timeout: Option<Duration>,
     pub(crate) keepalive_interval: Option<Duration>,
     pub(crate) connect_timeout: Option<Duration>,
+    pub(crate) hray_no_udp_mux: bool,
+    pub(crate) xudp_proxy_udp_443: XudpProxyUdp443,
+    pub(crate) xudp_expire: Duration,
+    pub(crate) xudp_sweep_interval: Duration,
 }
 
 impl Limits {
-    fn from_options(options: &MuxOptions) -> Self {
+    pub(crate) fn from_options(options: &MuxOptions) -> Self {
         Self {
             max_streams: options.max_streams.clamp(1, usize::from(u16::MAX)),
             stream_queue_capacity: options.stream_queue_capacity.max(1),
@@ -243,18 +308,28 @@ impl Limits {
             idle_timeout: options.idle_timeout,
             keepalive_interval: options.keepalive_interval.filter(|value| !value.is_zero()),
             connect_timeout: options.connect_timeout,
+            hray_no_udp_mux: options.hray_no_udp_mux,
+            xudp_proxy_udp_443: options.xudp_proxy_udp_443,
+            xudp_expire: options.xudp_expire,
+            xudp_sweep_interval: if options.xudp_sweep_interval.is_zero() {
+                Duration::from_millis(1)
+            } else {
+                options.xudp_sweep_interval
+            },
         }
     }
 }
 
 pub(crate) struct InboundChunk {
     pub(crate) data: Vec<u8>,
+    pub(crate) target: Option<Destination>,
     _permit: Option<OwnedSemaphorePermit>,
 }
 
 pub(crate) struct SessionEntry {
     pub(crate) id: u16,
     pub(crate) cancel: CancellationToken,
+    pub(crate) kind: SessionKind,
     inbound_tx: Mutex<Option<mpsc::Sender<InboundChunk>>>,
     remote: Mutex<RemoteState>,
     end_queued: AtomicBool,
@@ -262,15 +337,25 @@ pub(crate) struct SessionEntry {
 }
 
 impl SessionEntry {
-    fn new(id: u16, cancel: CancellationToken, tx: mpsc::Sender<InboundChunk>) -> Self {
+    fn new(
+        id: u16,
+        cancel: CancellationToken,
+        tx: mpsc::Sender<InboundChunk>,
+        kind: SessionKind,
+    ) -> Self {
         Self {
             id,
             cancel,
+            kind,
             inbound_tx: Mutex::new(Some(tx)),
             remote: Mutex::new(RemoteState::Open),
             end_queued: AtomicBool::new(false),
             task: Mutex::new(None),
         }
+    }
+
+    pub(crate) const fn is_udp(&self) -> bool {
+        matches!(self.kind, SessionKind::Udp)
     }
 
     pub(crate) fn tx_clone(&self) -> Option<mpsc::Sender<InboundChunk>> {
@@ -489,6 +574,19 @@ impl Carrier {
     pub(crate) fn insert_stream(
         &self,
     ) -> Result<(u16, Arc<SessionEntry>, mpsc::Receiver<InboundChunk>), MuxSessionError> {
+        self.insert_stream_with_kind(SessionKind::Tcp)
+    }
+
+    pub(crate) fn insert_udp_stream(
+        &self,
+    ) -> Result<(u16, Arc<SessionEntry>, mpsc::Receiver<InboundChunk>), MuxSessionError> {
+        self.insert_stream_with_kind(SessionKind::Udp)
+    }
+
+    fn insert_stream_with_kind(
+        &self,
+        kind: SessionKind,
+    ) -> Result<(u16, Arc<SessionEntry>, mpsc::Receiver<InboundChunk>), MuxSessionError> {
         let mut state = lock(&self.state);
         if let Some(reason) = &state.close_reason {
             return Err(MuxSessionError::from_close(reason));
@@ -522,7 +620,7 @@ impl Carrier {
             return Err(MuxSessionError::SessionIdExhausted);
         };
         let (tx, rx) = mpsc::channel(self.limits.stream_queue_capacity);
-        let entry = Arc::new(SessionEntry::new(id, self.cancel.child_token(), tx));
+        let entry = Arc::new(SessionEntry::new(id, self.cancel.child_token(), tx, kind));
         state.sessions.insert(id, Arc::clone(&entry));
         self.active.fetch_add(1, Ordering::AcqRel);
         drop(state);
@@ -533,6 +631,7 @@ impl Carrier {
     pub(crate) fn insert_server_session(
         &self,
         id: u16,
+        kind: SessionKind,
     ) -> Result<(Arc<SessionEntry>, mpsc::Receiver<InboundChunk>), MuxSessionError> {
         let mut state = lock(&self.state);
         if let Some(reason) = &state.close_reason {
@@ -552,7 +651,7 @@ impl Carrier {
             )));
         }
         let (tx, rx) = mpsc::channel(self.limits.stream_queue_capacity);
-        let entry = Arc::new(SessionEntry::new(id, self.cancel.child_token(), tx));
+        let entry = Arc::new(SessionEntry::new(id, self.cancel.child_token(), tx, kind));
         state.sessions.insert(id, Arc::clone(&entry));
         self.active.fetch_add(1, Ordering::AcqRel);
         drop(state);
@@ -653,6 +752,43 @@ pub(crate) fn encode_data_frame(id: u16, payload: &[u8]) -> Result<Vec<u8>, MuxS
     Ok(output)
 }
 
+pub(crate) fn encode_new_udp_frame(
+    id: u16,
+    target: &Destination,
+    global_id: [u8; 8],
+    payload: &[u8],
+) -> Result<Vec<u8>, MuxSessionError> {
+    let metadata = FrameMetadata {
+        session_id: id,
+        status: SessionStatus::New,
+        option: FrameOption::DATA,
+        target: Some(target.clone()),
+        global_id: Some(global_id),
+        endpoints: None,
+    };
+    let mut output = Vec::new();
+    encode_frame(&metadata, Some(payload), &mut output)?;
+    Ok(output)
+}
+
+pub(crate) fn encode_udp_keep_frame(
+    id: u16,
+    target: Option<&Destination>,
+    payload: &[u8],
+) -> Result<Vec<u8>, MuxSessionError> {
+    let metadata = FrameMetadata {
+        session_id: id,
+        status: SessionStatus::Keep,
+        option: FrameOption::DATA,
+        target: target.cloned(),
+        global_id: None,
+        endpoints: None,
+    };
+    let mut output = Vec::new();
+    encode_frame(&metadata, Some(payload), &mut output)?;
+    Ok(output)
+}
+
 pub(crate) fn encode_end_frame(id: u16, failed: bool) -> Result<Vec<u8>, MuxSessionError> {
     let metadata = FrameMetadata {
         session_id: id,
@@ -717,6 +853,24 @@ pub(crate) async fn enqueue_data(
     entry: &Arc<SessionEntry>,
     payload: Vec<u8>,
 ) -> bool {
+    enqueue_inbound(carrier, entry, payload, None).await
+}
+
+pub(crate) async fn enqueue_datagram(
+    carrier: &Arc<Carrier>,
+    entry: &Arc<SessionEntry>,
+    payload: Vec<u8>,
+    target: Option<Destination>,
+) -> bool {
+    enqueue_inbound(carrier, entry, payload, target).await
+}
+
+async fn enqueue_inbound(
+    carrier: &Arc<Carrier>,
+    entry: &Arc<SessionEntry>,
+    payload: Vec<u8>,
+    target: Option<Destination>,
+) -> bool {
     if payload.is_empty() {
         return true;
     }
@@ -742,6 +896,7 @@ pub(crate) async fn enqueue_data(
     };
     let chunk = InboundChunk {
         data: payload,
+        target,
         _permit: Some(permit),
     };
     tokio::select! {
@@ -1338,39 +1493,42 @@ impl AsyncWrite for MuxStream {
     }
 }
 
+pub(crate) fn drop_session_best_effort(carrier: &Arc<Carrier>, id: u16, entry: &Arc<SessionEntry>) {
+    carrier.remove_session(id, entry);
+    if entry.end_queued() || carrier.is_closed() {
+        return;
+    }
+    if entry.swap_end_queued(true) {
+        return;
+    }
+    let failed = matches!(entry.remote_state(), RemoteState::Error(_));
+    let Ok(bytes) = encode_end_frame(id, failed) else {
+        return;
+    };
+    let bytes = match carrier.try_send_frame(bytes) {
+        Ok(()) => return,
+        Err(bytes) => bytes,
+    };
+    if bytes.is_empty() {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let tx = carrier.write_tx.clone();
+    let cancel = carrier.cancel_token();
+    handle.spawn(async move {
+        let _ = tokio::time::timeout(Duration::from_millis(200), async {
+            let _ =
+                send_message_future(tx, cancel, OutboundMessage::Frame { bytes, ack: None }).await;
+        })
+        .await;
+    });
+}
+
 impl Drop for MuxStream {
     fn drop(&mut self) {
-        self.carrier.remove_session(self.id, &self.entry);
-        if self.entry.end_queued() || self.carrier.is_closed() {
-            return;
-        }
-        if self.entry.swap_end_queued(true) {
-            return;
-        }
-        let failed = matches!(self.entry.remote_state(), RemoteState::Error(_));
-        let Ok(bytes) = encode_end_frame(self.id, failed) else {
-            return;
-        };
-        let bytes = match self.carrier.try_send_frame(bytes) {
-            Ok(()) => return,
-            Err(bytes) => bytes,
-        };
-        if bytes.is_empty() {
-            return;
-        }
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let tx = self.carrier.write_tx.clone();
-        let cancel = self.carrier.cancel_token();
-        handle.spawn(async move {
-            let _ = tokio::time::timeout(Duration::from_millis(200), async {
-                let _ =
-                    send_message_future(tx, cancel, OutboundMessage::Frame { bytes, ack: None })
-                        .await;
-            })
-            .await;
-        });
+        drop_session_best_effort(&self.carrier, self.id, &self.entry);
     }
 }
 
@@ -1382,15 +1540,22 @@ pub(crate) async fn client_dispatch_frame(
     match metadata.status {
         SessionStatus::New => Ok(()),
         SessionStatus::Keep => {
-            if metadata.target.is_some() {
+            let Some(session) = carrier.get_session(metadata.session_id) else {
+                return Ok(());
+            };
+            if metadata.target.is_some() && !session.is_udp() {
                 return Err(MuxSessionError::Protocol(
                     "Keep frame with a UDP target on a TCP mux stream".into(),
                 ));
             }
-            if let (Some(session), Some(data)) = (carrier.get_session(metadata.session_id), payload)
+            if let Some(data) = payload
                 && !data.is_empty()
             {
-                let _ = enqueue_data(carrier, &session, data).await;
+                if session.is_udp() {
+                    let _ = enqueue_datagram(carrier, &session, data, metadata.target).await;
+                } else {
+                    let _ = enqueue_data(carrier, &session, data).await;
+                }
             }
             Ok(())
         }

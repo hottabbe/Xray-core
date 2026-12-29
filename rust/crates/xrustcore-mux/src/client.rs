@@ -18,6 +18,7 @@ use crate::session::{
     encode_new_frame, idle_task, keepalive_task, lock, run_client_reader, send_end_once,
     writer_task,
 };
+use crate::udp::{MuxUdpSocket, validate_udp_target};
 
 const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -71,6 +72,41 @@ impl<S> MuxClient<S> {
             return Err(error);
         }
         Ok(MuxStream::new(id, Arc::clone(&self.carrier), entry, rx))
+    }
+
+    /// Opens a UDP/XUDP datagram session with a zero GlobalID.
+    ///
+    /// The session ID is allocated immediately; the first `New` frame is sent
+    /// lazily by the first [`MuxUdpSocket::send_to`]. UDP policies from
+    /// [`MuxOptions`] (`hray_no_udp_mux`, `xudp_proxy_udp_443`) are enforced
+    /// before any session ID is allocated or bytes are written.
+    pub async fn open_udp_session(
+        &self,
+        target: Destination,
+    ) -> Result<MuxUdpSocket, MuxSessionError> {
+        self.open_udp_session_with_global_id(target, [0; 8]).await
+    }
+
+    /// Opens a UDP/XUDP datagram session with an explicit GlobalID.
+    ///
+    /// A non-zero `global_id` selects Go's sticky XUDP association on the
+    /// server (`XUDPManager`): subsequent sessions carrying the same GlobalID
+    /// reuse the UDP socket/flow until it expires after being detached.
+    pub async fn open_udp_session_with_global_id(
+        &self,
+        target: Destination,
+        global_id: [u8; 8],
+    ) -> Result<MuxUdpSocket, MuxSessionError> {
+        validate_udp_target(&self.carrier.limits, &target)?;
+        let (id, entry, rx) = self.carrier.insert_udp_stream()?;
+        Ok(MuxUdpSocket::new(
+            id,
+            global_id,
+            Arc::clone(&self.carrier),
+            entry,
+            rx,
+            target,
+        ))
     }
 
     /// Immediately closes the carrier, all streams and background tasks.
