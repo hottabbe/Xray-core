@@ -1,7 +1,10 @@
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
+
+use regex::Regex;
 
 use crate::RouterError;
 
@@ -35,6 +38,23 @@ pub struct BalancerConfig {
     pub selector: Vec<String>,
     pub fallback_tag: Option<String>,
     pub strategy: Strategy,
+    pub least_load: LeastLoadConfig,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LeastLoadConfig {
+    pub costs: Vec<StrategyCost>,
+    pub baselines: Vec<Duration>,
+    pub expected: usize,
+    pub max_rtt: Option<Duration>,
+    pub tolerance: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct StrategyCost {
+    pub pattern: String,
+    pub regexp: bool,
+    pub value: f64,
 }
 
 /// Measurements supplied by the caller for one outbound.
@@ -44,6 +64,7 @@ pub struct OutboundHealth {
     pub rtt: Option<Duration>,
     pub deviation: Option<Duration>,
     pub failures: u64,
+    pub samples: u64,
 }
 
 /// Latest available health observations, indexed by outbound tag.
@@ -55,12 +76,14 @@ pub struct Balancer {
     candidates: Vec<String>,
     fallback: Option<String>,
     strategy: Strategy,
+    least_load: LeastLoadConfig,
+    cost_scales: Vec<f64>,
     next: Mutex<usize>,
 }
 
 impl Balancer {
     pub(crate) fn compile(
-        config: BalancerConfig,
+        mut config: BalancerConfig,
         outbounds: &HashSet<&str>,
     ) -> Result<Self, RouterError> {
         let mut seen = HashSet::new();
@@ -84,10 +107,17 @@ impl Balancer {
                 referenced_by: format!("fallback of balancer {:?}", config.tag),
             });
         }
+        let cost_scales = if config.strategy == Strategy::LeastLoad {
+            compile_costs(std::mem::take(&mut config.least_load.costs), &candidates)?
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             candidates,
             fallback: config.fallback_tag,
             strategy: config.strategy,
+            least_load: config.least_load,
+            cost_scales,
             next: Mutex::new(0),
         })
     }
@@ -101,7 +131,8 @@ impl Balancer {
     pub fn pick(&self, health: Option<&HealthSnapshot>) -> Option<&str> {
         let selected = match self.strategy {
             Strategy::Random | Strategy::RoundRobin => self.pick_unranked(health),
-            Strategy::LeastPing | Strategy::LeastLoad => self.pick_ranked(health),
+            Strategy::LeastPing => health.and_then(|health| self.pick_ping(health)),
+            Strategy::LeastLoad => health.and_then(|health| self.pick_load(health)),
         };
         selected.or(self.fallback.as_deref())
     }
@@ -139,21 +170,111 @@ impl Balancer {
         selected.map(String::as_str)
     }
 
-    fn pick_ranked(&self, health: Option<&HealthSnapshot>) -> Option<&str> {
-        let health = health?;
+    fn pick_ping(&self, health: &HealthSnapshot) -> Option<&str> {
         self.candidates
             .iter()
             .filter_map(|tag| {
                 let status = health.get(tag)?;
                 let rtt = status.rtt.filter(|_| status.alive)?;
-                let key = if self.strategy == Strategy::LeastLoad {
-                    (status.deviation.unwrap_or(rtt), rtt, status.failures)
-                } else {
-                    (rtt, Duration::ZERO, 0)
-                };
-                Some((tag.as_str(), key))
+                Some((tag.as_str(), rtt))
             })
-            .min_by_key(|(_, key)| *key)
+            .min_by_key(|(_, rtt)| *rtt)
             .map(|(tag, _)| tag)
     }
+
+    fn pick_load(&self, health: &HealthSnapshot) -> Option<&str> {
+        let settings = &self.least_load;
+        let mut nodes: Vec<_> = self
+            .candidates
+            .iter()
+            .zip(&self.cost_scales)
+            .filter_map(|(tag, scale)| {
+                let status = health.get(tag)?;
+                let rtt = status.rtt.filter(|_| status.alive)?;
+                if settings
+                    .max_rtt
+                    .is_some_and(|max| rtt.as_millis() >= max.as_millis())
+                    || (settings.tolerance > 0.0
+                        && status.samples > 0
+                        && status.failures as f64 / status.samples as f64 > settings.tolerance)
+                {
+                    return None;
+                }
+                let cost = (status.deviation.unwrap_or(rtt).as_nanos() as f64 * scale).trunc();
+                Some((
+                    tag.as_str(),
+                    cost,
+                    rtt,
+                    status.failures,
+                    Reverse(status.samples),
+                ))
+            })
+            .collect();
+        nodes.sort_by(|left, right| {
+            left.1
+                .total_cmp(&right.1)
+                .then_with(|| (left.2, left.3, left.4).cmp(&(right.2, right.3, right.4)))
+        });
+        let expected = settings.expected.max(1);
+        let mut count = nodes.len().min(expected);
+        if !settings.baselines.is_empty() && settings.expected <= nodes.len() {
+            count = 0;
+            for baseline in &settings.baselines {
+                count += nodes[count..].partition_point(|node| node.1 < baseline.as_nanos() as f64);
+                if count >= expected {
+                    break;
+                }
+            }
+            if settings.expected > 0 {
+                count = count.max(expected);
+            }
+        }
+        (count > 0).then(|| nodes[fastrand::usize(..count)].0)
+    }
+}
+
+fn compile_costs(costs: Vec<StrategyCost>, tags: &[String]) -> Result<Vec<f64>, RouterError> {
+    static NUMBER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[0-9]+(\.[0-9]+)?").expect("fixed decimal pattern"));
+    let costs = costs
+        .into_iter()
+        .map(|cost| {
+            let regex = cost
+                .regexp
+                .then(|| Regex::new(&cost.pattern))
+                .transpose()
+                .map_err(|source| RouterError::InvalidCostPattern {
+                    pattern: cost.pattern.clone(),
+                    source,
+                })?;
+            Ok((cost, regex))
+        })
+        .collect::<Result<Vec<_>, RouterError>>()?;
+    Ok(tags
+        .iter()
+        .map(|tag| {
+            let weight = costs.iter().find_map(|(cost, regex)| {
+                let matched = match regex {
+                    Some(regex) => regex.find(tag)?.as_str(),
+                    None => tag
+                        .contains(&cost.pattern)
+                        .then_some(cost.pattern.as_str())?,
+                };
+                if matched.is_empty() {
+                    return None;
+                }
+                if cost.value.is_finite() && cost.value > 0.0 {
+                    return Some(cost.value);
+                }
+                Some(
+                    NUMBER
+                        .find(matched)
+                        .and_then(|number| number.as_str().parse::<f64>().ok())
+                        .filter(|number| number.is_finite())
+                        .unwrap_or(1.0),
+                )
+            });
+            weight.unwrap_or(1.0).sqrt()
+        })
+        .collect())
 }

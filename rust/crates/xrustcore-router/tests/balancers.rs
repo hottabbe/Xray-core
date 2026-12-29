@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use xrustcore_router::{
-    BalancerConfig, Conditions, HealthSnapshot, OutboundHealth, RouteContext, Router, RouterConfig,
-    RouterError, RuleConfig, Strategy,
+    BalancerConfig, Conditions, HealthSnapshot, LeastLoadConfig, OutboundHealth, RouteContext,
+    Router, RouterConfig, RouterError, RuleConfig, Strategy, StrategyCost,
 };
 
 fn config(strategy: Strategy, selector: &[&str], fallback: Option<&str>) -> RouterConfig {
@@ -19,6 +19,7 @@ fn config(strategy: Strategy, selector: &[&str], fallback: Option<&str>) -> Rout
             selector: selector.iter().map(|tag| (*tag).into()).collect(),
             fallback_tag: fallback.map(String::from),
             strategy,
+            ..BalancerConfig::default()
         }],
         rules: vec![
             RuleConfig {
@@ -42,6 +43,7 @@ fn health(rtt_ms: u64, deviation_ms: u64, failures: u64) -> OutboundHealth {
         rtt: Some(Duration::from_millis(rtt_ms)),
         deviation: Some(Duration::from_millis(deviation_ms)),
         failures,
+        samples: 0,
     }
 }
 
@@ -142,6 +144,41 @@ fn least_load_ranks_deviation_then_rtt_then_failures() {
     snapshot.get_mut("b").unwrap().deviation = None;
     assert_eq!(balancer.pick(Some(&snapshot)), Some("b"));
     snapshot.clear();
+    assert_eq!(balancer.pick(Some(&snapshot)), Some("backup"));
+}
+
+#[test]
+fn least_load_applies_cost_baselines_tolerance_and_expected_count() {
+    let ms = Duration::from_millis;
+    let mut config = config(Strategy::LeastLoad, &["a", "b"], Some("backup"));
+    config.balancers[0].least_load = LeastLoadConfig {
+        costs: vec![StrategyCost {
+            pattern: "^a$".into(),
+            regexp: true,
+            value: 9.0,
+        }],
+        baselines: vec![ms(4)],
+        max_rtt: Some(ms(50)),
+        tolerance: 0.3,
+        ..LeastLoadConfig::default()
+    };
+    let mut snapshot = HealthSnapshot::from([
+        ("a".into(), health(10, 2, 0)),
+        ("b".into(), health(20, 3, 0)),
+    ]);
+    let router = Router::new(config.clone(), None).unwrap();
+    let balancer = router.balancer("pool").unwrap();
+    assert_eq!(balancer.pick(Some(&snapshot)), Some("b"));
+    let b = snapshot.get_mut("b").unwrap();
+    b.failures = 1;
+    b.samples = 2;
+    assert_eq!(balancer.pick(Some(&snapshot)), Some("backup"));
+
+    config.balancers[0].least_load.expected = 1;
+    let router = Router::new(config, None).unwrap();
+    let balancer = router.balancer("pool").unwrap();
+    assert_eq!(balancer.pick(Some(&snapshot)), Some("a"));
+    snapshot.get_mut("a").unwrap().rtt = Some(ms(50));
     assert_eq!(balancer.pick(Some(&snapshot)), Some("backup"));
 }
 

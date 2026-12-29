@@ -8,6 +8,7 @@ mod dokodemo;
 mod geo;
 mod inbound;
 mod mux_pool;
+mod observatory;
 mod routing;
 pub mod sniff;
 mod stats;
@@ -15,6 +16,10 @@ mod vless_udp;
 
 use std::{net::SocketAddr, sync::Arc};
 
+use xrustcore_apps::observatory::ObservationStore;
+pub use xrustcore_apps::observatory::{
+    BurstStatistics, ObservationSnapshot, ObservatoryKind, OutboundStatus,
+};
 use xrustcore_apps::stats::StatsRegistry;
 use xrustcore_config::{BuiltConfig, ConfigError, ConfigValue, build_config_with_env};
 use xrustcore_core::{CoreError, Instance};
@@ -50,6 +55,7 @@ pub struct Runtime {
     instance: Instance,
     listeners: Arc<Listeners>,
     stats: Option<Arc<StatsRegistry>>,
+    observatories: Vec<Arc<ObservationStore>>,
 }
 
 impl Runtime {
@@ -73,12 +79,32 @@ impl Runtime {
         let config = config::RuntimeConfig::parse(config, env)?;
         let instance = Instance::new();
         let stats = config.stats.clone();
+        let dispatcher = config.dispatcher.clone();
+        let probes = config.observatories.clone();
         let listeners = Arc::new(Listeners::new(config, instance.child_token()));
         instance.register_component("proxy listeners", listeners.clone())?;
+        let mut observatories = Vec::new();
+        for probe in probes {
+            let observations = probe.observations.clone();
+            let name = match observations.kind() {
+                ObservatoryKind::Basic => "observatory",
+                ObservatoryKind::Burst => "burstObservatory",
+            };
+            instance.register_component(
+                name,
+                Arc::new(observatory::Observatory::new(
+                    probe,
+                    dispatcher.clone(),
+                    instance.child_token(),
+                )),
+            )?;
+            observatories.push(observations);
+        }
         Ok(Self {
             instance,
             listeners,
             stats,
+            observatories,
         })
     }
 
@@ -110,6 +136,21 @@ impl Runtime {
     /// Traffic counters, when the config includes the stats app.
     pub fn stats(&self) -> Option<&StatsRegistry> {
         self.stats.as_deref()
+    }
+
+    /// Snapshot from the first configured observatory, also used by routing.
+    pub fn observatory_snapshot(&self) -> Option<ObservationSnapshot> {
+        self.observatories
+            .first()
+            .map(|store| store.snapshot(tokio::time::Instant::now().into_std()))
+    }
+
+    /// Inspect a particular observatory when both kinds are configured.
+    pub fn observatory_snapshot_for(&self, kind: ObservatoryKind) -> Option<ObservationSnapshot> {
+        self.observatories
+            .iter()
+            .find(|store| store.kind() == kind)
+            .map(|store| store.snapshot(tokio::time::Instant::now().into_std()))
     }
 }
 

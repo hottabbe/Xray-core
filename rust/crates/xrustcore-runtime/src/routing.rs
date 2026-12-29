@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use xrustcore_proto::xray::{
     app::router::{self, config::DomainStrategy, routing_rule::TargetTag},
@@ -7,7 +7,10 @@ use xrustcore_proto::xray::{
         net::{Network, PortList},
     },
 };
-use xrustcore_router::{BalancerConfig, Conditions, Router, RouterConfig, RuleConfig, Strategy};
+use xrustcore_router::{
+    BalancerConfig, Conditions, LeastLoadConfig, Router, RouterConfig, RuleConfig, Strategy,
+    StrategyCost,
+};
 
 use crate::{
     RuntimeError, SettingsResult,
@@ -42,18 +45,21 @@ pub(crate) fn compile(
         let balancers = config
             .balancing_rule
             .into_iter()
-            .map(|rule| {
-                let strategy = match rule.strategy.to_ascii_lowercase().as_str() {
-                    "" | "random" => Strategy::Random,
-                    "roundrobin" => Strategy::RoundRobin,
-                    _ => return Err(format!("unsupported balancer strategy {:?}", rule.strategy)),
+            .map(|rule| -> SettingsResult<_> {
+                let strategy = rule.strategy.parse()?;
+                let least_load = match (strategy, rule.strategy_settings) {
+                    (Strategy::LeastLoad, Some(settings)) => {
+                        least_load_settings(settings.unpack()?)
+                    }
+                    (_, None) => LeastLoadConfig::default(),
+                    (_, Some(_)) => {
+                        return Err(format!(
+                            "unsupported strategy settings for balancer {:?}",
+                            rule.tag
+                        )
+                        .into());
+                    }
                 };
-                if rule.strategy_settings.is_some() {
-                    return Err(format!(
-                        "unsupported strategy settings for balancer {:?}",
-                        rule.tag
-                    ));
-                }
                 let selectors = tags
                     .iter()
                     .filter(|tag| {
@@ -67,10 +73,11 @@ pub(crate) fn compile(
                     tag: rule.tag,
                     selector: selectors,
                     strategy,
+                    least_load,
                     fallback_tag: (!rule.fallback_tag.is_empty()).then_some(rule.fallback_tag),
                 })
             })
-            .collect::<Result<_, _>>()?;
+            .collect::<SettingsResult<_>>()?;
         // Dispatcher uses the first configured handler (which may be untagged)
         // whenever the router reports `used_default`.
         Ok(Some((
@@ -87,6 +94,29 @@ pub(crate) fn compile(
         )))
     })();
     result.map_err(|error| RuntimeError::Config(format!("routing: {error}")))
+}
+
+fn least_load_settings(config: router::StrategyLeastLoadConfig) -> LeastLoadConfig {
+    LeastLoadConfig {
+        costs: config
+            .costs
+            .into_iter()
+            .map(|cost| StrategyCost {
+                pattern: cost.r#match,
+                regexp: cost.regexp,
+                value: f64::from(cost.value),
+            })
+            .collect(),
+        baselines: config
+            .baselines
+            .into_iter()
+            .filter(|&value| value > 0)
+            .map(|value| Duration::from_nanos(value as u64))
+            .collect(),
+        expected: config.expected.max(0) as usize,
+        max_rtt: (config.max_rtt > 0).then(|| Duration::from_nanos(config.max_rtt as u64)),
+        tolerance: f64::from(config.tolerance.clamp(0.0, 1.0)),
+    }
 }
 
 fn parse_rule(rule: router::RoutingRule, geo: &mut GeoAssets<'_>) -> SettingsResult<RuleConfig> {

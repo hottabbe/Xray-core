@@ -5,12 +5,15 @@ mod condition;
 mod context;
 
 use std::collections::{HashMap, HashSet, hash_map::Entry};
-use std::{future::Future, net::IpAddr, sync::Arc};
+use std::{borrow::Borrow, future::Future, net::IpAddr, sync::Arc};
 
 use thiserror::Error;
 use xrustcore_geodata::GeoData;
 
-pub use balancer::{Balancer, BalancerConfig, HealthSnapshot, OutboundHealth, Strategy};
+pub use balancer::{
+    Balancer, BalancerConfig, HealthSnapshot, LeastLoadConfig, OutboundHealth, Strategy,
+    StrategyCost,
+};
 pub use condition::{ConditionError, Conditions};
 pub use context::RouteContext;
 
@@ -54,6 +57,11 @@ pub enum RouterError {
     },
     #[error("unknown balancing strategy {0:?}")]
     UnknownStrategy(String),
+    #[error("invalid leastLoad cost pattern {pattern:?}: {source}")]
+    InvalidCostPattern {
+        pattern: String,
+        source: regex::Error,
+    },
 }
 
 /// Final route selected for dispatch. Tags are borrowed from the router.
@@ -175,6 +183,15 @@ impl Router {
         context: &RouteContext<'_>,
         health: Option<&HealthSnapshot>,
     ) -> RouteResult<'_> {
+        self.match_route_with_health_provider(context, || health)
+    }
+
+    /// Fetch health only if the matching rule uses a balancer.
+    pub fn match_route_with_health_provider<H: Borrow<HealthSnapshot>>(
+        &self,
+        context: &RouteContext<'_>,
+        health: impl FnOnce() -> Option<H>,
+    ) -> RouteResult<'_> {
         for (index, rule) in self.rules.iter().enumerate() {
             if !rule
                 .conditions
@@ -198,6 +215,21 @@ impl Router {
     where
         F: Future<Output = Option<Vec<IpAddr>>>,
     {
+        self.match_route_on_demand_with_health(context, resolve, || None::<&HealthSnapshot>)
+            .await
+    }
+
+    /// Like [`Self::match_route_on_demand`], with health supplied to the
+    /// matched rule's balancer.
+    pub async fn match_route_on_demand_with_health<F, H: Borrow<HealthSnapshot>>(
+        &self,
+        context: RouteContext<'_>,
+        resolve: impl FnOnce() -> F,
+        health: impl FnOnce() -> Option<H>,
+    ) -> RouteResult<'_>
+    where
+        F: Future<Output = Option<Vec<IpAddr>>>,
+    {
         let mut resolve = Some(resolve);
         let mut resolved = None;
         'rules: for (index, rule) in self.rules.iter().enumerate() {
@@ -215,22 +247,22 @@ impl Router {
                     continue 'rules;
                 }
             }
-            return self.select_rule(index, rule, None);
+            return self.select_rule(index, rule, health);
         }
         self.default_route()
     }
 
-    fn select_rule<'a>(
+    fn select_rule<'a, H: Borrow<HealthSnapshot>>(
         &'a self,
         index: usize,
         rule: &'a Rule,
-        health: Option<&HealthSnapshot>,
+        health: impl FnOnce() -> Option<H>,
     ) -> RouteResult<'a> {
         let (outbound, balancer_tag) = match &rule.target {
             Target::Outbound(tag) => (Some(tag.as_str()), None),
             Target::Balancer(tag) => (
                 self.balancer(tag)
-                    .and_then(|balancer| balancer.pick(health)),
+                    .and_then(|balancer| balancer.pick(health().as_ref().map(Borrow::borrow))),
                 Some(tag.as_str()),
             ),
         };

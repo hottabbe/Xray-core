@@ -7,6 +7,7 @@ use std::{
 
 use xrustcore_apps::{
     log::{DnsOutput, Level, LogConfig, LogOutput},
+    observatory::ObservationStore,
     stats::StatsRegistry,
 };
 use xrustcore_net::{Address, Destination, Network, Port};
@@ -22,7 +23,7 @@ use xrustcore_proto::{
             net::{IpOrDomain, Network as ProtoNetwork, PortRange, ip_or_domain},
             protocol::User,
         },
-        core::{Config, InboundHandlerConfig, OutboundHandlerConfig},
+        core::{Config, InboundHandlerConfig, OutboundHandlerConfig, app::observatory},
         proxy::{
             dokodemo, freedom, http, hysteria as hysteria_proxy, shadowsocks, shadowsocks_2022,
             socks, trojan, vless, vmess,
@@ -64,6 +65,7 @@ use crate::{
     geo::GeoAssets,
     inbound::{HysteriaInbound, InboundConfig, Protocol, ShadowsocksInbound, SocksUdpSettings},
     mux_pool::{Multiplex, MuxPool},
+    observatory::{DEFAULT_TIMEOUT, ProbeConfig, ProbeTarget},
     routing,
     stats::Traffic,
 };
@@ -73,6 +75,7 @@ pub(crate) struct RuntimeConfig {
     pub(crate) dispatcher: Arc<Dispatcher>,
     pub(crate) log: LogConfig,
     pub(crate) stats: Option<Arc<StatsRegistry>>,
+    pub(crate) observatories: Vec<Arc<ProbeConfig>>,
 }
 
 impl RuntimeConfig {
@@ -141,6 +144,11 @@ impl RuntimeConfig {
         let dns = scoped("application", "xray.app.dns.Config", || {
             dns::build(apps.dns.unwrap_or_default(), &mut geo)
         })?;
+        let observatories = apps
+            .observatories
+            .into_iter()
+            .map(|app| app.compile(&ordered_tags).map(Arc::new))
+            .collect::<Result<Vec<_>, _>>()?;
         let router = apps
             .router
             .map(|config| routing::compile(config, ordered_tags, geo))
@@ -153,10 +161,12 @@ impl RuntimeConfig {
                 router,
                 dns,
                 xrustcore_net::default_dial_timeout_with_env(env),
+                observatories.first().map(|app| app.observations.clone()),
             )),
             inbounds,
             log: apps.log.unwrap_or_default(),
             stats,
+            observatories,
         })
     }
 }
@@ -168,6 +178,7 @@ struct Apps {
     policy: Option<app::policy::Config>,
     router: Option<app::router::Config>,
     dns: Option<app::dns::Config>,
+    observatories: Vec<ObservationApp>,
 }
 
 impl Apps {
@@ -206,6 +217,16 @@ impl Apps {
                     "xray.app.dispatcher.Config" => {
                         message.unpack::<app::dispatcher::Config>()?;
                     }
+                    "xray.core.app.observatory.Config" => {
+                        result
+                            .observatories
+                            .push(ObservationApp::Basic(message.unpack()?));
+                    }
+                    "xray.core.app.observatory.burst.Config" => {
+                        result
+                            .observatories
+                            .push(ObservationApp::Burst(message.unpack()?));
+                    }
                     // Apps outside the M2 data path are not started.
                     _ => {}
                 }
@@ -213,6 +234,112 @@ impl Apps {
             })?;
         }
         Ok(result)
+    }
+}
+
+enum ObservationApp {
+    Basic(observatory::Config),
+    Burst(observatory::burst::Config),
+}
+
+impl ObservationApp {
+    fn compile(self, tags: &[String]) -> Result<ProbeConfig, RuntimeError> {
+        match self {
+            Self::Basic(config) => scoped("application", "observatory", || {
+                let url = if config.probe_url.is_empty() {
+                    "https://www.google.com/generate_204"
+                } else {
+                    &config.probe_url
+                };
+                Ok(ProbeConfig {
+                    tags: observation_tags(&config.subject_selector, tags)?,
+                    target: ProbeTarget::parse(url)?,
+                    interval: probe_duration(
+                        config.probe_interval,
+                        "probeInterval",
+                        Duration::from_secs(10),
+                    )?,
+                    timeout: DEFAULT_TIMEOUT,
+                    concurrent: config.enable_concurrency,
+                    method: ::http::Method::GET,
+                    burst: false,
+                    connectivity: None,
+                    observations: Arc::new(ObservationStore::basic()),
+                })
+            }),
+            Self::Burst(config) => scoped("application", "burstObservatory", || {
+                let ping = config.ping_config.unwrap_or_default();
+                let destination = match ping.destination.trim() {
+                    "" => "https://connectivitycheck.gstatic.com/generate_204",
+                    url => url,
+                };
+                let connectivity = match ping.connectivity.trim() {
+                    "" => None,
+                    url => Some(ProbeTarget::parse(url)?),
+                };
+                let interval = probe_duration(
+                    ping.interval,
+                    "pingConfig.interval",
+                    Duration::from_secs(60),
+                )?
+                .max(Duration::from_secs(10));
+                let sampling =
+                    match ping.sampling_count {
+                        0 => 10,
+                        count @ 1..=1024 => count as u32,
+                        _ => return Err(
+                            "pingConfig.sampling must be between 1 and 1024 (or zero for default)"
+                                .into(),
+                        ),
+                    };
+                let validity = interval * (sampling * 2);
+                if validity.as_nanos() > i64::MAX as u128 {
+                    return Err("pingConfig.interval × sampling is too large".into());
+                }
+                let method = match ping.http_method.trim() {
+                    "" => ::http::Method::HEAD,
+                    method => method.parse()?,
+                };
+                Ok(ProbeConfig {
+                    tags: observation_tags(&config.subject_selector, tags)?,
+                    target: ProbeTarget::parse(destination)?,
+                    interval,
+                    timeout: probe_duration(ping.timeout, "pingConfig.timeout", DEFAULT_TIMEOUT)?,
+                    concurrent: true,
+                    method,
+                    burst: true,
+                    connectivity,
+                    observations: Arc::new(ObservationStore::burst(sampling as usize, validity)),
+                })
+            }),
+        }
+    }
+}
+
+fn observation_tags(selectors: &[String], tags: &[String]) -> SettingsResult<Vec<String>> {
+    let mut matched = HashSet::new();
+    for selector in selectors {
+        let mut matches = tags
+            .iter()
+            .filter(|tag| tag.starts_with(selector))
+            .peekable();
+        if matches.peek().is_none() {
+            return Err(
+                format!("subjectSelector prefix {selector:?} matches no tagged outbound").into(),
+            );
+        }
+        matched.extend(matches);
+    }
+    let mut tags: Vec<_> = matched.into_iter().cloned().collect();
+    tags.sort_unstable();
+    Ok(tags)
+}
+
+fn probe_duration(value: i64, field: &str, default: Duration) -> SettingsResult<Duration> {
+    match value {
+        0 => Ok(default),
+        value if value > 0 => Ok(Duration::from_nanos(value as u64)),
+        _ => Err(format!("{field} must not be negative").into()),
     }
 }
 

@@ -1,0 +1,296 @@
+use std::{sync::Arc, time::Duration};
+
+use futures_util::{StreamExt, stream};
+use http::{Method, Request, Uri, header};
+use http_body_util::{BodyExt, Empty};
+use hyper::{body::Bytes, client::conn::http1};
+use hyper_util::rt::TokioIo;
+use tokio::{
+    sync::Mutex,
+    task::JoinHandle,
+    time::{Instant, sleep, timeout},
+};
+use xrustcore_apps::{
+    log::{Level, LogConfig, Logger},
+    observatory::ObservationStore,
+};
+use xrustcore_core::{CancellationToken, Component, ComponentResult, async_trait};
+use xrustcore_net::{Address, Destination, Network, Port};
+use xrustcore_proto::{TypedMessage, xray::transport::internet::tls};
+use xrustcore_proxy::{BoxStream, Connector, DirectConnector};
+use xrustcore_session::Inbound;
+use xrustcore_transport::{
+    DialContext, MemoryStreamConfig, SecurityType,
+    tls::{SecurityLayer, TlsSecurity},
+};
+
+use crate::{
+    SettingsResult,
+    dispatch::{Dispatcher, RoutedConnector},
+    sniff::Sniffing,
+};
+
+pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_IN_FLIGHT: usize = 16;
+
+pub(crate) struct ProbeTarget {
+    destination: Destination,
+    host: String,
+    path: String,
+    tls: Option<Arc<MemoryStreamConfig>>,
+}
+
+impl ProbeTarget {
+    pub(crate) fn parse(url: &str) -> SettingsResult<Self> {
+        let uri: Uri = url
+            .split_once('#')
+            .map_or(url, |(url, _)| url)
+            .parse()
+            .map_err(|error| format!("invalid probe URL: {error}"))?;
+        let https = match uri.scheme_str() {
+            Some("http") => false,
+            Some("https") => true,
+            _ => return Err("probe URL requires http or https".into()),
+        };
+        let authority = uri.authority().ok_or("probe URL requires a host")?;
+        let host = authority.host();
+        if authority.as_str().contains('@') {
+            return Err("probe URL must not contain credentials".into());
+        }
+        let port = if host.len() == authority.as_str().len() {
+            if https { 443 } else { 80 }
+        } else {
+            authority
+                .port_u16()
+                .filter(|port| *port != 0)
+                .ok_or("invalid probe URL port")?
+        };
+        let address = Address::parse_host(host).map_err(|_| "invalid probe URL host")?;
+        let destination = Destination::new(Network::Tcp, address, Port::new(port))?;
+        let path = uri.path_and_query().map_or("/", |path| path.as_str());
+        let path = if path.starts_with('/') {
+            path.to_owned()
+        } else {
+            format!("/{path}")
+        };
+        let tls = https.then(|| {
+            Arc::new(MemoryStreamConfig {
+                security_type: SecurityType::Tls,
+                security_settings: Some(TypedMessage::pack(&tls::Config {
+                    next_protocol: vec!["http/1.1".into()],
+                    ..tls::Config::default()
+                })),
+                ..MemoryStreamConfig::default()
+            })
+        });
+        Ok(Self {
+            destination,
+            host: authority.to_string(),
+            path,
+            tls,
+        })
+    }
+
+    async fn request(
+        &self,
+        stream: BoxStream,
+        method: &Method,
+        drain_body: bool,
+        cancel: CancellationToken,
+        deadline: Duration,
+    ) -> SettingsResult<()> {
+        let stream = match &self.tls {
+            Some(config) => {
+                let mut ctx = DialContext::new(self.destination.clone(), config.clone(), cancel);
+                ctx.timeout = deadline;
+                TlsSecurity.connect(stream, &ctx).await?
+            }
+            None => stream,
+        };
+        let (mut client, connection) = http1::Builder::new()
+            .handshake(TokioIo::new(stream))
+            .await?;
+        let request = Request::builder()
+            .method(method.clone())
+            .uri(self.path.as_str())
+            .header(header::HOST, &self.host)
+            .header(header::CONNECTION, "close")
+            .body(Empty::<Bytes>::new())?;
+        let exchange = async {
+            let mut response = client.send_request(request).await?;
+            // Go measures HTTP reachability regardless of status and does
+            // not follow redirects for tagged requests.
+            if drain_body {
+                while let Some(frame) = response.body_mut().frame().await {
+                    frame?;
+                }
+            }
+            Ok(())
+        };
+        tokio::pin!(exchange, connection);
+        tokio::select! {
+            biased;
+            result = &mut exchange => result,
+            _ = &mut connection => exchange.await,
+        }
+    }
+}
+
+pub(crate) struct ProbeConfig {
+    pub(crate) tags: Vec<String>,
+    pub(crate) target: ProbeTarget,
+    pub(crate) interval: Duration,
+    pub(crate) timeout: Duration,
+    pub(crate) concurrent: bool,
+    pub(crate) method: Method,
+    pub(crate) burst: bool,
+    pub(crate) connectivity: Option<ProbeTarget>,
+    pub(crate) observations: Arc<ObservationStore>,
+}
+
+pub(crate) struct Observatory {
+    config: Arc<ProbeConfig>,
+    dispatcher: Arc<Dispatcher>,
+    cancel: CancellationToken,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Observatory {
+    pub(crate) fn new(
+        config: Arc<ProbeConfig>,
+        dispatcher: Arc<Dispatcher>,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            config,
+            dispatcher,
+            cancel,
+            worker: Mutex::default(),
+        }
+    }
+}
+
+#[async_trait]
+impl Component for Observatory {
+    async fn start(&self) -> ComponentResult {
+        if self.config.tags.is_empty() {
+            return Ok(());
+        }
+        let connector = RoutedConnector {
+            dispatcher: self.dispatcher.clone(),
+            sniffing: Arc::new(Sniffing::default()),
+            inbound: Inbound::default(),
+            user_email: None,
+            logger: Arc::new(Logger::new(LogConfig {
+                level: Level::None,
+                ..LogConfig::default()
+            })?),
+            cancel: self.cancel.clone(),
+        };
+        let config = self.config.clone();
+        let mut worker = self.worker.lock().await;
+        *worker = Some(tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = connector.cancel.cancelled() => {},
+                () = config.run(&connector) => {},
+            }
+        }));
+        Ok(())
+    }
+
+    async fn shutdown(&self) -> ComponentResult {
+        self.cancel.cancel();
+        let mut worker = self.worker.lock().await;
+        if let Some(task) = worker.as_mut() {
+            let result = task.await;
+            *worker = None;
+            result?;
+        }
+        Ok(())
+    }
+}
+
+impl ProbeConfig {
+    async fn run(&self, connector: &RoutedConnector) {
+        loop {
+            if self.concurrent {
+                stream::iter(0..self.tags.len())
+                    .map(|index| self.probe(connector, &self.tags[index]))
+                    .buffer_unordered(MAX_IN_FLIGHT)
+                    .for_each(|()| async {})
+                    .await;
+                sleep(self.interval).await;
+            } else {
+                // Go waits between individual probes in sequential mode.
+                for tag in &self.tags {
+                    self.probe(connector, tag).await;
+                    sleep(self.interval).await;
+                }
+            }
+        }
+    }
+
+    async fn probe(&self, connector: &RoutedConnector, tag: &str) {
+        let start = Instant::now();
+        let drain_body = self.burst && self.method == Method::GET;
+        let result = timeout(self.timeout, async {
+            // A tagged dial may open a shared mux carrier. Keep its cancel
+            // token scoped to the component; the timeout drops just this dial
+            // or logical stream.
+            let stream = connector
+                .connect_tagged(self.target.destination.clone(), tag)
+                .await?;
+            self.target
+                .request(
+                    stream,
+                    &self.method,
+                    drain_body,
+                    connector.cancel.clone(),
+                    self.timeout,
+                )
+                .await
+        })
+        .await;
+        let result = match result {
+            Ok(Ok(())) => Ok(start.elapsed()),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(_) => Err("HTTP probe timed out".into()),
+        };
+        if result.is_err()
+            && let Some(target) = &self.connectivity
+            && !self.online(target, &connector.cancel).await
+        {
+            // A failed system connectivity check is not a sample against
+            // this outbound. Previous observations expire normally.
+            return;
+        }
+        self.observations
+            .record(tag, Instant::now().into_std(), result);
+    }
+
+    async fn online(&self, target: &ProbeTarget, parent: &CancellationToken) -> bool {
+        let cancel = parent.child_token();
+        let _cancel_on_drop = cancel.drop_guard_ref();
+        matches!(
+            timeout(self.timeout, async {
+                let stream = DirectConnector {
+                    connect_timeout: self.timeout,
+                }
+                .connect(target.destination.clone())
+                .await?;
+                target
+                    .request(
+                        stream,
+                        &self.method,
+                        self.method == Method::GET,
+                        cancel.clone(),
+                        self.timeout,
+                    )
+                    .await
+            })
+            .await,
+            Ok(Ok(()))
+        )
+    }
+}

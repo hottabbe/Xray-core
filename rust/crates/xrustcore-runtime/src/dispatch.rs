@@ -10,9 +10,12 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    time::timeout,
+    time::{Instant, timeout},
 };
-use xrustcore_apps::log::{AccessRecord, AccessStatus, Logger};
+use xrustcore_apps::{
+    log::{AccessRecord, AccessStatus, Logger},
+    observatory::ObservationStore,
+};
 use xrustcore_core::{CancellationToken, async_trait};
 use xrustcore_dns::{DnsClient, DomainStrategy as Query};
 use xrustcore_mux::{BoxStream as MuxBoxStream, MuxOptions};
@@ -50,7 +53,7 @@ use xrustcore_proxy::{
         udp::connect_vmess_udp_optimistic_with_response_timeout,
     },
 };
-use xrustcore_router::{RouteContext, Router};
+use xrustcore_router::{HealthSnapshot, OutboundHealth, RouteContext, Router};
 use xrustcore_session::{Content, Inbound, Outbound as SessionOutbound};
 use xrustcore_transport::{
     DialContext, MemoryStreamConfig, StreamAddr, TransportRegistry, finalmask::PacketIo,
@@ -417,6 +420,7 @@ pub(crate) struct Dispatcher {
     router: Option<(Router, RoutingStrategy)>,
     pub(crate) dns: DnsClient,
     dial_timeout: Duration,
+    observations: Option<Arc<ObservationStore>>,
     pub(crate) transports: TransportRegistry,
 }
 
@@ -427,6 +431,7 @@ impl Dispatcher {
         router: Option<(Router, RoutingStrategy)>,
         dns: DnsClient,
         dial_timeout: Duration,
+        observations: Option<Arc<ObservationStore>>,
     ) -> Self {
         Self {
             outbounds,
@@ -434,6 +439,7 @@ impl Dispatcher {
             router,
             dns,
             dial_timeout,
+            observations,
             transports: TransportRegistry::new(),
         }
     }
@@ -442,27 +448,50 @@ impl Dispatcher {
         let Some((router, strategy)) = &self.router else {
             return self.outbounds.first();
         };
+        let health = || -> Option<HealthSnapshot> {
+            self.observations.as_ref().map(|store| {
+                store
+                    .snapshot(Instant::now().into_std())
+                    .statuses
+                    .into_iter()
+                    .map(|status| {
+                        let health = OutboundHealth {
+                            alive: status.alive,
+                            rtt: status.delay,
+                            deviation: status.burst.map(|stats| stats.deviation),
+                            failures: status.burst.map_or(0, |stats| stats.fail),
+                            samples: status.burst.map_or(0, |stats| stats.all),
+                        };
+                        (status.outbound_tag, health)
+                    })
+                    .collect()
+            })
+        };
         let route = match (strategy, context.domain()) {
             (RoutingStrategy::IpOnDemand, Some(domain)) => {
                 router
-                    .match_route_on_demand(context, || async {
-                        self.dns.resolve_ip(domain).await.ok()
-                    })
+                    .match_route_on_demand_with_health(
+                        context,
+                        || async { self.dns.resolve_ip(domain).await.ok() },
+                        health,
+                    )
                     .await
             }
             (RoutingStrategy::IpIfNonMatch, Some(domain)) => {
-                let first = router.match_route(&context);
+                let first = router.match_route_with_health_provider(&context, health);
                 if first.rule_index.is_some() {
                     first
                 } else {
                     router
-                        .match_route_on_demand(context, || async {
-                            self.dns.resolve_ip(domain).await.ok()
-                        })
+                        .match_route_on_demand_with_health(
+                            context,
+                            || async { self.dns.resolve_ip(domain).await.ok() },
+                            health,
+                        )
                         .await
                 }
             }
-            _ => router.match_route(&context),
+            _ => router.match_route_with_health_provider(&context, health),
         };
         if route.used_default {
             self.outbounds.first()
@@ -660,7 +689,7 @@ impl RoutedConnector {
         sniffed: Option<Sniffed>,
         protocol: &str,
     ) -> Result<BoxStream, ProxyError> {
-        let (mut target, session) = self.route_targets(&original, sniffed.as_ref());
+        let (target, session) = self.route_targets(&original, sniffed.as_ref());
         let content = Content {
             protocol: protocol.to_owned(),
             sniffed_protocol: sniffed.map(|result| result.protocol.to_owned()),
@@ -680,10 +709,35 @@ impl RoutedConnector {
             .select(context)
             .await
             .ok_or_else(|| io::Error::other("no outbound selected"))?;
+        self.connect_outbound(&original, target, outbound).await
+    }
+
+    /// Probe a tagged handler without allowing a routing rule to reroute it.
+    pub(crate) async fn connect_tagged(
+        &self,
+        target: Destination,
+        tag: &str,
+    ) -> Result<BoxStream, ProxyError> {
+        let outbound = self
+            .dispatcher
+            .tags
+            .get(tag)
+            .and_then(|&index| self.dispatcher.outbounds.get(index))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown tagged outbound"))?;
+        self.connect_outbound(&target, target.clone(), outbound)
+            .await
+    }
+
+    async fn connect_outbound(
+        &self,
+        original: &Destination,
+        mut target: Destination,
+        outbound: &Outbound,
+    ) -> Result<BoxStream, ProxyError> {
         let result = match &outbound.handler {
             OutboundHandler::Blackhole => {
                 self.log(
-                    &original,
+                    original,
                     outbound,
                     AccessStatus::Rejected,
                     Some("blackhole"),
@@ -701,7 +755,7 @@ impl RoutedConnector {
                 stream,
             } => {
                 // Go Freedom TCP uses the configured transport to dial the target itself.
-                self.log(&original, outbound, AccessStatus::Accepted, None);
+                self.log(original, outbound, AccessStatus::Accepted, None);
                 if let Some(address) = address {
                     target.address = address.clone();
                 }
@@ -712,11 +766,11 @@ impl RoutedConnector {
                     .await?
             }
             OutboundHandler::Dns(dns) => {
-                self.log(&original, outbound, AccessStatus::Accepted, None);
+                self.log(original, outbound, AccessStatus::Accepted, None);
                 dns.tcp(self.clone(), target)
             }
             OutboundHandler::Vless(vless) => {
-                self.log(&original, outbound, AccessStatus::Accepted, None);
+                self.log(original, outbound, AccessStatus::Accepted, None);
                 if let Some(pool) = vless.mux.as_ref().and_then(|mux| mux.tcp.as_ref()) {
                     let stream = pool
                         .open_tcp(target, &self.cancel, |options| async {
@@ -747,7 +801,7 @@ impl RoutedConnector {
                 }
             }
             OutboundHandler::Trojan(trojan) => {
-                self.log(&original, outbound, AccessStatus::Accepted, None);
+                self.log(original, outbound, AccessStatus::Accepted, None);
                 let stream = self
                     .connect_stream(
                         trojan.stream.clone(),
@@ -758,12 +812,12 @@ impl RoutedConnector {
                 connect_trojan(stream, &trojan.client, target).await?
             }
             OutboundHandler::Hysteria(hysteria) => {
-                self.log(&original, outbound, AccessStatus::Accepted, None);
+                self.log(original, outbound, AccessStatus::Accepted, None);
                 connect_hysteria(hysteria.dial(self, false).await?, &hysteria.client, target)
                     .await?
             }
             OutboundHandler::Vmess(vmess) => {
-                self.log(&original, outbound, AccessStatus::Accepted, None);
+                self.log(original, outbound, AccessStatus::Accepted, None);
                 if let Some(pool) = vmess.mux.as_ref().and_then(|mux| mux.tcp.as_ref()) {
                     let stream = pool
                         .open_tcp(target, &self.cancel, |options| {
@@ -788,7 +842,7 @@ impl RoutedConnector {
                 })
             }
             OutboundHandler::Shadowsocks(shadowsocks) => {
-                self.log(&original, outbound, AccessStatus::Accepted, None);
+                self.log(original, outbound, AccessStatus::Accepted, None);
                 shadowsocks.connect(self, target).await?
             }
         };
