@@ -1,0 +1,22 @@
+[[inbounds]]
+protocol = 'vmess'
+listen = '127.0.0.1'
+port = 11444
+[[inbounds.settings.users]]
+id = 'corpus-vmess'
+level = 2
+email = 'vmess@corpus.test'
+
+[[outbounds]]
+protocol = 'vmess'
+[outbounds.settings]
+address = 'corpus.test'
+port = 11444
+id = 'corpus-vmess'
+security = 'chacha20-poly1305'
+[outbounds.streamSettings]
+network = 'raw'
+[outbounds.streamSettings.rawSettings.header]
+type = 'http'
+request = { path = ['/rpc'], headers = { Host = ['corpus.test'] } }
+response = { status = '200', reason = 'OK', headers = { 'Content-Type' = ['text/plain'] } }

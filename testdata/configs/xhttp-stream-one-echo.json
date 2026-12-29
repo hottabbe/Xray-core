@@ -1,0 +1,35 @@
+{
+  "outbounds": [
+    {
+      "tag": "vless-out",
+      "protocol": "vless",
+      "settings": {
+        "address": "corpus.test",
+        "port": 443,
+        "id": "corpus-client",
+        "encryption": "none"
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "xhttpSettings": {
+          "host": "corpus.test",
+          "path": "/stream",
+          "mode": "stream-one",
+          "noGRPCHeader": true,
+          "noSSEHeader": true,
+          "serverMaxHeaderBytes": 16384,
+          "headers": {
+            "X-Corpus": "fixture"
+          }
+        },
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "corpus.test",
+          "alpn": [
+            "h2"
+          ]
+        }
+      }
+    }
+  ]
+}

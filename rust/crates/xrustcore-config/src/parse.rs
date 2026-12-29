@@ -97,12 +97,32 @@ fn yaml_parse_error(origin: &str, error: &serde_yaml_ng::Error) -> ConfigError {
         .location()
         .map(|location| TextLocation::new(location.line(), location.column()))
         .unwrap_or_default();
+    let message = error.to_string();
+    // Both YAML libraries use libyaml's messages. go-yaml prints the problem
+    // alone, using the zero-based problem mark for parser errors and the
+    // one-based mark for scanner errors.
+    let message = message.split_once(" at line ").map_or_else(
+        || format!("yaml: {message}"),
+        |(problem, _)| {
+            let line = location.line.unwrap_or_default();
+            let line = if message.contains(", while parsing ") {
+                line.saturating_sub(1)
+            } else {
+                line
+            };
+            if line == 0 {
+                format!("yaml: {problem}")
+            } else {
+                format!("yaml: line {line}: {problem}")
+            }
+        },
+    );
     ConfigError::Parse {
         format: ConfigFormat::Yaml,
         origin: origin.to_string(),
         location,
         go_location: None,
-        message: error.to_string(),
+        message,
     }
 }
 
@@ -309,7 +329,7 @@ fn toml_value_to_json(
     }
 }
 
-fn location_from_byte_offset(input: &[u8], offset: usize) -> TextLocation {
+pub(crate) fn location_from_byte_offset(input: &[u8], offset: usize) -> TextLocation {
     let end = offset.min(input.len());
     let mut line = 1usize;
     let mut column = 1usize;

@@ -1,0 +1,41 @@
+{
+  "outbounds": [
+    {
+      "tag": "vless-out",
+      "protocol": "vless",
+      "settings": {
+        "address": "corpus.test",
+        "port": 443,
+        "id": "corpus-client",
+        "encryption": "none"
+      },
+      "streamSettings": {
+        "network": "chimera",
+        "chimeraSettings": {
+          "host": "corpus.test",
+          "path": "/api/stream/",
+          "token": "fixture-token",
+          "trafficProfile": "max-feed",
+          "route12": {
+            "version": 1,
+            "sni": "corpus.test",
+            "key": "1111111111111111111111111111111111111111111111111111111111111111",
+            "spkiSha256": [
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            ],
+            "direct": "full-or-resume",
+            "offer": "browser"
+          }
+        },
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "corpus.test",
+          "fingerprint": "yandex",
+          "alpn": [
+            "h2"
+          ]
+        }
+      }
+    }
+  ]
+}

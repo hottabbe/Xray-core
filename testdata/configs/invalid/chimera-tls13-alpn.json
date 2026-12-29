@@ -1,0 +1,28 @@
+{
+  "outbounds": [
+    {
+      "tag": "vless-out",
+      "protocol": "vless",
+      "settings": {
+        "address": "corpus.test",
+        "port": 443,
+        "id": "corpus-client",
+        "encryption": "none"
+      },
+      "streamSettings": {
+        "network": "chimera",
+        "chimeraSettings": {
+          "tls13Tunnel": true
+        },
+        "security": "tls",
+        "tlsSettings": {
+          "minVersion": "1.3",
+          "maxVersion": "1.3",
+          "alpn": [
+            "h2"
+          ]
+        }
+      }
+    }
+  ]
+}

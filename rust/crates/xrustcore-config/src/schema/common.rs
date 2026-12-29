@@ -176,8 +176,10 @@ impl<'de> Deserialize<'de> for Ports {
             Number(u32),
             List(String),
         }
+        #[derive(Deserialize)]
+        struct PortList(Input);
         let mut range = vec![];
-        match Input::deserialize(d)? {
+        match PortList::deserialize(d)?.0 {
             Input::Number(0) => (),
             Input::Number(port) => range.push(PortRange {
                 from: port,
@@ -215,7 +217,7 @@ impl<'de> Deserialize<'de> for Ports {
                 }
             }
         }
-        Ok(Self(PortList { range }))
+        Ok(Self(xrustcore_proto::xray::common::net::PortList { range }))
     }
 }
 

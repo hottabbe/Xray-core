@@ -1,0 +1,34 @@
+{
+  "inbounds": [
+    {
+      "tag": "vless-in",
+      "protocol": "vless",
+      "listen": "127.0.0.1",
+      "port": 11443,
+      "settings": {
+        "decryption": "none",
+        "clients": [
+          {
+            "id": "corpus-client",
+            "email": "client@corpus.test",
+            "level": 1
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "raw",
+        "security": "tls",
+        "tlsSettings": {
+          "certificates": [
+            {
+              "certificateFile": "nonexistent-cert.pem"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "env": {
+    "xray.location.cert": "testdata/configs/fixtures"
+  }
+}

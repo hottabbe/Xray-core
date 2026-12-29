@@ -1,0 +1,19 @@
+{
+  "inbounds": [
+    {
+      "tag": "forward",
+      "protocol": "dokodemo-door",
+      "listen": "127.0.0.1",
+      "port": 11443,
+      "settings": {
+        "followRedirect": true,
+        "portMap": {
+          "11443": "192.0.2.53:53"
+        },
+        "rewriteAddress": "198.51.100.2",
+        "rewritePort": 8080,
+        "allowedNetwork": "tcp,udp"
+      }
+    }
+  ]
+}

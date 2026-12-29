@@ -1,0 +1,30 @@
+{
+  "outbounds": [
+    {
+      "tag": "dns-out",
+      "protocol": "dns",
+      "settings": {
+        "rewriteNetwork": "udp",
+        "rewriteAddress": "192.0.2.53",
+        "rewritePort": 5353,
+        "rules": [
+          {
+            "action": "hijack",
+            "qType": "1,28",
+            "domain": [
+              "domain:corpus.test"
+            ]
+          },
+          {
+            "action": "return",
+            "qType": 65,
+            "rCode": 3
+          },
+          {
+            "action": "direct"
+          }
+        ]
+      }
+    }
+  ]
+}

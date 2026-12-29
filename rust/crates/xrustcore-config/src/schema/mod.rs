@@ -18,7 +18,9 @@ use serde_json::Value;
 use xrustcore_proto::{Message, TypedMessage, xray::core::Config};
 use xrustcore_util::PlatformEnv;
 
-use crate::{ConfigError, ConfigValue, ProtobufDecoder, RawProtobuf};
+use crate::{
+    ConfigError, ConfigValue, ProtobufDecoder, RawProtobuf, parse::location_from_byte_offset,
+};
 
 type Result<T> = std::result::Result<T, ConfigError>;
 
@@ -76,6 +78,31 @@ fn platform_env(overrides: &HashMap<String, String>) -> PlatformEnv {
     std::env::vars_os()
         .chain(overrides.iter().map(|(k, v)| (k.into(), v.into())))
         .collect()
+}
+
+pub(crate) fn validate_source_schema(
+    json: &Value,
+    origin: &str,
+    encoded: impl FnOnce() -> Vec<u8>,
+) -> Result<()> {
+    decode::decode_text::<TextConfig>(json)
+        .map(drop)
+        .map_err(|error| {
+            let encoded = encoded();
+            let (offset, message) = error.go_diagnostic(&encoded);
+            ConfigError::JsonDecode {
+                origin: origin.into(),
+                location: offset.filter(|&n| n <= encoded.len()).map_or(
+                    crate::TextLocation::NONE,
+                    |n| {
+                        let mut location = location_from_byte_offset(&encoded, n);
+                        location.column = location.column.map(|col| col - 1);
+                        location
+                    },
+                ),
+                message,
+            }
+        })
 }
 
 /// Build a merged configuration or decode a single raw protobuf input.

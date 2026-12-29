@@ -159,6 +159,17 @@ pub enum ConfigError {
         message: String,
     },
 
+    /// The typed text schema rejected the input or its YAML/TOML JSON conversion.
+    #[error("failed to decode config from {origin}{location}: {message}")]
+    JsonDecode {
+        /// Name of the original source.
+        origin: String,
+        /// Position in the decoded JSON, if the Go decoder reports one.
+        location: TextLocation,
+        /// Underlying JSON decode diagnostic.
+        message: String,
+    },
+
     /// YAML input contained more than one document.
     #[error("expected a single YAML document in {origin}")]
     MultipleYamlDocuments {
@@ -211,7 +222,11 @@ impl ConfigError {
     /// Text position associated with this error, when available.
     pub fn location(&self) -> Option<TextLocation> {
         match self {
-            Self::Parse { location, .. } if !location.is_none() => Some(*location),
+            Self::Parse { location, .. } | Self::JsonDecode { location, .. }
+                if !location.is_none() =>
+            {
+                Some(*location)
+            }
             Self::JsonComments { error, .. } => Some(error.location),
             _ => None,
         }
@@ -226,6 +241,7 @@ impl ConfigError {
             | Self::UnsupportedFormatForMerging { origin, .. }
             | Self::JsonComments { origin, .. }
             | Self::Parse { origin, .. }
+            | Self::JsonDecode { origin, .. }
             | Self::MultipleYamlDocuments { origin }
             | Self::InvalidRoot { origin, .. }
             | Self::Merge { origin, .. }

@@ -1,0 +1,39 @@
+{
+  "outbounds": [
+    {
+      "tag": "vless-out",
+      "protocol": "vless",
+      "settings": {
+        "address": "corpus.test",
+        "port": 443,
+        "id": "corpus-client",
+        "encryption": "none"
+      },
+      "streamSettings": {
+        "network": "splithttp",
+        "splithttpSettings": {
+          "host": "up.corpus.test",
+          "path": "/upload",
+          "mode": "stream-up",
+          "downloadSettings": {
+            "network": "xhttp",
+            "xhttpSettings": {
+              "path": "/download",
+              "mode": "stream-one",
+              "host": "down.corpus.test"
+            },
+            "address": "down.corpus.test",
+            "port": 443,
+            "security": "tls",
+            "tlsSettings": {
+              "serverName": "down.corpus.test",
+              "alpn": [
+                "h2"
+              ]
+            }
+          }
+        }
+      }
+    }
+  ]
+}

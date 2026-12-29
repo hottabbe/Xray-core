@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{io::ErrorKind, path::Path};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -215,8 +215,16 @@ impl Certificate {
         use tls::certificate::Usage;
         let read = |file: &str, lines: &Option<Vec<String>>| {
             if !file.is_empty() {
-                return std::fs::read(platform.cert_path(&executable_dir(), Path::new(file)))
-                    .map_err(invalid);
+                let path = platform.cert_path(&executable_dir(), Path::new(file));
+                return std::fs::read(&path).map_err(|error| {
+                    let reason = match error.kind() {
+                        ErrorKind::NotFound => "no such file or directory".into(),
+                        ErrorKind::PermissionDenied => "permission denied".into(),
+                        ErrorKind::IsADirectory => "is a directory".into(),
+                        _ => error.to_string(),
+                    };
+                    super::super::ConfigError::Schema(format!("open {}: {reason}", path.display()))
+                });
             }
             let contents = lines
                 .as_ref()

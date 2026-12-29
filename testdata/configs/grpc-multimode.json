@@ -1,0 +1,34 @@
+{
+  "outbounds": [
+    {
+      "tag": "vless-out",
+      "protocol": "vless",
+      "settings": {
+        "address": "corpus.test",
+        "port": 443,
+        "id": "corpus-client",
+        "encryption": "none"
+      },
+      "streamSettings": {
+        "network": "grpc",
+        "grpcSettings": {
+          "authority": "corpus.test",
+          "serviceName": "fixture.Service",
+          "multiMode": true,
+          "idle_timeout": 30,
+          "health_check_timeout": 15,
+          "permit_without_stream": true,
+          "initial_windows_size": 1048576,
+          "user_agent": "oracle-fixture"
+        },
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "corpus.test",
+          "alpn": [
+            "h2"
+          ]
+        }
+      }
+    }
+  ]
+}

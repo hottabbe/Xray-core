@@ -35,14 +35,25 @@ fn dump(output: Output) -> Value {
 }
 
 #[test]
-fn all_m0_test_and_dump_results_match_go() {
+fn all_corpus_test_and_dump_results_match_go() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let cases: Vec<Value> =
         serde_json::from_slice(&fs::read(root.join("testdata/golden/configs/run.json")).unwrap())
             .unwrap();
-    assert_eq!(cases.len(), 21);
+    let mut manifest: Vec<Value> =
+        serde_json::from_slice(&fs::read(root.join("testdata/configs/manifest.json")).unwrap())
+            .unwrap();
+    manifest.sort_by(|a, b| a["file"].as_str().cmp(&b["file"].as_str()));
+    assert_eq!(cases.len(), manifest.len());
     let mut mismatches = vec![];
-    for case in cases {
+    for (case, entry) in cases.into_iter().zip(manifest) {
+        assert_eq!(case["file"], entry["file"]);
+        let expected = match entry["expected"].as_str() {
+            Some("pass") => 0,
+            Some("fail") => 23,
+            other => panic!("invalid expected outcome {other:?} for {}", case["file"]),
+        };
+        assert_eq!(case["test"]["exit_code"], expected, "{}", case["file"]);
         let file = format!("testdata/configs/{}", case["file"].as_str().unwrap());
         for mode in ["test", "dump"] {
             let result = cli(&root)
@@ -79,6 +90,34 @@ fn all_m0_test_and_dump_results_match_go() {
         }
     }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[test]
+fn type_error_is_reported_before_another_source_can_override_the_field() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    for (mode, dump) in [("-test", false), ("-dump", true)] {
+        let result = cli(&root)
+            .args([
+                "run",
+                mode,
+                "-c",
+                "testdata/configs/invalid/toml-env-type.toml",
+                "-c",
+                "testdata/configs/apps-services.jsonc",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(23));
+        let (error, other) = if dump {
+            (result.stderr, result.stdout)
+        } else {
+            (result.stdout, result.stderr)
+        };
+        assert!(other.is_empty());
+        let error = String::from_utf8(error).unwrap();
+        assert!(error.contains("Name:testdata/configs/invalid/toml-env-type.toml Format:toml"));
+        assert!(error.contains("Config.env.xray.hray.uplink.kibps of type string"));
+    }
 }
 
 #[test]

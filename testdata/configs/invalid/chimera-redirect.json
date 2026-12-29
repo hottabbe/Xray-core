@@ -1,0 +1,20 @@
+{
+  "outbounds": [
+    {
+      "tag": "vless-out",
+      "protocol": "vless",
+      "settings": {
+        "address": "corpus.test",
+        "port": 443,
+        "id": "corpus-client",
+        "encryption": "none"
+      },
+      "streamSettings": {
+        "network": "chimera",
+        "chimeraSettings": {
+          "redirectUrl": "https://fixture@corpus.test/"
+        }
+      }
+    }
+  ]
+}

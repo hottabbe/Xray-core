@@ -1,0 +1,4 @@
+{
+  # Corpus syntax failure
+  "outbounds": [{"protocol":"freedom"}, /* trailing */ ]
+}

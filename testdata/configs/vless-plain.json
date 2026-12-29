@@ -1,0 +1,48 @@
+{
+  "InBounds": [
+    {
+      "tag": "vless-in",
+      "protocol": "vless",
+      "listen": "127.0.0.1",
+      "port": "11440-11443,11445",
+      "sniffing": {
+        "enabled": true,
+        "destOverride": [
+          "http",
+          "tls"
+        ],
+        "ipsExcluded": [
+          "192.0.2.0/24"
+        ]
+      },
+      "settings": {
+        "decryption": "none",
+        "clients": [
+          {
+            "id": "corpus-client",
+            "email": "client@corpus.test",
+            "level": 1
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp"
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "vless-out",
+      "protocol": "vless",
+      "settings": {
+        "address": "corpus.test",
+        "port": 443,
+        "id": "corpus-client",
+        "encryption": "none"
+      },
+      "streamSettings": {
+        "network": "raw"
+      }
+    }
+  ]
+}

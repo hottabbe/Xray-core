@@ -1,0 +1,44 @@
+{
+  "outbounds": [
+    {
+      "tag": "vless-out",
+      "protocol": "vless",
+      "streamSettings": {
+        "network": "raw",
+        "sockopt": {
+          "mark": 8,
+          "tcpFastOpen": 32,
+          "tcpMptcp": true,
+          "domainStrategy": "UseIPv6v4",
+          "addressPortStrategy": "srvPortAndAddress",
+          "tcpKeepAliveIdle": 120,
+          "tcpKeepAliveInterval": 60,
+          "tcpCongestion": "cubic",
+          "tcpUserTimeout": 30000,
+          "happyEyeballs": {
+            "prioritizeIPv6": true,
+            "tryDelayMs": 50,
+            "interleave": 1,
+            "maxConcurrentTry": 3
+          },
+          "customSockopt": [
+            {
+              "system": "linux",
+              "network": "tcp",
+              "level": "1",
+              "opt": "2",
+              "value": "1",
+              "type": "int"
+            }
+          ]
+        }
+      },
+      "settings": {
+        "address": "corpus.test",
+        "port": 443,
+        "id": "corpus-client",
+        "encryption": "none"
+      }
+    }
+  ]
+}
