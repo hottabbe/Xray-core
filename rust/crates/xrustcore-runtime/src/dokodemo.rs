@@ -139,7 +139,7 @@ async fn relay(
         let packet = async {
             tokio::select! {
                 Some(payload) = packets.recv() => session.send(&payload).await,
-                result = session.recv(&mut reply) => {
+                result = session.recv_from(&mut reply) => {
                     let (size, _) = result?;
                     traffic.written(socket.send_to(&reply[..size], source).await?);
                     Ok(())

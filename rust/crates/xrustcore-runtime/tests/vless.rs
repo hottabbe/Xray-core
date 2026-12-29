@@ -34,6 +34,8 @@ use xrustcore_transport::{
 mod encryption;
 #[path = "vless/mux.rs"]
 mod mux;
+#[path = "vless/xudp.rs"]
+mod xudp;
 
 const ID: &str = "66ad4540-b58c-4ad2-9926-ea63445a9b57";
 const OTHER_ID: &str = "892b967b-7207-453d-8a3c-efdab9f50bcf";
@@ -1093,11 +1095,6 @@ fn vless_config_reports_unsupported_options() {
             "/outbounds/0/settings/flow",
             json!("xtls-rprx-vision"),
             "unsupported VLESS flow",
-        ),
-        (
-            "/outbounds/0/settings/multiplex",
-            json!({"xudpMaxInnerConns": 4}),
-            "unsupported VLESS multiplex XUDP pool",
         ),
         (
             "/outbounds/0/settings/port",

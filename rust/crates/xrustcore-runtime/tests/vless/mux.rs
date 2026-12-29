@@ -55,10 +55,6 @@ fn multiplex_limits_and_udp_options_are_validated_in_text_and_protobuf() {
             json!({"hrayNoUdpMux": true, "xudpMaxInnerConns": 1}),
             "hrayNoUdpMux",
         ),
-        (
-            json!({"maxInnerConns": 1, "xudpMaxInnerConns": 1}),
-            "XUDP pool",
-        ),
     ] {
         let mut config = config.clone();
         config["outbounds"][0]["settings"]["multiplex"] = mux;

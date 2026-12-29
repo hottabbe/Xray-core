@@ -18,7 +18,7 @@ use xrustcore_proxy::{
     ProxyError,
     http::server::{HttpServerConfig, handle_http},
     socks::server::{SocksServerConfig, SocksUdpConfig, handle_socks5, handle_socks5_with_udp},
-    vless::{VlessServerConfig, encryption::Server, handle_vless},
+    vless::{VlessServerConfig, encryption::Server, server::handle_vless_with_udp},
 };
 use xrustcore_session::Inbound;
 use xrustcore_transport::{
@@ -31,6 +31,7 @@ use crate::{
     dispatch::{Dispatcher, RoutedConnector},
     dokodemo::{self, Dokodemo},
     stats::Traffic,
+    vless_udp::RoutedMuxUdp,
 };
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -44,8 +45,9 @@ pub(crate) enum Protocol {
     },
     Http(HttpServerConfig),
     Vless {
-        server: VlessServerConfig,
+        server: Box<VlessServerConfig>,
         decryption: Option<Server>,
+        udp_idle: Duration,
     },
     Dokodemo(Dokodemo),
 }
@@ -372,7 +374,7 @@ async fn serve(
                     }
                 }
                 Protocol::Http(config) => handle_http(stream, connector, config).await,
-                Protocol::Vless { server, decryption } => {
+                Protocol::Vless { server, decryption, udp_idle } => {
                     let stream: BoxStream = if let Some(decryption) = decryption {
                         let decrypted = timeout(server.handshake_timeout, decryption.handshake(stream))
                             .await
@@ -382,7 +384,10 @@ async fn serve(
                     } else {
                         stream
                     };
-                    handle_vless(stream, connector, server).await
+                    let mut server = server.as_ref().clone();
+                    server.mux.cancel = Some(cancel.clone());
+                    server.udp_connector = Some(Arc::new(RoutedMuxUdp::new(connector.clone(), peer, *udp_idle)));
+                    handle_vless_with_udp(stream, connector.clone(), &server, connector.as_ref(), peer).await
                 }
                 Protocol::Dokodemo(config) => config.serve_tcp(stream, &connector).await,
             }

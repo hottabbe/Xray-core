@@ -7,7 +7,7 @@ use tokio::{
     task::JoinSet,
     time::{Instant, sleep, timeout_at},
 };
-use xrustcore_net::{Address, Destination, Network, Port};
+use xrustcore_net::{Address, Destination};
 use xrustcore_transport::StreamAddr;
 
 use super::{ProxyError, Socks5ReplyCode, SocksUdpConfig, UdpConnector, send_reply, timed};
@@ -142,13 +142,8 @@ async fn flow(
         let activity = async {
             tokio::select! {
                 Some(payload) = packets.recv() => session.send(&payload).await,
-                result = session.recv(&mut reply) => {
+                result = session.recv_from(&mut reply) => {
                     let (size, from) = result?;
-                    let from = Destination {
-                        network: Network::Udp,
-                        address: from.ip().to_canonical().into(),
-                        port: Port::new(from.port()),
-                    };
                     let mut wire = Vec::new();
                     if let Some(payload) = reply.get(..size)
                         && encode_udp_packet(&from, payload, &mut wire).is_ok()

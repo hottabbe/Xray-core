@@ -9,6 +9,7 @@ mod inbound;
 mod mux_pool;
 mod routing;
 mod stats;
+mod vless_udp;
 
 use std::{net::SocketAddr, sync::Arc};
 

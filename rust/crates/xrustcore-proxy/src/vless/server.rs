@@ -24,7 +24,10 @@ use super::{
     mux::{PrefixedStream, ProxyMuxConnector},
     uuid::Uuid,
 };
-use crate::{Connector, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_RELAY_TIMEOUT, ProxyError, timed};
+use crate::{
+    Connector, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_RELAY_TIMEOUT, ProxyError, timed,
+    udp::{self, UdpSession},
+};
 
 /// Maximum encoded size of a plain VLESS request header.
 ///
@@ -175,16 +178,45 @@ impl VlessServerConfig {
 /// - Mux sends the VLESS response header and serves the `mux.cool` carrier
 ///   through [`ProxyMuxConnector`] using [`VlessServerConfig::mux`]. Bytes
 ///   that arrived together with the request header are fed to the mux reader
-///   first. UDP/XUDP mux targets are rejected per stream with an `End(Error)`
-///   frame while TCP logical streams keep working; the carrier runs until
-///   EOF, idle timeout, cancellation or protocol/I/O error.
+///   first. UDP/XUDP mux targets use the configured UDP connector if present;
+///   otherwise they receive `End(Error)`. The carrier runs until EOF, idle
+///   timeout, cancellation or protocol/I/O error.
 ///
 /// Rvs and all non-empty flows are rejected before dialing. Drop the future to
 /// cancel the session; streams and background mux tasks are then closed.
 pub async fn handle_vless<S, C>(
+    stream: S,
+    connector: Arc<C>,
+    config: &VlessServerConfig,
+) -> Result<(), ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    C: Connector + ?Sized + 'static,
+{
+    handle(stream, connector, config, None).await
+}
+
+/// Like [`handle_vless`], but routes standalone UDP through a supplied
+/// datagram connector. Mux UDP still uses [`VlessServerConfig::udp_connector`].
+pub async fn handle_vless_with_udp<S, C>(
+    stream: S,
+    connector: Arc<C>,
+    config: &VlessServerConfig,
+    udp_connector: &dyn udp::UdpConnector,
+    source: SocketAddr,
+) -> Result<(), ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    C: Connector + ?Sized + 'static,
+{
+    handle(stream, connector, config, Some((udp_connector, source))).await
+}
+
+async fn handle<S, C>(
     mut stream: S,
     connector: Arc<C>,
     config: &VlessServerConfig,
+    udp_connector: Option<(&dyn udp::UdpConnector, SocketAddr)>,
 ) -> Result<(), ProxyError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -222,19 +254,33 @@ where
             .await
         }
         RequestCommand::Udp => {
-            let (socket, peer) = timed(
-                config.handshake_timeout,
-                "dial",
-                open_udp_socket(&request.destination),
-            )
-            .await?;
+            let session: Box<dyn UdpSession> = if let Some((connector, source)) = udp_connector {
+                let Some(session) = timed(
+                    config.handshake_timeout,
+                    "dial",
+                    connector.connect_udp(source, request.destination),
+                )
+                .await?
+                else {
+                    return Ok(());
+                };
+                session
+            } else {
+                let (socket, peer) = timed(
+                    config.handshake_timeout,
+                    "dial",
+                    open_udp_socket(&request.destination),
+                )
+                .await?;
+                Box::new(DirectUdp { socket, peer })
+            };
 
             write_response_header(&mut stream, config).await?;
 
             timed(
                 config.relay_timeout,
                 "relay",
-                relay_udp(stream, socket, peer, early_data),
+                relay_udp(stream, session.as_ref(), early_data),
             )
             .await
         }
@@ -259,6 +305,23 @@ where
             Ok(())
         }
         RequestCommand::Rvs => Err(ProxyError::Unsupported("VLESS reverse")),
+    }
+}
+
+struct DirectUdp {
+    socket: UdpSocket,
+    peer: SocketAddr,
+}
+
+#[async_trait::async_trait]
+impl UdpSession for DirectUdp {
+    async fn send(&self, payload: &[u8]) -> Result<(), ProxyError> {
+        self.socket.send_to(payload, self.peer).await?;
+        Ok(())
+    }
+
+    async fn recv(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr), ProxyError> {
+        Ok(self.socket.recv_from(buf).await?)
     }
 }
 
@@ -343,8 +406,7 @@ fn normalize_socket_addr(address: SocketAddr) -> SocketAddr {
 /// directions and drops the UDP socket.
 async fn relay_udp<S>(
     stream: S,
-    socket: UdpSocket,
-    peer: SocketAddr,
+    session: &dyn UdpSession,
     early_data: Vec<u8>,
 ) -> Result<(), ProxyError>
 where
@@ -368,7 +430,7 @@ where
             };
             let payload = frame.get(2..).ok_or(VlessError::Truncated)?;
             if !payload.is_empty() {
-                socket.send_to(payload, peer).await?;
+                session.send(payload).await?;
             }
             pending.drain(..total);
         }
@@ -384,7 +446,7 @@ where
                 }
                 pending.extend_from_slice(&read_buf[..read]);
             }
-            result = socket.recv_from(&mut reply_buf) => {
+            result = session.recv_from(&mut reply_buf) => {
                 let (length, _source) = result?;
                 if length == 0 || length > MAX_UDP_PAYLOAD {
                     // Go's MultiLengthPacketWriter skips empty and oversized

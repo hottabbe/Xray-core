@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 
 use async_trait::async_trait;
-use xrustcore_net::Destination;
+use xrustcore_net::{Destination, Network, Port};
 
 use crate::ProxyError;
 
@@ -24,4 +24,17 @@ pub trait UdpSession: Send + Sync {
     /// Receive one datagram with its source. Dropping the future must not consume
     /// a datagram (handlers race this call against sends, idle timers and shutdown).
     async fn recv(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr), ProxyError>;
+
+    /// Like `recv`, but also supports logical domain sources from a remote proxy.
+    async fn recv_from(&self, buffer: &mut [u8]) -> Result<(usize, Destination), ProxyError> {
+        let (size, source) = self.recv(buffer).await?;
+        Ok((
+            size,
+            Destination {
+                network: Network::Udp,
+                address: source.ip().to_canonical().into(),
+                port: Port::new(source.port()),
+            },
+        ))
+    }
 }

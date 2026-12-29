@@ -8,7 +8,7 @@
 
 use std::{io, time::Duration};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf, split};
 use xrustcore_net::{Destination, Network};
 
 use super::{
@@ -121,9 +121,17 @@ where
 #[derive(Debug)]
 pub struct VlessUdpStream<S> {
     stream: S,
+    pending: Vec<u8>,
 }
 
 impl<S> VlessUdpStream<S> {
+    fn new(stream: S) -> Self {
+        Self {
+            stream,
+            pending: Vec::new(),
+        }
+    }
+
     /// Returns a reference to the underlying stream.
     pub fn get_ref(&self) -> &S {
         &self.stream
@@ -131,17 +139,28 @@ impl<S> VlessUdpStream<S> {
 
     /// Consumes the wrapper and returns the underlying stream.
     ///
-    /// Remaining buffered bytes in the stream are preserved; any partial UDP
-    /// framing must be handled by the caller.
+    /// Call at a packet boundary: partial framing retained by a cancelled
+    /// receive is discarded.
     pub fn into_inner(self) -> S {
         self.stream
     }
 }
 
-impl<S> VlessUdpStream<S>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
-{
+impl<S: AsyncRead + AsyncWrite> VlessUdpStream<S> {
+    /// Splits the session into independently usable packet reader and writer.
+    pub fn into_split(self) -> (VlessUdpStream<ReadHalf<S>>, VlessUdpStream<WriteHalf<S>>) {
+        let (reader, writer) = split(self.stream);
+        (
+            VlessUdpStream {
+                stream: reader,
+                pending: self.pending,
+            },
+            VlessUdpStream::new(writer),
+        )
+    }
+}
+
+impl<S: AsyncWrite + Unpin> VlessUdpStream<S> {
     /// Encodes and sends one UDP payload as a VLESS length-prefixed packet.
     ///
     /// Matching [`encode_udp_packet`], empty payloads and payloads larger than
@@ -154,22 +173,6 @@ where
         Ok(())
     }
 
-    /// Reads one VLESS length-prefixed UDP payload from the stream.
-    ///
-    /// The two-byte length header bounds the allocation. A zero-length frame
-    /// (which cannot be produced by `send_packet`) returns an empty vector.
-    /// Any bytes following the packet stay in the underlying stream.
-    pub async fn recv_packet(&mut self) -> Result<Vec<u8>, ProxyError> {
-        let mut length_wire = [0u8; 2];
-        read_exact_vless(&mut self.stream, &mut length_wire).await?;
-        let length = usize::from(u16::from_be_bytes(length_wire));
-        let mut payload = vec![0u8; length];
-        if length > 0 {
-            read_exact_vless(&mut self.stream, &mut payload).await?;
-        }
-        Ok(payload)
-    }
-
     /// Shuts down the write half of the underlying stream.
     ///
     /// VLESS UDP itself has no half-close: the server closes both relay
@@ -177,6 +180,32 @@ where
     pub async fn shutdown(&mut self) -> Result<(), ProxyError> {
         self.stream.shutdown().await?;
         Ok(())
+    }
+}
+
+impl<S: AsyncRead + Unpin> VlessUdpStream<S> {
+    /// Reads one VLESS length-prefixed UDP payload. If the future is cancelled,
+    /// any partial packet is retained for the next call.
+    pub async fn recv_packet(&mut self) -> Result<Vec<u8>, ProxyError> {
+        let mut chunk = [0; 4096];
+        loop {
+            let total = if let [high, low, ..] = self.pending.as_slice() {
+                2 + usize::from(u16::from_be_bytes([*high, *low]))
+            } else {
+                2
+            };
+            if self.pending.len() == total {
+                let payload = self.pending.split_off(2);
+                self.pending.clear();
+                return Ok(payload);
+            }
+            let limit = (total - self.pending.len()).min(chunk.len());
+            let read = self.stream.read(&mut chunk[..limit]).await?;
+            if read == 0 {
+                return Err(VlessError::Truncated.into());
+            }
+            self.pending.extend_from_slice(&chunk[..read]);
+        }
     }
 }
 
@@ -200,6 +229,38 @@ pub async fn connect_vless_udp<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    write_udp_request(&mut stream, config, target).await?;
+    timed(
+        config.handshake_timeout,
+        "VLESS response",
+        read_response_header(&mut stream),
+    )
+    .await?;
+    Ok(VlessUdpStream::new(stream))
+}
+
+/// Opens standalone VLESS UDP without waiting for the response header.
+/// The first receive validates the response under the handshake deadline;
+/// this permits uplink to a Go server that waits for a reply before flushing.
+pub async fn connect_vless_udp_optimistic<S>(
+    mut stream: S,
+    config: &VlessClientConfig,
+    target: Destination,
+) -> Result<VlessUdpStream<xrustcore_mux::BoxStream>, ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    write_udp_request(&mut stream, config, target).await?;
+    Ok(VlessUdpStream::new(Box::new(
+        super::mux::with_pending_response(stream, config.handshake_timeout),
+    )))
+}
+
+async fn write_udp_request<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    config: &VlessClientConfig,
+    target: Destination,
+) -> Result<(), ProxyError> {
     if config
         .user
         .flow
@@ -227,15 +288,7 @@ where
         stream.flush().await?;
         Ok::<(), ProxyError>(())
     })
-    .await?;
-
-    timed(
-        config.handshake_timeout,
-        "VLESS response",
-        read_response_header(&mut stream),
-    )
-    .await?;
-    Ok(VlessUdpStream { stream })
+    .await
 }
 
 pub(super) async fn read_response_header<S>(stream: &mut S) -> Result<(), ProxyError>

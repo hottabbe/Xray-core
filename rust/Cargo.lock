@@ -2152,6 +2152,7 @@ dependencies = [
  "xrustcore-core",
  "xrustcore-dns",
  "xrustcore-geodata",
+ "xrustcore-mux",
  "xrustcore-net",
  "xrustcore-proto",
  "xrustcore-proxy",

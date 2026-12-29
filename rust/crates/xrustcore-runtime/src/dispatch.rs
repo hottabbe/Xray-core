@@ -17,7 +17,9 @@ use xrustcore_proxy::{
     BoxStream, Connector, ProxyError,
     udp::{UdpConnector, UdpSession},
     vless::{
-        VlessClientConfig, connect_vless,
+        VlessClientConfig,
+        client::connect_vless_udp_optimistic,
+        connect_vless,
         encryption::{Client, EncryptionError},
         mux::connect_vless_mux_optimistic,
     },
@@ -26,7 +28,7 @@ use xrustcore_router::{RouteContext, Router};
 use xrustcore_session::Inbound;
 use xrustcore_transport::{DialContext, MemoryStreamConfig, TransportRegistry};
 
-use crate::{mux_pool::MuxPool, stats::Traffic};
+use crate::{mux_pool::VlessMux, stats::Traffic, vless_udp::VlessUdp};
 
 pub(crate) enum OutboundHandler {
     Freedom {
@@ -35,15 +37,43 @@ pub(crate) enum OutboundHandler {
         strategy: DomainStrategy,
         stream: Arc<MemoryStreamConfig>,
     },
-    Vless {
-        server: Destination,
-        strategy: DomainStrategy,
-        stream: Arc<MemoryStreamConfig>,
-        client: VlessClientConfig,
-        encryption: Option<Client>,
-        mux: Option<Box<MuxPool>>,
-    },
+    Vless(Box<VlessOutbound>),
     Blackhole,
+}
+
+pub(crate) struct VlessOutbound {
+    pub(crate) server: Destination,
+    pub(crate) strategy: DomainStrategy,
+    pub(crate) stream: Arc<MemoryStreamConfig>,
+    pub(crate) client: VlessClientConfig,
+    pub(crate) encryption: Option<Client>,
+    pub(crate) mux: Option<VlessMux>,
+}
+
+impl VlessOutbound {
+    async fn dial(&self, connector: &RoutedConnector) -> Result<BoxStream, ProxyError> {
+        let dispatcher = &connector.dispatcher;
+        let resolved = dispatcher
+            .resolve_endpoint(&self.server, self.strategy)
+            .await?;
+        let stream = dispatcher
+            .connect_stream(
+                self.stream.clone(),
+                self.server.clone(),
+                resolved,
+                connector.cancel.clone(),
+            )
+            .await?;
+        if let Some(encryption) = &self.encryption {
+            let encrypted = timeout(self.client.handshake_timeout, encryption.handshake(stream))
+                .await
+                .map_err(|_| ProxyError::Timeout("VLESS encryption handshake"))?
+                .map_err(io::Error::from)?;
+            Ok(Box::new(encrypted))
+        } else {
+            Ok(stream)
+        }
+    }
 }
 
 pub(crate) struct Outbound {
@@ -164,11 +194,10 @@ impl Dispatcher {
 
     pub(crate) async fn shutdown(&self) {
         for outbound in &self.outbounds {
-            if let OutboundHandler::Vless {
-                mux: Some(pool), ..
-            } = &outbound.handler
+            if let OutboundHandler::Vless(vless) = &outbound.handler
+                && let Some(mux) = &vless.mux
             {
-                pool.shutdown().await;
+                mux.shutdown().await;
             }
         }
     }
@@ -222,46 +251,22 @@ impl Connector for RoutedConnector {
                     .connect_stream(stream.clone(), target, resolved_addr, self.cancel.clone())
                     .await?
             }
-            OutboundHandler::Vless {
-                server,
-                strategy,
-                stream,
-                client,
-                encryption,
-                mux,
-            } => {
+            OutboundHandler::Vless(vless) => {
                 self.log(&target, outbound, AccessStatus::Accepted, None);
-                let dial = || async {
-                    let resolved_addr = self.dispatcher.resolve_endpoint(server, *strategy).await?;
-                    let stream = self
-                        .dispatcher
-                        .connect_stream(
-                            stream.clone(),
-                            server.clone(),
-                            resolved_addr,
-                            self.cancel.clone(),
-                        )
-                        .await?;
-                    if let Some(encryption) = encryption {
-                        let encrypted =
-                            timeout(client.handshake_timeout, encryption.handshake(stream))
-                                .await
-                                .map_err(|_| ProxyError::Timeout("VLESS encryption handshake"))?
-                                .map_err(io::Error::from)?;
-                        Ok::<BoxStream, ProxyError>(Box::new(encrypted))
-                    } else {
-                        Ok(stream)
-                    }
-                };
-                if let Some(pool) = mux {
+                if let Some(pool) = vless.mux.as_ref().and_then(|mux| mux.tcp.as_ref()) {
                     let stream = pool
-                        .open(target, &self.cancel, |options| async {
-                            connect_vless_mux_optimistic(dial().await?, client, options).await
+                        .open_tcp(target, &self.cancel, |options| async {
+                            connect_vless_mux_optimistic(
+                                vless.dial(self).await?,
+                                &vless.client,
+                                options,
+                            )
+                            .await
                         })
                         .await?;
                     return Ok(outbound.traffic.wrap(stream));
                 }
-                match connect_vless(dial().await?, client, target.clone()).await {
+                match connect_vless(vless.dial(self).await?, &vless.client, target.clone()).await {
                     Err(ProxyError::Io(error))
                         if matches!(
                             error
@@ -272,7 +277,7 @@ impl Connector for RoutedConnector {
                     {
                         // The client has discarded the rejected ticket. Only the VLESS
                         // header was sent, so a fresh transport can retry before relay.
-                        connect_vless(dial().await?, client, target).await?
+                        connect_vless(vless.dial(self).await?, &vless.client, target).await?
                     }
                     result => result?,
                 }
@@ -376,16 +381,44 @@ impl UdpConnector for RoutedConnector {
                     });
                     Ok(Some(session))
                 }
-                OutboundHandler::Vless { .. } => {
-                    let reason = "VLESS UDP outbound is not supported";
-                    self.log_from(
-                        &inbound,
-                        &target,
-                        outbound,
-                        AccessStatus::Rejected,
-                        Some(reason),
-                    );
-                    Err(ProxyError::Unsupported(reason))
+                OutboundHandler::Vless(vless) => {
+                    let pool = match &vless.mux {
+                        Some(mux) => mux.udp_pool(&target),
+                        None => Ok(None),
+                    };
+                    let pool = pool.inspect_err(|error| {
+                        self.log_from(
+                            &inbound,
+                            &target,
+                            outbound,
+                            AccessStatus::Rejected,
+                            Some(&error.to_string()),
+                        );
+                    })?;
+                    self.log_from(&inbound, &target, outbound, AccessStatus::Accepted, None);
+                    let traffic = outbound.traffic.clone();
+                    let session = if let Some(pool) = pool {
+                        let socket = pool
+                            .open_udp(target.clone(), &self.cancel, |options| async {
+                                connect_vless_mux_optimistic(
+                                    vless.dial(self).await?,
+                                    &vless.client,
+                                    options,
+                                )
+                                .await
+                            })
+                            .await?;
+                        VlessUdp::mux(socket, target, traffic)
+                    } else {
+                        let stream = connect_vless_udp_optimistic(
+                            vless.dial(self).await?,
+                            &vless.client,
+                            target.clone(),
+                        )
+                        .await?;
+                        VlessUdp::standalone(stream, target, traffic)
+                    };
+                    Ok(Some(Box::new(session) as Box<dyn UdpSession>))
                 }
             }
         };

@@ -236,11 +236,17 @@ async fn encrypted_transport_round_trip(network: &str, secure: bool, mode: &str,
     let encryption = settings(mode, "0rtt", PUBLIC_KEY);
     let mut tunnel = outbound(proxy);
     tunnel["settings"]["encryption"] = json!(encryption);
+    let mut inbounds = vec![socks];
+    let udp_origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     if mux {
-        tunnel["settings"]["multiplex"]["maxInnerConns"] = json!(2);
+        tunnel["settings"]["multiplex"] = json!({"maxInnerConns": 2});
+        inbounds.push(json!({
+            "tag":"udp","listen":"127.0.0.1","port":0,"protocol":"dokodemo-door",
+            "settings":{"network":"udp","address":"127.0.0.1","port":udp_origin.local_addr().unwrap().port()}
+        }));
     }
     tunnel["streamSettings"] = client_stream;
-    let config = ConfigValue::Json(json!({"inbounds": [socks], "outbounds": [tunnel]}));
+    let config = ConfigValue::Json(json!({"inbounds": inbounds, "outbounds": [tunnel]}));
     let built = build_config_with_env(&config).unwrap();
     let sender = built.config.outbound[0]
         .sender_settings
@@ -289,7 +295,23 @@ async fn encrypted_transport_round_trip(network: &str, secure: bool, mode: &str,
             }
         }
     };
-    tokio::join!(echo(origin, 4), direct, via_socks);
+    let via_udp = async {
+        if mux {
+            let door = local.local_addrs()[1].addr;
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            for payload in [b"encrypted XUDP", b"second payload"] {
+                client.send_to(payload, door).await.unwrap();
+                let mut buf = [0; 32];
+                let (size, source) = udp_origin.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..size], payload);
+                udp_origin.send_to(&buf[..size], source).await.unwrap();
+                let (size, source) = client.recv_from(&mut buf).await.unwrap();
+                assert_eq!(source, door);
+                assert_eq!(&buf[..size], payload);
+            }
+        }
+    };
+    tokio::join!(echo(origin, 4), direct, via_socks, via_udp);
     local.shutdown().await.unwrap();
     remote.shutdown().await.unwrap();
     TcpListener::bind(socks).await.unwrap();

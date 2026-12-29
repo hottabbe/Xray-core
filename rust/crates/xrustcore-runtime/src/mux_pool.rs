@@ -11,10 +11,11 @@ use tokio::{
     time::timeout,
 };
 use xrustcore_core::CancellationToken;
+use xrustcore_mux::{MuxUdpSocket, XudpProxyUdp443};
 use xrustcore_net::{Destination, DialOptions};
 use xrustcore_proxy::{
     AsyncStream, BoxStream, ProxyError,
-    vless::{MuxOptions, MuxStream, mux::OptimisticMuxClient},
+    vless::{MuxOptions, MuxSessionError, MuxStream, mux::OptimisticMuxClient},
 };
 use xrustcore_transport::StreamAddr;
 
@@ -23,29 +24,71 @@ struct Carrier {
     admitted: u32,
 }
 
+type Admission<'a, T> = Pin<Box<dyn Future<Output = Result<T, MuxSessionError>> + Send + 'a>>;
+
 /// One pool per outbound. Serialize admission and dial a single new carrier
 /// when all existing ones are full, draining or closed.
 pub(crate) struct MuxPool {
-    max_streams: usize,
+    options: MuxOptions,
     max_reuse: u32,
     carriers: Mutex<Vec<Carrier>>,
 }
 
 impl MuxPool {
-    pub(crate) fn new(max_streams: u32, max_reuse: u32) -> Self {
+    pub(crate) fn new(max_streams: u32, max_reuse: u32, options: &MuxOptions) -> Self {
         Self {
-            max_streams: max_streams.min(u32::from(u16::MAX)) as usize,
-            max_reuse: max_reuse.min(u32::from(u16::MAX)),
+            options: MuxOptions {
+                max_streams: max_streams.min(u32::from(u16::MAX)) as usize,
+                ..options.clone()
+            },
+            max_reuse: if max_reuse == 0 {
+                u32::from(u16::MAX)
+            } else {
+                max_reuse.min(u32::from(u16::MAX))
+            },
             carriers: Mutex::default(),
         }
     }
 
-    pub(crate) async fn open<F>(
+    pub(crate) async fn open_tcp<F>(
         &self,
         target: Destination,
         cancel: &CancellationToken,
         dial: impl FnOnce(MuxOptions) -> F,
     ) -> Result<BoxStream, ProxyError>
+    where
+        F: Future<Output = Result<OptimisticMuxClient, ProxyError>>,
+    {
+        let stream = self
+            .open(target, cancel, dial, |client, target| {
+                Box::pin(client.open_stream(target))
+            })
+            .await?;
+        Ok(Box::new(LogicalStream(stream)))
+    }
+
+    pub(crate) async fn open_udp<F>(
+        &self,
+        target: Destination,
+        cancel: &CancellationToken,
+        dial: impl FnOnce(MuxOptions) -> F,
+    ) -> Result<MuxUdpSocket, ProxyError>
+    where
+        F: Future<Output = Result<OptimisticMuxClient, ProxyError>>,
+    {
+        self.open(target, cancel, dial, |client, target| {
+            Box::pin(client.open_udp_session(target))
+        })
+        .await
+    }
+
+    async fn open<T, F>(
+        &self,
+        target: Destination,
+        cancel: &CancellationToken,
+        dial: impl FnOnce(MuxOptions) -> F,
+        open: impl for<'a> Fn(&'a OptimisticMuxClient, Destination) -> Admission<'a, T>,
+    ) -> Result<T, ProxyError>
     where
         F: Future<Output = Result<OptimisticMuxClient, ProxyError>>,
     {
@@ -57,14 +100,14 @@ impl MuxPool {
             });
             for entry in carriers.iter_mut() {
                 if entry.admitted >= self.max_reuse
-                    || entry.client.active_streams() >= self.max_streams
+                    || entry.client.active_streams() >= self.options.max_streams
                 {
                     continue;
                 }
-                match entry.client.open_stream(target.clone()).await {
+                match open(&entry.client, target.clone()).await {
                     Ok(stream) => {
                         entry.admitted += 1;
-                        return Ok(Box::new(LogicalStream(stream)) as BoxStream);
+                        return Ok(stream);
                     }
                     // No New frame was enqueued. A replacement carrier can
                     // admit the request without replaying application data.
@@ -72,18 +115,15 @@ impl MuxPool {
                     Err(error) => return Err(error.into()),
                 }
             }
-            let options = MuxOptions {
-                max_streams: self.max_streams,
-                ..MuxOptions::client_default().with_cancel(cancel.clone())
-            };
+            let options = self.options.clone().with_cancel(cancel.clone());
             let client = dial(options).await?;
-            let stream = client.open_stream(target).await?;
+            let stream = open(&client, target).await?;
             carriers.retain(|entry| !entry.client.is_closed());
             carriers.push(Carrier {
                 client,
                 admitted: 1,
             });
-            Ok(Box::new(LogicalStream(stream)) as BoxStream)
+            Ok(stream)
         };
         tokio::select! {
             biased;
@@ -101,6 +141,41 @@ impl MuxPool {
         }
         for entry in carriers {
             entry.client.shutdown().await;
+        }
+    }
+}
+
+pub(crate) struct VlessMux {
+    pub(crate) tcp: Option<MuxPool>,
+    pub(crate) xudp: Option<MuxPool>,
+    pub(crate) options: MuxOptions,
+}
+
+impl VlessMux {
+    pub(crate) fn udp_pool(
+        &self,
+        target: &Destination,
+    ) -> Result<Option<&MuxPool>, MuxSessionError> {
+        let pool = self.xudp.as_ref().or(self.tcp.as_ref());
+        if pool.is_none() && !self.options.hray_no_udp_mux {
+            return Ok(None);
+        }
+        if target.port.get() == 443 {
+            match self.options.xudp_proxy_udp_443 {
+                XudpProxyUdp443::Reject => return Err(MuxSessionError::Udp443Rejected),
+                XudpProxyUdp443::Skip => return Ok(None),
+                XudpProxyUdp443::Allow => {}
+            }
+        }
+        if self.options.hray_no_udp_mux {
+            return Ok(None);
+        }
+        Ok(pool)
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        for pool in self.tcp.iter().chain(&self.xudp) {
+            pool.shutdown().await;
         }
     }
 }

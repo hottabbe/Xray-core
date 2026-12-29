@@ -15,6 +15,7 @@ xrustcore-config.workspace = true
 xrustcore-core.workspace = true
 xrustcore-dns.workspace = true
 xrustcore-geodata.workspace = true
+xrustcore-mux.workspace = true
 xrustcore-net.workspace = true
 xrustcore-proto.workspace = true
 xrustcore-proxy.workspace = true

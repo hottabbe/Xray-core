@@ -1,0 +1,297 @@
+use std::{collections::HashMap, io, net::SocketAddr, sync::Arc, time::Duration};
+
+use tokio::{
+    io::{ReadHalf, WriteHalf},
+    sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc},
+    task::JoinSet,
+    time::timeout,
+};
+use xrustcore_apps::log::Level;
+use xrustcore_core::async_trait;
+use xrustcore_mux::{BoxStream, MuxSessionError, MuxUdpSocket};
+use xrustcore_net::{Address, Destination};
+use xrustcore_proxy::{
+    ProxyError,
+    udp::{UdpConnector, UdpSession},
+    vless::{MAX_UDP_PAYLOAD, VlessUdpStream},
+};
+
+use crate::{dispatch::RoutedConnector, stats::Traffic};
+
+const MAX_TARGETS_PER_FLOW: usize = 16;
+const MAX_TARGETS_PER_CARRIER: usize = 256;
+const MAX_FLOWS_PER_CARRIER: usize = 1024;
+const PACKET_QUEUE: usize = 8;
+
+pub(crate) struct VlessUdp {
+    link: UdpLink,
+    target: Destination,
+    traffic: Traffic,
+}
+
+enum UdpLink {
+    Mux(MuxUdpSocket),
+    Standalone {
+        reader: Mutex<VlessUdpStream<ReadHalf<BoxStream>>>,
+        writer: Mutex<VlessUdpStream<WriteHalf<BoxStream>>>,
+    },
+}
+
+impl VlessUdp {
+    pub(crate) fn mux(socket: MuxUdpSocket, target: Destination, traffic: Traffic) -> Self {
+        Self {
+            link: UdpLink::Mux(socket),
+            target,
+            traffic,
+        }
+    }
+
+    pub(crate) fn standalone(
+        stream: VlessUdpStream<BoxStream>,
+        target: Destination,
+        traffic: Traffic,
+    ) -> Self {
+        let (reader, writer) = stream.into_split();
+        Self {
+            link: UdpLink::Standalone {
+                reader: Mutex::new(reader),
+                writer: Mutex::new(writer),
+            },
+            target,
+            traffic,
+        }
+    }
+}
+
+#[async_trait]
+impl UdpSession for VlessUdp {
+    async fn send(&self, payload: &[u8]) -> Result<(), ProxyError> {
+        let limit = match &self.link {
+            UdpLink::Mux(_) => xrustcore_mux::MAX_XUDP_PAYLOAD,
+            UdpLink::Standalone { .. } => MAX_UDP_PAYLOAD,
+        };
+        // An unencodable local datagram must not tear down the association.
+        if payload.is_empty() || payload.len() > limit {
+            return Ok(());
+        }
+        match &self.link {
+            UdpLink::Mux(socket) => socket.send_to(self.target.clone(), payload).await?,
+            UdpLink::Standalone { writer, .. } => writer.lock().await.send_packet(payload).await?,
+        }
+        self.traffic.written(payload.len());
+        Ok(())
+    }
+
+    async fn recv(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr), ProxyError> {
+        let (size, source) = self.recv_from(buf).await?;
+        let ip = match source.address {
+            Address::Ipv4(ip) => ip.into(),
+            Address::Ipv6(ip) => ip.into(),
+            _ => {
+                return Err(ProxyError::Unsupported(
+                    "VLESS UDP reply source is not an IP",
+                ));
+            }
+        };
+        Ok((size, SocketAddr::new(ip, source.port.get())))
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, Destination), ProxyError> {
+        let (size, source) = match &self.link {
+            UdpLink::Mux(socket) => socket.recv_from(buf).await?.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "VLESS mux UDP session closed")
+            })?,
+            UdpLink::Standalone { reader, .. } => {
+                let payload = reader.lock().await.recv_packet().await?;
+                let size = payload.len().min(buf.len());
+                buf[..size].copy_from_slice(&payload[..size]);
+                (size, self.target.clone())
+            }
+        };
+        self.traffic.read(size);
+        Ok((size, source))
+    }
+}
+
+/// One adapter per accepted VLESS carrier. Each mux flow gets a bounded set
+/// of independently routed target sessions, including destinations from Keep.
+pub(crate) struct RoutedMuxUdp {
+    connector: Arc<RoutedConnector>,
+    peer: SocketAddr,
+    idle: Duration,
+    flows: Arc<Semaphore>,
+    targets: Arc<Semaphore>,
+}
+
+impl RoutedMuxUdp {
+    pub(crate) fn new(connector: Arc<RoutedConnector>, peer: SocketAddr, idle: Duration) -> Self {
+        Self {
+            connector,
+            peer,
+            idle,
+            flows: Arc::new(Semaphore::new(MAX_FLOWS_PER_CARRIER)),
+            targets: Arc::new(Semaphore::new(MAX_TARGETS_PER_CARRIER)),
+        }
+    }
+}
+
+#[async_trait]
+impl xrustcore_mux::UdpConnector for RoutedMuxUdp {
+    async fn connect_udp(
+        &self,
+        _: Destination,
+    ) -> Result<xrustcore_mux::BoxUdpSession, MuxSessionError> {
+        let permit = self
+            .flows
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| MuxSessionError::Connect("VLESS XUDP flow limit reached".into()))?;
+        let (reply_tx, reply_rx) = mpsc::channel(PACKET_QUEUE);
+        Ok(Box::new(RoutedFlow {
+            connector: self.connector.clone(),
+            peer: self.peer,
+            idle: self.idle,
+            targets: self.targets.clone(),
+            state: Mutex::default(),
+            reply_tx,
+            reply_rx: Mutex::new(reply_rx),
+            activity: Notify::new(),
+            _permit: permit,
+        }))
+    }
+}
+
+type Reply = (Vec<u8>, Destination);
+
+#[derive(Default)]
+struct Targets {
+    sessions: HashMap<Destination, mpsc::Sender<Vec<u8>>>,
+    workers: JoinSet<()>,
+}
+
+struct RoutedFlow {
+    connector: Arc<RoutedConnector>,
+    peer: SocketAddr,
+    idle: Duration,
+    targets: Arc<Semaphore>,
+    state: Mutex<Targets>,
+    reply_tx: mpsc::Sender<Reply>,
+    reply_rx: Mutex<mpsc::Receiver<Reply>>,
+    activity: Notify,
+    _permit: OwnedSemaphorePermit,
+}
+
+#[async_trait]
+impl xrustcore_mux::UdpSession for RoutedFlow {
+    async fn send_to(&self, target: &Destination, payload: &[u8]) -> Result<(), MuxSessionError> {
+        let mut state = self.state.lock().await;
+        if state.workers.try_join_next().is_some() {
+            while state.workers.try_join_next().is_some() {}
+            state.sessions.retain(|_, sender| !sender.is_closed());
+        }
+        if let Some(tx) = state.sessions.get(target).filter(|tx| !tx.is_closed()) {
+            if tx.capacity() > 0 {
+                let _ = tx.try_send(payload.to_vec());
+                self.activity.notify_one();
+            }
+        } else if state.workers.len() < MAX_TARGETS_PER_FLOW
+            && let Ok(permit) = self.targets.clone().try_acquire_owned()
+        {
+            let (tx, rx) = mpsc::channel(PACKET_QUEUE);
+            let _ = tx.try_send(payload.to_vec());
+            state.sessions.insert(target.clone(), tx);
+            let mut worker = TargetWorker {
+                connector: self.connector.clone(),
+                peer: self.peer,
+                idle: self.idle,
+                target: target.clone(),
+                replies: self.reply_tx.clone(),
+                packets: rx,
+                _permit: permit,
+            };
+            state.workers.spawn(async move {
+                tokio::select! {
+                    biased;
+                    () = worker.connector.cancel.clone().cancelled_owned() => {}
+                    result = worker.relay() => {
+                        if let Err(error) = result {
+                            let _ = worker.connector.logger.log(Level::Debug, format_args!(
+                                "VLESS XUDP target {}: {error}", worker.target,
+                            ));
+                        }
+                    }
+                }
+            });
+            self.activity.notify_one();
+        }
+        Ok(())
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, Destination), MuxSessionError> {
+        let mut replies = self.reply_rx.lock().await;
+        loop {
+            let activity = async {
+                tokio::select! {
+                    () = self.activity.notified() => None,
+                    reply = replies.recv() => reply,
+                }
+            };
+            if let Some((payload, source)) = timeout(self.idle, activity).await.map_err(|_| {
+                MuxSessionError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "VLESS XUDP flow idle",
+                ))
+            })? {
+                let size = payload.len().min(buf.len());
+                buf[..size].copy_from_slice(&payload[..size]);
+                return Ok((size, source));
+            }
+        }
+    }
+}
+
+struct TargetWorker {
+    connector: Arc<RoutedConnector>,
+    peer: SocketAddr,
+    idle: Duration,
+    target: Destination,
+    replies: mpsc::Sender<Reply>,
+    packets: mpsc::Receiver<Vec<u8>>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl TargetWorker {
+    async fn relay(&mut self) -> Result<(), ProxyError> {
+        let Some(session) = self
+            .connector
+            .connect_udp(self.peer, self.target.clone())
+            .await?
+        else {
+            return Ok(());
+        };
+        let mut reply = [0; xrustcore_mux::MAX_XUDP_PAYLOAD + 1];
+        loop {
+            let activity = async {
+                tokio::select! {
+                    payload = self.packets.recv() => {
+                        let Some(payload) = payload else { return Ok(false); };
+                        session.send(&payload).await?;
+                    }
+                    result = session.recv_from(&mut reply) => {
+                        let (size, source) = result?;
+                        if (1..=xrustcore_mux::MAX_XUDP_PAYLOAD).contains(&size) && self.replies.capacity() > 0 {
+                            let _ = self.replies.try_send((reply[..size].to_vec(), source));
+                        }
+                    }
+                }
+                Ok::<_, ProxyError>(true)
+            };
+            let Ok(result) = timeout(self.idle, activity).await else {
+                return Ok(());
+            };
+            if !result? {
+                return Ok(());
+            }
+        }
+    }
+}

@@ -5,8 +5,10 @@ use std::{
 
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
     net::{TcpListener, TcpStream, UdpSocket},
+    sync::mpsc,
+    task::JoinSet,
     time::timeout,
 };
 use xrustcore_config::ConfigValue;
@@ -20,6 +22,7 @@ use xrustcore_runtime::Runtime;
 
 const LIMIT: Duration = Duration::from_secs(5);
 const NO_PACKET: Duration = Duration::from_millis(100);
+const VLESS_ID: &str = "a0950c6e-08d8-450b-87ab-9c44d89851de";
 
 fn runtime(value: Value) -> Runtime {
     Runtime::from_config_value(&ConfigValue::Json(value)).unwrap()
@@ -41,6 +44,46 @@ fn dokodemo_config(network: &str, port: u16) -> Value {
                      "settings":{"network":network,"address":"127.0.0.1","port":port}}],
         "outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"deny","protocol":"blackhole"}]
     })
+}
+
+fn vless_server() -> Value {
+    json!({
+        "log":{"loglevel":"none"},
+        "inbounds":[{"tag":"remote","listen":"127.0.0.1","port":0,"protocol":"vless",
+                     "settings":{"clients":[{"id":VLESS_ID}],"decryption":"none"}}],
+        "outbounds":[{"tag":"direct","protocol":"freedom"}]
+    })
+}
+
+fn vless_tunnel(peer: SocketAddr, mux: Value) -> Value {
+    json!({"tag":"tunnel","protocol":"vless","settings":{
+        "address":"127.0.0.1","port":peer.port(),"id":VLESS_ID,"encryption":"none","multiplex":mux
+    }})
+}
+
+async fn observe_carriers(
+    remote: SocketAddr,
+) -> (SocketAddr, mpsc::Receiver<()>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (observed, accepts) = mpsc::channel(8);
+    let relay = tokio::spawn(async move {
+        let mut connections = JoinSet::new();
+        loop {
+            tokio::select! {
+                Some(_) = connections.join_next() => {}
+                accepted = listener.accept() => {
+                    let (mut client, _) = accepted.unwrap();
+                    observed.send(()).await.unwrap();
+                    connections.spawn(async move {
+                        let mut server = TcpStream::connect(remote).await.unwrap();
+                        let _ = copy_bidirectional(&mut client, &mut server).await;
+                    });
+                }
+            }
+        }
+    });
+    (addr, accepts, relay)
 }
 
 fn destination(addr: SocketAddr) -> Destination {
@@ -440,33 +483,21 @@ async fn dokodemo_mixed_udp_sessions_expire_and_release_ports() {
 }
 
 #[tokio::test]
-async fn dokodemo_udp_blackhole_vless_rejection_and_bind_rollback() {
-    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+async fn dokodemo_udp_blackhole_and_bind_rollback() {
     let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mut config = dokodemo_config("udp", echo.local_addr().unwrap().port());
-    for (outbound, tag) in [("blackhole", "deny"), ("vless", "vless")] {
-        if outbound == "vless" {
-            config["outbounds"].as_array_mut().unwrap().push(json!({
-                "tag":"vless","protocol":"vless","settings":{
-                    "address":"127.0.0.1","port":upstream.local_addr().unwrap().port(),
-                    "id":"a0950c6e-08d8-450b-87ab-9c44d89851de","encryption":"none"
-                }
-            }));
-        }
-        config["routing"] =
-            json!({"rules":[{"network":"udp","inboundTag":["door"],"outboundTag":tag}]});
-        let runtime = runtime(config.clone());
-        runtime.start().await.unwrap();
-        let bound = runtime.local_addrs();
-        assert_eq!(bound.len(), 1);
-        assert_eq!(bound[0].network, Network::Udp);
-        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        client.send_to(b"drop", bound[0].addr).await.unwrap();
-        expect_no_packet(&echo).await;
-        expect_no_packet(&client).await;
-        assert!(timeout(NO_PACKET, upstream.accept()).await.is_err());
-        runtime.shutdown().await.unwrap();
-    }
+    config["routing"] =
+        json!({"rules":[{"network":"udp","inboundTag":["door"],"outboundTag":"deny"}]});
+    let proxy = runtime(config.clone());
+    proxy.start().await.unwrap();
+    let bound = proxy.local_addrs();
+    assert_eq!(bound.len(), 1);
+    assert_eq!(bound[0].network, Network::Udp);
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.send_to(b"drop", bound[0].addr).await.unwrap();
+    expect_no_packet(&echo).await;
+    expect_no_packet(&client).await;
+    proxy.shutdown().await.unwrap();
 
     let occupied = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = occupied.local_addr().unwrap();
@@ -510,4 +541,212 @@ fn invalid_dokodemo_settings_fail_before_start() {
             .to_string();
         assert!(error.contains(message), "{error}");
     }
+}
+
+#[tokio::test]
+async fn socks_xudp_and_tcp_share_carrier_with_routing_and_reuse_limit() {
+    timeout(LIMIT, async {
+        let udp_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ip = destination(udp_echo.local_addr().unwrap());
+        let domain: Destination = format!("udp:echo.test:{}", ip.port).parse().unwrap();
+        let blocked: Destination = format!("udp:blocked.test:{}", ip.port).parse().unwrap();
+        let mut server = vless_server();
+        server["dns"] = json!({"hosts":{"echo.test":"127.0.0.1","blocked.test":"127.0.0.1"}});
+        server["outbounds"][0]["settings"] = json!({"domainStrategy":"ForceIPv4"});
+        server["outbounds"].as_array_mut().unwrap().push(json!({"tag":"deny","protocol":"blackhole"}));
+        server["routing"] = json!({"rules":[
+            {"inboundTag":["remote"],"network":"udp","domain":["full:blocked.test"],"outboundTag":"deny"}
+        ]});
+        let server = runtime(server);
+        server.start().await.unwrap();
+        let (peer, mut accepts, relay) = observe_carriers(server.local_addrs()[0].addr).await;
+        let mut config = socks_config(true);
+        config["outbounds"] = json!([{"tag":"deny","protocol":"blackhole"},
+            vless_tunnel(peer, json!({"maxInnerConns":8,"maxReuseTimes":3}))]);
+        config["routing"] = json!({"rules":[
+            {"inboundTag":["socks"],"network":"udp","domain":["full:echo.test","full:blocked.test"],"port":ip.port.get(),"outboundTag":"tunnel"},
+            {"inboundTag":["socks"],"network":"udp","ip":["127.0.0.1"],"port":ip.port.get(),"outboundTag":"tunnel"},
+            {"inboundTag":["socks"],"network":"tcp","outboundTag":"tunnel"}
+        ]});
+        let proxy = runtime(config);
+        proxy.start().await.unwrap();
+        let socks = proxy.local_addrs()[0].addr;
+        let tcp_echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut tcp = TcpStream::connect(socks).await.unwrap();
+        tcp.write_all(&[5, 1, 0]).await.unwrap();
+        assert_eq!(tcp.read_u16().await.unwrap(), 0x0500);
+        let mut wire = Vec::new();
+        encode_request(&SocksRequest {
+            command: SocksCommand::Connect,
+            destination: tcp_echo.local_addr().unwrap().to_string().parse().unwrap(),
+        }, &mut wire).unwrap();
+        tcp.write_all(&wire).await.unwrap();
+        tcp.read_exact(&mut [0; 10]).await.unwrap();
+        let (mut tcp_target, _) = tcp_echo.accept().await.unwrap();
+
+        let (_a, reply_a) = associate(socks, "udp:0.0.0.0:0").await;
+        let (_b, reply_b) = associate(socks, "udp:0.0.0.0:0").await;
+        let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let from_a = echo_round_trip(&a, relay_addr(reply_a.clone()), &domain, &udp_echo, b"one").await;
+        let from_b = echo_round_trip(&b, relay_addr(reply_b), &ip, &udp_echo, b"two").await;
+        assert_ne!(from_a, from_b);
+        assert_eq!(echo_round_trip(&a, relay_addr(reply_a.clone()), &domain, &udp_echo, b"three").await, from_a);
+        tcp.write_u8(42).await.unwrap();
+        assert_eq!(tcp_target.read_u8().await.unwrap(), 42);
+        tcp_target.write_u8(43).await.unwrap();
+        assert_eq!(tcp.read_u8().await.unwrap(), 43);
+        assert_eq!(accepts.recv().await, Some(()));
+        assert!(timeout(NO_PACKET, accepts.recv()).await.is_err());
+
+        // The fourth admission rolls over to a new carrier. Remote
+        // blackhole drops a routed datagram without affecting older flows.
+        a.send_to(&frame(&blocked, b"drop"), relay_addr(reply_a.clone())).await.unwrap();
+        assert_eq!(accepts.recv().await, Some(()));
+        expect_no_packet(&udp_echo).await;
+        expect_no_packet(&a).await;
+        echo_round_trip(&a, relay_addr(reply_a), &domain, &udp_echo, b"still alive").await;
+        proxy.shutdown().await.unwrap();
+        server.shutdown().await.unwrap();
+        relay.abort();
+        let _ = relay.await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn dokodemo_uses_dedicated_xudp_pool_and_reconnects() {
+    timeout(LIMIT, async {
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = runtime(vless_server());
+        server.start().await.unwrap();
+        let server_addr = server.local_addrs()[0].addr;
+        let (peer, mut accepts, relay) = observe_carriers(server_addr).await;
+        let mut config = dokodemo_config("udp", echo.local_addr().unwrap().port());
+        config["outbounds"] = json!([vless_tunnel(
+            peer,
+            json!({"xudpMaxInnerConns":1,"xudpMaxReuseTimes":2})
+        )]);
+        config["policy"] = json!({"levels":{"0":{"connIdle":1}}});
+        let proxy = runtime(config);
+        proxy.start().await.unwrap();
+        let door = proxy.local_addrs()[0].addr;
+        let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let exchange = async |client: &UdpSocket, payload: &[u8]| {
+            client.send_to(payload, door).await.unwrap();
+            let (packet, source) = recv(&echo).await;
+            assert_eq!(packet, payload);
+            echo.send_to(&packet, source).await.unwrap();
+            assert_eq!(recv(client).await, (packet, door));
+            source
+        };
+        let first = exchange(&a, b"a").await;
+        assert_eq!(accepts.recv().await, Some(()));
+        let second = exchange(&b, b"b").await;
+        assert_ne!(first, second);
+        assert_eq!(accepts.recv().await, Some(()));
+        assert_eq!(exchange(&a, b"reuse").await, first);
+        assert!(timeout(NO_PACKET, accepts.recv()).await.is_err());
+
+        server.shutdown().await.unwrap();
+        let mut replacement = vless_server();
+        replacement["inbounds"][0]["port"] = json!(server_addr.port());
+        let replacement = runtime(replacement);
+        replacement.start().await.unwrap();
+        let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        exchange(&c, b"after shutdown").await;
+        assert_eq!(accepts.recv().await, Some(()));
+        relay.abort();
+        let _ = relay.await;
+        proxy.shutdown().await.unwrap();
+        replacement.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn vless_udp443_policy_and_standalone_fallback_preserve_selected_outbound() {
+    timeout(LIMIT, async {
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let mut server = vless_server();
+        server["outbounds"][0]["settings"] = json!({"redirect":echo_addr.to_string()});
+        let server = runtime(server);
+        server.start().await.unwrap();
+        let (peer, mut accepts, relay) = observe_carriers(server.local_addrs()[0].addr).await;
+        // Use the remote Freedom redirect so the test needs no bind on :443.
+        for (mux, port, allowed, multiplexed) in [
+            (json!({"maxInnerConns":4}), 443, false, false),
+            (json!({"hrayNoUdpMux":true}), 443, false, false),
+            (
+                json!({"xudpMaxInnerConns":4,"xudpProxyUDP443":"allow"}),
+                443,
+                true,
+                true,
+            ),
+            (
+                json!({"maxInnerConns":4,"xudpProxyUDP443":"skip"}),
+                443,
+                true,
+                false,
+            ),
+            (
+                json!({"maxInnerConns":4,"hrayNoUdpMux":true,"xudpProxyUDP443":"allow"}),
+                443,
+                true,
+                false,
+            ),
+            (
+                json!({"maxInnerConns":4,"hrayNoUdpMux":true}),
+                444,
+                true,
+                false,
+            ),
+            (Value::Null, 443, true, false),
+            (json!({"xudpProxyUDP443":"reject"}), 443, true, false),
+        ] {
+            let mut config = socks_config(true);
+            config["outbounds"] = json!([vless_tunnel(peer, mux)]);
+            let proxy = runtime(config);
+            proxy.start().await.unwrap();
+            let (_control, reply) = associate(proxy.local_addrs()[0].addr, "udp:0.0.0.0:0").await;
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let target: Destination = format!("udp:loopback.test:{port}").parse().unwrap();
+            client
+                .send_to(&frame(&target, b"udp policy"), relay_addr(reply))
+                .await
+                .unwrap();
+            if allowed {
+                let (payload, from) = recv(&echo).await;
+                let mut wire = vec![0; 8193];
+                wire.fill(1);
+                // Oversized downlink must not truncate into a successful packet.
+                echo.send_to(&wire, from).await.unwrap();
+                echo.send_to(&payload, from).await.unwrap();
+                let (wire, _) = recv(&client).await;
+                let (source, response) = decode_udp_packet(&wire).unwrap();
+                assert_eq!(
+                    source,
+                    if multiplexed {
+                        destination(echo_addr)
+                    } else {
+                        target
+                    }
+                );
+                assert_eq!(response, b"udp policy");
+                assert_eq!(accepts.recv().await, Some(()));
+            } else {
+                expect_no_packet(&echo).await;
+                expect_no_packet(&client).await;
+                assert!(timeout(NO_PACKET, accepts.recv()).await.is_err());
+            }
+            proxy.shutdown().await.unwrap();
+        }
+        server.shutdown().await.unwrap();
+        relay.abort();
+        let _ = relay.await;
+    })
+    .await
+    .unwrap();
 }

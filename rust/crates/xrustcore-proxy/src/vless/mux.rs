@@ -13,6 +13,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -245,9 +246,8 @@ fn mux_destination() -> Destination {
 /// consumed by the mux reader, so early frames are not lost.
 ///
 /// The handshake timeout comes from [`VlessClientConfig::handshake_timeout`].
-/// A non-empty user flow is rejected before writing anything. UDP/XUDP mux
-/// streams are not implemented yet: [`MuxClient::open_stream`] rejects
-/// non-TCP targets with [`MuxSessionError::UnsupportedNetwork`].
+/// A non-empty user flow is rejected before writing anything. Use
+/// [`MuxClient::open_stream`] for TCP and [`MuxClient::open_udp_session`] for UDP.
 pub async fn connect_vless_mux<S>(
     stream: S,
     config: &VlessClientConfig,
@@ -300,15 +300,27 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     write_mux_request(&mut stream, config).await?;
+    Ok(MuxClient::new(
+        Box::new(with_pending_response(stream, config.handshake_timeout)),
+        options,
+    ))
+}
+
+pub(super) fn with_pending_response<S>(
+    stream: S,
+    budget: Duration,
+) -> impl AsyncRead + AsyncWrite + Unpin + Send
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (mut reader, writer) = split(stream);
-    let budget = config.handshake_timeout;
     let response = ResponseReader::Pending(Box::pin(async move {
         timed(budget, "VLESS response", read_response_header(&mut reader))
             .await
-            .map_err(|error| io::Error::other(format!("VLESS Mux response: {error}")))?;
+            .map_err(io::Error::other)?;
         Ok(reader)
     }));
-    Ok(MuxClient::new(Box::new(join(response, writer)), options))
+    join(response, writer)
 }
 
 async fn write_mux_request<S>(stream: &mut S, config: &VlessClientConfig) -> Result<(), ProxyError>
@@ -366,7 +378,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for ResponseReader<R> {
         }
         match this {
             Self::Ready(reader) => Pin::new(reader).poll_read(cx, buf),
-            _ => Poll::Ready(Err(io::Error::other("VLESS Mux response failed"))),
+            _ => Poll::Ready(Err(io::Error::other("VLESS response failed"))),
         }
     }
 }
