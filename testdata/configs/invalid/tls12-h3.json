@@ -1,0 +1,8 @@
+{
+  "outbounds":[{
+    "protocol":"vless",
+    "settings":{"address":"entry.test","port":443,"id":"oracle-xhttp","encryption":"none"},
+    "streamSettings":{"network":"xhttp","security":"tls",
+      "tlsSettings":{"alpn":["h3"],"minVersion":"1.2","maxVersion":"1.2"}}
+  }]
+}

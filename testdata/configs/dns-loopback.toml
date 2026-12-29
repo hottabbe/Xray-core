@@ -1,0 +1,43 @@
+[dns]
+tag = "internal-dns"
+servers = ["127.0.0.1"]
+queryStrategy = "UseIPv4"
+useSystemHosts = false
+
+[dns.hosts]
+"full:example.test" = "192.0.2.1"
+
+[[inbounds]]
+tag = "intercept"
+port = 10553
+listen = "127.0.0.1"
+protocol = "dokodemo-door"
+[inbounds.settings]
+rewriteAddress = "127.0.0.1"
+rewritePort = 53
+allowedNetwork = "udp"
+
+[[outbounds]]
+tag = "direct"
+protocol = "freedom"
+
+[[outbounds]]
+tag = "redispatch"
+protocol = "loopback"
+[outbounds.settings]
+inboundTag = "redispatched"
+
+[[outbounds]]
+tag = "resolve"
+protocol = "dns"
+[outbounds.settings]
+rewriteNetwork = "udp"
+
+[[routing.rules]]
+inboundTag = ["intercept"]
+outboundTag = "redispatch"
+
+[[routing.rules]]
+inboundTag = ["redispatched"]
+port = "53"
+outboundTag = "resolve"

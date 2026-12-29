@@ -1,0 +1,14 @@
+{
+  "outbounds":[{
+    "protocol":"vless",
+    "settings":{"address":"entry.test","port":443,"id":"oracle-route12","encryption":"none"},
+    "streamSettings":{
+      "network":"chimera","security":"tls",
+      "tlsSettings":{"serverName":"other.test","fingerprint":"yandex","alpn":["h2"],
+        "minVersion":"1.2","maxVersion":"1.2","enableSessionResumption":true},
+      "chimeraSettings":{"host":"ENTRY.test:443","path":"/oracle","mode":"stream-one",
+        "route12":{"version":1,"sni":"entry.test","key":"1111111111111111111111111111111111111111111111111111111111111111",
+          "direct":"resume-only","bootstrapPort":8443,"requireSameName":true}}
+    }
+  }]
+}

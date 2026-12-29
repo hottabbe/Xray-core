@@ -1,0 +1,23 @@
+[
+  {"file":"apps.jsonc","format":"jsonc","expected":"pass","notes":"JSON comments; log, policy, stats, API, metrics, observatory, routing, DNS/FakeDNS, geodata fixture and Hray env."},
+  {"file":"dns-loopback.toml","format":"toml","expected":"pass","notes":"Dokodemo UDP entry, routing through loopback to DNS outbound, static host."},
+  {"file":"hray-route12.json","format":"json","expected":"pass","notes":"Chimera Route12 resume-only, matching names, yandex/h2/TLS 1.2 and hrayNoUdpMux."},
+  {"file":"hray-xhttp-tls12.json","format":"json","expected":"pass","notes":"XHTTP with yandex requested and strict TLS 1.2; exercises the standard TLS backend override at build time."},
+  {"file":"hysteria-masque.json","format":"json","expected":"pass","notes":"Hysteria 2 and MASQUE CONNECT-IP TLS outbounds; no server or network needed."},
+  {"file":"invalid/bad-syntax.json","format":"json","expected":"fail","notes":"Trailing comma in object; decoder reports line and column."},
+  {"file":"invalid/bad-syntax.toml","format":"toml","expected":"fail","notes":"Unterminated array."},
+  {"file":"invalid/chimera-wrong-network.json","format":"json","expected":"fail","notes":"chimeraSettings with raw transport."},
+  {"file":"invalid/hray-mux-conflict.json","format":"json","expected":"fail","notes":"hrayNoUdpMux with nonzero xudpMaxInnerConns."},
+  {"file":"invalid/multi-document.yaml","format":"yaml","expected":"fail","notes":"YAML configuration must be a single document."},
+  {"file":"invalid/route12-wrong-sni.json","format":"json","expected":"fail","notes":"Route12 SNI differs from the TLS server name."},
+  {"file":"invalid/tls12-ech.json","format":"json","expected":"fail","notes":"ECH is incompatible with TLS 1.2-only."},
+  {"file":"invalid/tls12-h3.json","format":"json","expected":"fail","notes":"XHTTP/3 is incompatible with TLS 1.2-only."},
+  {"file":"invalid/unknown-outbound-field.json","format":"json","expected":"fail","notes":"Misspelled protocol field is ignored during decode, then fails because protocol is missing."},
+  {"file":"invalid/unknown-protocol.json","format":"json","expected":"fail","notes":"Unregistered outbound protocol name."},
+  {"file":"local-proxies.yaml","format":"yaml","expected":"pass","notes":"SOCKS and HTTP authentication, freedom outbound, domain/inbound routing."},
+  {"file":"shadowsocks.json","format":"json","expected":"pass","notes":"Legacy AEAD and SS2022 TCP/UDP; Xray uses password for the SS2022 key."},
+  {"file":"stream-proxies.json","format":"json","expected":"pass","notes":"VLESS/WS, VLESS/gRPC, VMess/mKCP, Trojan/XHTTP; representative inbound and outbound schemas."},
+  {"file":"tun-wireguard.json","format":"json","expected":"pass","notes":"TUN gateway/DNS and Hray env plus userspace WireGuard; synthetic key bytes."},
+  {"file":"unknown-fields-ignored.json","format":"json","expected":"pass","notes":"Unknown top-level field is ignored; opaque outbound settings are retained by dump but ignored by freedom validation."},
+  {"file":"xdrive.json","format":"json","expected":"pass","notes":"Local XDrive transport with encrypted VLESS and native multiplex; RFC 7748 test public key."}
+]
