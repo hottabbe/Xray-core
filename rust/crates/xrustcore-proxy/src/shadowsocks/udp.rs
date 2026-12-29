@@ -13,6 +13,7 @@
 
 use std::{
     collections::HashMap,
+    future::{Future, pending},
     io,
     net::SocketAddr,
     sync::Arc,
@@ -26,11 +27,15 @@ use tokio::{
     time::{MissedTickBehavior, interval, timeout},
 };
 use xrustcore_net::{AddressCodec, Destination, Network, dial_udp};
+use xrustcore_transport::finalmask::PacketIo;
 
 use super::config::{ShadowsocksClientConfig, ShadowsocksServerConfig, ShadowsocksUser};
 use super::packet::{DecodedUdpPacket, decode_udp_packet, encode_udp_packet};
 use super::{ShadowsocksError, TAG_LEN};
-use crate::{ProxyError, udp::UdpConnector};
+use crate::{
+    ProxyError,
+    udp::{PacketSocket, UdpConnector},
+};
 
 /// Maximum legacy Shadowsocks UDP datagram size (Go `buf.Size`).
 pub const MAX_UDP_PACKET_SIZE: usize = 8192;
@@ -161,6 +166,26 @@ pub async fn serve_shadowsocks_udp<C>(
 where
     C: UdpConnector + ?Sized + 'static,
 {
+    serve_udp(PacketSocket::Plain(socket), connector, config, pending()).await
+}
+
+/// Serves Shadowsocks UDP on a runtime packet listener (including FinalMask).
+/// When `shutdown` resolves, drops the socket and joins aborted flow tasks.
+pub async fn serve_shadowsocks_udp_with_packet_io<C: UdpConnector + ?Sized + 'static>(
+    socket: PacketIo,
+    connector: Arc<C>,
+    config: Arc<ShadowsocksServerConfig>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), ProxyError> {
+    serve_udp(PacketSocket::Masked(socket), connector, config, shutdown).await
+}
+
+async fn serve_udp<C: UdpConnector + ?Sized + 'static>(
+    socket: PacketSocket,
+    connector: Arc<C>,
+    config: Arc<ShadowsocksServerConfig>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), ProxyError> {
     if config.users.is_empty() {
         return Err(ProxyError::Authentication);
     }
@@ -174,10 +199,15 @@ where
     let mut workers: JoinSet<()> = JoinSet::new();
     let mut buffer = vec![0u8; MAX_UDP_PACKET_SIZE + 1];
 
-    loop {
+    tokio::pin!(shutdown);
+    let result = loop {
         tokio::select! {
+            () = &mut shutdown => break Ok(()),
             received = socket.recv_from(&mut buffer) => {
-                let (size, client) = received.map_err(ProxyError::Io)?;
+                let (size, client) = match received {
+                    Ok(packet) => packet,
+                    Err(error) => break Err(error.into()),
+                };
                 if size > MAX_UDP_PACKET_SIZE {
                     continue;
                 }
@@ -249,7 +279,10 @@ where
                 if let Ok(wire) =
                     encode_shadowsocks_udp_response(user, &reply.source, &reply.payload)
                 {
-                    let _ = socket.send_to(&wire, reply.key.client).await;
+                    tokio::select! {
+                        () = &mut shutdown => break Ok(()),
+                        _ = socket.send_to(&wire, reply.key.client) => {}
+                    }
                 }
             }
             Some(_joined) = workers.join_next(), if !workers.is_empty() => {
@@ -264,7 +297,10 @@ where
                 recompute_client_counts(&mut clients, &flows);
             }
         }
-    }
+    };
+    drop(socket);
+    workers.shutdown().await;
+    result
 }
 
 fn cleanup_interval(timeout: Duration) -> Duration {
@@ -367,14 +403,25 @@ async fn run_flow<C>(
 /// connected to the Shadowsocks server (use [`connect_shadowsocks_udp`] to
 /// dial one).
 pub struct ShadowsocksUdpClient {
-    socket: UdpSocket,
+    socket: PacketSocket,
     config: ShadowsocksClientConfig,
 }
 
 impl ShadowsocksUdpClient {
     /// Wraps an already connected UDP socket and client configuration.
     pub fn new(socket: UdpSocket, config: ShadowsocksClientConfig) -> Self {
-        Self { socket, config }
+        Self {
+            socket: PacketSocket::Plain(socket),
+            config,
+        }
+    }
+
+    /// Wraps a connected runtime packet socket.
+    pub fn with_packet_io(socket: PacketIo, config: ShadowsocksClientConfig) -> Self {
+        Self {
+            socket: PacketSocket::Masked(socket),
+            config,
+        }
     }
 
     /// Wraps an already connected UDP socket using a password-derived key.
@@ -472,7 +519,7 @@ impl ShadowsocksUdpClient {
     /// `buffer` are reported as errors; the datagram is consumed.
     pub async fn recv_packet(&self, buffer: &mut [u8]) -> Result<(usize, Destination), ProxyError> {
         let mut wire = vec![0u8; MAX_UDP_PACKET_SIZE + 1];
-        let size = self.socket.recv(&mut wire).await?;
+        let (size, _) = self.socket.recv_from(&mut wire).await?;
         if size > MAX_UDP_PACKET_SIZE {
             return Err(ShadowsocksError::PacketTooLarge {
                 length: size,

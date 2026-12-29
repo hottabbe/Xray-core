@@ -18,6 +18,7 @@
 
 use std::{
     collections::HashMap,
+    future::{Future, pending},
     io,
     net::SocketAddr,
     sync::{
@@ -34,6 +35,7 @@ use tokio::{
     time::{MissedTickBehavior, interval, timeout},
 };
 use xrustcore_net::{Destination, Network, dial_udp};
+use xrustcore_transport::finalmask::PacketIo;
 
 use super::config::{Shadowsocks2022ClientConfig, Shadowsocks2022ServerConfig};
 use super::kdf::aes_decrypt_block;
@@ -46,7 +48,10 @@ use super::{
     AES_BLOCK_SIZE, CipherMethod, HEADER_TYPE_CLIENT, MAX_PADDING_LENGTH, MAX_UDP_PACKET_SIZE,
     PACKET_NONCE_SIZE, Shadowsocks2022Error,
 };
-use crate::{ProxyError, udp::UdpConnector};
+use crate::{
+    ProxyError,
+    udp::{PacketSocket, UdpConnector},
+};
 
 /// Maximum concurrent UDP sessions in one server loop.
 pub const MAX_UDP_SESSIONS: usize = 4096;
@@ -249,6 +254,26 @@ pub async fn serve_shadowsocks_2022_udp<C>(
 where
     C: UdpConnector + ?Sized + 'static,
 {
+    serve_udp(PacketSocket::Plain(socket), connector, config, pending()).await
+}
+
+/// Serves Shadowsocks 2022 UDP on a runtime packet listener (including FinalMask).
+/// When `shutdown` resolves, drops the socket and joins aborted flow tasks.
+pub async fn serve_shadowsocks_2022_udp_with_packet_io<C: UdpConnector + ?Sized + 'static>(
+    socket: PacketIo,
+    connector: Arc<C>,
+    config: Arc<Shadowsocks2022ServerConfig>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), ProxyError> {
+    serve_udp(PacketSocket::Masked(socket), connector, config, shutdown).await
+}
+
+async fn serve_udp<C: UdpConnector + ?Sized + 'static>(
+    socket: PacketSocket,
+    connector: Arc<C>,
+    config: Arc<Shadowsocks2022ServerConfig>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), ProxyError> {
     let method = config.method();
     let timeout = config.relay_timeout;
     let connect_timeout = config.handshake_timeout;
@@ -260,10 +285,15 @@ where
     let mut workers: JoinSet<()> = JoinSet::new();
     let mut buffer = vec![0u8; MAX_UDP_PACKET_SIZE + 1];
 
-    loop {
+    tokio::pin!(shutdown);
+    let result = loop {
         tokio::select! {
+            () = &mut shutdown => break Ok(()),
             received = socket.recv_from(&mut buffer) => {
-                let (size, client) = received.map_err(ProxyError::Io)?;
+                let (size, client) = match received {
+                    Ok(packet) => packet,
+                    Err(error) => break Err(error.into()),
+                };
                 if size > MAX_UDP_PACKET_SIZE {
                     continue;
                 }
@@ -375,7 +405,10 @@ where
                     }
                 }
                 if let Some((wire, client_addr)) = outgoing {
-                    let _ = socket.send_to(&wire, client_addr).await;
+                    tokio::select! {
+                        () = &mut shutdown => break Ok(()),
+                        _ = socket.send_to(&wire, client_addr) => {}
+                    }
                 }
             }
             Some(_joined) = workers.join_next(), if !workers.is_empty() => {
@@ -390,7 +423,10 @@ where
                 }
             }
         }
-    }
+    };
+    drop(socket);
+    workers.shutdown().await;
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -531,7 +567,7 @@ impl ServerSessions {
 /// checked for timestamp ±30 seconds, echoed client session ID, server session
 /// transitions and per-server-session replay windows.
 pub struct Shadowsocks2022UdpClient {
-    socket: UdpSocket,
+    socket: PacketSocket,
     config: Shadowsocks2022ClientConfig,
     client_session_id: u64,
     next_packet_id: AtomicU64,
@@ -542,6 +578,21 @@ impl Shadowsocks2022UdpClient {
     /// Wraps an already connected UDP socket and client configuration,
     /// generating a random client session ID.
     pub fn new(socket: UdpSocket, config: Shadowsocks2022ClientConfig) -> Result<Self, ProxyError> {
+        Self::with_socket(PacketSocket::Plain(socket), config)
+    }
+
+    /// Wraps a connected runtime packet socket and generates a client session ID.
+    pub fn with_packet_io(
+        socket: PacketIo,
+        config: Shadowsocks2022ClientConfig,
+    ) -> Result<Self, ProxyError> {
+        Self::with_socket(PacketSocket::Masked(socket), config)
+    }
+
+    fn with_socket(
+        socket: PacketSocket,
+        config: Shadowsocks2022ClientConfig,
+    ) -> Result<Self, ProxyError> {
         Ok(Self {
             socket,
             config,
@@ -697,7 +748,7 @@ impl Shadowsocks2022UdpClient {
     /// `buffer` are reported as errors; the datagram is consumed.
     pub async fn recv_packet(&self, buffer: &mut [u8]) -> Result<(usize, Destination), ProxyError> {
         let mut wire = vec![0u8; MAX_UDP_PACKET_SIZE + 1];
-        let size = self.socket.recv(&mut wire).await?;
+        let (size, _) = self.socket.recv_from(&mut wire).await?;
         if size > MAX_UDP_PACKET_SIZE {
             return Err(Shadowsocks2022Error::PacketTooLarge.into());
         }

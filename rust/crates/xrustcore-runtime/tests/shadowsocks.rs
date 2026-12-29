@@ -29,6 +29,9 @@ use xrustcore_runtime::Runtime;
 use xrustcore_session::CancellationToken;
 use xrustcore_transport::{BoxStream, DialContext, TransportRegistry};
 
+#[path = "shadowsocks/udp.rs"]
+mod udp;
+
 const WAIT: Duration = Duration::from_secs(12);
 const KEY16: &str = "MDEyMzQ1Njc4OWFiY2RlZg==";
 const OTHER16: &str = "YWJjZGVmMDEyMzQ1Njc4OQ==";
@@ -157,21 +160,6 @@ async fn socks(addr: SocketAddr, command: u8, target: SocketAddr) -> (TcpStream,
         .unwrap();
     let mut reply = [0; 10];
     stream.read_exact(&mut reply).await.unwrap();
-    if command == 3 && reply[1] == 0 {
-        assert_eq!(reply[3], 1);
-        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let relay = SocketAddr::from((
-            [reply[4], reply[5], reply[6], reply[7]],
-            u16::from_be_bytes([reply[8], reply[9]]),
-        ));
-        let packet = [0, 0, 0, 1, a, b, c, d, hi, lo, b'x'];
-        udp.send_to(&packet, relay).await.unwrap();
-        assert!(
-            timeout(Duration::from_millis(150), udp.recv(&mut [0; 64]))
-                .await
-                .is_err()
-        );
-    }
     (stream, reply[1])
 }
 
@@ -556,26 +544,17 @@ async fn modern_rejects_bad_timestamp_and_replay_across_connections() {
 }
 
 #[tokio::test]
-async fn udp_never_dials_ss_and_shutdown_cancels_pending_reply() {
+async fn shutdown_cancels_pending_tcp_reply() {
     timeout(WAIT, async {
         for credentials in [LEGACY, (AES128, KEY16)] {
             let stalled = listener().await;
             let addr = stalled.local_addr().unwrap();
-            let udp_origin = UdpSocket::bind(addr).await.unwrap();
             let proxy = runtime(
                 json!({"inbounds":[incoming("socks","socks",json!({"udp":true}),json!({}))],
                 "outbounds":[outgoing(addr,credentials,json!({}))]}),
             );
             proxy.start().await.unwrap();
             let proxy_addr = proxy.local_addrs()[0].addr;
-            let (_association, reply) = socks(proxy_addr, 3, addr).await;
-            assert_eq!(reply, 0);
-            assert!(
-                timeout(Duration::from_millis(30), stalled.accept())
-                    .await
-                    .is_err()
-            );
-            assert!(udp_origin.try_recv(&mut [0; 64]).is_err());
             let (stream, reply) = socks(proxy_addr, 1, addr).await;
             assert_eq!(reply, 0);
             let (mut upstream, _) = stalled.accept().await.unwrap();
@@ -677,14 +656,6 @@ fn invalid_json_and_protobuf_fail_during_build() {
         (json!({"method":"rc4","password":"pwd"}), "unknown cipher"),
         (json!({"method":LEGACY.0,"password":""}), "password"),
         (json!({"clients":[]}), "at least one user"),
-        (
-            json!({"method":LEGACY.0,"password":LEGACY.1,"network":"tcp,udp"}),
-            "UDP",
-        ),
-        (
-            json!({"method":AES128,"password":KEY16,"network":"udp"}),
-            "UDP",
-        ),
         (
             json!({"method":AES128,"password":"bad-psk"}),
             "bad Shadowsocks 2022 key",

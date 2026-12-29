@@ -18,8 +18,13 @@ use xrustcore_proxy::{
     DirectConnector, ProxyError,
     http::server::{HttpServerConfig, handle_http},
     hysteria::{HysteriaServerConfig, handle_hysteria, handle_hysteria_udp},
-    shadowsocks::{ShadowsocksServerConfig, handle_shadowsocks},
-    shadowsocks_2022::{Shadowsocks2022ServerConfig, handle_shadowsocks_2022},
+    shadowsocks::{
+        ShadowsocksServerConfig, handle_shadowsocks, udp::serve_shadowsocks_udp_with_packet_io,
+    },
+    shadowsocks_2022::{
+        Shadowsocks2022ServerConfig, handle_shadowsocks_2022,
+        udp::serve_shadowsocks_2022_udp_with_packet_io,
+    },
     socks::server::{SocksServerConfig, SocksUdpConfig, handle_socks5, handle_socks5_with_udp},
     trojan::{TrojanServerConfig, handle_trojan_with_fallback_connector},
     vless::{
@@ -65,8 +70,8 @@ pub(crate) enum Protocol {
     Vmess(VmessServerConfig),
     Trojan(TrojanServerConfig),
     Hysteria(Box<HysteriaInbound>),
-    Shadowsocks(ShadowsocksServerConfig),
-    Shadowsocks2022(Shadowsocks2022ServerConfig),
+    Shadowsocks(ShadowsocksInbound<ShadowsocksServerConfig>),
+    Shadowsocks2022(ShadowsocksInbound<Shadowsocks2022ServerConfig>),
     Dokodemo(Dokodemo),
 }
 
@@ -80,7 +85,22 @@ pub(crate) struct HysteriaInbound {
     pub(crate) levels: HashMap<u32, (Duration, Duration)>,
 }
 
+pub(crate) struct ShadowsocksInbound<S> {
+    pub(crate) server: Arc<S>,
+    pub(crate) tcp: bool,
+    pub(crate) udp: bool,
+}
+
 impl Protocol {
+    pub(crate) fn listen_networks(&self) -> (bool, bool) {
+        match self {
+            Self::Dokodemo(config) => (config.tcp, config.udp),
+            Self::Shadowsocks(config) => (config.tcp, config.udp),
+            Self::Shadowsocks2022(config) => (config.tcp, config.udp),
+            _ => (true, false),
+        }
+    }
+
     fn handshake_timeout(&self) -> Duration {
         match self {
             Self::Socks { server, .. } => server.handshake_timeout,
@@ -89,8 +109,8 @@ impl Protocol {
             Self::Vmess(server) => server.handshake_timeout,
             Self::Trojan(server) => server.handshake_timeout,
             Self::Hysteria(inbound) => inbound.server.handshake_timeout,
-            Self::Shadowsocks(server) => server.handshake_timeout,
-            Self::Shadowsocks2022(server) => server.handshake_timeout,
+            Self::Shadowsocks(config) => config.server.handshake_timeout,
+            Self::Shadowsocks2022(config) => config.server.handshake_timeout,
             Self::Dokodemo(config) => config.dial_timeout,
         }
     }
@@ -131,7 +151,8 @@ impl InboundConfig {
                     Protocol::Vmess(_) => "vmess",
                     Protocol::Trojan(_) => "trojan",
                     Protocol::Hysteria(_) => "hysteria",
-                    Protocol::Shadowsocks(_) | Protocol::Shadowsocks2022(_) => "shadowsocks",
+                    Protocol::Shadowsocks(_) => "shadowsocks",
+                    Protocol::Shadowsocks2022(_) => "shadowsocks-2022",
                     Protocol::Dokodemo(_) => "dokodemo-door",
                 }
                 .into(),
@@ -183,9 +204,10 @@ impl Listeners {
     ) -> SettingsResult<Vec<BoundInbound>> {
         let mut addresses = Vec::new();
         for inbound in &self.inbounds {
+            let (stream_enabled, datagram_enabled) = inbound.protocol.listen_networks();
             for endpoint in &inbound.endpoints {
                 let mut udp_port = endpoint.port;
-                if !matches!(&inbound.protocol, Protocol::Dokodemo(config) if !config.tcp) {
+                if stream_enabled {
                     let mut ctx = ListenContext::new(
                         endpoint.clone(),
                         inbound.stream.clone(),
@@ -214,7 +236,7 @@ impl Listeners {
                     });
                     listeners.push((BoundListener::Stream(listener), inbound.clone()));
                 }
-                if matches!(&inbound.protocol, Protocol::Dokodemo(config) if config.udp) {
+                if datagram_enabled {
                     let endpoint = Destination {
                         network: Network::Udp,
                         address: endpoint.address.clone(),
@@ -294,7 +316,7 @@ impl Component for Listeners {
                         accept_loop(listener, inbound, dispatcher, logger, cancel).await
                     }
                     BoundListener::Datagram(socket) => {
-                        dokodemo::serve_udp(socket, inbound, dispatcher, logger, cancel).await
+                        serve_udp(socket, inbound, dispatcher, logger, cancel).await
                     }
                 }
             });
@@ -329,6 +351,50 @@ impl Component for Listeners {
         }
         outcome
     }
+}
+
+async fn serve_udp(
+    socket: PacketIo,
+    inbound: Arc<InboundConfig>,
+    dispatcher: Arc<Dispatcher>,
+    logger: Arc<Logger>,
+    cancel: CancellationToken,
+) -> ComponentResult {
+    if matches!(inbound.protocol, Protocol::Dokodemo(_)) {
+        return dokodemo::serve_udp(socket, inbound, dispatcher, logger, cancel).await;
+    }
+    let local = socket.local_addr()?;
+    // RoutedConnector substitutes the actual source for each UDP flow.
+    let connector = Arc::new(inbound.connector(
+        dispatcher,
+        logger,
+        cancel.clone(),
+        Network::Udp,
+        local,
+        Some(local),
+    ));
+    match &inbound.protocol {
+        Protocol::Shadowsocks(config) => {
+            serve_shadowsocks_udp_with_packet_io(
+                socket,
+                connector,
+                config.server.clone(),
+                cancel.cancelled(),
+            )
+            .await?;
+        }
+        Protocol::Shadowsocks2022(config) => {
+            serve_shadowsocks_2022_udp_with_packet_io(
+                socket,
+                connector,
+                config.server.clone(),
+                cancel.cancelled(),
+            )
+            .await?;
+        }
+        _ => return Err(ProxyError::Unsupported("inbound UDP listener").into()),
+    };
+    Ok(())
 }
 
 async fn accept_loop(
@@ -473,8 +539,8 @@ async fn serve(
                         handle_hysteria(stream, connector, &config).await
                     }
                 }
-                Protocol::Shadowsocks(server) => handle_shadowsocks(stream, connector, server).await,
-                Protocol::Shadowsocks2022(server) => handle_shadowsocks_2022(stream, connector, server).await,
+                Protocol::Shadowsocks(config) => handle_shadowsocks(stream, connector, &config.server).await,
+                Protocol::Shadowsocks2022(config) => handle_shadowsocks_2022(stream, connector, &config.server).await,
                 Protocol::Trojan(server) => {
                     let metadata = fallback_metadata(&stream, peer, local);
                     let direct = DirectFallbackConnector::new(Arc::new(DirectConnector {

@@ -1,12 +1,50 @@
 //! Datagram connector for proxy handlers that need packet boundaries and reply sources.
 
-use std::net::SocketAddr;
+use std::{io, net::SocketAddr};
 
 use async_trait::async_trait;
 use tokio::net::UdpSocket;
 use xrustcore_net::{Address, Destination, Network, Port, dial_udp};
+use xrustcore_transport::finalmask::PacketIo;
 
 use crate::ProxyError;
+
+/// Keeps standalone proxy sockets and runtime-managed packet sockets on the
+/// same handler path.
+pub(crate) enum PacketSocket {
+    Plain(UdpSocket),
+    Masked(PacketIo),
+}
+
+impl PacketSocket {
+    pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
+        match self {
+            Self::Plain(socket) => socket.local_addr(),
+            Self::Masked(socket) => socket.local_addr(),
+        }
+    }
+
+    pub(crate) async fn recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        match self {
+            Self::Plain(socket) => socket.recv_from(buffer).await,
+            Self::Masked(socket) => socket.recv_from(buffer).await,
+        }
+    }
+
+    pub(crate) async fn send_to(&self, data: &[u8], peer: SocketAddr) -> io::Result<usize> {
+        match self {
+            Self::Plain(socket) => socket.send_to(data, peer).await,
+            Self::Masked(socket) => socket.send_to(data, peer).await,
+        }
+    }
+
+    pub(crate) async fn send(&self, data: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(socket) => socket.send(data).await,
+            Self::Masked(socket) => socket.send(data).await,
+        }
+    }
+}
 
 #[async_trait]
 pub trait UdpConnector: Send + Sync {

@@ -27,8 +27,14 @@ use xrustcore_proto::{
 use xrustcore_proxy::{
     AsyncStream, BoxStream, Connector, ProxyError,
     hysteria::{HysteriaClientConfig, connect_hysteria, connect_hysteria_udp},
-    shadowsocks::{ShadowsocksClientConfig, connect_shadowsocks_with_config},
-    shadowsocks_2022::{Shadowsocks2022ClientConfig, connect_shadowsocks_2022_with_config},
+    shadowsocks::{
+        ShadowsocksClientConfig, ShadowsocksError, ShadowsocksUdpClient,
+        connect_shadowsocks_with_config,
+    },
+    shadowsocks_2022::{
+        Shadowsocks2022ClientConfig, Shadowsocks2022Error, Shadowsocks2022UdpClient,
+        connect_shadowsocks_2022_with_config,
+    },
     trojan::{TrojanClientConfig, connect_trojan},
     udp::{UdpConnector, UdpSession},
     vless::{
@@ -219,11 +225,110 @@ impl ShadowsocksOutbound {
         }
     }
 
-    fn udp_error(&self) -> ProxyError {
-        ProxyError::Unsupported(match self.client {
-            ShadowsocksClient::Legacy(_) => "Shadowsocks UDP",
-            ShadowsocksClient::Modern(_) => "Shadowsocks 2022 UDP",
+    async fn connect_udp(
+        &self,
+        connector: &RoutedConnector,
+        target: Destination,
+        traffic: Traffic,
+    ) -> Result<ShadowsocksUdp, ProxyError> {
+        // Go dials the server through UDP FinalMask, bypassing the configured
+        // stream transport and security even when TCP uses TLS or WebSocket.
+        let server = Destination {
+            network: Network::Udp,
+            ..self.server.clone()
+        };
+        let mut ctx = DialContext::new(server, self.stream.clone(), connector.cancel.clone());
+        ctx.resolved_addr = connector
+            .dispatcher
+            .resolve_endpoint(&ctx.destination, self.strategy)
+            .await?;
+        let socket = self
+            .stream
+            .finalmask
+            .udp_chain()
+            .map_err(io::Error::other)?
+            .dial(&ctx, ctx.destination.clone())
+            .await
+            .map_err(io::Error::other)?;
+        let client = match &self.client {
+            ShadowsocksClient::Legacy(client) => ShadowsocksPacketClient::Legacy(
+                ShadowsocksUdpClient::with_packet_io(socket, client.clone()),
+            ),
+            ShadowsocksClient::Modern(client) => ShadowsocksPacketClient::Modern(
+                Shadowsocks2022UdpClient::with_packet_io(socket, client.clone())?,
+            ),
+        };
+        Ok(ShadowsocksUdp {
+            client,
+            target,
+            traffic,
         })
+    }
+}
+
+enum ShadowsocksPacketClient {
+    Legacy(ShadowsocksUdpClient),
+    Modern(Shadowsocks2022UdpClient),
+}
+
+struct ShadowsocksUdp {
+    client: ShadowsocksPacketClient,
+    target: Destination,
+    traffic: Traffic,
+}
+
+#[async_trait]
+impl UdpSession for ShadowsocksUdp {
+    async fn send(&self, payload: &[u8]) -> Result<(), ProxyError> {
+        let result = match &self.client {
+            ShadowsocksPacketClient::Legacy(client) => client.send_to(&self.target, payload).await,
+            ShadowsocksPacketClient::Modern(client) => client.send_to(&self.target, payload).await,
+        };
+        match result {
+            Ok(()) => self.traffic.written(payload.len()),
+            Err(
+                ProxyError::Shadowsocks(ShadowsocksError::PacketTooLarge { .. })
+                | ProxyError::Shadowsocks2022(Shadowsocks2022Error::PacketTooLarge),
+            ) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    async fn recv(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr), ProxyError> {
+        let (size, source) = self.recv_from(buffer).await?;
+        let ip = match source.address {
+            Address::Ipv4(ip) => ip.into(),
+            Address::Ipv6(ip) => ip.into(),
+            _ => {
+                return Err(ProxyError::Unsupported(
+                    "Shadowsocks UDP reply source is not an IP",
+                ));
+            }
+        };
+        Ok((size, SocketAddr::new(ip, source.port.get())))
+    }
+
+    async fn recv_from(&self, buffer: &mut [u8]) -> Result<(usize, Destination), ProxyError> {
+        loop {
+            let result = match &self.client {
+                ShadowsocksPacketClient::Legacy(client) => client.recv_from(buffer).await,
+                ShadowsocksPacketClient::Modern(client) => client.recv_from(buffer).await,
+            };
+            match result {
+                Ok((size, source)) => {
+                    self.traffic.read(size);
+                    return Ok((size, source));
+                }
+                // Bad datagrams consume one packet, not the routed session.
+                Err(
+                    ProxyError::Shadowsocks(_)
+                    | ProxyError::Shadowsocks2022(_)
+                    | ProxyError::InvalidMessage(_),
+                ) => {}
+                Err(error) => return Err(error),
+            }
+        }
     }
 }
 
@@ -873,7 +978,33 @@ impl RoutedConnector {
                         }
                     }
                 }
-                OutboundHandler::Shadowsocks(shadowsocks) => Err(shadowsocks.udp_error()),
+                OutboundHandler::Shadowsocks(shadowsocks) => {
+                    let result = shadowsocks
+                        .connect_udp(self, target, outbound.traffic.clone())
+                        .await;
+                    match result {
+                        Ok(session) => {
+                            self.log_from(
+                                &inbound,
+                                &original,
+                                outbound,
+                                AccessStatus::Accepted,
+                                None,
+                            );
+                            Ok(Some(Box::new(session) as Box<dyn UdpSession>))
+                        }
+                        Err(error) => {
+                            self.log_from(
+                                &inbound,
+                                &original,
+                                outbound,
+                                AccessStatus::Rejected,
+                                Some(&error.to_string()),
+                            );
+                            Err(error)
+                        }
+                    }
+                }
             }
         };
         tokio::select! {

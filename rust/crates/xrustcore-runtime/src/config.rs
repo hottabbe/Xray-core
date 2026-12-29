@@ -61,7 +61,7 @@ use crate::{
     dns,
     dokodemo::Dokodemo,
     geo::GeoAssets,
-    inbound::{HysteriaInbound, InboundConfig, Protocol, SocksUdpSettings},
+    inbound::{HysteriaInbound, InboundConfig, Protocol, ShadowsocksInbound, SocksUdpSettings},
     mux_pool::{Multiplex, MuxPool},
     routing,
     stats::Traffic,
@@ -346,7 +346,7 @@ fn parse_inbound(
         }
         "xray.proxy.shadowsocks.ServerConfig" => {
             let config = settings.unpack::<shadowsocks::ServerConfig>()?;
-            validate_shadowsocks_network(&config.network)?;
+            let (tcp, udp) = shadowsocks_networks(&config.network, false)?;
             let mut server = ShadowsocksServerConfig::try_from(config)?;
             if server.users.is_empty() {
                 return Err("Shadowsocks inbound requires at least one user".into());
@@ -354,16 +354,24 @@ fn parse_inbound(
             if let Some(timeout) = handshake(policy, 0) {
                 server.handshake_timeout = timeout;
             }
-            Protocol::Shadowsocks(server)
+            Protocol::Shadowsocks(ShadowsocksInbound {
+                server: Arc::new(server),
+                tcp,
+                udp,
+            })
         }
         "xray.proxy.shadowsocks_2022.ServerConfig"
         | "xray.proxy.shadowsocks_2022.MultiUserServerConfig"
         | "xray.proxy.shadowsocks_2022.RelayServerConfig" => {
-            let mut server = parse_shadowsocks_2022_inbound(settings)?;
+            let (mut server, (tcp, udp)) = parse_shadowsocks_2022_inbound(settings)?;
             if let Some(timeout) = handshake(policy, 0) {
                 server.handshake_timeout = timeout;
             }
-            Protocol::Shadowsocks2022(server)
+            Protocol::Shadowsocks2022(ShadowsocksInbound {
+                server: Arc::new(server),
+                tcp,
+                udp,
+            })
         }
         "xray.proxy.dokodemo.Config" => {
             Protocol::Dokodemo(parse_dokodemo(settings.unpack()?, policy)?)
@@ -404,9 +412,15 @@ fn parse_inbound(
     };
     let stream = parse_stream(receiver.stream_settings, true, hysteria)?;
     let network = if matches!(stream.protocol_name.as_str(), "mkcp" | "hysteria") {
-        if matches!(&protocol, Protocol::Dokodemo(config) if config.udp) {
+        let (tcp, udp) = protocol.listen_networks();
+        if matches!(&protocol, Protocol::Dokodemo(config) if config.udp) || (tcp && udp) {
+            let name = if matches!(protocol, Protocol::Dokodemo(_)) {
+                "dokodemo"
+            } else {
+                "Shadowsocks"
+            };
             return Err(format!(
-                "unsupported dokodemo UDP listener with {} transport",
+                "unsupported {name} UDP listener alongside {} transport",
                 if stream.protocol_name == "mkcp" {
                     "mKCP"
                 } else {
@@ -448,39 +462,43 @@ fn parse_inbound(
     })
 }
 
-fn validate_shadowsocks_network(networks: &[i32]) -> SettingsResult<()> {
+fn shadowsocks_networks(networks: &[i32], modern: bool) -> SettingsResult<(bool, bool)> {
+    // Schema Build supplies [TCP] when JSON omits network. The protocol
+    // constructors also handle empty lists (explicit [] or raw protobuf).
+    if networks.is_empty() {
+        return Ok((true, modern));
+    }
+    let (mut tcp, mut udp) = (false, false);
     for &network in networks {
         match ProtoNetwork::try_from(network)? {
-            ProtoNetwork::Tcp => {}
-            ProtoNetwork::Udp => return Err("unsupported Shadowsocks inbound UDP".into()),
+            ProtoNetwork::Tcp => tcp = true,
+            ProtoNetwork::Udp => udp = true,
             other => {
                 return Err(format!("unsupported Shadowsocks inbound network {other:?}").into());
             }
         }
     }
-    Ok(())
+    Ok((tcp, udp))
 }
 
 fn parse_shadowsocks_2022_inbound(
     settings: &TypedMessage,
-) -> SettingsResult<Shadowsocks2022ServerConfig> {
+) -> SettingsResult<(Shadowsocks2022ServerConfig, (bool, bool))> {
     if settings.r#type == "xray.proxy.shadowsocks_2022.ServerConfig" {
         let config = settings.unpack::<shadowsocks_2022::ServerConfig>()?;
-        validate_shadowsocks_network(&config.network)?;
-        return Ok(Shadowsocks2022ServerConfig::try_from(config)?);
+        let networks = shadowsocks_networks(&config.network, true)?;
+        return Ok((Shadowsocks2022ServerConfig::try_from(config)?, networks));
     }
     if settings.r#type == "xray.proxy.shadowsocks_2022.RelayServerConfig" {
-        return Ok(Shadowsocks2022ServerConfig::try_from(
-            settings.unpack::<shadowsocks_2022::RelayServerConfig>()?,
-        )?);
+        return Err("unsupported Shadowsocks 2022 relay inbound".into());
     }
     let config = settings.unpack::<shadowsocks_2022::MultiUserServerConfig>()?;
-    validate_shadowsocks_network(&config.network)?;
+    let networks = shadowsocks_networks(&config.network, true)?;
     let server = Shadowsocks2022ServerConfig::try_from(config)?;
     if server.user_count() == 0 {
         return Err("Shadowsocks 2022 multi-user inbound requires at least one user".into());
     }
-    Ok(server)
+    Ok((server, networks))
 }
 
 fn parse_dokodemo(
