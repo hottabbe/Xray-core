@@ -7,6 +7,7 @@ mod grpc;
 mod http_common;
 mod hysteria;
 mod mkcp;
+mod quic;
 pub mod raw;
 mod registry;
 mod stream;

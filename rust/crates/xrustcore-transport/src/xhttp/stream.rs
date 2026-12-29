@@ -7,7 +7,7 @@ use std::{
 };
 
 use bytes::{Buf, Bytes};
-use hyper::body::{Body, Frame, Incoming, SizeHint};
+use hyper::body::{Body, Frame, SizeHint};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{OwnedSemaphorePermit, mpsc, oneshot},
@@ -17,7 +17,7 @@ use tokio_util::sync::{DropGuard, WaitForCancellationFutureOwned};
 use xrustcore_session::CancellationToken;
 
 use super::{
-    Range,
+    Range, http3,
     session::{Binding, Queue, Upload},
 };
 use crate::{
@@ -31,7 +31,34 @@ pub(super) struct Write {
     pub done: oneshot::Sender<Result<(), TransportError>>,
 }
 
-/// Hyper pulls one frame at a time, with its own HTTP flow control. The
+/// Read directly from the HTTP stream so that application reads return
+/// receive credit to the peer. Neither backend needs a body relay queue.
+pub(super) enum Incoming {
+    Hyper(hyper::body::Incoming),
+    H3(Box<http3::Body>),
+}
+
+impl Incoming {
+    pub(super) fn length(&self) -> Option<u64> {
+        match self {
+            Self::Hyper(body) => body.size_hint().exact(),
+            Self::H3(body) => body.remaining,
+        }
+    }
+
+    pub(super) fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<Bytes>>> {
+        match self {
+            Self::H3(body) => body.poll_data(cx),
+            Self::Hyper(body) => match ready!(Pin::new(body).poll_frame(cx)) {
+                Some(Ok(frame)) => Poll::Ready(Ok(Some(frame.into_data().unwrap_or_default()))),
+                Some(Err(e)) => Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, e))),
+                None => Poll::Ready(Ok(None)),
+            },
+        }
+    }
+}
+
+/// Each driver pulls one frame at a time, with its own HTTP flow control. The
 /// long-lived stream-up response is padding only and never feeds AsyncRead.
 pub(super) enum Outgoing {
     Fixed(Bytes),
@@ -209,13 +236,13 @@ impl AsyncRead for Stream {
         }
         while this.pending.is_empty() {
             match &mut this.source {
-                Source::Http(body) => match ready!(Pin::new(body).poll_frame(cx)) {
-                    Some(Ok(frame)) => this.pending = frame.into_data().unwrap_or_default(),
-                    Some(Err(e)) => {
+                Source::Http(body) => match ready!(body.poll_data(cx)) {
+                    Ok(Some(data)) => this.pending = data,
+                    Err(e) => {
                         this.source = Source::End;
-                        return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, e)));
+                        return Poll::Ready(Err(e));
                     }
-                    None => this.source = Source::End,
+                    Ok(None) => this.source = Source::End,
                 },
                 Source::Split(queue) => match ready!(queue.poll_next(cx))? {
                     Upload::Packet(_, packet) => {

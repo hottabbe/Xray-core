@@ -1,4 +1,4 @@
-//! Both HTTP versions carry the same metadata. Only packet uploads in
+//! All HTTP versions carry the same metadata. Only packet uploads in
 //! cookies/headers are encoded. SSE and gRPC here are MIME types, not codecs.
 
 use std::{collections::HashMap, io};

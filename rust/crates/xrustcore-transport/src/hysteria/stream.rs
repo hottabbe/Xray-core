@@ -1,12 +1,11 @@
 use std::{
     io,
-    net::SocketAddr,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
 };
 
-use quinn::{Connection, RecvStream, SendStream, crypto::rustls::HandshakeData};
+use quinn::{RecvStream, SendStream};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     time::Sleep,
@@ -14,42 +13,27 @@ use tokio::{
 use tokio_util::sync::{DropGuard, WaitForCancellationFutureOwned};
 use xrustcore_session::CancellationToken;
 
-use super::{HysteriaDatagram, Rate, datagram::Session};
+use super::{HysteriaDatagram, datagram::Session};
 use crate::{
-    AsyncStream, BoxStream, HysteriaIdentity, StreamAddr, TransportError,
+    AsyncStream, BoxStream, HysteriaIdentity, StreamAddr,
+    quic::Connected,
     tls::{TlsInfo, TlsVersion},
 };
 
 pub(super) struct Link {
-    pub(super) conn: Connection,
-    pub(super) rate: Arc<Rate>,
+    pub(super) quic: Connected,
     pub(super) identity: Option<HysteriaIdentity>,
-    local: SocketAddr,
-    sni: Option<String>,
     // Eviction from the client pool must not interrupt an active stream.
     _driver: Option<DropGuard>,
 }
 
 impl Link {
-    pub(super) fn new(
-        conn: Connection,
-        rate: Arc<Rate>,
-        local: SocketAddr,
-        driver: Option<DropGuard>,
-    ) -> Result<Self, TransportError> {
-        let data = conn
-            .handshake_data()
-            .and_then(|d| d.downcast::<HandshakeData>().ok())
-            .filter(|data| data.protocol.as_deref() == Some(b"h3"))
-            .ok_or(TransportError::InvalidConfig("QUIC did not negotiate h3"))?;
-        Ok(Self {
-            conn,
-            rate,
+    pub(super) fn new(quic: Connected, driver: Option<DropGuard>) -> Self {
+        Self {
+            quic,
             identity: None,
-            local,
-            sni: data.server_name,
             _driver: driver,
-        })
+        }
     }
 
     pub(super) fn tcp(
@@ -118,23 +102,23 @@ impl Stream {
 
 impl AsyncStream for Stream {
     fn peer_addr(&self) -> io::Result<Option<StreamAddr>> {
-        Ok(Some(StreamAddr::Ip(self.link.conn.remote_address())))
+        Ok(Some(StreamAddr::Ip(self.link.quic.conn.remote_address())))
     }
     fn local_addr(&self) -> io::Result<Option<StreamAddr>> {
-        Ok(Some(StreamAddr::Ip(self.link.local)))
+        Ok(Some(StreamAddr::Ip(self.link.quic.local)))
     }
     fn tls_info(&self) -> Option<TlsInfo<'_>> {
         Some(TlsInfo {
             version: TlsVersion::Tls13,
             alpn: Some(b"h3"),
-            server_name: self.link.sni.as_deref(),
+            server_name: self.link.quic.sni.as_deref(),
             // Quinn's HandshakeData does not report resumption.
             resumed: false,
         })
     }
     fn hysteria_datagram(&self) -> Option<HysteriaDatagram> {
         match &self.io {
-            Io::Udp(session) => Some(session.info(&self.link.conn)),
+            Io::Udp(session) => Some(session.info(&self.link.quic.conn)),
             _ => None,
         }
     }
@@ -170,10 +154,11 @@ impl AsyncWrite for Stream {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         this.link
+            .quic
             .rate
             .write(cx, &mut this.delay, buf.len(), |cx, n| match &mut this.io {
                 Io::Tcp(tx, _) => AsyncWrite::poll_write(Pin::new(tx), cx, &buf[..n]),
-                Io::Udp(session) => Poll::Ready(session.write(&this.link.conn, buf)),
+                Io::Udp(session) => Poll::Ready(session.write(&this.link.quic.conn, buf)),
                 Io::Cancelled => Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into())),
             })
     }

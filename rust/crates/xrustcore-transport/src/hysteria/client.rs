@@ -2,19 +2,14 @@ use std::{io, sync::Arc};
 
 use bytes::Bytes;
 use http::{HeaderValue, Request};
-use quinn::{
-    ClientConfig, Endpoint, EndpointConfig, TokioRuntime, crypto::rustls::QuicClientConfig,
-};
-use quinn_proto::RandomConnectionIdGenerator;
 use xrustcore_core::async_trait;
-use xrustcore_net::{Address, DialOptions};
 use xrustcore_session::CancellationToken;
 
 use super::{
-    AUTH, AUTH_OK, CLOSE_ERROR, Hysteria, MAX_HEADERS, PADDING, RX, Rate, Settings, UDP,
-    datagram::Sessions, padding, parameters, stream::Link, udp,
+    AUTH, AUTH_OK, CLOSE_ERROR, Hysteria, MAX_HEADERS, PADDING, RX, Settings, UDP,
+    datagram::Sessions, padding, remote_rx, stream::Link,
 };
-use crate::{BoxStream, DialContext, StreamDialer, TransportError, raw, stream::with_budget, tls};
+use crate::{BoxStream, DialContext, StreamDialer, TransportError, quic, raw, stream::with_budget};
 
 pub(super) struct Client {
     link: Arc<Link>,
@@ -33,12 +28,14 @@ impl StreamDialer for Hysteria {
             {
                 return Err(TransportError::UnsupportedDialerProxy(tag.to_owned()));
             }
-            ctx.destination = udp(&ctx.destination)?;
+            ctx.destination = quic::udp(&ctx.destination)?;
             let slot = self.0.slot(&ctx).await;
             let client = {
                 let mut cached = slot.lock().await;
                 match &*cached {
-                    Some(client) if client.link.conn.close_reason().is_none() => client.clone(),
+                    Some(client) if client.link.quic.conn.close_reason().is_none() => {
+                        client.clone()
+                    }
                     _ => {
                         let client = Arc::new(Client::connect(&ctx).await?);
                         *cached = Some(client.clone());
@@ -55,7 +52,7 @@ impl StreamDialer for Hysteria {
                     ))?;
                 return Ok(client.link.datagram(sessions.client()?, &ctx.cancel));
             }
-            let (mut send, recv) = client.link.conn.open_bi().await?;
+            let (mut send, recv) = client.link.quic.conn.open_bi().await?;
             // QUIC varint 0x401. Send it at dial so accept also works for
             // applications that wait for a greeting before their first write.
             send.write_all(&[0x44, 0x01])
@@ -69,55 +66,12 @@ impl StreamDialer for Hysteria {
 
 impl Client {
     async fn connect(ctx: &DialContext) -> Result<Self, TransportError> {
-        let (settings, tls, masks) = Settings::parse(&ctx.stream_config)?;
+        let (settings, setup) = Settings::parse(&ctx.stream_config)?;
         raw::socket_options(ctx.stream_config.sockopt.as_ref(), false)?;
-        let mut dest = ctx.destination.clone();
-        if let Some(ip) = ctx.resolved_addr {
-            if !matches!(dest.address, Address::Domain(_)) {
-                return Err(TransportError::InvalidConfig(
-                    "resolved_addr requires a domain destination",
-                ));
-            }
-            dest.address = ip.into();
-        }
-        let (tls, name) = tls::Client::h3(ctx, &tls).await?;
-        let crypto = QuicClientConfig::try_from(tls)
-            .map_err(|_| TransportError::InvalidConfig("invalid QUIC client TLS"))?;
-        let mut config = ClientConfig::new(Arc::new(parameters::Client(Arc::new(crypto))));
-        let rate = Arc::new(Rate::default());
-        config.transport_config(settings.transport(false, &rate));
-        let mut endpoint_config = EndpointConfig::default();
-        if !settings.quic.disable_chrome_parrot {
-            // A dedicated UDP socket per destination allows an empty client CID.
-            endpoint_config.cid_generator(|| Box::new(RandomConnectionIdGenerator::new(0)));
-        }
-        let socket = DialOptions {
-            connect_timeout: ctx.timeout,
-            address_family: ctx.address_family,
-            domain_strategy: ctx.resolve_strategy,
-            ..DialOptions::default()
-        }
-        .dial_udp(&dest)
-        .await?;
-        let peer = socket.peer_addr()?;
-        let local = socket.local_addr()?;
-        let endpoint = Endpoint::new_with_abstract_socket(
-            endpoint_config,
-            None,
-            super::socket::wrap(socket, masks, true)?,
-            Arc::new(TokioRuntime),
-        )?;
-        let conn = endpoint
-            .connect_with(config, peer, &name)
-            .map_err(io::Error::other)?
-            .await?;
+        let quic = setup.connect(ctx).await?;
+        let conn = quic.conn.clone();
         let stop = CancellationToken::new();
-        let link = Arc::new(Link::new(
-            conn.clone(),
-            rate,
-            local,
-            Some(stop.clone().drop_guard()),
-        )?);
+        let link = Arc::new(Link::new(quic, Some(stop.clone().drop_guard())));
         let (mut driver, mut sender) = h3::client::builder()
             .max_field_section_size(MAX_HEADERS)
             .send_grease(false)
@@ -125,7 +79,7 @@ impl Client {
             .await?;
         let request = Request::post("https://hysteria/auth")
             .header(AUTH, settings.auth.clone())
-            .header(RX, settings.quic.brutal_down)
+            .header(RX, link.quic.brutal_down())
             .header(PADDING, padding())
             .body(())
             .map_err(io::Error::other)?;
@@ -141,7 +95,7 @@ impl Client {
             conn.close(CLOSE_ERROR, b"");
             return Err(TransportError::HttpStatus(response.status().as_u16()));
         }
-        settings.authenticated(&conn, &link.rate, response.headers());
+        link.quic.authenticated(remote_rx(response.headers()));
         let udp = response
             .headers()
             .get(UDP)
@@ -168,7 +122,6 @@ impl Client {
                 sessions.close();
             }
             drop(sender);
-            drop(endpoint);
         });
         Ok(Self { link, udp })
     }

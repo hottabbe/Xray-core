@@ -1,4 +1,4 @@
-//! HTTP/1 upgrade and HTTP/2 tunnels share the same socket metadata and defaults.
+//! HTTP tunnels share the same socket metadata and defaults.
 
 pub(crate) mod headers;
 
@@ -98,6 +98,19 @@ struct Negotiated {
 }
 
 impl Metadata {
+    pub(crate) fn from_quic(link: &crate::quic::Connected) -> Self {
+        Self {
+            peer: Some(StreamAddr::Ip(link.conn.remote_address())),
+            local: Some(StreamAddr::Ip(link.local)),
+            tls: Some(Negotiated {
+                version: TlsVersion::Tls13,
+                alpn: Some(b"h3".to_vec()),
+                server_name: link.sni.clone(),
+                resumed: false, // not reported by Quinn
+            }),
+        }
+    }
+
     pub(crate) fn from_socket(socket: &dyn AsyncStream) -> Self {
         Self {
             peer: socket.peer_addr().ok().flatten(),

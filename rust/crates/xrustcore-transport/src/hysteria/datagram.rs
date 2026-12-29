@@ -15,8 +15,8 @@ use quinn::Connection;
 use tokio::{io::ReadBuf, sync::mpsc, time::Instant};
 use xrustcore_session::CancellationToken;
 
-use super::{MAX_FRAME, stream::Link};
-use crate::{BoxStream, TransportError};
+use super::stream::Link;
+use crate::{TransportError, http_common::Accepted, quic::HYSTERIA_MAX_FRAME as MAX_FRAME};
 
 const MAX_SESSIONS: usize = 256;
 const QUEUE: usize = 32;
@@ -155,7 +155,7 @@ impl Sessions {
         conn: &Connection,
         server: Option<(
             &Arc<Link>,
-            &mpsc::Sender<BoxStream>,
+            &mpsc::Sender<Accepted>,
             &CancellationToken,
             Duration,
         )>,
@@ -178,7 +178,7 @@ impl Sessions {
                     if let Some(entry) = table.sessions.get(&id) {
                         let _ = entry.tx.try_send(packet);
                     }
-                    permit.send(link.datagram(session, cancel));
+                    permit.send(Ok(link.datagram(session, cancel)));
                 }
                 _ = timer.tick() => {
                     let mut table = self.0.lock().unwrap_or_else(|e| e.into_inner());

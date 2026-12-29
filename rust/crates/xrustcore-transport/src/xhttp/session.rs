@@ -11,11 +11,10 @@ use std::{
 
 use bytes::Bytes;
 use http::StatusCode;
-use hyper::body::Incoming;
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use xrustcore_session::CancellationToken;
 
-use super::Mode;
+use super::{Mode, stream::Incoming};
 
 pub(super) struct Packet {
     pub bytes: Bytes,

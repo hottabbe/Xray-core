@@ -10,10 +10,7 @@ use std::{
 
 use bytes::Bytes;
 use http::{HeaderValue, Request, Response, StatusCode, Version, header};
-use hyper::{
-    body::{Body, Incoming},
-    client::conn::{http1, http2},
-};
+use hyper::client::conn::{http1, http2};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::{
     sync::{Mutex, mpsc},
@@ -24,19 +21,26 @@ use xrustcore_core::async_trait;
 use xrustcore_proto::xray::transport::internet::tls::Config as TlsConfig;
 
 use super::{
-    Data, InvalidConfig, Mode, Settings, TransportError, Xhttp, Xmux,
-    stream::{Outgoing, Source, Stream, Write},
+    Data, InvalidConfig, Mode, Settings, TransportError, Xhttp, Xmux, http3,
+    stream::{Incoming, Outgoing, Source, Stream, Write},
     wire::RequestKind,
 };
 use crate::{
     BoxStream, DialContext, SecurityType, StreamDialer,
     http_common::{Metadata, authority, take_xff},
-    raw,
+    quic, raw,
     stream::with_budget,
     tls,
 };
 
-type Reply = Pin<Box<dyn Future<Output = Result<Response<Incoming>, hyper::Error>> + Send>>;
+pub(super) type Reply =
+    Pin<Box<dyn Future<Output = Result<Response<Incoming>, TransportError>> + Send>>;
+
+fn hyper_reply(
+    reply: impl Future<Output = Result<Response<hyper::body::Incoming>, hyper::Error>> + Send + 'static,
+) -> Reply {
+    Box::pin(async move { Ok(reply.await?.map(Incoming::Hyper)) })
+}
 
 struct Budget {
     requests: AtomicUsize,
@@ -70,8 +74,23 @@ impl Budget {
     }
 }
 
+#[derive(Clone)]
+enum Multiplexed {
+    H2(http2::SendRequest<Outgoing>),
+    H3(http3::Channel),
+}
+
+impl Multiplexed {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::H2(sender) => sender.is_closed(),
+            Self::H3(channel) => channel.is_closed(),
+        }
+    }
+}
+
 struct Shared {
-    sender: http2::SendRequest<Outgoing>,
+    sender: Multiplexed,
     metadata: Arc<Metadata>,
     budget: Arc<Budget>,
     uses: usize,
@@ -152,14 +171,14 @@ impl Pool {
                 channel.uses -= 1;
                 channel.idle = false;
                 let client = Client {
-                    sender: Sender::H2(channel.sender.clone()),
+                    sender: Sender::Shared(channel.sender.clone()),
                     budget: channel.budget.clone(),
                 };
                 return Ok((client, channel.metadata.clone()));
             }
         }
         let (client, metadata) = Client::connect(ctx, settings).await?;
-        if let Sender::H2(sender) = &client.sender
+        if let Sender::Shared(sender) = &client.sender
             && self.channels.len() < MAX_CACHED
         {
             self.channels.push(Shared {
@@ -176,7 +195,7 @@ impl Pool {
 
 enum Sender {
     H1(http1::SendRequest<Outgoing>),
-    H2(http2::SendRequest<Outgoing>),
+    Shared(Multiplexed),
 }
 
 struct Client {
@@ -189,15 +208,28 @@ impl Client {
         ctx: &DialContext,
         cfg: &Settings,
     ) -> Result<(Self, Arc<Metadata>), TransportError> {
-        let tls = if ctx.stream_config.security_type == SecurityType::Tls {
-            Some(tls::Client::prepare(ctx).await?)
-        } else {
-            None
-        };
         let mut sockopt = ctx.stream_config.sockopt.clone();
         if let Some(opts) = &mut sockopt {
             take_xff(opts);
         }
+        let budget = Arc::new(Budget::new(&cfg.xmux));
+        budget.take(); // first request owns the first slot
+        if cfg.h3 {
+            raw::socket_options(sockopt.as_ref(), false)?;
+            let link = cfg.quic(&ctx.stream_config)?.connect(ctx).await?;
+            let metadata = Arc::new(Metadata::from_quic(&link));
+            let sender = Sender::Shared(Multiplexed::H3(http3::Channel::open(link).await?));
+            return Ok((Self { sender, budget }, metadata));
+        }
+        let tls = if let Some(settings) = &cfg.tcp_tls {
+            let mut tcp = ctx.clone();
+            Arc::make_mut(&mut tcp.stream_config).security_settings = Some(settings.clone());
+            Some(tls::Client::prepare(&tcp).await?)
+        } else if ctx.stream_config.security_type == SecurityType::Tls {
+            Some(tls::Client::prepare(ctx).await?)
+        } else {
+            None
+        };
         let socket = raw::dial_raw(ctx, sockopt.as_ref()).await?;
         let socket = match tls {
             Some(tls) => tls.connect(socket).await?,
@@ -216,7 +248,7 @@ impl Client {
                     .keep_alive_while_idle(cfg.xmux.keep_alive.is_some());
                 let (sender, driver) = builder.handshake(TokioIo::new(socket)).await?;
                 tokio::spawn(driver);
-                Sender::H2(sender)
+                Sender::Shared(Multiplexed::H2(sender))
             }
             Some(b"http/1.1") | None => {
                 let (sender, driver) = http1::Builder::new()
@@ -234,8 +266,6 @@ impl Client {
             }
             _ => return Err(TransportError::UnsupportedSetting("XHTTP ALPN")),
         };
-        let budget = Arc::new(Budget::new(&cfg.xmux));
-        budget.take(); // first request owns the first slot
         Ok((Self { sender, budget }, metadata))
     }
 
@@ -267,13 +297,14 @@ impl Client {
                     .parse()
                     .map_err(|_| InvalidConfig("invalid XHTTP path"))?;
                 sender.ready().await?;
-                Ok(Box::pin(sender.send_request(req)))
+                Ok(hyper_reply(sender.send_request(req)))
             }
-            Sender::H2(sender) => {
+            Sender::Shared(Multiplexed::H2(sender)) => {
                 *req.version_mut() = Version::HTTP_2;
                 sender.ready().await?;
-                Ok(Box::pin(sender.send_request(req)))
+                Ok(hyper_reply(sender.send_request(req)))
             }
+            Sender::Shared(Multiplexed::H3(channel)) => channel.start(req).await,
         }
     }
 }
@@ -288,9 +319,7 @@ async fn response(reply: Reply) -> Result<Incoming, TransportError> {
 
 async fn discard(reply: Reply) -> Result<(), TransportError> {
     let mut body = response(reply).await?;
-    while let Some(frame) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
-        frame?;
-    }
+    while poll_fn(|cx| body.poll_data(cx)).await?.is_some() {}
     Ok(())
 }
 
@@ -313,7 +342,7 @@ impl Uplink {
         if let Some(client) = &mut self.client {
             let ready = match &mut client.sender {
                 Sender::H1(sender) => sender.ready().await.is_ok(),
-                Sender::H2(sender) => !sender.is_closed(),
+                Sender::Shared(sender) => !sender.is_closed(),
             };
             if ready && client.budget.take() {
                 return client.start(req, packet).await;
@@ -397,12 +426,21 @@ impl StreamDialer for Xhttp {
 }
 
 impl Xhttp {
-    async fn open(&self, ctx: DialContext) -> Result<BoxStream, TransportError> {
-        raw::validate_base(&ctx.stream_config)?;
-        if let Some(tag) = ctx.dialer_proxy.as_ref().filter(|s| !s.is_empty()) {
-            return Err(TransportError::UnsupportedDialerProxy(tag.clone()));
+    async fn open(&self, mut ctx: DialContext) -> Result<BoxStream, TransportError> {
+        if let Some(tag) = ctx
+            .dialer_proxy
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| ctx.stream_config.dialer_proxy())
+        {
+            return Err(TransportError::UnsupportedDialerProxy(tag.to_owned()));
         }
         let cfg = Settings::parse(&ctx.stream_config)?;
+        if cfg.h3 {
+            ctx.destination = quic::udp(&ctx.destination)?;
+        } else {
+            raw::validate_base(&ctx.stream_config)?;
+        }
         let origin = origin(&ctx, &cfg)?;
         // Go only selects stream-one automatically with REALITY.
         let id = if cfg.mode == Mode::One {
@@ -437,7 +475,7 @@ impl Xhttp {
         let body = response(client.start(request, false).await?).await?;
         let mut max_write = 64 * 1024;
         if let Some(rx) = rx {
-            let client = matches!(client.sender, Sender::H2(_)).then_some(client);
+            let client = matches!(client.sender, Sender::Shared(_)).then_some(client);
             let mut uplink = Uplink {
                 ctx,
                 cfg,

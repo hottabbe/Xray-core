@@ -1,11 +1,8 @@
-use std::{convert::Infallible, future::poll_fn, pin::Pin, sync::Arc, time::Duration};
+use std::{convert::Infallible, future::poll_fn, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use http::{HeaderValue, Request, Response, StatusCode, header};
-use hyper::{
-    body::{Body, Incoming},
-    service::service_fn,
-};
+use hyper::service::service_fn;
 use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
     server::conn::auto,
@@ -17,7 +14,7 @@ use xrustcore_session::CancellationToken;
 use super::{
     Data, Padding, Settings, Xhttp,
     session::{Binding, Packet, Sessions, Upload},
-    stream::{Outgoing, Source, Stream},
+    stream::{Incoming, Outgoing, Source, Stream},
     wire::Route,
 };
 use crate::{
@@ -26,12 +23,12 @@ use crate::{
     raw,
 };
 
-const HEADER_TIMEOUT: Duration = Duration::from_secs(4);
+pub(super) const HEADER_TIMEOUT: Duration = Duration::from_secs(4);
 const PACKET_BUDGET: usize = 64 * 1024 * 1024;
 
 #[derive(Clone)]
-struct Server {
-    settings: Arc<Settings>,
+pub(super) struct Server {
+    pub(super) settings: Arc<Settings>,
     trusted: Arc<[String]>,
     streams: mpsc::Sender<Accepted>,
     sessions: Sessions,
@@ -42,7 +39,10 @@ struct Server {
 #[async_trait]
 impl StreamListener for Xhttp {
     async fn listen(&self, mut ctx: ListenContext) -> Result<Box<dyn Listener>, TransportError> {
-        let settings = Arc::new(Settings::parse(&ctx.stream_config)?);
+        let mut settings = Settings::parse(&ctx.stream_config)?;
+        if let Some(tls) = settings.tcp_tls.take() {
+            Arc::make_mut(&mut ctx.stream_config).security_settings = Some(tls);
+        }
         let trusted = if ctx.stream_config.sockopt.is_some() {
             Arc::make_mut(&mut ctx.stream_config)
                 .sockopt
@@ -53,17 +53,32 @@ impl StreamListener for Xhttp {
             Vec::new()
         };
         ctx.handshake_timeout = ctx.handshake_timeout.min(HEADER_TIMEOUT);
-        multiplex(ctx, |streams, cancel| {
+        let settings = Arc::new(settings);
+        let server = |streams, cancel: CancellationToken| {
             Arc::new(Server {
                 sessions: Sessions::new(settings.buffered, cancel.clone()),
-                settings,
+                settings: settings.clone(),
                 trusted: trusted.into(),
                 streams,
                 cancel,
                 budget: Arc::new(Semaphore::new(PACKET_BUDGET)),
             })
-        })
-        .await
+        };
+        if settings.h3 {
+            let cancel = ctx.cancel.child_token();
+            let setup = settings.quic(&ctx.stream_config)?;
+            let bound = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(TransportError::Cancelled),
+                bound = setup.bind(&ctx) => bound?,
+            };
+            let (tx, rx) = mpsc::channel(32);
+            let server = server(tx, cancel.clone());
+            return Ok(bound.listen(cancel, rx, move |link, deadline| {
+                server.clone().serve_h3(link, deadline)
+            }));
+        }
+        multiplex(ctx, |tx, cancel| server(tx, cancel)).await
     }
 }
 
@@ -95,12 +110,12 @@ impl raw::Acceptor for Server {
         let started = Arc::new(Notify::new());
         let signal = started.clone();
         let server = self.clone();
-        let service = service_fn(move |request| {
+        let service = service_fn(move |request: Request<hyper::body::Incoming>| {
             signal.notify_one();
             let server = server.clone();
             let metadata = metadata.clone();
             async move {
-                let reply = server.handle(request, metadata).await;
+                let reply = server.handle(request.map(Incoming::Hyper), metadata).await;
                 Ok::<_, Infallible>(reply)
             }
         });
@@ -125,7 +140,11 @@ impl raw::Acceptor for Server {
 }
 
 impl Server {
-    async fn handle(&self, req: Request<Incoming>, metadata: Arc<Metadata>) -> Response<Outgoing> {
+    pub(super) async fn handle(
+        &self,
+        req: Request<Incoming>,
+        metadata: Arc<Metadata>,
+    ) -> Response<Outgoing> {
         let mut res = Response::new(Outgoing::Fixed(Bytes::new()));
         let route = self.settings.route(&req);
         if !matches!(
@@ -232,7 +251,7 @@ impl Server {
     async fn packet(&self, req: Request<Incoming>) -> Result<Packet, StatusCode> {
         let cfg = &self.settings;
         let mut payload = cfg.packet_prefix(req.headers())?;
-        let length = req.body().size_hint().exact();
+        let length = req.body().length();
         if payload.len() > cfg.post.1
             || length.is_some_and(|n| n > (cfg.post.1 - payload.len()) as u64)
         {
@@ -247,16 +266,17 @@ impl Server {
             .try_acquire_many_owned(reserve.max(256) as u32)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let mut body = req.into_body();
-        while let Some(frame) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
-            if let Ok(bytes) = frame.map_err(|_| StatusCode::BAD_REQUEST)?.into_data() {
-                if bytes.len() > reserve - payload.len() {
-                    return Err(StatusCode::PAYLOAD_TOO_LARGE);
-                }
-                if matches!(cfg.data, Data::Auto | Data::Body) {
-                    payload.extend_from_slice(&bytes);
-                } else if !bytes.is_empty() {
-                    return Err(StatusCode::BAD_REQUEST);
-                }
+        while let Some(bytes) = poll_fn(|cx| body.poll_data(cx))
+            .await
+            .map_err(|_| StatusCode::BAD_REQUEST)?
+        {
+            if bytes.len() > reserve - payload.len() {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            if matches!(cfg.data, Data::Auto | Data::Body) {
+                payload.extend_from_slice(&bytes);
+            } else if !bytes.is_empty() {
+                return Err(StatusCode::BAD_REQUEST);
             }
         }
         Ok(Packet {

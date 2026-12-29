@@ -31,7 +31,7 @@ pub(super) fn validate(q: &QuicParams) -> Result<(), TransportError> {
             return Err(InvalidConfig("force-brutal requires brutalUp"));
         }
         "" | "brutal" | "force-brutal" | "reno" | "bbr" => (),
-        _ => return Err(InvalidConfig("unknown Hysteria congestion control")),
+        _ => return Err(InvalidConfig("unknown QUIC congestion control")),
     }
     if [q.brutal_up, q.brutal_down]
         .into_iter()
@@ -60,7 +60,7 @@ pub(super) fn configure(t: &mut TransportConfig, q: &QuicParams, rate: &Arc<Rate
 }
 
 #[derive(Default)]
-pub(super) struct Rate {
+pub(crate) struct Rate {
     bps: AtomicU64,
     compensated: AtomicU64,
     bucket: Mutex<Option<(tokio::time::Instant, f64)>>,
@@ -81,7 +81,7 @@ impl Rate {
         self.compensated.store(bps, Relaxed);
     }
 
-    pub(super) fn write(
+    pub(crate) fn write(
         &self,
         cx: &mut Context<'_>,
         sleep: &mut Option<Pin<Box<Sleep>>>,

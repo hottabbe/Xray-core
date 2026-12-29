@@ -2,6 +2,7 @@
 //! with an upload stream / sequence of independently acknowledged packets.
 
 mod client;
+mod http3;
 mod server;
 mod session;
 mod stream;
@@ -10,6 +11,7 @@ mod wire;
 use std::time::Duration;
 
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
+use xrustcore_proto::TypedMessage;
 use xrustcore_proto::xray::transport::internet::{
     splithttp::{Config, RangeConfig, XmuxConfig},
     tls,
@@ -18,7 +20,7 @@ use xrustcore_proto::xray::transport::internet::{
 use crate::{
     MemoryStreamConfig, SecurityType, TransportError, TransportSettings,
     http_common::{Endpoints, authority, headers},
-    unified_protocol_name,
+    quic, raw, unified_protocol_name,
 };
 use TransportError::{InvalidConfig, UnsupportedSetting};
 
@@ -175,6 +177,8 @@ impl Xmux {
 }
 
 struct Settings {
+    h3: bool,
+    tcp_tls: Option<TypedMessage>,
     mode: Mode,
     host: String,
     path: String,
@@ -206,11 +210,24 @@ struct Settings {
 impl MemoryStreamConfig {
     /// Validate the selected SplitHTTP payload without dialing or binding.
     pub fn validate_xhttp_settings(&self) -> Result<(), TransportError> {
-        Settings::parse(self).map(|_| ())
+        let settings = Settings::parse(self)?;
+        if settings.h3 {
+            settings.quic(self)?;
+        }
+        Ok(())
     }
 }
 
 impl Settings {
+    fn quic(&self, memory: &MemoryStreamConfig) -> Result<quic::Setup, TransportError> {
+        quic::Setup::parse(
+            memory,
+            quic::Profile::Xhttp {
+                keep_alive: self.xmux.keep_alive,
+            },
+        )
+    }
+
     fn parse(memory: &MemoryStreamConfig) -> Result<Self, TransportError> {
         if unified_protocol_name(&memory.protocol_name) != "xhttp" {
             return Err(TransportError::UnsupportedTransport(
@@ -222,25 +239,42 @@ impl Settings {
             None => Config::default(),
             _ => return Err(InvalidConfig("expected XHTTP settings")),
         };
-        if memory.security_type == SecurityType::Tls
-            && let Some(message) = &memory.security_settings
-        {
-            let tls: tls::Config = message.unpack()?;
-            if tls
-                .next_protocol
-                .iter()
-                .any(|s| s == "h3" || s.starts_with("h3-"))
-            {
-                return Err(UnsupportedSetting("XHTTP HTTP/3 (h3/QUIC)"));
+        raw::validate_security(memory)?;
+        let mut h3 = false;
+        let mut tcp_tls = None;
+        if memory.security_type == SecurityType::Tls {
+            let mut tls: tls::Config = memory
+                .security_settings
+                .as_ref()
+                .ok_or(InvalidConfig("missing XHTTP TLS settings"))?
+                .unpack()?;
+            // Go's decideHTTPVersion and ListenXH both require exactly ["h3"].
+            // A mixed list selects TCP; never negotiate h3 on a TCP socket.
+            h3 = tls.next_protocol == ["h3"];
+            if tls.next_protocol.iter().any(|s| s.starts_with("h3-")) {
+                return Err(UnsupportedSetting("XHTTP HTTP/3 draft ALPN"));
+            }
+            if !h3 && tls.next_protocol.iter().any(|s| s == "h3") {
+                tls.next_protocol.retain(|s| s != "h3");
+                if !tls
+                    .next_protocol
+                    .iter()
+                    .any(|s| s == "h2" || s == "http/1.1")
+                {
+                    return Err(InvalidConfig("mixed XHTTP ALPN requires h2 or http/1.1"));
+                }
+                tcp_tls = Some(TypedMessage::pack(&tls));
             }
         }
-        if memory.quic_params.is_some() {
-            return Err(UnsupportedSetting("XHTTP quicParams"));
+        if !h3 && memory.quic_params.is_some() {
+            return Err(UnsupportedSetting(
+                "XHTTP quicParams require TLS with ALPN [\"h3\"]",
+            ));
         }
         if c.download_settings.is_some() {
             return Err(UnsupportedSetting("XHTTP downloadSettings"));
         }
-        if !matches!(c.h2_params.as_slice(), b"" | b"{}" | b"null") {
+        if !h3 && !matches!(c.h2_params.as_slice(), b"" | b"{}" | b"null") {
             return Err(UnsupportedSetting("XHTTP h2Params"));
         }
         let mode = match c.mode.as_str() {
@@ -374,6 +408,8 @@ impl Settings {
             }
         }
         Ok(Self {
+            h3,
+            tcp_tls,
             mode,
             host: c.host,
             path,

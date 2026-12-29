@@ -20,6 +20,11 @@ use xrustcore_transport::{
     StreamConfig, TransportError, TransportRegistry, TransportSettings,
 };
 
+#[path = "xhttp/http3.rs"]
+mod http3;
+#[path = "common/quic.rs"]
+mod peer;
+
 const LIMIT: Duration = Duration::from_secs(10);
 
 fn fixed(n: i32) -> Option<RangeConfig> {
@@ -61,6 +66,11 @@ fn pair(cfg: Config, alpn: &str) -> (MemoryStreamConfig, Arc<MemoryStreamConfig>
         let pair = generate_simple_self_signed(vec!["loop.test".into()]).unwrap();
         server.security_type = SecurityType::Tls;
         server.security_settings = Some(TypedMessage::pack(&tls::Config {
+            next_protocol: if alpn == "h3" {
+                vec![alpn.into()]
+            } else {
+                vec![]
+            },
             certificate: vec![tls::Certificate {
                 certificate: pair.cert.pem().into_bytes(),
                 key: pair.signing_key.serialize_pem().into_bytes(),
@@ -231,7 +241,7 @@ async fn placements_methods_and_tokenish_roundtrip() {
             uplink_chunk_size: fixed(119),
             ..config("packet-up")
         };
-        for alpn in ["", "h2"] {
+        for alpn in ["", "h2", "h3"] {
             timeout(LIMIT, roundtrip(cfg.clone(), alpn, 4291))
                 .await
                 .unwrap();
@@ -241,6 +251,15 @@ async fn placements_methods_and_tokenish_roundtrip() {
 
 #[tokio::test]
 async fn xmux_h2_concurrent_sessions_and_retirement() {
+    xmux("h2").await;
+}
+
+#[tokio::test]
+async fn xmux_h3_concurrent_sessions_and_retirement() {
+    xmux("h3").await;
+}
+
+async fn xmux(alpn: &str) {
     timeout(LIMIT, async {
         for (limit, expected_reuse) in [
             (
@@ -276,7 +295,7 @@ async fn xmux_h2_concurrent_sessions_and_retirement() {
                 xmux: Some(limit),
                 ..config("stream-one")
             };
-            let (server, client) = pair(cfg, "h2");
+            let (server, client) = pair(cfg, alpn);
             let mut listener = listen(server).await;
             let addr = tcp(listener.local_addr());
             let r = TransportRegistry::new();
@@ -724,7 +743,14 @@ async fn h2c_prior_knowledge_and_multiple_requests() {
 #[tokio::test]
 async fn cancellation_and_close_wake_sessions_and_release_sockets() {
     timeout(LIMIT, async {
-        for (mode, alpn) in [("packet-up", ""), ("stream-up", "h2"), ("stream-one", "h2")] {
+        for (mode, alpn) in [
+            ("packet-up", ""),
+            ("stream-up", "h2"),
+            ("stream-one", "h2"),
+            ("packet-up", "h3"),
+            ("stream-up", "h3"),
+            ("stream-one", "h3"),
+        ] {
             let (server, client) = pair(config(mode), alpn);
             let mut listener = listen(server).await;
             let addr = tcp(listener.local_addr());
@@ -746,7 +772,11 @@ async fn cancellation_and_close_wake_sessions_and_release_sockets() {
             assert!(s2.read_u8().await.is_err());
             assert!(s2.write_u8(0).await.is_err());
             assert!(c2.read_u8().await.is_err());
-            assert!(TcpStream::connect(addr).await.is_err());
+            if alpn == "h3" {
+                tokio::net::UdpSocket::bind(addr).await.unwrap();
+            } else {
+                assert!(TcpStream::connect(addr).await.is_err());
+            }
         }
     })
     .await
@@ -852,17 +882,27 @@ async fn malformed_and_unsupported_settings_fail_before_opening_sockets() {
     quic.quic_params = Some(Default::default());
     assert!(matches!(
         quic.validate_xhttp_settings(),
-        Err(TransportError::UnsupportedSetting("XHTTP quicParams"))
+        Err(TransportError::UnsupportedSetting(s)) if s.contains("XHTTP quicParams")
     ));
     let (mut server, client) = pair(Config::default(), "h3");
     server.security_settings = client.security_settings.clone();
-    assert!(
-        matches!(r.listen(bind(server)).await, Err(TransportError::UnsupportedSetting(s)) if s.contains("h3"))
-    );
-    assert!(
-        matches!(r.dial(dial("127.0.0.1:0".parse().unwrap(), client)).await,
-        Err(TransportError::UnsupportedSetting(s)) if s.contains("h3"))
-    );
+    assert!(matches!(
+        r.listen(bind(server)).await,
+        Err(TransportError::Certificate(_))
+    ));
+    assert!(client.validate_xhttp_settings().is_ok());
+}
+
+#[tokio::test]
+async fn h3_duplex_large_data_and_half_close() {
+    for mode in ["stream-one", "stream-up", "packet-up", "auto"] {
+        let mut cfg = config(mode);
+        cfg.sc_max_each_post_bytes = fixed(60003);
+        cfg.sc_max_buffered_posts = 1;
+        timeout(LIMIT, roundtrip(cfg, "h3", 1_100_103))
+            .await
+            .unwrap();
+    }
 }
 
 #[tokio::test]

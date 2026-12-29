@@ -1,4 +1,4 @@
-//! Xray's quic-go can advertise a DATAGRAM frame size independently of its
+//! For Hysteria, quic-go advertises a DATAGRAM frame size independently of its
 //! receive queue, omit it on the client and assume 1200 on the server. Quinn
 //! ties these to the receive queue. Adapt just parameter 0x20 at the public
 //! QUIC/TLS boundary; all TLS and packet protection stay with Quinn/rustls.
@@ -39,7 +39,7 @@ fn datagrams(params: &TransportParameters, mode: Mode) -> Option<TransportParame
     }
     if !matches!(mode, Mode::Omit) {
         output.extend_from_slice(&[0x20, 2]);
-        VarInt::from(super::MAX_FRAME).encode(&mut output);
+        VarInt::from(super::HYSTERIA_MAX_FRAME).encode(&mut output);
     }
     // read() takes the receiving side.
     let side = if matches!(mode, Mode::Advertise) {

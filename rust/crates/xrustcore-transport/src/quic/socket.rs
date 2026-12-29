@@ -1,4 +1,4 @@
-//! A Quinn endpoint can be drained while a user still owns a RecvStream.
+//! A Quinn endpoint can be drained while a user still owns a QUIC or H3 stream.
 //! Quinn retains both the socket and a writable poller in that case. Make
 //! both handles revocable so Listener::close releases the bound port.
 
