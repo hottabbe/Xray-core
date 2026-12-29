@@ -1,23 +1,17 @@
-use std::{
-    collections::{HashMap, HashSet},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::collections::{HashMap, HashSet};
 
-use http::{HeaderName, HeaderValue, uri::Authority};
+use http::{HeaderName, HeaderValue};
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
 use xrustcore_util::{base64, fill_random};
 
 use super::{Settings, TransportError, Upgrade};
+pub(super) use crate::http_common::authority;
+use crate::http_common::{browser_agent, chrome_version, days};
 
 pub(super) const KEY: &str = "Sec-WebSocket-Key";
 pub(super) const VERSION: &str = "Sec-WebSocket-Version";
 pub(super) const PROTOCOL: &str = "Sec-WebSocket-Protocol";
-
-pub(super) fn authority(host: &str) -> Option<Authority> {
-    let value = host.parse::<Authority>().ok()?;
-    (!value.host().is_empty() && !host.contains('@')).then_some(value)
-}
 
 pub(super) fn validate(
     protocol: Upgrade,
@@ -179,27 +173,20 @@ fn defaults(values: &mut HashMap<String, String>, protocol: Upgrade) {
         .cloned()
         .unwrap_or_else(|| "User-Agent".to_owned());
     let browser = values.get(&ua).map(String::as_str).unwrap_or("chrome");
-    let days = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        / 86400;
+    let days = days();
     let safari = browser == "safari";
     let agent = match browser {
         "chrome" | "edge" => {
             let edge = browser == "edge";
-            let major = 153 + (days.saturating_sub(20704 + 7) / 16) as usize;
-            let suffix = if edge { format!(" Edg/{major}.0.0.0") } else { String::new() };
+            let agent = browser_agent(browser, days);
+            let major = chrome_version(days);
             insert(values, "Sec-CH-UA", &hints(major, edge));
             insert(values, "Sec-CH-UA-Mobile", "?0");
             insert(values, "Sec-CH-UA-Platform", "\"Windows\"");
             insert(values, "DNT", "1");
-            format!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36{suffix}")
+            agent
         }
-        "firefox" => {
-            let major = 155 + days.saturating_sub(20704) / 16;
-            format!("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:{major}.0) Gecko/20100101 Firefox/{major}.0")
-        }
+        "firefox" => browser_agent(browser, days),
         "safari" => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.1 Safari/605.1.15".to_owned(),
         "golang" => {
             values.remove(&ua);
