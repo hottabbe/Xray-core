@@ -85,6 +85,10 @@ impl Headers {
         self.entries
             .retain(|header| !header.name.eq_ignore_ascii_case(name));
     }
+
+    pub(super) fn retain(&mut self, keep: impl FnMut(&Header) -> bool) {
+        self.entries.retain(keep);
+    }
 }
 
 pub(crate) fn is_token_byte(byte: u8) -> bool {

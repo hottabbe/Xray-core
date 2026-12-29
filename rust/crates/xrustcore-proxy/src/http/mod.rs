@@ -10,11 +10,13 @@ mod headers;
 mod parse;
 mod request;
 mod response;
+pub mod server;
 
 use std::fmt;
 
 use xrustcore_net::Port;
 
+pub(crate) use auth::constant_time_eq;
 pub use auth::{
     BasicAuth, encode_basic_authorization, parse_basic_authorization, verify_basic_authorization,
 };

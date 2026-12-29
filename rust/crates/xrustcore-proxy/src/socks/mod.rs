@@ -11,6 +11,8 @@ use std::net::Ipv4Addr;
 
 use xrustcore_net::{Address, AddressCodec, AddressError, Destination, Network, Port};
 
+pub mod server;
+
 /// SOCKS4 version byte.
 pub const SOCKS4_VERSION: u8 = 0x04;
 /// SOCKS5 version byte.

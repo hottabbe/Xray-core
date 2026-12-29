@@ -417,7 +417,7 @@ fn format_request_target(target: &RequestTarget) -> Result<String, HttpError> {
     }
 }
 
-fn format_authority(address: &Address, port: Option<Port>) -> Result<String, HttpError> {
+pub(super) fn format_authority(address: &Address, port: Option<Port>) -> Result<String, HttpError> {
     let host = match address {
         Address::Ipv4(ip) => ip.to_string(),
         Address::Ipv6(ip) => format!("[{ip}]"),
