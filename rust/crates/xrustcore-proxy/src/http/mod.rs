@@ -1,10 +1,12 @@
-//! Pure HTTP/1.x proxy message codecs.
+//! HTTP/1.x proxy message codecs, server handler and CONNECT client helper.
 //!
 //! Parses and encodes HTTP/1.0 and HTTP/1.1 proxy requests (CONNECT and
 //! absolute-form plain HTTP), responses, headers and Basic proxy
-//! authentication. No socket I/O or runtime state is involved.
+//! authentication. Asynchronous I/O lives in [`server`] (CONNECT and plain
+//! HTTP inbound) and [`client`] (HTTP/1.x CONNECT outbound tunnel helper).
 
 mod auth;
+pub mod client;
 mod error;
 mod headers;
 mod parse;
@@ -19,6 +21,10 @@ use xrustcore_net::Port;
 pub(crate) use auth::constant_time_eq;
 pub use auth::{
     BasicAuth, encode_basic_authorization, parse_basic_authorization, verify_basic_authorization,
+};
+pub use client::{
+    HttpProxyClientConfig, HttpProxyConfigError, HttpProxyError, MAX_HTTP_PROXY_HEAD_BYTES,
+    connect_http_proxy, connect_http_proxy_with_timeout,
 };
 pub use error::HttpError;
 pub use headers::{Header, Headers};

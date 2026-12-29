@@ -123,6 +123,8 @@ pub enum ProxyError {
     #[error(transparent)]
     Http(#[from] crate::http::HttpError),
     #[error(transparent)]
+    HttpProxy(#[from] crate::http::HttpProxyError),
+    #[error(transparent)]
     Vless(#[from] crate::vless::VlessError),
     #[error(transparent)]
     Trojan(#[from] crate::trojan::TrojanError),

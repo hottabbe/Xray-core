@@ -1,8 +1,11 @@
-//! Pure wire codecs for SOCKS4, SOCKS4a and SOCKS5.
+//! SOCKS4, SOCKS4a and SOCKS5 wire codecs, server handlers and client helpers.
 //!
 //! The codecs operate on byte slices and never perform network I/O. Decoders
 //! return the number of consumed bytes so callers can keep trailing payload
 //! bytes (for example UDP datagrams or bytes following a SOCKS5 request).
+//! Asynchronous handlers live in [`server`], while [`client`] provides
+//! helpers for an already connected proxy stream (SOCKS4/4a CONNECT and
+//! SOCKS5 CONNECT with no-auth or RFC 1929 authentication).
 //!
 //! SOCKS5 address fields use `xrustcore_net::AddressCodec::Socks` (ATYP tags
 //! `0x01` IPv4, `0x03` domain, `0x04` IPv6 followed by a big-endian port).
@@ -12,11 +15,14 @@ use std::net::Ipv4Addr;
 use xrustcore_net::{Address, AddressCodec, AddressError, Destination, Network, Port};
 
 pub mod client;
+pub mod config;
 pub mod server;
 
 pub use client::{
     connect_socks4, connect_socks4_with_timeout, connect_socks4a, connect_socks4a_with_timeout,
+    connect_socks5, connect_socks5_with_timeout,
 };
+pub use config::{Socks5ClientConfig, SocksClientConfigError};
 
 /// SOCKS4 version byte.
 pub const SOCKS4_VERSION: u8 = 0x04;
@@ -378,6 +384,39 @@ pub enum SocksError {
     /// A SOCKS4 server rejected a client request.
     #[error("SOCKS4 request rejected: {0:?}")]
     Socks4Rejected(Socks4ReplyCode),
+    /// The SOCKS5 server accepted none of the offered authentication methods.
+    #[error("SOCKS5 server accepted none of the offered authentication methods")]
+    NoAcceptableAuthMethod,
+    /// The SOCKS5 server selected an authentication method the client did not offer.
+    #[error("SOCKS5 server selected unexpected auth method {0:#04x}")]
+    UnexpectedAuthMethod(u8),
+    /// RFC 1929 username/password authentication was rejected by the server.
+    #[error("SOCKS5 username/password authentication failed")]
+    AuthenticationFailed,
+    /// SOCKS5 CONNECT failed with `0x01` general SOCKS server failure.
+    #[error("SOCKS5 request failed: general SOCKS server failure")]
+    GeneralFailure,
+    /// SOCKS5 CONNECT failed with `0x02` connection not allowed by ruleset.
+    #[error("SOCKS5 request failed: connection not allowed by ruleset")]
+    ConnectionNotAllowed,
+    /// SOCKS5 CONNECT failed with `0x03` network unreachable.
+    #[error("SOCKS5 request failed: network unreachable")]
+    NetworkUnreachable,
+    /// SOCKS5 CONNECT failed with `0x04` host unreachable.
+    #[error("SOCKS5 request failed: host unreachable")]
+    HostUnreachable,
+    /// SOCKS5 CONNECT failed with `0x05` connection refused.
+    #[error("SOCKS5 request failed: connection refused")]
+    ConnectionRefused,
+    /// SOCKS5 CONNECT failed with `0x06` TTL expired.
+    #[error("SOCKS5 request failed: TTL expired")]
+    TtlExpired,
+    /// SOCKS5 CONNECT failed with `0x07` command not supported.
+    #[error("SOCKS5 request failed: command not supported")]
+    CommandNotSupported,
+    /// SOCKS5 CONNECT failed with `0x08` address type not supported.
+    #[error("SOCKS5 request failed: address type not supported")]
+    AddressTypeNotSupported,
     /// An address field is invalid or cannot be represented on the wire.
     #[error(transparent)]
     Address(#[from] AddressError),

@@ -2,7 +2,8 @@
 //!
 //! This crate contains framing and header codecs for VLESS, VMess, Trojan,
 //! Shadowsocks legacy AEAD, Shadowsocks 2022 (SIP022), SOCKS4/4a/5 and
-//! HTTP/1.x proxy messages, plus asynchronous SOCKS5/HTTP/VLESS/VMess/Trojan
+//! HTTP/1.x proxy messages, asynchronous SOCKS5/HTTP CONNECT outbound client
+//! helpers, and asynchronous SOCKS5/HTTP/VLESS/VMess/Trojan
 //! and Shadowsocks (legacy AEAD and SIP022) TCP handlers, legacy/SS2022 UDP
 //! server loops and client helpers, Hysteria v2 TCP/UDP (including VMess with
 //! UDP and Mux), VLESS Encryption, pure XTLS Vision primitives and the
@@ -25,6 +26,10 @@ pub mod vless;
 pub mod vmess;
 
 pub use connector::{AsyncStream, BoxStream, Connector, DirectConnector, ProxyError};
+pub use http::{
+    HttpProxyClientConfig, HttpProxyConfigError, HttpProxyError, MAX_HTTP_PROXY_HEAD_BYTES,
+    connect_http_proxy, connect_http_proxy_with_timeout,
+};
 pub use hysteria::{
     HysteriaClientConfig, HysteriaConfigError, HysteriaServerConfig, HysteriaUdpSession,
     HysteriaUser, connect_hysteria, connect_hysteria_udp, connect_hysteria_with_early_data,
@@ -45,6 +50,10 @@ pub use shadowsocks_2022::{
     connect_shadowsocks_2022_with_early_data, connect_shadowsocks_udp_2022,
     connect_shadowsocks_udp_2022_with_config, connect_shadowsocks_udp_2022_with_socket,
     handle_shadowsocks_2022, serve_shadowsocks_2022, serve_shadowsocks_2022_udp,
+};
+pub use socks::{
+    Socks5ClientConfig, SocksClientConfigError, SocksError, connect_socks5,
+    connect_socks5_with_timeout,
 };
 pub use trojan::{
     MAX_REQUEST_HEADER_LEN, TrojanClientConfig, TrojanConfigError, TrojanServerConfig, TrojanUser,
