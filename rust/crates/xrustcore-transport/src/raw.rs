@@ -364,4 +364,8 @@ impl Listener for RawListener {
             }
         }
     }
+
+    async fn close(self: Box<Self>) {
+        self.socket.lock().await.take();
+    }
 }

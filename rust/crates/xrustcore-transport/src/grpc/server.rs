@@ -8,7 +8,10 @@ use http::{
     HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Version,
     header::{CONTENT_TYPE, TE},
 };
-use tokio::sync::{Mutex, mpsc};
+use tokio::{
+    sync::{Mutex, mpsc},
+    task::JoinHandle,
+};
 use xrustcore_core::async_trait;
 use xrustcore_session::CancellationToken;
 
@@ -31,6 +34,7 @@ struct Incoming {
     local: StreamAddr,
     cancel: CancellationToken,
     streams: Arc<Mutex<mpsc::Receiver<Accepted>>>,
+    acceptor: JoinHandle<()>,
 }
 
 impl Drop for Incoming {
@@ -51,6 +55,11 @@ impl Listener for Incoming {
             () = self.cancel.cancelled() => Err(TransportError::Cancelled),
             item = async { self.streams.lock().await.recv().await } => item.unwrap_or(Err(TransportError::Cancelled)),
         }
+    }
+
+    async fn close(mut self: Box<Self>) {
+        self.cancel.cancel();
+        let _ = (&mut self.acceptor).await;
     }
 }
 
@@ -86,16 +95,14 @@ impl StreamListener for Grpc {
             cancel: cancel.clone(),
         };
         let mut raw = raw::listen(ctx, Some(Arc::new(server))).await?;
-        let incoming = Incoming {
-            local: raw.local_addr().clone(),
-            cancel: cancel.clone(),
-            streams: streams.clone(),
-        };
+        let local = raw.local_addr().clone();
+        let cancelled = cancel.clone();
+        let queue = streams.clone();
         // RAW limits concurrent TLS + preface + first request handshakes.
         // The multiplexing acceptor takes ownership of all successful sockets.
-        tokio::spawn(async move {
+        let acceptor = tokio::spawn(async move {
             tokio::select! {
-                () = cancel.cancelled() => (),
+                () = cancelled.cancelled() => (),
                 () = async {
                     loop {
                         if tx.send(raw.accept().await).await.is_err() {
@@ -104,14 +111,19 @@ impl StreamListener for Grpc {
                     }
                 } => (),
             }
-            drop(raw);
+            raw.close().await;
             // Cancel queued, as yet unclaimed RPCs even when the caller
             // retains a cancelled listener without polling accept again.
-            let mut queue = streams.lock().await;
+            let mut queue = queue.lock().await;
             queue.close();
             while queue.try_recv().is_ok() {}
         });
-        Ok(Box::new(incoming))
+        Ok(Box::new(Incoming {
+            local,
+            cancel,
+            streams,
+            acceptor,
+        }))
     }
 }
 

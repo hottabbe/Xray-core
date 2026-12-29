@@ -159,7 +159,13 @@ pub trait Listener: Send {
 
     /// Accepts one connection. Dropping this future leaves the listener usable.
     /// Connections already returned are owned independently of the listener.
-    /// A peer's failed TLS or HTTP handshake is a per-connection error; callers can
-    /// continue accepting on the same listener.
+    /// A peer's failed handshake is a per-connection error; callers can continue
+    /// accepting on the same listener.
     async fn accept(&mut self) -> Result<BoxStream, TransportError>;
+
+    /// Close the listening socket and wait for any background acceptor.
+    /// Previously accepted streams remain independently owned.
+    async fn close(self: Box<Self>) {
+        drop(self);
+    }
 }

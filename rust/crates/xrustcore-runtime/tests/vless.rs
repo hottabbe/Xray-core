@@ -14,7 +14,9 @@ use xrustcore_proto::{
     TypedMessage,
     xray::{
         app::proxyman::ReceiverConfig,
-        transport::internet::{TransportConfig, httpupgrade, tls, websocket},
+        transport::internet::{
+            TransportConfig, grpc::encoding::Config as GrpcConfig, httpupgrade, tls, websocket,
+        },
     },
 };
 use xrustcore_proxy::{
@@ -24,7 +26,8 @@ use xrustcore_proxy::{
 use xrustcore_runtime::Runtime;
 use xrustcore_session::CancellationToken;
 use xrustcore_transport::{
-    BoxStream, DialContext, ListenContext, StreamConfig, TransportError, TransportRegistry,
+    BoxStream, DialContext, ListenContext, MemoryStreamConfig, StreamAddr, StreamConfig,
+    TransportError, TransportRegistry,
 };
 
 const ID: &str = "66ad4540-b58c-4ad2-9926-ea63445a9b57";
@@ -517,11 +520,249 @@ async fn socks_inbound_over_websocket_and_freedom_over_httpupgrade() {
     .unwrap();
 }
 
+fn grpc_json(service: &str, multi: bool) -> Value {
+    json!({
+        "network": "grpc",
+        "grpcSettings": {
+            "serviceName": service, "multiMode": multi, "authority": "grpc.test",
+            "idle_timeout": 30, "health_check_timeout": 5, "permit_without_stream": true,
+            "initial_windows_size": 131072, "user_agent": "runtime-grpc-test"
+        }
+    })
+}
+
+fn grpc_proto(service: &str, multi: bool, key: Option<&CertifiedKey<KeyPair>>) -> StreamConfig {
+    let mut stream = StreamConfig {
+        protocol_name: "grpc".into(),
+        transport_settings: vec![TransportConfig {
+            protocol_name: "grpc".into(),
+            settings: Some(TypedMessage::pack(&GrpcConfig {
+                service_name: service.into(),
+                multi_mode: multi,
+                ..GrpcConfig::default()
+            })),
+        }],
+        ..StreamConfig::default()
+    };
+    if let Some(key) = key {
+        let tls = tls_client(key);
+        stream.security_type.clone_from(&tls.r#type);
+        stream.security_settings.push(tls);
+    }
+    stream
+}
+
+async fn grpc_vless_inbound(secure: bool) {
+    let key = identity();
+    let service = "/runtime/grpc/Single|Multi";
+    let mut config = inbound("grpc", "vless");
+    config["streamSettings"] = grpc_json(service, secure);
+    if secure {
+        config["streamSettings"]["security"] = json!("tls");
+        config["streamSettings"]["tlsSettings"] = tls_server(&key)["tlsSettings"].clone();
+    }
+    let runtime = runtime(json!({
+        "inbounds": [config], "outbounds": [{"protocol": "freedom"}]
+    }));
+    runtime.start().await.unwrap();
+    let bound = &runtime.local_addrs()[0];
+    assert_eq!(bound.tag, "grpc");
+    let proxy = bound.addr;
+    let endpoint: Destination = proxy.to_string().parse().unwrap();
+
+    let mut stalled = TcpStream::connect(proxy).await.unwrap();
+    let mut malformed = TcpStream::connect(proxy).await.unwrap();
+    malformed
+        .write_all(b"not a TLS or HTTP/2 handshake\r\n")
+        .await
+        .unwrap();
+    malformed.shutdown().await.unwrap();
+    let _ = malformed.read_to_end(&mut Vec::new()).await;
+
+    let mut wrong = transport_dial(proxy, grpc_proto("wrong", secure, secure.then_some(&key)))
+        .await
+        .unwrap();
+    let error = wrong.read(&mut [0]).await.unwrap_err();
+    assert!(
+        matches!(
+            error
+                .get_ref()
+                .and_then(|error| error.downcast_ref::<TransportError>()),
+            Some(TransportError::GrpcStatus { code: 12, .. })
+        ),
+        "{error}"
+    );
+    if secure {
+        assert!(matches!(
+            transport_dial(proxy, grpc_proto(service, true, Some(&identity()))).await,
+            Err(TransportError::TlsHandshake(_))
+        ));
+    }
+
+    let registry = TransportRegistry::new();
+    let cancel = CancellationToken::new();
+    let stream: Arc<MemoryStreamConfig> = Arc::new(
+        grpc_proto(service, secure, secure.then_some(&key))
+            .try_into()
+            .unwrap(),
+    );
+    let dial = || {
+        registry.dial(DialContext::new(
+            endpoint.clone(),
+            stream.clone(),
+            cancel.clone(),
+        ))
+    };
+    let (a, b) = tokio::join!(dial(), dial());
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let (Some(StreamAddr::Ip(a_local)), Some(StreamAddr::Ip(b_local))) =
+        (a.local_addr().unwrap(), b.local_addr().unwrap())
+    else {
+        panic!("expected TCP addresses for both RPCs");
+    };
+    assert_eq!(a_local, b_local);
+    if secure {
+        assert_eq!(a.tls_info().unwrap().alpn, Some(b"h2".as_slice()));
+    }
+    let origin = listener().await;
+    let target: Destination = origin.local_addr().unwrap().to_string().parse().unwrap();
+    let (a, b) = tokio::join!(
+        vless_dial(a, ID, target.clone()),
+        vless_dial(b, OTHER_ID, target)
+    );
+    tokio::join!(
+        echo(origin, 2),
+        round_trip(a, b"first"),
+        round_trip(b, b"second")
+    );
+
+    let mut pending = dial().await.unwrap();
+    let origin = listener().await;
+    let mut active = vless_dial(
+        dial().await.unwrap(),
+        ID,
+        origin.local_addr().unwrap().to_string().parse().unwrap(),
+    )
+    .await;
+    let (mut target, _) = origin.accept().await.unwrap();
+    runtime.shutdown().await.unwrap();
+    assert!(runtime.local_addrs().is_empty());
+    TcpListener::bind(proxy).await.unwrap();
+    // A plaintext peer may already have the server's HTTP/2 SETTINGS queued.
+    let _ = stalled.read_to_end(&mut Vec::new()).await;
+    for result in [pending.read(&mut [0]).await, active.read(&mut [0]).await] {
+        assert!(matches!(result, Ok(0) | Err(_)), "{result:?}");
+    }
+    assert_eq!(target.read(&mut [0]).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn vless_grpc_inbound_plain_and_tls_multiplex_half_close_and_shutdown() {
+    timeout(LIMIT, async {
+        grpc_vless_inbound(false).await;
+        grpc_vless_inbound(true).await;
+    })
+    .await
+    .unwrap();
+}
+
+async fn grpc_vless_outbound(secure: bool) {
+    let key = identity();
+    let service = "runtime/tunnel";
+    let mut incoming = inbound("grpc", "vless");
+    incoming["streamSettings"] = grpc_json(service, false);
+    if secure {
+        incoming["streamSettings"]["security"] = json!("tls");
+        incoming["streamSettings"]["tlsSettings"] = tls_server(&key)["tlsSettings"].clone();
+        incoming["streamSettings"]["tlsSettings"]["alpn"] = json!(["h2"]);
+    }
+    let remote = runtime(json!({
+        "inbounds": [incoming], "outbounds": [{"protocol": "freedom"}]
+    }));
+    remote.start().await.unwrap();
+    let mut tunnel = outbound(remote.local_addrs()[0].addr);
+    tunnel["streamSettings"] = grpc_json(service, secure);
+    if secure {
+        tunnel["settings"]["address"] = json!("endpoint.test");
+        tunnel["streamSettings"]["security"] = json!("tls");
+        tunnel["streamSettings"]["sockopt"] = json!({"domainStrategy": "ForceIP"});
+        tunnel["streamSettings"]["tlsSettings"] = json!({
+            "serverName": NAME, "disableSystemRoot": true, "alpn": ["h2"],
+            "certificates": [{"usage": "verify",
+                "certificate": key.cert.pem().lines().collect::<Vec<_>>()}]
+        });
+    }
+    let mut http = inbound("http", "http");
+    http["streamSettings"] = grpc_json("local-http", false);
+    let local = runtime(json!({
+        "inbounds": [inbound("socks", "socks"), http], "outbounds": [tunnel],
+        "dns": {"hosts": {"endpoint.test": "127.0.0.1"}}
+    }));
+    local.start().await.unwrap();
+    let addrs = local.local_addrs();
+    let origin = listener().await;
+    let addr = origin.local_addr().unwrap();
+    let socks = async {
+        let (stream, status) = socks_dial(addrs[0].addr, addr.to_string().parse().unwrap()).await;
+        assert_eq!(status, Socks5ReplyCode::Success);
+        round_trip(stream, b"socks -> VLESS/gRPC").await;
+    };
+    let http = async {
+        let stream = transport_dial(addrs[1].addr, grpc_proto("local-http", false, None))
+            .await
+            .unwrap();
+        let mut http = BufReader::new(stream);
+        http.write_all(format!("CONNECT {addr} HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        http.flush().await.unwrap();
+        let mut line = String::new();
+        http.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("HTTP/1.1 200 "), "{line:?}");
+        while line != "\r\n" {
+            line.clear();
+            assert_ne!(http.read_line(&mut line).await.unwrap(), 0);
+        }
+        round_trip(http, b"HTTP CONNECT/gRPC -> VLESS/gRPC").await;
+    };
+    tokio::join!(echo(origin, 2), socks, http);
+    local.shutdown().await.unwrap();
+    remote.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn vless_grpc_outbound_from_socks_and_http_plain_and_tls() {
+    timeout(LIMIT, async {
+        grpc_vless_outbound(false).await;
+        grpc_vless_outbound(true).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn grpc_tls_listener_requires_a_certificate() {
+    let mut incoming = inbound("grpc", "vless");
+    incoming["streamSettings"] = grpc_json("tls", false);
+    incoming["streamSettings"]["security"] = json!("tls");
+    incoming["streamSettings"]["tlsSettings"] = json!({"alpn": ["h2"]});
+    let runtime = runtime(json!({
+        "inbounds": [incoming], "outbounds": [{"protocol": "freedom"}]
+    }));
+    let error = runtime.start().await.unwrap_err().to_string();
+    assert!(error.contains("certificate"), "{error}");
+    assert!(runtime.local_addrs().is_empty());
+}
+
 #[test]
-fn malformed_upgrade_settings_fail_before_start() {
-    for network in ["ws", "httpupgrade"] {
+fn malformed_transport_settings_fail_before_start() {
+    for network in ["ws", "httpupgrade", "grpc"] {
         let mut inbound = inbound("bad", "vless");
-        inbound["streamSettings"] = upgrade_json(network, "tunnel", NAME);
+        inbound["streamSettings"] = if network == "grpc" {
+            grpc_json("tunnel", false)
+        } else {
+            upgrade_json(network, "tunnel", NAME)
+        };
         let built = build_config_with_env(&ConfigValue::Json(json!({
             "inbounds": [inbound], "outbounds": [{"protocol": "freedom"}]
         })))
@@ -559,6 +800,34 @@ fn malformed_upgrade_settings_fail_before_start() {
         .to_string();
         assert!(error.contains(expected), "{error}");
     }
+}
+
+#[test]
+fn invalid_grpc_config_is_rejected_before_start() {
+    for (field, value, expected) in [
+        ("user_agent", "invalid\r\nheader", "invalid gRPC user-agent"),
+        ("authority", "bad/authority", "invalid gRPC authority"),
+    ] {
+        let mut outgoing = outbound("127.0.0.1:12345".parse().unwrap());
+        outgoing["streamSettings"] = grpc_json("tunnel", false);
+        outgoing["streamSettings"]["grpcSettings"][field] = json!(value);
+        let error = Runtime::from_config_value(&ConfigValue::Json(json!({
+            "outbounds": [outgoing]
+        })))
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(error.contains(expected), "{error}");
+    }
+    let mut incoming = inbound("grpc", "vless");
+    incoming["streamSettings"] = json!({"network": "gun"});
+    let error = Runtime::from_config_value(&ConfigValue::Json(json!({
+        "inbounds": [incoming], "outbounds": [{"protocol": "freedom"}]
+    })))
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(error.contains("unknown transport protocol"), "{error}");
 }
 
 #[tokio::test]

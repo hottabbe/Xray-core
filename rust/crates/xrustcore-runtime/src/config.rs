@@ -513,10 +513,9 @@ fn plain_vless_encryption(value: &str) -> SettingsResult<()> {
 fn parse_stream(config: Option<StreamConfig>, inbound: bool) -> SettingsResult<MemoryStreamConfig> {
     let config = config.unwrap_or_default();
     let protocol = unified_protocol_name(&config.protocol_name);
-    if !matches!(protocol, "raw" | "websocket" | "httpupgrade") {
+    if !matches!(protocol, "raw" | "websocket" | "httpupgrade" | "grpc") {
         return Err(TransportError::UnsupportedTransport(protocol.to_owned()).into());
     }
-    let upgrade = protocol != "raw";
     let mut stream = MemoryStreamConfig::try_from(config)?;
     match stream.security_type {
         SecurityType::None => {}
@@ -535,8 +534,10 @@ fn parse_stream(config: Option<StreamConfig>, inbound: bool) -> SettingsResult<M
     if !stream.finalmask.tcp.is_empty() || !stream.finalmask.udp.is_empty() {
         return Err("unsupported stream FinalMask".into());
     }
-    if upgrade {
-        stream.validate_upgrade_settings()?;
+    match stream.protocol_name.as_str() {
+        "websocket" | "httpupgrade" => stream.validate_upgrade_settings()?,
+        "grpc" => stream.validate_grpc_settings()?,
+        _ => {}
     }
     if let Some(TransportSettings::Raw(raw)) = &stream.transport_settings {
         if raw.accept_proxy_protocol {
@@ -564,7 +565,7 @@ fn parse_stream(config: Option<StreamConfig>, inbound: bool) -> SettingsResult<M
             v6only: inbound && socket.v6only,
             ..SocketConfig::default()
         };
-        if upgrade {
+        if stream.protocol_name != "raw" {
             supported.trusted_x_forwarded_for = socket.trusted_x_forwarded_for.clone();
         }
         if *socket != supported {

@@ -76,6 +76,18 @@ struct Settings {
     user_agent: HeaderValue,
 }
 
+impl MemoryStreamConfig {
+    /// Validate the selected gRPC payload without dialing or binding.
+    pub fn validate_grpc_settings(&self) -> Result<(), TransportError> {
+        if self.protocol_name != "grpc" {
+            return Err(TransportError::UnsupportedTransport(
+                self.protocol_name.clone(),
+            ));
+        }
+        Settings::parse(self).map(|_| ())
+    }
+}
+
 impl Settings {
     fn parse(config: &MemoryStreamConfig) -> Result<Self, TransportError> {
         let config: Config = match &config.transport_settings {

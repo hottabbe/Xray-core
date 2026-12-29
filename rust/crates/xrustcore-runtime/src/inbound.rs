@@ -60,7 +60,7 @@ pub(crate) struct InboundConfig {
 
 pub(crate) struct Listeners {
     inbounds: Vec<Arc<InboundConfig>>,
-    dispatcher: Arc<Dispatcher>,
+    dispatcher: Mutex<Option<Arc<Dispatcher>>>,
     log: Mutex<Option<LogConfig>>,
     cancel: CancellationToken,
     addresses: Mutex<Vec<BoundInbound>>,
@@ -71,7 +71,7 @@ impl Listeners {
     pub(crate) fn new(config: RuntimeConfig, cancel: CancellationToken) -> Self {
         Self {
             inbounds: config.inbounds,
-            dispatcher: config.dispatcher,
+            dispatcher: Mutex::new(Some(config.dispatcher)),
             log: Mutex::new(Some(config.log)),
             cancel,
             addresses: Mutex::default(),
@@ -90,6 +90,13 @@ impl Listeners {
 #[async_trait]
 impl Component for Listeners {
     async fn start(&self) -> ComponentResult {
+        // The running tasks own the dispatcher, including its outbound gRPC pool.
+        let dispatcher = self
+            .dispatcher
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .ok_or("proxy listeners already started")?;
         let mut listeners = Vec::new();
         let mut addresses = Vec::new();
         for inbound in &self.inbounds {
@@ -100,17 +107,12 @@ impl Component for Listeners {
                     self.cancel.clone(),
                 );
                 ctx.handshake_timeout = inbound.protocol.handshake_timeout();
-                let listener = self
-                    .dispatcher
-                    .transports
-                    .listen(ctx)
-                    .await
-                    .map_err(|error| {
-                        format!(
-                            "inbound {:?}: could not bind {endpoint}: {error}",
-                            inbound.tag
-                        )
-                    })?;
+                let listener = dispatcher.transports.listen(ctx).await.map_err(|error| {
+                    format!(
+                        "inbound {:?}: could not bind {endpoint}: {error}",
+                        inbound.tag
+                    )
+                })?;
                 let addr = match listener.local_addr() {
                     StreamAddr::Ip(addr) => *addr,
                     #[cfg(unix)]
@@ -136,7 +138,7 @@ impl Component for Listeners {
             tasks.spawn(accept_loop(
                 listener,
                 inbound,
-                self.dispatcher.clone(),
+                dispatcher.clone(),
                 logger.clone(),
                 self.cancel.clone(),
             ));
@@ -191,7 +193,9 @@ async fn accept_loop(
                     Err(error @ (TransportError::TlsHandshake(_)
                         | TransportError::TimedOut(_)
                         | TransportError::Upgrade(_)
-                        | TransportError::HttpStatus(_))) => {
+                        | TransportError::HttpStatus(_)
+                        | TransportError::Http2(_)
+                        | TransportError::Grpc(_))) => {
                         let _ = logger.log(Level::Debug, format_args!("inbound {:?} accept: {error}", inbound.tag));
                     }
                     Err(error) => {
@@ -205,7 +209,7 @@ async fn accept_loop(
             }
         }
     }
-    drop(listener);
+    listener.close().await;
     if timeout(SHUTDOWN_TIMEOUT, async {
         while connections.join_next().await.is_some() {}
     })
