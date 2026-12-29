@@ -19,6 +19,7 @@ publish = false
 
 [workspace.dependencies]
 xrustcore-core = { path = "crates/xrustcore-core" }
+xrustcore-net = { path = "crates/xrustcore-net" }
 
 # Reserved for M1. Members opt in to dependencies and features as needed.
 bytes = "1"
@@ -29,6 +30,7 @@ serde_json = "1"
 smallvec = "1"
 thiserror = "2"
 tokio = "1"
+tokio-util = "0.7"
 tracing = "0.1"
 
 [workspace.lints.cargo]
