@@ -39,6 +39,25 @@ impl Uuid {
         self.0
     }
 
+    /// Returns a copy matching Go `vless.ProcessUUID`: bytes 6 and 7 are zeroed.
+    ///
+    /// Go's VLESS validator keys users by this processed form, allowing the
+    /// bytes 6–7 of the wire UUID to carry the `VlessRoute` value.
+    pub const fn processed(self) -> Self {
+        let mut bytes = self.0;
+        bytes[6] = 0;
+        bytes[7] = 0;
+        Self(bytes)
+    }
+
+    /// Returns the `VlessRoute` value carried in raw UUID bytes 6 and 7.
+    ///
+    /// The two bytes are interpreted as a big-endian port, matching Go
+    /// `net.PortFromBytes(userSentID[6:8])`.
+    pub const fn route(self) -> u16 {
+        u16::from_be_bytes([self.0[6], self.0[7]])
+    }
+
     /// Parses canonical or compact hexadecimal UUID text.
     ///
     /// Uppercase hex digits are accepted and normalized by [`fmt::Display`] to
@@ -113,6 +132,30 @@ impl fmt::Display for Uuid {
             bytes[14],
             bytes[15],
         )
+    }
+}
+
+impl From<[u8; 16]> for Uuid {
+    fn from(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl From<Uuid> for [u8; 16] {
+    fn from(uuid: Uuid) -> Self {
+        uuid.into_bytes()
+    }
+}
+
+impl From<xrustcore_util::Uuid> for Uuid {
+    fn from(uuid: xrustcore_util::Uuid) -> Self {
+        Self(*uuid.as_bytes())
+    }
+}
+
+impl From<Uuid> for xrustcore_util::Uuid {
+    fn from(uuid: Uuid) -> Self {
+        Self::from_bytes(uuid.into_bytes())
     }
 }
 

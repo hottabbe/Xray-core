@@ -57,4 +57,6 @@ pub enum ProxyError {
     Socks(#[from] crate::socks::SocksError),
     #[error(transparent)]
     Http(#[from] crate::http::HttpError),
+    #[error(transparent)]
+    Vless(#[from] crate::vless::VlessError),
 }
