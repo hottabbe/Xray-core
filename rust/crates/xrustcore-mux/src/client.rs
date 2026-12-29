@@ -66,11 +66,11 @@ impl<S> MuxClient<S> {
                 return Err(error);
             }
         };
-        if let Err(error) = self.carrier.send_frame_bytes(bytes).await {
-            self.carrier.remove_session(id, &entry);
-            return Err(error);
-        }
-        Ok(MuxStream::new(id, Arc::clone(&self.carrier), entry, rx))
+        // Own the registration before waiting for write-queue capacity:
+        // callers may cancel admission while the carrier is backpressured.
+        let stream = MuxStream::new(id, Arc::clone(&self.carrier), entry, rx);
+        self.carrier.send_frame_bytes(bytes).await?;
+        Ok(stream)
     }
 
     /// Immediately closes the carrier, all streams and background tasks.

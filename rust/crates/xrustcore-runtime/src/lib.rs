@@ -6,6 +6,7 @@ mod dns;
 mod dokodemo;
 mod geo;
 mod inbound;
+mod mux_pool;
 mod routing;
 mod stats;
 

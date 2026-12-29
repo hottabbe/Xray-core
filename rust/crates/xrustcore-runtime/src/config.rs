@@ -50,6 +50,7 @@ use crate::{
     dokodemo::Dokodemo,
     geo::GeoAssets,
     inbound::{InboundConfig, Protocol, SocksUdpSettings},
+    mux_pool::MuxPool,
     routing,
     stats::Traffic,
 };
@@ -519,6 +520,7 @@ fn parse_vless_inbound(
     if let Some(timeout) = handshake(policy, 0) {
         server.handshake_timeout = timeout;
     }
+    server.mux.connect_timeout = Some(server.handshake_timeout);
     Ok(Protocol::Vless { server, decryption })
 }
 
@@ -528,12 +530,11 @@ fn parse_vless_outbound(
     stream: MemoryStreamConfig,
     policy: Option<&app::policy::Config>,
 ) -> SettingsResult<OutboundHandler> {
-    if config
+    let mux = config
         .multiplex
-        .is_some_and(|mux| mux.max_inner_conns != 0 || mux.xudp_max_inner_conns != 0)
-    {
-        return Err("unsupported VLESS multiplex".into());
-    }
+        .map(parse_vless_multiplex)
+        .transpose()?
+        .flatten();
     let server = config.vnext.ok_or("missing VLESS server (vnext)")?;
     let address = parse_address(server.address.ok_or("missing VLESS server address")?)?;
     let port = Port::try_from(server.port)?;
@@ -559,7 +560,46 @@ fn parse_vless_outbound(
         stream: Arc::new(stream),
         client,
         encryption,
+        mux,
     })
+}
+
+fn parse_vless_multiplex(config: vless::Multiplex) -> SettingsResult<Option<Box<MuxPool>>> {
+    let max_streams = u32::try_from(config.max_inner_conns)
+        .map_err(|_| "VLESS multiplex maxInnerConns must be non-negative")?;
+    let max_reuse = u32::try_from(config.max_reuse_times)
+        .map_err(|_| "VLESS multiplex maxReuseTimes must be non-negative")?;
+    if config.xudp_max_inner_conns < 0 || config.xudp_max_reuse_times < 0 {
+        return Err("VLESS multiplex XUDP limits must be non-negative".into());
+    }
+    if !matches!(
+        config.xudp_proxy_udp443.as_str(),
+        "" | "reject" | "allow" | "skip"
+    ) {
+        return Err(format!(
+            "invalid VLESS multiplex xudpProxyUDP443 {:?}",
+            config.xudp_proxy_udp443
+        )
+        .into());
+    }
+    if config.xudp_max_inner_conns > 0 {
+        if config.hray_no_udp_mux {
+            return Err(
+                "VLESS multiplex hrayNoUdpMux cannot be combined with xudpMaxInnerConns".into(),
+            );
+        }
+        return Err("unsupported VLESS multiplex XUDP pool (xudpMaxInnerConns)".into());
+    }
+    // UDP is outside the runtime's VLESS outbound path, so hrayNoUdpMux
+    // and UDP/443 policy do not affect TCP mux admission.
+    // Schema Build supplies 1024 for text. In a raw proto, zero disables
+    // the reuse limit; the wire session ID still bounds the carrier.
+    let max_reuse = if max_reuse == 0 {
+        u32::from(u16::MAX)
+    } else {
+        max_reuse
+    };
+    Ok((max_streams != 0).then(|| Box::new(MuxPool::new(max_streams, max_reuse))))
 }
 
 fn vless_account(user: &User) -> SettingsResult<vless::Account> {

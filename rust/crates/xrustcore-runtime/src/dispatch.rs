@@ -19,13 +19,14 @@ use xrustcore_proxy::{
     vless::{
         VlessClientConfig, connect_vless,
         encryption::{Client, EncryptionError},
+        mux::connect_vless_mux_optimistic,
     },
 };
 use xrustcore_router::{RouteContext, Router};
 use xrustcore_session::Inbound;
 use xrustcore_transport::{DialContext, MemoryStreamConfig, TransportRegistry};
 
-use crate::stats::Traffic;
+use crate::{mux_pool::MuxPool, stats::Traffic};
 
 pub(crate) enum OutboundHandler {
     Freedom {
@@ -40,6 +41,7 @@ pub(crate) enum OutboundHandler {
         stream: Arc<MemoryStreamConfig>,
         client: VlessClientConfig,
         encryption: Option<Client>,
+        mux: Option<Box<MuxPool>>,
     },
     Blackhole,
 }
@@ -159,6 +161,17 @@ impl Dispatcher {
         ctx.resolved_addr = resolved_addr;
         Ok(self.transports.dial(ctx).await.map_err(io::Error::other)?)
     }
+
+    pub(crate) async fn shutdown(&self) {
+        for outbound in &self.outbounds {
+            if let OutboundHandler::Vless {
+                mux: Some(pool), ..
+            } = &outbound.handler
+            {
+                pool.shutdown().await;
+            }
+        }
+    }
 }
 
 pub(crate) struct RoutedConnector {
@@ -215,10 +228,11 @@ impl Connector for RoutedConnector {
                 stream,
                 client,
                 encryption,
+                mux,
             } => {
                 self.log(&target, outbound, AccessStatus::Accepted, None);
-                let resolved_addr = self.dispatcher.resolve_endpoint(server, *strategy).await?;
-                let connect = |target| async {
+                let dial = || async {
+                    let resolved_addr = self.dispatcher.resolve_endpoint(server, *strategy).await?;
                     let stream = self
                         .dispatcher
                         .connect_stream(
@@ -228,19 +242,26 @@ impl Connector for RoutedConnector {
                             self.cancel.clone(),
                         )
                         .await?;
-                    let stream: BoxStream = if let Some(encryption) = encryption {
+                    if let Some(encryption) = encryption {
                         let encrypted =
                             timeout(client.handshake_timeout, encryption.handshake(stream))
                                 .await
                                 .map_err(|_| ProxyError::Timeout("VLESS encryption handshake"))?
                                 .map_err(io::Error::from)?;
-                        Box::new(encrypted)
+                        Ok::<BoxStream, ProxyError>(Box::new(encrypted))
                     } else {
-                        stream
-                    };
-                    connect_vless(stream, client, target).await
+                        Ok(stream)
+                    }
                 };
-                match connect(target.clone()).await {
+                if let Some(pool) = mux {
+                    let stream = pool
+                        .open(target, &self.cancel, |options| async {
+                            connect_vless_mux_optimistic(dial().await?, client, options).await
+                        })
+                        .await?;
+                    return Ok(outbound.traffic.wrap(stream));
+                }
+                match connect_vless(dial().await?, client, target.clone()).await {
                     Err(ProxyError::Io(error))
                         if matches!(
                             error
@@ -251,7 +272,7 @@ impl Connector for RoutedConnector {
                     {
                         // The client has discarded the rejected ticket. Only the VLESS
                         // header was sent, so a fresh transport can retry before relay.
-                        connect(target).await?
+                        connect_vless(dial().await?, client, target).await?
                     }
                     result => result?,
                 }
