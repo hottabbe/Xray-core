@@ -1,4 +1,4 @@
-//! Byte-stream transports built on Tokio. RAW supports TCP and Unix sockets.
+//! Byte-stream transports built on Tokio. RAW supports TCP and Unix sockets with optional TLS.
 
 mod config;
 pub mod raw;
@@ -35,17 +35,23 @@ pub enum TransportError {
     UnsupportedNetwork(Network),
     #[error("dialerProxy {0:?} requires outbound redirection, which is not supported")]
     UnsupportedDialerProxy(String),
-    #[error("unsupported RAW setting: {0}")]
+    #[error("unsupported transport setting: {0}")]
     UnsupportedSetting(&'static str),
     #[error("invalid stream configuration: {0}")]
     InvalidConfig(&'static str),
+    #[error("invalid TLS certificate or key: {0}")]
+    Certificate(String),
+    #[error("TLS handshake failed: {0}")]
+    TlsHandshake(#[source] io::Error),
+    #[error("transport task failed: {0}")]
+    Task(#[from] tokio::task::JoinError),
     #[error("invalid stream address: {0}")]
     InvalidAddress(#[from] AddressError),
     #[error(transparent)]
     TypedMessage(#[from] TypedMessageError),
     #[error("transport operation cancelled")]
     Cancelled,
-    #[error("dial timed out after {0:?}")]
+    #[error("transport operation timed out after {0:?}")]
     TimedOut(Duration),
     #[error(transparent)]
     Socket(SocketError),

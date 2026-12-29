@@ -1,0 +1,694 @@
+use std::{fs, net::SocketAddr, sync::Arc, time::Duration};
+
+use rcgen::{
+    BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, generate_simple_self_signed,
+};
+use ring::digest::{SHA256, digest};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    time::timeout,
+};
+use xrustcore_proto::{
+    TypedMessage,
+    xray::transport::internet::tls::{Certificate, Config, certificate::Usage},
+};
+use xrustcore_session::CancellationToken;
+use xrustcore_transport::{
+    BoxStream, DialContext, ListenContext, Listener, MemoryStreamConfig, SecurityType, StreamAddr,
+    StreamConfig, TransportError, TransportRegistry,
+    tls::{PeerVerification, SecurityLayer, TlsSecurity, TlsVersion},
+};
+
+const NAME: &str = "transport.test";
+const LIMIT: Duration = Duration::from_secs(5);
+type StreamResult = Result<BoxStream, TransportError>;
+
+fn trust(der: &[u8]) -> Certificate {
+    Certificate {
+        usage: Usage::AuthorityVerify.into(),
+        certificate: der.to_vec(),
+        ..Default::default()
+    }
+}
+
+fn self_signed(name: &str) -> (Certificate, Certificate) {
+    let pair = generate_simple_self_signed(vec![name.into()]).unwrap();
+    let identity = Certificate {
+        certificate: pair.cert.pem().into_bytes(),
+        key: pair.signing_key.serialize_pem().into_bytes(),
+        ..Default::default()
+    };
+    (identity, trust(pair.cert.der()))
+}
+
+fn issued(name: &str) -> (Certificate, Certificate) {
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().unwrap();
+    let ca = params.self_signed(&ca_key).unwrap();
+    let key = KeyPair::generate().unwrap();
+    let leaf = CertificateParams::new(vec![name.into()])
+        .unwrap()
+        .signed_by(&key, &Issuer::new(params, ca_key))
+        .unwrap();
+    let identity = Certificate {
+        certificate: (leaf.pem() + &ca.pem()).into_bytes(),
+        key: key.serialize_der(),
+        ..Default::default()
+    };
+    (identity, trust(ca.der()))
+}
+
+fn server(identity: Certificate) -> Config {
+    Config {
+        certificate: vec![identity],
+        ..Default::default()
+    }
+}
+
+fn client(roots: Vec<Certificate>) -> Config {
+    Config {
+        server_name: NAME.into(),
+        certificate: roots,
+        disable_system_root: true,
+        ..Default::default()
+    }
+}
+
+fn memory(config: &Config) -> MemoryStreamConfig {
+    let settings = TypedMessage::pack(config);
+    MemoryStreamConfig::try_from(StreamConfig {
+        security_type: settings.r#type.clone(),
+        security_settings: vec![settings],
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+fn listen_ctx(config: MemoryStreamConfig) -> ListenContext {
+    ListenContext::new(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::new(config),
+        CancellationToken::new(),
+    )
+}
+
+async fn listen(config: &Config) -> Box<dyn Listener> {
+    TransportRegistry::new()
+        .listen(listen_ctx(memory(config)))
+        .await
+        .unwrap()
+}
+
+fn tcp(addr: &StreamAddr) -> SocketAddr {
+    match addr {
+        StreamAddr::Ip(addr) => *addr,
+        #[cfg(unix)]
+        StreamAddr::Unix(_) => panic!("expected TCP"),
+    }
+}
+
+fn dial_ctx(addr: SocketAddr, config: Arc<MemoryStreamConfig>) -> DialContext {
+    DialContext::new(
+        addr.to_string().parse().unwrap(),
+        config,
+        CancellationToken::new(),
+    )
+}
+
+async fn pair(
+    listener: &mut dyn Listener,
+    config: Arc<MemoryStreamConfig>,
+) -> (StreamResult, StreamResult) {
+    let ctx = dial_ctx(tcp(listener.local_addr()), config);
+    timeout(LIMIT, async {
+        let registry = TransportRegistry::new();
+        tokio::join!(registry.dial(ctx), listener.accept())
+    })
+    .await
+    .unwrap()
+}
+
+async fn handshake(listener: &mut dyn Listener, config: &Config) -> (BoxStream, BoxStream) {
+    let (client, server) = pair(listener, Arc::new(memory(config))).await;
+    (client.unwrap(), server.unwrap())
+}
+
+async fn exchange(mut client: BoxStream, mut server: BoxStream) {
+    timeout(LIMIT, async {
+        let mut bytes = [0; 4];
+        client.write_all(b"ping").await.unwrap();
+        client.flush().await.unwrap();
+        server.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"ping");
+        server.write_all(b"pong").await.unwrap();
+        server.flush().await.unwrap();
+        let (mut reader, mut writer) = client.split();
+        reader.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"pong");
+        writer.shutdown().await.unwrap();
+        assert_eq!(server.read(&mut bytes).await.unwrap(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn raw_keeps_logical_domain_metadata_default_alpn_and_shutdown() {
+    let (identity, root) = self_signed(NAME);
+    let mut listener = listen(&server(identity)).await;
+    let bound = tcp(listener.local_addr());
+    let mut config = client(vec![root]);
+    config.server_name.clear();
+    config.fingerprint = "yandex".into();
+    let mut ctx = DialContext::new(
+        format!("{NAME}:{}", bound.port()).parse().unwrap(),
+        Arc::new(memory(&config)),
+        CancellationToken::new(),
+    );
+    ctx.resolved_addr = Some(bound.ip());
+    let registry = TransportRegistry::new();
+    let (c, s) = tokio::try_join!(registry.dial(ctx), listener.accept()).unwrap();
+    let info = c.tls_info().unwrap();
+    assert_eq!(info.version, TlsVersion::Tls13);
+    assert_eq!(info.alpn, Some(b"h2".as_slice()));
+    assert_eq!(s.tls_info().unwrap().server_name, Some(NAME));
+    assert_eq!(tcp(&c.peer_addr().unwrap().unwrap()), bound);
+    assert_eq!(tcp(&s.local_addr().unwrap().unwrap()), bound);
+    assert_eq!(
+        tcp(&s.peer_addr().unwrap().unwrap()),
+        tcp(&c.local_addr().unwrap().unwrap())
+    );
+    drop(listener);
+    exchange(c, s).await;
+}
+
+#[tokio::test]
+async fn security_layer_wraps_tcp_with_pem_files_and_ip_without_sni() {
+    let (identity, root) = self_signed("127.0.0.1");
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("cert.pem");
+    let key = dir.path().join("key.pem");
+    fs::write(&cert, &identity.certificate).unwrap();
+    fs::write(&key, &identity.key).unwrap();
+    let server = server(Certificate {
+        certificate_path: cert.to_string_lossy().into_owned(),
+        key_path: key.to_string_lossy().into_owned(),
+        ..Default::default()
+    });
+    let mut config = client(vec![root]);
+    config.server_name.clear();
+    config.next_protocol = vec!["http/1.1".into()];
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ctx = dial_ctx(addr, Arc::new(memory(&config)));
+    let incoming = listen_ctx(memory(&server));
+    let (c, (s, _)) = tokio::try_join!(TcpStream::connect(addr), listener.accept()).unwrap();
+    let (c, s) = tokio::try_join!(
+        TlsSecurity.connect(Box::new(c), &ctx),
+        TlsSecurity.accept(Box::new(s), &incoming),
+    )
+    .unwrap();
+    let info = s.tls_info().unwrap();
+    assert_eq!(info.server_name, None);
+    assert_eq!(info.alpn, Some(b"http/1.1".as_slice()));
+    exchange(c, s).await;
+}
+
+#[tokio::test]
+async fn inline_der_and_go_mislabeled_pkcs8() {
+    let pair = generate_simple_self_signed(vec![NAME.into()]).unwrap();
+    let der = pair.cert.der().to_vec();
+    for key in [
+        pair.signing_key.serialize_der(),
+        pair.signing_key
+            .serialize_pem()
+            .replace("PRIVATE KEY", "RSA PRIVATE KEY")
+            .into_bytes(),
+    ] {
+        let mut listener = listen(&server(Certificate {
+            certificate: der.clone(),
+            key,
+            ..Default::default()
+        }))
+        .await;
+        let (c, s) = handshake(&mut *listener, &client(vec![trust(&der)])).await;
+        exchange(c, s).await;
+    }
+}
+
+#[tokio::test]
+async fn unknown_ca_and_wrong_name_fail_even_for_standard_go_fingerprint() {
+    let (identity, root) = self_signed(NAME);
+    let mut listener = listen(&server(identity)).await;
+    let mut config = client(vec![]);
+    config.fingerprint = "unsafe".into();
+    for disable in [false, true] {
+        config.disable_system_root = disable;
+        let (c, _) = pair(&mut *listener, Arc::new(memory(&config))).await;
+        assert!(matches!(c, Err(TransportError::TlsHandshake(_))));
+    }
+    config.certificate.push(root);
+    config.server_name = "wrong.test".into();
+    let (c, _) = pair(&mut *listener, Arc::new(memory(&config))).await;
+    assert!(matches!(c, Err(TransportError::TlsHandshake(_))));
+    config.verify_peer_cert_by_name = vec!["other.test".into(), NAME.into()];
+    let (_, s) = handshake(&mut *listener, &config).await;
+    assert_eq!(s.tls_info().unwrap().server_name, Some("wrong.test"));
+    config.certificate.clear();
+    let (c, _) = pair(&mut *listener, Arc::new(memory(&config))).await;
+    assert!(matches!(c, Err(TransportError::TlsHandshake(_))));
+}
+
+#[tokio::test]
+async fn allow_insecure_is_explicit_and_never_ignores_pins() {
+    let (identity, root) = self_signed(NAME);
+    let mut listener = listen(&server(identity)).await;
+    let mut config = client(vec![]);
+    config.server_name = "wrong.test".into();
+    let mut settings = Arc::new(memory(&config));
+    Arc::get_mut(&mut settings).unwrap().tls.verification = PeerVerification::AllowInsecure;
+    let (c, s) = pair(&mut *listener, settings.clone()).await;
+    exchange(c.unwrap(), s.unwrap()).await;
+    // Mutating a formerly shared configuration must invalidate the verifier.
+    config.pinned_peer_cert_sha256 = vec![vec![0; 32]];
+    Arc::get_mut(&mut settings).unwrap().security_settings = Some(TypedMessage::pack(&config));
+    let (c, _) = pair(&mut *listener, settings.clone()).await;
+    assert!(matches!(c, Err(TransportError::TlsHandshake(_))));
+    config
+        .pinned_peer_cert_sha256
+        .push(digest(&SHA256, &root.certificate).as_ref().to_vec());
+    Arc::get_mut(&mut settings).unwrap().security_settings = Some(TypedMessage::pack(&config));
+    let (c, s) = pair(&mut *listener, settings.clone()).await;
+    exchange(c.unwrap(), s.unwrap()).await;
+    Arc::get_mut(&mut settings).unwrap().tls.verification = PeerVerification::Strict;
+    let (c, _) = pair(&mut *listener, settings).await;
+    assert!(matches!(c, Err(TransportError::TlsHandshake(_))));
+}
+
+#[tokio::test]
+async fn xray_leaf_pin_is_direct_trust_but_strict_requires_chain_and_name() {
+    let (identity, root) = self_signed(NAME);
+    let mut listener = listen(&server(identity)).await;
+    let mut config = client(vec![]);
+    config.pinned_peer_cert_sha256 = vec![digest(&SHA256, &root.certificate).as_ref().to_vec()];
+    config.server_name = "wrong.test".into();
+    handshake(&mut *listener, &config).await;
+    for (name, trusted, matches_pin, success) in [
+        (NAME, true, true, true),
+        ("wrong.test", true, true, false),
+        (NAME, false, true, false),
+        (NAME, true, false, false),
+    ] {
+        let mut candidate = config.clone();
+        candidate.server_name = name.into();
+        if trusted {
+            candidate.certificate.push(root.clone());
+        }
+        if !matches_pin {
+            candidate.pinned_peer_cert_sha256[0][0] ^= 1;
+        }
+        let mut settings = memory(&candidate);
+        settings.tls.verification = PeerVerification::Strict;
+        let (c, _) = pair(&mut *listener, Arc::new(settings)).await;
+        if success {
+            c.unwrap();
+        } else {
+            assert!(matches!(c, Err(TransportError::TlsHandshake(_))));
+        }
+    }
+}
+
+#[tokio::test]
+async fn pinned_ca_must_sign_the_leaf_and_match_a_verification_name() {
+    let (identity, ca) = issued(NAME);
+    let mut listener = listen(&server(identity.clone())).await;
+    let mut config = client(vec![]);
+    config.pinned_peer_cert_sha256 = vec![digest(&SHA256, &ca.certificate).as_ref().to_vec()];
+    handshake(&mut *listener, &config).await;
+    config.server_name = "wrong.test".into();
+    let (c, _) = pair(&mut *listener, Arc::new(memory(&config))).await;
+    assert!(matches!(c, Err(TransportError::TlsHandshake(_))));
+    config.verify_peer_cert_by_name = vec![NAME.into()];
+    handshake(&mut *listener, &config).await;
+
+    let (mut unrelated, _) = self_signed(NAME);
+    unrelated.certificate.extend(identity.certificate);
+    let mut other = listen(&server(unrelated)).await;
+    let (c, _) = pair(&mut *other, Arc::new(memory(&config))).await;
+    assert!(matches!(c, Err(TransportError::TlsHandshake(_))));
+    config.pinned_peer_cert_sha256[0][0] ^= 1;
+    config.certificate.push(ca);
+    let (c, _) = pair(&mut *listener, Arc::new(memory(&config))).await;
+    assert!(matches!(c, Err(TransportError::TlsHandshake(_))));
+}
+
+#[tokio::test]
+async fn sni_selects_wildcard_key_and_rejects_unknown_or_absent_name() {
+    let (first, _) = self_signed("default.test");
+    let (second, root) = self_signed("*.transport.test");
+    let mut config = server(first);
+    config.certificate.push(second);
+    config.reject_unknown_sni = true;
+    let mut listener = listen(&config).await;
+    let mut client = client(vec![root]);
+    client.server_name = "inner.transport.test".into();
+    handshake(&mut *listener, &client).await;
+    for name in ["unrelated.test", "a.b.transport.test", "127.0.0.1"] {
+        client.server_name = name.into();
+        let mut settings = memory(&client);
+        settings.tls.verification = PeerVerification::AllowInsecure;
+        let (_, s) = pair(&mut *listener, Arc::new(settings)).await;
+        assert!(matches!(s, Err(TransportError::TlsHandshake(_))));
+    }
+}
+
+#[tokio::test]
+async fn versions_and_alpn_are_negotiated_by_both_sides() {
+    let (identity, root) = self_signed(NAME);
+    let mut config = server(identity);
+    config.next_protocol = vec!["custom".into(), "h2".into()];
+    let mut listener = listen(&config).await;
+    let mut client = client(vec![root]);
+    client.next_protocol = vec!["h2".into(), "custom".into()];
+    client.fingerprint = "yandex".into();
+    for (min, max, version) in [
+        ("", "1.2", TlsVersion::Tls12),
+        ("1.2", "1.2", TlsVersion::Tls12),
+        ("1.3", "", TlsVersion::Tls13),
+    ] {
+        client.min_version = min.into();
+        client.max_version = max.into();
+        let (c, s) = handshake(&mut *listener, &client).await;
+        assert_eq!(c.tls_info().unwrap().version, version);
+        assert_eq!(s.tls_info().unwrap().version, version);
+        assert_eq!(c.tls_info().unwrap().alpn, Some(b"custom".as_slice()));
+        exchange(c, s).await;
+    }
+    config.max_version = "1.2".into();
+    let mut listener = listen(&config).await;
+    let (c, s) = pair(&mut *listener, Arc::new(memory(&client))).await;
+    assert!(matches!(c, Err(TransportError::TlsHandshake(_))));
+    assert!(matches!(s, Err(TransportError::TlsHandshake(_))));
+}
+
+#[tokio::test]
+async fn resumption_needs_opt_in_on_both_sides_and_a_shared_config() {
+    let (identity, root) = self_signed(NAME);
+    for version in ["1.2", "1.3"] {
+        for (incoming, outgoing) in [(true, true), (true, false), (false, true)] {
+            let mut config = server(identity.clone());
+            config.enable_session_resumption = incoming;
+            let mut listener = listen(&config).await;
+            let mut config = client(vec![root.clone()]);
+            config.enable_session_resumption = outgoing;
+            config.min_version = version.into();
+            config.max_version = version.into();
+            let shared = Arc::new(memory(&config));
+            for attempt in 0..3 {
+                let settings = if attempt == 2 {
+                    Arc::new((*shared).clone())
+                } else {
+                    shared.clone()
+                };
+                let (c, s) = pair(&mut *listener, settings).await;
+                let (c, s) = (c.unwrap(), s.unwrap());
+                let resumed = incoming && outgoing && attempt == 1;
+                assert_eq!(
+                    c.tls_info().unwrap().resumed,
+                    resumed,
+                    "TLS {version} attempt {attempt}"
+                );
+                assert_eq!(s.tls_info().unwrap().resumed, resumed);
+                exchange(c, s).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn mtls_requires_a_client_signed_by_the_explicit_ca() {
+    let (identity, root) = self_signed(NAME);
+    let (credential, ca) = issued("client.test");
+    let mut config = server(identity);
+    config.certificate.push(ca);
+    let mut settings = memory(&config);
+    settings.tls.require_client_certificate = true;
+    let mut listener = TransportRegistry::new()
+        .listen(listen_ctx(settings))
+        .await
+        .unwrap();
+    let mut config = client(vec![root]);
+    let (_, s) = pair(&mut *listener, Arc::new(memory(&config))).await;
+    assert!(matches!(s, Err(TransportError::TlsHandshake(_))));
+    config.certificate.push(issued("other.test").0);
+    let (_, s) = pair(&mut *listener, Arc::new(memory(&config))).await;
+    assert!(matches!(s, Err(TransportError::TlsHandshake(_))));
+    config.certificate[1] = credential;
+    let (c, s) = handshake(&mut *listener, &config).await;
+    exchange(c, s).await;
+}
+
+#[tokio::test]
+async fn invalid_material_fails_before_bind() {
+    let (identity, _) = self_signed(NAME);
+    let malformed = b"-----BEGIN CERTIFICATE-----\n??\n-----END CERTIFICATE-----\n";
+    let dir = tempfile::tempdir().unwrap();
+    for certificate in [
+        Certificate::default(),
+        Certificate {
+            certificate: malformed.to_vec(),
+            ..identity.clone()
+        },
+        Certificate {
+            certificate: vec![0x30, 0x80],
+            ..identity.clone()
+        },
+        Certificate {
+            key: Vec::new(),
+            ..identity.clone()
+        },
+        Certificate {
+            key: vec![0x30, 0xff],
+            ..identity.clone()
+        },
+        Certificate {
+            key: b"bad PEM".to_vec(),
+            ..identity.clone()
+        },
+        Certificate {
+            key: self_signed(NAME).0.key,
+            ..identity.clone()
+        },
+        Certificate {
+            certificate_path: dir
+                .path()
+                .join("missing.pem")
+                .to_string_lossy()
+                .into_owned(),
+            ..Default::default()
+        },
+        Certificate {
+            usage: i32::MAX,
+            ..identity
+        },
+    ] {
+        let ctx = listen_ctx(memory(&server(certificate)));
+        assert!(matches!(
+            TransportRegistry::new().listen(ctx).await,
+            Err(TransportError::Certificate(_))
+        ));
+    }
+    let ctx = listen_ctx(memory(&Config::default()));
+    assert!(matches!(
+        TransportRegistry::new().listen(ctx).await,
+        Err(TransportError::Certificate(_))
+    ));
+}
+
+async fn invalid_dial(config: MemoryStreamConfig) -> TransportError {
+    let ctx = dial_ctx("127.0.0.1:0".parse().unwrap(), Arc::new(config));
+    TransportRegistry::new().dial(ctx).await.err().unwrap()
+}
+
+#[tokio::test]
+async fn rejects_bad_tls_settings_before_dial() {
+    for config in [
+        Config {
+            min_version: "1.3".into(),
+            max_version: "1.2".into(),
+            ..Default::default()
+        },
+        Config {
+            min_version: "1.0".into(),
+            ..Default::default()
+        },
+        Config {
+            max_version: "TLS1.3".into(),
+            ..Default::default()
+        },
+        Config {
+            server_name: "bad name".into(),
+            ..Default::default()
+        },
+        Config {
+            next_protocol: vec![String::new()],
+            ..Default::default()
+        },
+        Config {
+            next_protocol: vec!["a".repeat(256)],
+            ..Default::default()
+        },
+        Config {
+            next_protocol: vec!["b".repeat(255); 260],
+            ..Default::default()
+        },
+        Config {
+            next_protocol: vec!["h3".into()],
+            max_version: "1.2".into(),
+            ..Default::default()
+        },
+        Config {
+            pinned_peer_cert_sha256: vec![vec![0; 31]],
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            invalid_dial(memory(&config)).await,
+            TransportError::InvalidConfig(_)
+        ));
+    }
+    let mut broken = memory(&Config::default());
+    broken.security_settings.as_mut().unwrap().value = vec![0xff];
+    assert!(matches!(
+        invalid_dial(broken).await,
+        TransportError::TypedMessage(_)
+    ));
+    let config = client(vec![trust(&[1, 2, 3])]);
+    assert!(matches!(
+        invalid_dial(memory(&config)).await,
+        TransportError::Certificate(_)
+    ));
+}
+
+#[tokio::test]
+async fn ech_and_reality_never_fall_back_to_tls_or_cleartext() {
+    for config in [
+        Config {
+            ech_config_list: "not-an-ech-list".into(),
+            ..Default::default()
+        },
+        Config {
+            ech_server_keys: vec![1],
+            ..Default::default()
+        },
+        Config {
+            ech_socket_settings: Some(Default::default()),
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            invalid_dial(memory(&config)).await,
+            TransportError::UnsupportedSecurity(SecurityType::Ech)
+        ));
+        assert!(matches!(
+            TransportRegistry::new()
+                .listen(listen_ctx(memory(&config)))
+                .await,
+            Err(TransportError::UnsupportedSecurity(SecurityType::Ech))
+        ));
+    }
+    let config = MemoryStreamConfig::try_from(StreamConfig {
+        security_type: "reality".into(),
+        security_settings: vec![TypedMessage::pack(
+            &xrustcore_proto::xray::transport::internet::reality::Config::default(),
+        )],
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(matches!(
+        invalid_dial(config).await,
+        TransportError::UnsupportedSecurity(SecurityType::Reality)
+    ));
+}
+
+#[tokio::test]
+async fn dial_timeout_and_cancellation_drop_the_handshaking_socket() {
+    timeout(LIMIT, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = Arc::new(memory(&client(vec![])));
+        for cancel in [true, false] {
+            let mut ctx = dial_ctx(listener.local_addr().unwrap(), config.clone());
+            if !cancel {
+                ctx.timeout = Duration::from_millis(100);
+            }
+            let token = ctx.cancel.clone();
+            let peer = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                assert_eq!(socket.read_u8().await.unwrap(), 0x16);
+                if cancel {
+                    token.cancel();
+                }
+                socket.read_to_end(&mut Vec::new()).await.unwrap();
+            };
+            let registry = TransportRegistry::new();
+            let (result, ()) = tokio::join!(registry.dial(ctx), peer);
+            if cancel {
+                assert!(matches!(result, Err(TransportError::Cancelled)));
+            } else {
+                assert!(matches!(result, Err(TransportError::TimedOut(_))));
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn listener_enforces_handshake_deadline_and_can_accept_again() {
+    timeout(LIMIT, async {
+        let (identity, _) = self_signed(NAME);
+        let mut ctx = listen_ctx(memory(&server(identity)));
+        ctx.handshake_timeout = Duration::from_millis(100);
+        let mut listener = TransportRegistry::new().listen(ctx).await.unwrap();
+        let addr = tcp(listener.local_addr());
+        let mut silent = TcpStream::connect(addr).await.unwrap();
+        assert!(matches!(
+            listener.accept().await,
+            Err(TransportError::TimedOut(_))
+        ));
+        assert_eq!(silent.read(&mut [0]).await.unwrap(), 0);
+        let mut bad = TcpStream::connect(addr).await.unwrap();
+        bad.write_all(b"not TLS").await.unwrap();
+        assert!(matches!(
+            listener.accept().await,
+            Err(TransportError::TlsHandshake(_))
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn silent_peer_does_not_block_accept_and_is_closed_on_cancel() {
+    timeout(LIMIT, async {
+        let (identity, root) = self_signed(NAME);
+        let ctx = listen_ctx(memory(&server(identity)));
+        let cancel = ctx.cancel.clone();
+        let mut listener = TransportRegistry::new().listen(ctx).await.unwrap();
+        let mut silent = TcpStream::connect(tcp(listener.local_addr()))
+            .await
+            .unwrap();
+        let (c, s) = handshake(&mut *listener, &client(vec![root])).await;
+        cancel.cancel();
+        assert!(matches!(
+            listener.accept().await,
+            Err(TransportError::Cancelled)
+        ));
+        assert_eq!(silent.read(&mut [0]).await.unwrap(), 0);
+        exchange(c, s).await;
+    })
+    .await
+    .unwrap();
+}

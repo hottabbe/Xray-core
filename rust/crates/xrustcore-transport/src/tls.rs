@@ -1,10 +1,29 @@
-//! Extension point for stream security handshakes.
+//! Standard TLS and the extension point for other stream handshakes.
+//!
+//! [`TlsSecurity`] consumes the TLS `TypedMessage` in the supplied context.
+//! RAW prepares the same client/server before opening the socket. Reuse an
+//! `Arc<MemoryStreamConfig>` to share client sessions across dials.
 
-use std::{fmt, str::FromStr};
+mod certificates;
+mod config;
+mod verify;
 
+use std::{fmt, io, str::FromStr, sync::Arc};
+
+use rustls::{HandshakeKind, ProtocolVersion};
+use rustls_pki_types::ServerName;
+use tokio::{sync::Mutex, task::spawn_blocking};
+use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 use xrustcore_core::async_trait;
+use xrustcore_net::Address;
+use xrustcore_proto::TypedMessage;
 
-use crate::{BoxStream, DialContext, ListenContext, TransportError};
+use crate::{
+    AsyncStream, BoxStream, DialContext, ListenContext, MemoryStreamConfig, StreamAddr,
+    TransportError, stream::with_budget,
+};
+
+pub use verify::PeerVerification;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SecurityType {
@@ -12,13 +31,15 @@ pub enum SecurityType {
     None,
     Tls,
     Reality,
+    /// ECH requests are rejected rather than sending an ordinary ClientHello.
+    Ech,
 }
 
 impl SecurityType {
     /// Full protobuf name used in StreamConfig and TypedMessage.
     pub const fn proto_name(self) -> Option<&'static str> {
         match self {
-            Self::None => None,
+            Self::None | Self::Ech => None,
             Self::Tls => Some("xray.transport.internet.tls.Config"),
             Self::Reality => Some("xray.transport.internet.reality.Config"),
         }
@@ -33,6 +54,7 @@ impl FromStr for SecurityType {
             "" | "none" => Ok(Self::None),
             "tls" => Ok(Self::Tls),
             "reality" => Ok(Self::Reality),
+            "ech" => Ok(Self::Ech),
             _ if Some(name) == Self::Tls.proto_name() => Ok(Self::Tls),
             _ if Some(name) == Self::Reality.proto_name() => Ok(Self::Reality),
             _ => Err(TransportError::UnknownSecurity(name.to_owned())),
@@ -46,14 +68,13 @@ impl fmt::Display for SecurityType {
             Self::None => "none",
             Self::Tls => "tls",
             Self::Reality => "reality",
+            Self::Ech => "ech",
         })
     }
 }
 
 /// Consumes the underlying stream and returns a stream after the handshake.
-/// A transport integrating this layer must apply its handshake deadline and
-/// cancellation while waiting for these futures. RAW does not integrate a
-/// security layer yet.
+/// Implementations must respect the context's cancellation and timeout.
 #[async_trait]
 pub trait SecurityLayer: Send + Sync {
     fn security_type(&self) -> SecurityType;
@@ -69,4 +90,203 @@ pub trait SecurityLayer: Send + Sync {
         stream: BoxStream,
         ctx: &ListenContext,
     ) -> Result<BoxStream, TransportError>;
+}
+
+/// Rust-only policy switches. Neither `allowInsecure` nor mandatory client
+/// authentication is a field in the current Xray TLS protobuf.
+#[derive(Default)]
+pub struct TlsOptions {
+    pub verification: PeerVerification,
+    /// Require a client chain rooted in an explicit AUTHORITY_VERIFY certificate.
+    pub require_client_certificate: bool,
+    client: Mutex<Option<Box<CachedClient>>>,
+}
+
+impl Clone for TlsOptions {
+    fn clone(&self) -> Self {
+        Self {
+            verification: self.verification,
+            require_client_certificate: self.require_client_certificate,
+            // A new configuration has its own trust and session lifetime.
+            client: Mutex::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TlsVersion {
+    Tls12,
+    Tls13,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TlsInfo<'a> {
+    pub version: TlsVersion,
+    pub alpn: Option<&'a [u8]>,
+    /// SNI received on the server side, if the client sent one.
+    pub server_name: Option<&'a str>,
+    pub resumed: bool,
+}
+
+impl AsyncStream for TlsStream<BoxStream> {
+    fn peer_addr(&self) -> io::Result<Option<StreamAddr>> {
+        self.get_ref().0.peer_addr()
+    }
+
+    fn local_addr(&self) -> io::Result<Option<StreamAddr>> {
+        self.get_ref().0.local_addr()
+    }
+
+    fn tls_info(&self) -> Option<TlsInfo<'_>> {
+        let (_, state) = self.get_ref();
+        Some(TlsInfo {
+            version: match state.protocol_version()? {
+                ProtocolVersion::TLSv1_2 => TlsVersion::Tls12,
+                ProtocolVersion::TLSv1_3 => TlsVersion::Tls13,
+                _ => return None,
+            },
+            alpn: state.alpn_protocol(),
+            server_name: match self {
+                Self::Server(stream) => stream.get_ref().1.server_name(),
+                Self::Client(_) => None,
+            },
+            resumed: state.handshake_kind() == Some(HandshakeKind::Resumed),
+        })
+    }
+}
+
+/// Wrap an existing [`BoxStream`] with [`SecurityLayer::connect`] or
+/// [`SecurityLayer::accept`]. Fingerprint names do not change the rustls
+/// ClientHello. Use RAW's listener for shared server state across accepts.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TlsSecurity;
+
+#[async_trait]
+impl SecurityLayer for TlsSecurity {
+    fn security_type(&self) -> SecurityType {
+        SecurityType::Tls
+    }
+
+    async fn connect(
+        &self,
+        stream: BoxStream,
+        ctx: &DialContext,
+    ) -> Result<BoxStream, TransportError> {
+        with_budget(&ctx.cancel, ctx.timeout, async {
+            Client::prepare(ctx).await?.connect(stream).await
+        })
+        .await
+    }
+
+    async fn accept(
+        &self,
+        stream: BoxStream,
+        ctx: &ListenContext,
+    ) -> Result<BoxStream, TransportError> {
+        with_budget(&ctx.cancel, ctx.handshake_timeout, async {
+            Server::prepare(ctx).await?.accept(stream).await
+        })
+        .await
+    }
+}
+
+fn settings(config: &MemoryStreamConfig) -> Result<&TypedMessage, TransportError> {
+    if config.security_type != SecurityType::Tls {
+        return Err(TransportError::InvalidConfig("expected TLS security"));
+    }
+    config
+        .security_settings
+        .as_ref()
+        .ok_or(TransportError::UnsupportedSecurity(SecurityType::Tls))
+}
+
+struct CachedClient {
+    settings: TypedMessage,
+    verification: PeerVerification,
+    connector: TlsConnector,
+    name: Option<ServerName<'static>>,
+}
+
+impl CachedClient {
+    fn new(settings: TypedMessage, verification: PeerVerification) -> Result<Self, TransportError> {
+        let (client, name) = config::client(settings.unpack()?, verification)?;
+        Ok(Self {
+            settings,
+            verification,
+            connector: TlsConnector::from(Arc::new(client)),
+            name,
+        })
+    }
+}
+
+pub(crate) struct Client {
+    connector: TlsConnector,
+    name: ServerName<'static>,
+}
+
+impl Client {
+    pub(crate) async fn prepare(ctx: &DialContext) -> Result<Self, TransportError> {
+        let config = &ctx.stream_config;
+        let settings = settings(config)?;
+        let verification = config.tls.verification;
+        let mut cache = config.tls.client.lock().await;
+        // The protobuf and policy are public, so check both before reusing a
+        // verifier or session. Never keep the lock during network I/O.
+        let cached = match cache.as_ref() {
+            Some(cached) if cached.settings == *settings && cached.verification == verification => {
+                cached
+            }
+            _ => {
+                let settings = settings.clone();
+                let client =
+                    spawn_blocking(move || CachedClient::new(settings, verification)).await??;
+                cache.insert(Box::new(client))
+            }
+        };
+        let name = match (&cached.name, &ctx.destination.address) {
+            (Some(name), _) => name.clone(),
+            (_, Address::Domain(name)) => config::server_name(name)?,
+            (_, Address::Ipv4(ip)) => ServerName::from(*ip),
+            (_, Address::Ipv6(ip)) => ServerName::from(*ip),
+            (_, Address::Unix(_)) => {
+                return Err(TransportError::InvalidConfig(
+                    "TLS on Unix requires serverName",
+                ));
+            }
+        };
+        Ok(Self {
+            connector: cached.connector.clone(),
+            name,
+        })
+    }
+
+    pub(crate) async fn connect(self, stream: BoxStream) -> Result<BoxStream, TransportError> {
+        let stream = self
+            .connector
+            .connect(self.name, stream)
+            .await
+            .map_err(TransportError::TlsHandshake)?;
+        Ok(Box::new(TlsStream::Client(stream)))
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Server(TlsAcceptor);
+
+impl Server {
+    pub(crate) async fn prepare(ctx: &ListenContext) -> Result<Self, TransportError> {
+        let settings = settings(&ctx.stream_config)?.clone();
+        let require = ctx.stream_config.tls.require_client_certificate;
+        let server = spawn_blocking(move || config::server(settings.unpack()?, require)).await??;
+        Ok(Self(TlsAcceptor::from(Arc::new(server))))
+    }
+
+    pub(crate) async fn accept(&self, stream: BoxStream) -> Result<BoxStream, TransportError> {
+        let stream = self
+            .0
+            .accept(stream)
+            .await
+            .map_err(TransportError::TlsHandshake)?;
+        Ok(Box::new(TlsStream::Server(stream)))
+    }
 }

@@ -1,0 +1,213 @@
+use std::{net::Ipv6Addr, sync::Arc};
+
+use rustls::{
+    ClientConfig, RootCertStore, ServerConfig, SupportedProtocolVersion,
+    client::Resumption,
+    crypto::{CryptoProvider, ring},
+    server::{NoServerSessionStorage, WebPkiClientVerifier},
+    version::{TLS12, TLS13},
+};
+use rustls_pki_types::ServerName;
+use xrustcore_proto::xray::transport::internet::tls::Config;
+
+use super::{
+    PeerVerification,
+    certificates::{self, ServerKeys, invalid},
+    verify::PeerVerifier,
+};
+use crate::{SecurityType, TransportError};
+
+fn provider() -> Arc<CryptoProvider> {
+    // Explicit provider: no process-global defaults or provider ambiguity.
+    #[allow(
+        deprecated,
+        reason = "M2 uses classical TLS with ring; PQ profiles are a separate backend"
+    )]
+    Arc::new(ring::default_provider())
+}
+
+fn validate(
+    config: &Config,
+) -> Result<&'static [&'static SupportedProtocolVersion], TransportError> {
+    const BOTH: &[&SupportedProtocolVersion] = &[&TLS13, &TLS12];
+    const ONLY_12: &[&SupportedProtocolVersion] = &[&TLS12];
+    const ONLY_13: &[&SupportedProtocolVersion] = &[&TLS13];
+    if !config.ech_config_list.is_empty()
+        || !config.ech_server_keys.is_empty()
+        || config.ech_socket_settings.is_some()
+    {
+        return Err(TransportError::UnsupportedSecurity(SecurityType::Ech));
+    }
+    if !config.cipher_suites.is_empty() || !config.curve_preferences.is_empty() {
+        return Err(TransportError::UnsupportedSetting(
+            "TLS cipherSuites/curvePreferences",
+        ));
+    }
+    if !matches!(config.master_key_log.as_str(), "" | "none") {
+        return Err(TransportError::UnsupportedSetting("TLS masterKeyLog"));
+    }
+    match (config.min_version.as_str(), config.max_version.as_str()) {
+        ("" | "1.2", "" | "1.3") => Ok(BOTH),
+        ("" | "1.2", "1.2") => Ok(ONLY_12),
+        ("1.3", "" | "1.3") => Ok(ONLY_13),
+        _ => Err(TransportError::InvalidConfig(
+            "expected a TLS version range within 1.2..=1.3",
+        )),
+    }
+}
+
+fn alpn(config: &Config) -> Result<Vec<Vec<u8>>, TransportError> {
+    if config.next_protocol.is_empty() {
+        return Ok(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+    }
+    let mut total = 0;
+    let mut protocols = Vec::new();
+    for name in &config.next_protocol {
+        if name.eq_ignore_ascii_case("fromMitm") {
+            return Err(TransportError::UnsupportedSetting("TLS fromMitm"));
+        }
+        if name == "h3" && config.max_version == "1.2" {
+            return Err(TransportError::InvalidConfig("h3 requires TLS 1.3"));
+        }
+        total += 1 + name.len();
+        if name.is_empty() || name.len() > u8::MAX as usize || total > 16384 {
+            return Err(TransportError::InvalidConfig(
+                "invalid TLS ALPN list length",
+            ));
+        }
+        protocols.push(name.as_bytes().to_vec());
+    }
+    Ok(protocols)
+}
+
+pub(super) fn server_name(name: &str) -> Result<ServerName<'static>, TransportError> {
+    if name.eq_ignore_ascii_case("fromMitm") {
+        return Err(TransportError::UnsupportedSetting("TLS fromMitm"));
+    }
+    if let Some(ip) = name
+        .strip_prefix('[')
+        .and_then(|n| n.strip_suffix(']'))
+        .and_then(|n| n.parse::<Ipv6Addr>().ok())
+    {
+        return Ok(ip.into());
+    }
+    ServerName::try_from(name.to_owned())
+        .map_err(|_| TransportError::InvalidConfig("invalid TLS peer name"))
+}
+
+fn add_default_roots(roots: &mut RootCertStore, use_system: bool) -> Result<(), TransportError> {
+    if use_system {
+        let native = rustls_native_certs::load_native_certs();
+        let (added, _) = roots.add_parsable_certificates(native.certs);
+        if added == 0 {
+            return Err(invalid("no usable native CA certificates"));
+        }
+    } else {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+    Ok(())
+}
+
+pub(super) fn client(
+    config: Config,
+    policy: PeerVerification,
+) -> Result<(ClientConfig, Option<ServerName<'static>>), TransportError> {
+    let versions = validate(&config)?;
+    let protocols = alpn(&config)?;
+    let name = (!config.server_name.is_empty())
+        .then(|| server_name(&config.server_name))
+        .transpose()?;
+    let names = config
+        .verify_peer_cert_by_name
+        .iter()
+        .map(|name| server_name(name))
+        .collect::<Result<Vec<_>, _>>()?;
+    if config
+        .pinned_peer_cert_sha256
+        .iter()
+        .any(|pin| pin.len() != 32)
+    {
+        return Err(TransportError::InvalidConfig(
+            "pinnedPeerCertSha256 requires 32-byte hashes",
+        ));
+    }
+    let mut certs = certificates::load(config.certificate, false)?;
+    if !config.disable_system_root {
+        add_default_roots(&mut certs.roots, config.use_system_ca)?;
+    }
+    let provider = provider();
+    let builder = ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(versions)
+        .map_err(|_| TransportError::InvalidConfig("invalid TLS client versions"))?;
+    let builder = if policy != PeerVerification::AllowInsecure
+        && config.pinned_peer_cert_sha256.is_empty()
+        && names.is_empty()
+    {
+        builder.with_root_certificates(certs.roots)
+    } else {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PeerVerifier {
+                policy,
+                roots: certs.roots,
+                pins: config.pinned_peer_cert_sha256,
+                names,
+                algorithms: provider.signature_verification_algorithms,
+            }))
+    };
+    if certs.identities.len() > 1 {
+        return Err(TransportError::UnsupportedSetting(
+            "multiple TLS client identities",
+        ));
+    }
+    let mut client = match certs.identities.pop() {
+        Some(identity) => builder
+            .with_client_auth_cert(identity.chain, identity.key)
+            .map_err(invalid)?,
+        None => builder.with_no_client_auth(),
+    };
+    client.alpn_protocols = protocols;
+    client.resumption = if config.enable_session_resumption {
+        Resumption::in_memory_sessions(128)
+    } else {
+        Resumption::disabled()
+    };
+    Ok((client, name))
+}
+
+pub(super) fn server(
+    config: Config,
+    require_client_certificate: bool,
+) -> Result<ServerConfig, TransportError> {
+    let versions = validate(&config)?;
+    let protocols = alpn(&config)?;
+    if !config.pinned_peer_cert_sha256.is_empty() || !config.verify_peer_cert_by_name.is_empty() {
+        return Err(TransportError::UnsupportedSetting(
+            "TLS server peer pins or names",
+        ));
+    }
+    let certs = certificates::load(config.certificate, true)?;
+    let provider = provider();
+    let keys = ServerKeys::new(certs.identities, config.reject_unknown_sni, &provider)?;
+    let builder = ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(versions)
+        .map_err(|_| TransportError::InvalidConfig("invalid TLS server versions"))?;
+    let builder = if require_client_certificate {
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(certs.roots), provider)
+            .build()
+            .map_err(invalid)?;
+        builder.with_client_cert_verifier(verifier)
+    } else {
+        builder.with_no_client_auth()
+    };
+    let mut server = builder.with_cert_resolver(Arc::new(keys));
+    server.alpn_protocols = protocols;
+    if config.enable_session_resumption {
+        server.ticketer = ring::Ticketer::new()
+            .map_err(|_| TransportError::InvalidConfig("cannot initialize TLS ticket keys"))?;
+    } else {
+        server.session_storage = Arc::new(NoServerSessionStorage {});
+        server.send_tls13_tickets = 0;
+    }
+    Ok(server)
+}
