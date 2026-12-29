@@ -1,11 +1,15 @@
-//! VLESS wire encoding and decoding.
+//! VLESS wire codecs, UUID helpers, and plain TCP client/server handlers.
 
+pub mod client;
 mod encoding;
+pub mod server;
 mod uuid;
 
+pub use client::{VlessClientConfig, connect_vless};
 pub use encoding::{
     Addons, MAX_ADDONS_LEN, MAX_UDP_PAYLOAD, RequestCommand, RequestHeader, ResponseHeader,
     VLESS_VERSION, VlessError, XRV_FLOW, decode_request_header, decode_response_header,
     decode_udp_packet, encode_request_header, encode_response_header, encode_udp_packet,
 };
+pub use server::{VlessServerConfig, VlessUser, handle_vless};
 pub use uuid::{Uuid, UuidError};
