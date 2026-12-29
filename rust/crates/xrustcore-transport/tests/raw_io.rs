@@ -273,10 +273,19 @@ async fn registry_lookup_duplicate_and_unimplemented_protocols() {
         registry.register("", raw),
         Err(TransportError::DuplicateTransport(_))
     ));
+    assert!(Arc::ptr_eq(
+        &registry.get("ws").unwrap(),
+        &registry.get("websocket").unwrap()
+    ));
+    for name in ["ws", "websocket", "httpupgrade"] {
+        assert!(registry.get(name).is_some());
+        assert!(matches!(
+            registry.register(name, Arc::new(RawTransport)),
+            Err(TransportError::DuplicateTransport(_))
+        ));
+    }
     let endpoint: Destination = "127.0.0.1:0".parse().unwrap();
     for (name, canonical) in [
-        ("ws", "ws"),
-        ("websocket", "websocket"),
         ("grpc", "grpc"),
         ("xhttp", "xhttp"),
         ("splithttp", "xhttp"),

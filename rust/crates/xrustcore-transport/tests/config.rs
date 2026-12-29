@@ -22,7 +22,9 @@ fn normalizes_go_protocol_aliases() {
         ("raw", "raw"),
         ("splithttp", "xhttp"),
         ("xhttp", "xhttp"),
+        ("ws", "websocket"),
         ("websocket", "websocket"),
+        ("httpupgrade", "httpupgrade"),
         ("TCP", "TCP"),
     ] {
         assert_eq!(unified_protocol_name(input), expected);

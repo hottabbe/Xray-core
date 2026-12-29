@@ -225,6 +225,29 @@ pub(crate) struct Client {
 }
 
 impl Client {
+    pub(crate) fn http_host(&self) -> String {
+        match &self.name {
+            ServerName::IpAddress(rustls_pki_types::IpAddr::V6(_)) => {
+                format!("[{}]", self.name.to_str())
+            }
+            name => name.to_str().into_owned(),
+        }
+    }
+
+    /// Constrain ALPN per connection without cloning the TLS config or losing its cache.
+    pub(crate) async fn connect_http1(
+        self,
+        stream: BoxStream,
+    ) -> Result<BoxStream, TransportError> {
+        let stream = self
+            .connector
+            .with_alpn(vec![b"http/1.1".to_vec()])
+            .connect(self.name, stream)
+            .await
+            .map_err(TransportError::TlsHandshake)?;
+        Ok(Box::new(TlsStream::Client(stream)))
+    }
+
     pub(crate) async fn prepare(ctx: &DialContext) -> Result<Self, TransportError> {
         let config = &ctx.stream_config;
         let settings = settings(config)?;
