@@ -1,9 +1,15 @@
-//! Service connections belong to the store, never to the logical stream.
-//! A configured front changes only the TCP destination, not Host or SNI.
+//! Shared storage HTTP clients. The front changes the socket address, not
+//! the HTTP authority or the TLS verification name.
+
+mod h3;
+mod xmux;
+
+pub(super) use xmux::Pool;
 
 use std::{
+    collections::HashMap,
     io,
-    sync::Arc,
+    sync::{Arc, Mutex as SyncMutex, Weak},
     time::{Duration, SystemTime},
 };
 
@@ -22,16 +28,10 @@ use tokio::{
     time::{Instant, timeout},
 };
 use xrustcore_net::{Address, Destination, Network, Port};
-use xrustcore_proto::{
-    TypedMessage,
-    xray::transport::internet::{
-        splithttp::{RangeConfig, XmuxConfig},
-        tls::Config,
-    },
-};
+use xrustcore_proto::{TypedMessage, xray::transport::internet::tls::Config};
 use xrustcore_session::CancellationToken;
 
-use super::{InvalidConfig, Result, UnsupportedSetting, invalid_data};
+use super::{InvalidConfig, Result, invalid_data};
 use crate::{DialContext, MemoryStreamConfig, SecurityType, TransportError, raw, tls};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -60,7 +60,11 @@ pub(super) fn retryable(status: StatusCode) -> bool {
 
 pub(super) fn transient(error: &TransportError) -> bool {
     match error {
-        TransportError::Socket(_) | TransportError::TimedOut(_) => true,
+        TransportError::Socket(_)
+        | TransportError::TimedOut(_)
+        | TransportError::Quic(quinn::ConnectionError::TimedOut | quinn::ConnectionError::Reset)
+        | TransportError::Http3(_)
+        | TransportError::Http3Stream(_) => true,
         TransportError::Io(e) => !matches!(
             e.kind(),
             io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput
@@ -92,46 +96,19 @@ pub(super) fn retry_after(headers: &HeaderMap, use_server_clock: bool) -> Durati
         .unwrap_or_default()
 }
 
-pub(super) struct Pool {
-    lifetime: Duration,
-    requests: usize,
+pub(super) fn h3_enabled(memory: &MemoryStreamConfig) -> Result<bool> {
+    let Some(settings) = memory
+        .security_settings
+        .as_ref()
+        .filter(|_| memory.security_type == SecurityType::Tls)
+    else {
+        return Ok(false);
+    };
+    Ok(settings.unpack::<Config>()?.next_protocol == ["h3"])
 }
 
-fn range(r: Option<RangeConfig>, default: usize) -> Result<usize> {
-    let RangeConfig { from, to } = r.unwrap_or_default();
-    if from < 0 || from > to {
-        return Err(InvalidConfig("invalid XDrive xmux range"));
-    }
-    Ok(if to == 0 {
-        default
-    } else if from == to {
-        to as usize
-    } else {
-        fastrand::i32(from..to).max(1) as usize
-    })
-}
-
-impl Pool {
-    pub(super) fn parse(xmux: Option<XmuxConfig>, default_connections: i32) -> Result<Self> {
-        let x = xmux.unwrap_or_default();
-        let connections = x.max_connections.unwrap_or_default();
-        if (connections != RangeConfig::default()
-            && connections
-                != (RangeConfig {
-                    from: default_connections,
-                    to: default_connections,
-                }))
-            || x.max_concurrency.unwrap_or_default() != RangeConfig::default()
-            || x.c_max_reuse_times.unwrap_or_default() != RangeConfig::default()
-            || x.h_keep_alive_period != 0
-        {
-            return Err(UnsupportedSetting("XDrive xmux pool settings"));
-        }
-        Ok(Self {
-            lifetime: Duration::from_secs(range(x.h_max_reusable_secs, 3000)? as u64),
-            requests: range(x.h_max_request_times, usize::MAX)?,
-        })
-    }
+pub(super) fn validate_h3(memory: &MemoryStreamConfig, pool: &Pool) -> Result<()> {
+    h3::setup(memory, pool.keep_alive()).map(|_| ())
 }
 
 pub(super) fn endpoint(uri: &Uri) -> Result<Destination> {
@@ -160,57 +137,150 @@ pub(super) fn endpoint(uri: &Uri) -> Result<Destination> {
 enum Sender {
     H1(http1::SendRequest<Full<Bytes>>),
     H2(http2::SendRequest<Full<Bytes>>),
+    H3(h3::Channel),
 }
 
 struct Connection {
-    origin: String,
     sender: Sender,
-    task: JoinHandle<()>,
-    opened: Instant,
-    left: usize,
+    driver: Option<Arc<Driver>>,
+    last_used: Instant,
 }
 
-impl Drop for Connection {
+struct Driver(JoinHandle<()>);
+
+impl Drop for Driver {
     fn drop(&mut self) {
-        self.task.abort();
+        self.0.abort();
     }
 }
 
+#[derive(Default)]
+struct Origin {
+    multiplexed: Option<Connection>,
+    idle: Vec<Connection>,
+}
+
+#[derive(Default)]
+struct Sockets(Mutex<HashMap<String, Arc<Mutex<Origin>>>>);
+
+impl Sockets {
+    async fn origin(&self, uri: &Uri) -> Result<Arc<Mutex<Origin>>> {
+        let key = format!(
+            "{}://{}",
+            uri.scheme_str().unwrap_or_default(),
+            uri.authority()
+                .ok_or(InvalidConfig("missing XDrive URL authority"))?
+        );
+        let mut origins = self.0.lock().await;
+        if origins.len() >= 64 && !origins.contains_key(&key) {
+            // A signed URL may refer to a different peer on every request.
+            origins.retain(|_, origin| Arc::strong_count(origin) > 1);
+            if origins.len() >= 64 {
+                return Ok(Arc::default());
+            }
+        }
+        Ok(origins.entry(key).or_default().clone())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Role {
+    Wal,
+    DriveMetadata,
+    DrivePriority,
+    DriveMedia,
+}
+
+static SHARED: SyncMutex<Vec<Weak<Shared>>> = SyncMutex::new(Vec::new());
+
 pub(super) struct Client {
+    shared: Arc<Shared>,
+    pinned: SyncMutex<Option<xmux::Running>>,
+}
+
+struct Shared {
+    identity: Arc<MemoryStreamConfig>,
     config: Arc<MemoryStreamConfig>,
-    idle: Mutex<Vec<Connection>>,
+    front: Option<Destination>,
     permits: Semaphore,
-    lifetime: Duration,
-    requests: usize,
+    role: Role,
+    manager: SyncMutex<xmux::Manager>,
+    keep_alive: i64,
+    h3: bool,
 }
 
 impl Client {
     pub(super) async fn new(
-        mut config: Arc<MemoryStreamConfig>,
+        identity: Arc<MemoryStreamConfig>,
+        front: Option<Destination>,
         concurrency: usize,
         pool: &Pool,
+        role: Role,
         urls: &[Uri],
     ) -> Result<Self> {
+        let front = identity.destination()?.or(front);
+        let mut config = identity.clone();
+        let use_h3 = h3_enabled(&config)?;
         if config.security_type == SecurityType::None {
             let cfg = Arc::make_mut(&mut config);
             cfg.security_type = SecurityType::Tls;
             cfg.security_settings = Some(TypedMessage::pack(&Config::default()));
+        } else if !use_h3 && let Some(message) = &config.security_settings {
+            let mut settings: Config = message.unpack()?;
+            if settings.next_protocol.iter().any(|p| p == "h3") {
+                settings.next_protocol.retain(|p| p != "h3");
+                Arc::make_mut(&mut config).security_settings = Some(TypedMessage::pack(&settings));
+            }
         }
-        let client = Self {
+        let shared = Shared {
+            identity,
             config,
-            idle: Mutex::new(Vec::new()),
+            front,
             permits: Semaphore::new(concurrency),
-            lifetime: pool.lifetime,
-            requests: pool.requests,
+            role,
+            manager: SyncMutex::new(pool.manager(role == Role::DriveMedia)),
+            keep_alive: pool.keep_alive(),
+            h3: use_h3,
         };
         for uri in urls {
             if uri.scheme_str() == Some("https") {
-                tls::Client::prepare(&client.context(uri)?).await?;
+                let context = shared.context(uri)?;
+                if use_h3 {
+                    tls::Client::h3(&context, &tls::h3_settings(&shared.config)?).await?;
+                } else {
+                    tls::Client::prepare(&context).await?;
+                }
             }
         }
-        Ok(client)
+        // Share only the same effective runtime configuration and front;
+        // pointer identity also separates differently configured TLS policies.
+        let mut pools = SHARED.lock().unwrap();
+        pools.retain(|entry| entry.strong_count() > 0);
+        let cached = pools.iter().filter_map(Weak::upgrade).find(|entry| {
+            Arc::ptr_eq(&entry.identity, &shared.identity)
+                && entry.front == shared.front
+                && entry.role == role
+        });
+        let shared = cached.unwrap_or_else(|| {
+            let shared = Arc::new(shared);
+            pools.push(Arc::downgrade(&shared));
+            shared
+        });
+        Ok(Self {
+            shared,
+            pinned: SyncMutex::default(),
+        })
     }
 
+    pub(super) fn session(&self) -> Self {
+        Self {
+            shared: self.shared.clone(),
+            pinned: SyncMutex::default(),
+        }
+    }
+}
+
+impl Shared {
     fn context(&self, uri: &Uri) -> Result<DialContext> {
         let mut ctx = DialContext::new(
             endpoint(uri)?,
@@ -221,39 +291,58 @@ impl Client {
         Ok(ctx)
     }
 
-    async fn connect(&self, uri: &Uri) -> Result<Connection> {
-        let origin = format!(
-            "{}://{}",
-            uri.scheme_str().unwrap_or_default(),
-            uri.authority()
-                .ok_or(InvalidConfig("missing XDrive URL authority"))?
-        );
-        {
-            let mut idle = self.idle.lock().await;
-            idle.retain(|c| !c.task.is_finished() && c.opened.elapsed() < self.lifetime);
-            if let Some(i) = idle.iter().rposition(|c| c.origin == origin) {
-                return Ok(idle.swap_remove(i));
-            }
-        }
-        let mut ctx = self.context(uri)?;
-        let tls = if uri.scheme_str() == Some("https") {
-            Some(tls::Client::prepare(&ctx).await?)
-        } else {
-            None
-        };
-        if let Some(front) = self.config.destination()? {
-            ctx.destination.address = front.address;
+    fn apply_front(&self, ctx: &mut DialContext) {
+        if let Some(front) = &self.front {
+            ctx.destination.address = front.address.clone();
             if front.port.get() != 0 {
                 ctx.destination.port = front.port;
             }
         }
+    }
+
+    async fn connect(&self, uri: &Uri) -> Result<Connection> {
+        let mut ctx = self.context(uri)?;
+        let secure = uri.scheme_str() == Some("https");
+        if secure && self.h3 {
+            let cfg = tls::h3_settings(&self.config)?;
+            let (crypto, name) = tls::Client::h3(&ctx, &cfg).await?;
+            let setup = h3::setup(&self.config, self.keep_alive)?;
+            self.apply_front(&mut ctx);
+            let link = setup.connect_rustls(&ctx, crypto, name).await?;
+            return Ok(Connection {
+                sender: Sender::H3(h3::Channel::open(link.conn).await?),
+                driver: None,
+                last_used: Instant::now(),
+            });
+        }
+        let tls = if secure {
+            Some(tls::Client::prepare(&ctx).await?)
+        } else {
+            None
+        };
+        self.apply_front(&mut ctx);
         let mut socket = raw::dial_raw(&ctx, self.config.sockopt.as_ref()).await?;
         if let Some(tls) = tls {
             socket = tls.connect(socket).await?;
         }
         let (sender, task) = match socket.tls_info().and_then(|i| i.alpn) {
             Some(b"h2") => {
-                let (sender, driver) = http2::handshake(TokioExecutor::new(), TokioIo::new(socket))
+                let mut builder = http2::Builder::new(TokioExecutor::new());
+                if self.keep_alive >= 0 {
+                    let (interval, stall) = match (self.keep_alive, self.role) {
+                        (0, Role::Wal) => {
+                            (Duration::from_millis(1500), Duration::from_millis(2500))
+                        }
+                        (0, _) => (Duration::from_secs(10), Duration::from_secs(10)),
+                        (n, _) => (Duration::from_secs(n as u64), TIMEOUT),
+                    };
+                    builder
+                        .timer(hyper_util::rt::TokioTimer::new())
+                        .keep_alive_interval(interval)
+                        .keep_alive_timeout(stall);
+                }
+                let (sender, driver) = builder
+                    .handshake(TokioIo::new(socket))
                     .await
                     .map_err(io::Error::other)?;
                 (
@@ -277,14 +366,29 @@ impl Client {
             _ => return Err(InvalidConfig("invalid XDrive HTTP ALPN")),
         };
         Ok(Connection {
-            origin,
             sender,
-            task,
-            opened: Instant::now(),
-            left: self.requests,
+            driver: Some(Arc::new(Driver(task))),
+            last_used: Instant::now(),
         })
     }
+}
 
+impl Connection {
+    fn multiplex(&self) -> Option<Self> {
+        let sender = match &self.sender {
+            Sender::H2(sender) if !sender.is_closed() => Sender::H2(sender.clone()),
+            Sender::H3(channel) if !channel.is_closed() => Sender::H3(channel.clone()),
+            _ => return None,
+        };
+        Some(Self {
+            sender,
+            driver: self.driver.clone(),
+            last_used: Instant::now(),
+        })
+    }
+}
+
+impl Client {
     pub(super) async fn request(
         &self,
         req: Request<Bytes>,
@@ -305,48 +409,101 @@ impl Client {
         limit: usize,
     ) -> Result<(Response<Bytes>, Option<io::Error>)> {
         let _permit = self
+            .shared
             .permits
             .acquire()
             .await
             .map_err(|_| TransportError::Cancelled)?;
-        timeout(TIMEOUT, self.exchange(req.map(Full::new), limit))
-            .await
-            .map_err(|_| TransportError::TimedOut(TIMEOUT))?
+        let media = self.shared.role == Role::DriveMedia;
+        let work = req.body().len().max(limit) + (64 << 10);
+        let lease = self
+            .shared
+            .manager
+            .lock()
+            .unwrap()
+            .acquire(&self.pinned, media, work);
+        let origin = lease.sockets().origin(req.uri()).await?;
+        let started = Instant::now();
+        let mut conn = timeout(TIMEOUT, async {
+            let mut origin = origin.lock().await;
+            if let Some(conn) = &mut origin.multiplexed
+                && conn.last_used.elapsed() < Duration::from_secs(300)
+                && let Some(request) = conn.multiplex()
+            {
+                conn.last_used = Instant::now();
+                return Ok(request);
+            }
+            origin.multiplexed = None;
+            origin.idle.retain(|c| {
+                c.last_used.elapsed() < Duration::from_secs(300)
+                    && c.driver.as_ref().is_some_and(|d| !d.0.is_finished())
+            });
+            if let Some(conn) = origin.idle.pop() {
+                return Ok(conn);
+            }
+            let conn = self.shared.connect(req.uri()).await?;
+            origin.multiplexed = conn.multiplex();
+            Ok::<_, TransportError>(conn)
+        })
+        .await
+        .map_err(|_| TransportError::TimedOut(TIMEOUT))??;
+        let measure = media && req.method() == http::Method::GET;
+        let result = if let Sender::H3(channel) = &mut conn.sender {
+            channel.exchange(req, limit).await?
+        } else {
+            Self::exchange(&mut conn.sender, req, limit).await?
+        };
+        if measure && result.0.status().is_success() && result.1.is_none() {
+            lease.delivered(result.0.body().len(), started.elapsed());
+        }
+        if matches!(conn.sender, Sender::H1(_)) && result.1.is_none() {
+            let mut origin = origin.lock().await;
+            if origin.idle.len() < 4 {
+                conn.last_used = Instant::now();
+                origin.idle.push(conn);
+            }
+        }
+        Ok(result)
     }
 
     async fn exchange(
-        &self,
-        mut req: Request<Full<Bytes>>,
+        sender: &mut Sender,
+        req: Request<Bytes>,
         limit: usize,
     ) -> Result<(Response<Bytes>, Option<io::Error>)> {
-        let mut conn = self.connect(req.uri()).await?;
-        let response = match &mut conn.sender {
-            Sender::H1(sender) => {
-                let authority = req
-                    .uri()
-                    .authority()
-                    .ok_or(InvalidConfig("missing XDrive authority"))?;
-                let host = authority
-                    .as_str()
-                    .parse()
-                    .map_err(|_| InvalidConfig("invalid XDrive Host"))?;
-                req.headers_mut().insert(HOST, host);
-                *req.uri_mut() = req
-                    .uri()
-                    .path_and_query()
-                    .map_or("/", |p| p.as_str())
-                    .parse()
-                    .map_err(|_| InvalidConfig("invalid XDrive path"))?;
-                sender.ready().await.map_err(io::Error::other)?;
-                sender.send_request(req).await
-            }
-            Sender::H2(sender) => {
-                *req.version_mut() = Version::HTTP_2;
-                sender.ready().await.map_err(io::Error::other)?;
-                sender.send_request(req).await
-            }
-        }
-        .map_err(io::Error::other)?;
+        let mut req = req.map(Full::new);
+        let response = timeout(TIMEOUT, async {
+            let response = match sender {
+                Sender::H1(sender) => {
+                    let authority = req
+                        .uri()
+                        .authority()
+                        .ok_or(InvalidConfig("missing XDrive authority"))?;
+                    let host = authority
+                        .as_str()
+                        .parse()
+                        .map_err(|_| InvalidConfig("invalid XDrive Host"))?;
+                    req.headers_mut().insert(HOST, host);
+                    *req.uri_mut() = req
+                        .uri()
+                        .path_and_query()
+                        .map_or("/", |p| p.as_str())
+                        .parse()
+                        .map_err(|_| InvalidConfig("invalid XDrive path"))?;
+                    sender.ready().await.map_err(io::Error::other)?;
+                    sender.send_request(req).await
+                }
+                Sender::H2(sender) => {
+                    *req.version_mut() = Version::HTTP_2;
+                    sender.ready().await.map_err(io::Error::other)?;
+                    sender.send_request(req).await
+                }
+                Sender::H3(_) => unreachable!("HTTP/3 handled before hyper"),
+            };
+            response.map_err(|err| TransportError::from(io::Error::other(err)))
+        })
+        .await
+        .map_err(|_| TransportError::TimedOut(TIMEOUT))??;
         let status = response.status();
         let limit = if status.is_success() {
             limit
@@ -355,14 +512,16 @@ impl Client {
         };
         let (parts, mut body) = response.into_parts();
         let mut bytes = Vec::new();
-        while let Some(frame) = body.frame().await {
-            let frame = match frame {
-                Ok(frame) => frame,
-                Err(e) => {
-                    return Ok((
-                        Response::from_parts(parts, bytes.into()),
-                        Some(io::Error::other(e)),
-                    ));
+        loop {
+            let frame = match timeout(TIMEOUT, body.frame()).await {
+                Ok(None) => break,
+                Ok(Some(Ok(frame))) => frame,
+                result => {
+                    let error = match result {
+                        Ok(Some(Err(e))) => io::Error::other(e),
+                        _ => io::Error::new(io::ErrorKind::TimedOut, "XDrive HTTP body stalled"),
+                    };
+                    return Ok((Response::from_parts(parts, bytes.into()), Some(error)));
                 }
             };
             if let Ok(data) = frame.into_data() {
@@ -370,13 +529,6 @@ impl Client {
                     return Err(invalid_data("oversized XDrive HTTP response"));
                 }
                 bytes.extend_from_slice(&data);
-            }
-        }
-        conn.left -= 1;
-        if conn.left != 0 {
-            let mut idle = self.idle.lock().await;
-            if idle.len() < 64 {
-                idle.push(conn);
             }
         }
         Ok((Response::from_parts(parts, bytes.into()), None))

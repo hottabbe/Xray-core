@@ -57,6 +57,9 @@ async fn request(
         assert_eq!(parts.method, Method::POST);
         assert_eq!(body, "key=some+%2B%2F");
         store.tokens += 1;
+        if store.tokens == 1 {
+            return reply(503, "");
+        }
         return reply(
             200,
             json!({"auth":{"access":"cached","ttl":300}}).to_string(),
@@ -232,7 +235,7 @@ async fn http_basic_and_https_h2_oauth_echo_pagination_and_retry() {
             let server = l.accept().await.unwrap();
             echo(client, server, 32779).await;
             let state = objects.lock().await;
-            assert_eq!(state.tokens, if secure { 2 } else { 0 });
+            assert_eq!(state.tokens, if secure { 3 } else { 0 });
             assert!(state.retry && state.commits >= 18 && state.pages > 0 && state.presigned >= 36);
             assert!(
                 state

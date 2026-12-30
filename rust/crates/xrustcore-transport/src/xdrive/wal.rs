@@ -11,7 +11,7 @@ use futures_util::{
 use ring::digest::{SHA256, digest};
 use tokio::{
     sync::{Notify, mpsc},
-    time::{Instant, sleep, sleep_until, timeout},
+    time::{Instant, sleep, sleep_until, timeout, timeout_at},
 };
 
 use super::{MAX_SEGMENT, Params, Result, Storage, invalid_data, stream::Command};
@@ -170,6 +170,14 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
+    fn hole_error(&self) -> crate::TransportError {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("XDrive segment {} did not complete", self.seq),
+        )
+        .into()
+    }
+
     fn discard(&self, name: &str) {
         if let Some(tx) = &self.discard {
             // The listener's idle sweep also covers missed deletes.
@@ -189,11 +197,7 @@ impl Reader<'_> {
             let mut delay = poller.next(self.seq != before);
             if let Some(deadline) = self.hole {
                 if deadline <= Instant::now() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!("XDrive segment {} did not complete", self.seq),
-                    )
-                    .into());
+                    return Err(self.hole_error());
                 }
                 delay = delay.min(deadline.saturating_duration_since(Instant::now()));
             }
@@ -208,7 +212,13 @@ impl Reader<'_> {
     }
 
     async fn poll(&mut self) -> Result<bool> {
-        let listed = self.store.list(self.prefix).await?;
+        let list = self.store.list(self.prefix);
+        let listed = match self.hole {
+            Some(deadline) => timeout_at(deadline, list)
+                .await
+                .map_err(|_| self.hole_error())??,
+            None => list.await?,
+        };
         let mut pending = HashMap::new();
         let mut through = -1;
         for name in &listed {
@@ -254,7 +264,14 @@ impl Reader<'_> {
                 })
             });
             let mut downloads = stream::iter(batch).buffered(self.p.concurrency.min(2));
-            while let Some(result) = downloads.next().await {
+            loop {
+                let next = match self.hole {
+                    Some(deadline) => timeout_at(deadline, downloads.next())
+                        .await
+                        .map_err(|_| self.hole_error())?,
+                    None => downloads.next().await,
+                };
+                let Some(result) = next else { break };
                 let (entry, Some(data)) = result? else {
                     self.hole
                         .get_or_insert_with(|| Instant::now() + self.p.hole);

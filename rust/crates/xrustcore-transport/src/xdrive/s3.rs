@@ -39,7 +39,7 @@ pub(super) struct Settings {
 }
 
 pub(super) struct S3Storage {
-    settings: Settings,
+    settings: Arc<Settings>,
     client: service::Client,
 }
 
@@ -160,15 +160,26 @@ impl Settings {
                 format!("AWS4{}", c.secrets[1]).as_bytes(),
             ),
             token: c.secrets.get(2).cloned().unwrap_or_default(),
-            pool: service::Pool::parse(c.xmux, 1)?,
+            pool: service::Pool::parse(c.xmux)?,
         })
     }
 
-    pub(super) async fn open(self, memory: Arc<MemoryStreamConfig>) -> Result<S3Storage> {
-        let client =
-            service::Client::new(memory, 64, &self.pool, std::slice::from_ref(&self.base)).await?;
+    pub(super) async fn open(
+        self,
+        memory: Arc<MemoryStreamConfig>,
+        front: Option<xrustcore_net::Destination>,
+    ) -> Result<S3Storage> {
+        let client = service::Client::new(
+            memory,
+            front,
+            64,
+            &self.pool,
+            service::Role::Wal,
+            std::slice::from_ref(&self.base),
+        )
+        .await?;
         Ok(S3Storage {
-            settings: self,
+            settings: Arc::new(self),
             client,
         })
     }
@@ -428,6 +439,13 @@ impl S3Storage {
 
 #[async_trait]
 impl Storage for S3Storage {
+    fn session(&self) -> Option<super::Store> {
+        Some(Arc::new(Self {
+            settings: self.settings.clone(),
+            client: self.client.session(),
+        }))
+    }
+
     async fn list(&self, prefix: &str) -> Result<Vec<String>> {
         let key = self.settings.key(prefix)? + "/";
         Ok(self.keys(&key, true).await?.into_iter().collect())

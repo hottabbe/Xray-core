@@ -27,7 +27,10 @@ use std::{
 use bytes::Bytes;
 use xrustcore_core::async_trait;
 use xrustcore_net::Destination;
-use xrustcore_proto::xray::transport::internet::{tls, xdrive::Config};
+use xrustcore_proto::{
+    Name,
+    xray::transport::internet::{finalmask::noise, xdrive::Config},
+};
 use xrustcore_util::fill_random;
 
 use crate::{
@@ -59,6 +62,9 @@ trait Storage: Send + Sync {
     async fn delete(&self, name: &str) -> Result<()>;
     fn needs_commit(&self) -> bool {
         false
+    }
+    fn session(&self) -> Option<Store> {
+        None
     }
 }
 
@@ -133,14 +139,7 @@ impl Backend {
         if let Some(tag) = memory.dialer_proxy() {
             return Err(TransportError::UnsupportedDialerProxy(tag.to_owned()));
         }
-        if let Some(x) = &c.xmux
-            && x.max_connections.is_some_and(|r| r.to > 0)
-            && x.max_concurrency.is_some_and(|r| r.to > 0)
-        {
-            return Err(InvalidConfig(
-                "XDrive maxConnections conflicts with maxConcurrency",
-            ));
-        }
+        let pool = service::Pool::parse(c.xmux)?;
         let params = Params::new(&c);
         let backend = match c.service.as_str() {
             "local" => {
@@ -171,18 +170,19 @@ impl Backend {
                 ));
             }
             "template" | "s3" | "google-drive" | "Google Drive" => {
-                if memory.security_type == SecurityType::Tls {
-                    let tls: tls::Config = memory
-                        .security_settings
-                        .as_ref()
-                        .ok_or(InvalidConfig("missing XDrive TLS settings"))?
-                        .unpack()?;
-                    if tls.next_protocol.iter().any(|p| p == "h3") {
-                        return Err(UnsupportedSetting("XDrive HTTP/3"));
+                if service::h3_enabled(memory)? {
+                    if matches!(c.service.as_str(), "google-drive" | "Google Drive")
+                        && memory
+                            .finalmask
+                            .udp
+                            .iter()
+                            .any(|mask| mask.r#type != noise::Config::full_name())
+                    {
+                        return Err(InvalidConfig(
+                            "XDrive HTTP/3 for Drive only supports the noise UDP mask",
+                        ));
                     }
-                }
-                if memory.quic_params.is_some() || !memory.finalmask.udp.is_empty() {
-                    return Err(UnsupportedSetting("XDrive QUIC settings"));
+                    service::validate_h3(memory, &pool)?;
                 }
                 memory.finalmask.tcp_chain()?;
                 raw::socket_options(memory.sockopt.as_ref(), true)?;
@@ -202,23 +202,19 @@ impl Backend {
         front: Option<&Destination>,
     ) -> Result<(Opened, Params)> {
         let (backend, params) = Self::parse(memory)?;
-        // Go Dial uses the outbound destination as the default TCP front
+        // Go Dial uses the outbound destination as the default front
         // for cloud services. Host, signing authority and TLS name stay put.
-        let mut memory = memory.clone();
-        if matches!(backend, Self::S3(_) | Self::Drive(_))
-            && memory.address.is_none()
-            && let Some(dest) = front
-        {
-            let m = Arc::make_mut(&mut memory);
-            m.address = Some(dest.address.clone());
-            m.port = dest.port;
-        }
+        let front = front
+            .filter(|_| matches!(backend, Self::S3(_) | Self::Drive(_)))
+            .cloned();
         let store = match backend {
             #[cfg(unix)]
             Self::Local(root) => Opened::Wal(Arc::new(local::Local::open(root).await?)),
-            Self::Template(template) => Opened::Wal(Arc::new(template.open(memory).await?)),
-            Self::S3(s) => Opened::Wal(Arc::new(s.open(memory).await?)),
-            Self::Drive(d) => Opened::Drive(Arc::new(d.open(memory).await?)),
+            Self::Template(template) => {
+                Opened::Wal(Arc::new(template.open(memory.clone(), front).await?))
+            }
+            Self::S3(s) => Opened::Wal(Arc::new(s.open(memory.clone(), front).await?)),
+            Self::Drive(d) => Opened::Drive(Arc::new(d.open(memory.clone(), front).await?)),
         };
         Ok((store, params))
     }

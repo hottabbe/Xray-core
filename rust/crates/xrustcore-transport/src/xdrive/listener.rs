@@ -24,7 +24,10 @@ struct Acceptor {
 
 enum Cleanup {
     Stream(String),
-    Announcement { name: String, file_id: String },
+    Announcement {
+        name: String,
+        file_id: Option<String>,
+    },
 }
 
 pub(super) fn start(store: Opened, p: Params, cancel: CancellationToken) -> Box<dyn Listener> {
@@ -54,10 +57,18 @@ pub(super) fn start(store: Opened, p: Params, cancel: CancellationToken) -> Box<
                         s.delete(&format!("streams/{id}")).await
                     }
                     (Opened::Drive(s), Cleanup::Stream(id)) => s.delete_stream(&id).await,
-                    (Opened::Drive(s), Cleanup::Announcement { name, file_id }) => {
-                        s.delete_announcement(&name, &file_id).await
+                    (
+                        Opened::Drive(s),
+                        Cleanup::Announcement {
+                            name,
+                            file_id: Some(file_id),
+                        },
+                    ) => s.delete_announcement(&name, &file_id).await,
+                    (Opened::Wal(s), Cleanup::Announcement { name, .. }) => {
+                        let _ = s.delete(&format!("sessions/{name}")).await;
+                        Ok(())
                     }
-                    (Opened::Wal(_), Cleanup::Announcement { .. }) => continue,
+                    (Opened::Drive(_), Cleanup::Announcement { file_id: None, .. }) => continue,
                 };
                 if let Err(e) = result {
                     let _ = tx.try_send(Err(e));
@@ -236,31 +247,26 @@ impl Server {
                 }
             }
             // A stale listing or failed cleanup must not cause another accept.
-            let deleted = match (&self.store, &file) {
-                (Opened::Wal(s), _) => s.delete(&format!("sessions/{entry}")).await.is_ok(),
-                // A publisher may still be verifying a lost create response.
-                (Opened::Drive(_), Some(file)) if first.elapsed() >= drive::RETENTION => {
-                    if !self.deleting.contains_key(file.id())
-                        && let Ok(job) = self.gc.try_reserve()
-                    {
-                        let lease = Arc::new(());
-                        self.deleting
-                            .insert(file.id().to_owned(), Arc::downgrade(&lease));
-                        job.send((
-                            Cleanup::Announcement {
-                                name: entry.clone(),
-                                file_id: file.id().to_owned(),
-                            },
-                            lease,
-                        ));
-                    }
-                    false
+            // A Drive publisher may still be verifying a lost create
+            // response. WAL can delete immediately, but never block polling
+            // on a slow object service.
+            if file.is_none() || first.elapsed() >= drive::RETENTION {
+                let key = file.as_ref().map_or(entry.as_str(), drive::Listed::id);
+                if !self.deleting.contains_key(key)
+                    && let Ok(job) = self.gc.try_reserve()
+                {
+                    let lease = Arc::new(());
+                    self.deleting.insert(key.to_owned(), Arc::downgrade(&lease));
+                    job.send((
+                        Cleanup::Announcement {
+                            name: entry.clone(),
+                            file_id: file.as_ref().map(|file| file.id().to_owned()),
+                        },
+                        lease,
+                    ));
                 }
-                _ => false,
-            };
-            if !deleted {
-                pending.insert(entry, first);
             }
+            pending.insert(entry, first);
         }
         self.pending = pending;
         Ok(accepted)

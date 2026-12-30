@@ -60,6 +60,11 @@ pub(super) fn start(
     lease: Option<Arc<()>>,
 ) -> BoxStream {
     let server = lease.is_some();
+    let store = if server {
+        store.session().unwrap_or(store)
+    } else {
+        store
+    };
     let (read, write) = if server {
         ("c2s", "s2c")
     } else {

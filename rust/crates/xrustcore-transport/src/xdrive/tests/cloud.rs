@@ -47,6 +47,15 @@ pub(in crate::xdrive) async fn mock<T: Default + Send + 'static>(
     secure: bool,
     handle: fn(&mut T, Request<Bytes>) -> Reply,
 ) -> (Arc<MemoryStreamConfig>, Arc<Mutex<T>>) {
+    mock_with_delay(config, secure, handle, |_| Duration::ZERO).await
+}
+
+pub(in crate::xdrive) async fn mock_with_delay<T: Default + Send + 'static>(
+    config: Config,
+    secure: bool,
+    handle: fn(&mut T, Request<Bytes>) -> Reply,
+    delay: fn(&Request<Bytes>) -> Duration,
+) -> (Arc<MemoryStreamConfig>, Arc<Mutex<T>>) {
     let mut server = MemoryStreamConfig::default();
     let mut client = memory(config);
     if secure {
@@ -99,10 +108,12 @@ pub(in crate::xdrive) async fn mock<T: Default + Send + 'static>(
                     async move {
                         let (parts, body) = req.into_parts();
                         let body = body.collect().await.unwrap().to_bytes();
-                        let response = handle(
-                            &mut shared.lock().unwrap(),
-                            Request::from_parts(parts, body),
-                        );
+                        let req = Request::from_parts(parts, body);
+                        let delay = delay(&req);
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        let response = handle(&mut shared.lock().unwrap(), req);
                         Ok::<_, Infallible>(response)
                     }
                 });

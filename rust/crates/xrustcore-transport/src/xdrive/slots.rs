@@ -67,6 +67,20 @@ impl Credit {
         self.mask[bit / 32] & (1 << (bit % 32)) != 0
     }
 
+    pub(super) fn confirm(&mut self, seq: i64, depth: usize) -> bool {
+        let Some(offset) = seq.checked_sub(self.seq) else {
+            return false;
+        };
+        if offset < 2 || offset > depth as i64 {
+            return false;
+        }
+        let bit = offset as usize - 1;
+        let word = &mut self.mask[bit / 32];
+        let old = *word;
+        *word |= 1 << (bit % 32);
+        old != *word
+    }
+
     /// Advance the ordered delivery head, retaining verified successors.
     pub fn advance(&mut self) -> Option<()> {
         self.seq = self.seq.checked_add(1)?;
@@ -104,6 +118,35 @@ fn take<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
 }
 
 impl Frame {
+    pub(super) fn hint(&self) -> Option<String> {
+        let (mode, size) = match &self.body {
+            Body::Inline(data) => (1, data.len()),
+            Body::Stream(n) => (5, *n),
+            Body::End | Body::Error => return None,
+        };
+        let mut descriptor = [0; 13];
+        descriptor[..8].copy_from_slice(&self.seq.to_be_bytes());
+        descriptor[8] = mode | (u8::from(self.request_watermark) << 7);
+        descriptor[9..].copy_from_slice(&(size as u32).to_be_bytes());
+        Some(BASE64.encode(&descriptor))
+    }
+
+    pub(super) fn previous_hint(value: &str, seq: i64) -> Option<(i64, bool)> {
+        if seq <= 0 || value.len() != 20 {
+            return None;
+        }
+        let bytes: [u8; 13] = BASE64.decode(value.as_bytes()).ok()?.try_into().ok()?;
+        let previous = i64::from_be_bytes(bytes[..8].try_into().ok()?);
+        let size = u32::from_be_bytes(bytes[9..].try_into().ok()?) as usize;
+        let mode = bytes[8] & 0x7f;
+        let valid = match mode {
+            1 => (1..=INLINE).contains(&size),
+            5 => (1..=4 << 20).contains(&size),
+            _ => false,
+        };
+        (valid && previous == seq - 1).then_some((previous, bytes[8] & 0x80 != 0))
+    }
+
     /// Decode a file's base64 description, including the optional XDRVSL08
     /// wide mask. Credit must still be bounded against the local sender.
     pub fn decode(description: &str) -> Option<Self> {
@@ -286,6 +329,16 @@ mod tests {
 
     #[test]
     fn selective_credit_never_confirms_head_or_a_future_lap() {
+        let frame = Frame {
+            seq: 42,
+            body: Body::Stream(BLOCK),
+            ack: Credit::default(),
+            request_watermark: true,
+        };
+        let hint = frame.hint().unwrap();
+        assert_eq!(Frame::previous_hint(&hint, 43), Some((42, true)));
+        assert_eq!(Frame::previous_hint(&hint, 44), None);
+
         let mut ack = Credit {
             mask: [u32::MAX; 8],
             ..Credit::default()

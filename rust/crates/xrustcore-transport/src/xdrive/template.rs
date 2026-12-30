@@ -94,9 +94,9 @@ pub(super) struct Template {
 }
 
 pub(super) struct Service {
-    t: Box<Template>,
+    t: Arc<Template>,
     client: service::Client,
-    token: Mutex<Option<(String, Instant)>>,
+    token: Arc<Mutex<Option<(String, Instant)>>>,
 }
 
 fn walk<'a>(mut value: &'a Value, path: &str) -> Option<&'a Value> {
@@ -163,7 +163,7 @@ impl Template {
             folder: c.remote_folder,
             secrets: c.secrets,
             urls: Vec::new(),
-            pool: Pool::parse(c.xmux, 1)?,
+            pool: Pool::parse(c.xmux)?,
         };
         for op in [&t.def.put, &t.def.get, &t.def.delete, &t.def.list] {
             let vars = Vars {
@@ -182,17 +182,23 @@ impl Template {
         Ok(t)
     }
 
-    pub(super) async fn open(self: Box<Self>, memory: Arc<MemoryStreamConfig>) -> Result<Service> {
+    pub(super) async fn open(
+        self: Box<Self>,
+        memory: Arc<MemoryStreamConfig>,
+        front: Option<xrustcore_net::Destination>,
+    ) -> Result<Service> {
         let n = if self.def.concurrency <= 0 {
             64
         } else {
             self.def.concurrency.min(256) as usize
         };
-        let client = service::Client::new(memory, n, &self.pool, &self.urls).await?;
+        let client =
+            service::Client::new(memory, front, n, &self.pool, service::Role::Wal, &self.urls)
+                .await?;
         Ok(Service {
-            t: self,
+            t: Arc::from(self),
             client,
-            token: Mutex::new(None),
+            token: Arc::default(),
         })
     }
 
@@ -365,7 +371,21 @@ impl Service {
         for attempt in 0..ATTEMPTS {
             let oauth = href.is_none() && self.t.def.auth.kind == "oauth2";
             let token = if oauth {
-                self.token().await?
+                match self.token().await {
+                    Ok(token) => token,
+                    Err(error)
+                        if attempt + 1 < ATTEMPTS
+                            && (service::transient(&error)
+                                || matches!(
+                                    &error,
+                                    TransportError::HttpStatus(408 | 429 | 500..=599)
+                                )) =>
+                    {
+                        sleep(service::backoff(attempt)).await;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
             } else {
                 String::new()
             };
@@ -496,6 +516,14 @@ impl Service {
 
 #[async_trait]
 impl Storage for Service {
+    fn session(&self) -> Option<super::Store> {
+        Some(Arc::new(Self {
+            t: self.t.clone(),
+            client: self.client.session(),
+            token: self.token.clone(),
+        }))
+    }
+
     fn needs_commit(&self) -> bool {
         true
     }

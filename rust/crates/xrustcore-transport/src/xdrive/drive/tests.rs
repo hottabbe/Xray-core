@@ -13,7 +13,7 @@ use crate::{
         slots::{Body, Credit},
         tests::{
             LIMIT, bind,
-            cloud::{Reply, mock, param, reply},
+            cloud::{Reply, mock, mock_with_delay, param, reply},
             dial, echo, memory,
         },
     },
@@ -37,6 +37,7 @@ struct Drive {
     deletes: Vec<String>,
     pages: usize,
     app: bool,
+    upload_order: Vec<i64>,
 }
 
 fn config() -> Config {
@@ -233,6 +234,9 @@ fn handle(s: &mut Drive, r: Request<Bytes>) -> Reply {
                 assert!(path.starts_with("/upload/"));
                 assert_eq!(param(&r, "uploadType").unwrap(), "multipart");
                 s.uploads += 1;
+                if let Some(frame) = md["description"].as_str().and_then(Frame::decode) {
+                    s.upload_order.push(frame.seq);
+                }
             }
             if r.method() == Method::POST {
                 assert!(id.is_empty());
@@ -278,9 +282,51 @@ fn handle(s: &mut Drive, r: Request<Bytes>) -> Reply {
     }
 }
 
+#[tokio::test]
+async fn delayed_head_does_not_serialize_drive_uploads_or_reorder_delivery() {
+    timeout(LIMIT, async {
+        let mut cfg = config();
+        cfg.concurrency = 32;
+        cfg.segment_bytes = 256 << 10;
+        let (c, state) = mock_with_delay(cfg, true, handle, |req| {
+            if req.uri().path().starts_with("/upload/")
+                && parts(req).0["description"]
+                    .as_str()
+                    .and_then(Frame::decode)
+                    .is_some_and(|f| f.seq == 0)
+            {
+                Duration::from_millis(300)
+            } else {
+                Duration::ZERO
+            }
+        })
+        .await;
+        let registry = TransportRegistry::new();
+        let mut listener = registry.listen(bind(&c)).await.unwrap();
+        let client = registry.dial(dial(&c)).await.unwrap();
+        let server = listener.accept().await.unwrap();
+        echo(client, server, (3 << 20) + 71).await;
+        {
+            let order = &state.lock().unwrap().upload_order;
+            assert!(
+                order.iter().position(|&seq| seq == 1).unwrap()
+                    < order.iter().position(|&seq| seq == 0).unwrap(),
+                "{order:?}"
+            );
+        }
+        listener.close().await;
+    })
+    .await
+    .unwrap();
+}
+
 async fn setup(cfg: Config) -> (Arc<DriveStorage>, Arc<Mutex<Drive>>) {
     let (memory, state) = mock(cfg.clone(), true, handle).await;
-    let store = Settings::parse(cfg).unwrap().open(memory).await.unwrap();
+    let store = Settings::parse(cfg)
+        .unwrap()
+        .open(memory, None)
+        .await
+        .unwrap();
     (Arc::new(store), state)
 }
 
@@ -503,11 +549,17 @@ async fn scoped_announcements_duplicate_suppression_admission_fence_and_cleanup(
     let store = Arc::new(
         Settings::parse(cfg.clone())
             .unwrap()
-            .open(memory.clone())
+            .open(memory.clone(), None)
             .await
             .unwrap(),
     );
-    let other = Arc::new(Settings::parse(cfg).unwrap().open(memory).await.unwrap());
+    let other = Arc::new(
+        Settings::parse(cfg)
+            .unwrap()
+            .open(memory, None)
+            .await
+            .unwrap(),
+    );
     let _a = store.announce("abc", "sessions/1-abc", 256).await.unwrap();
     let _b = store.announce("abcd", "sessions/2-abcd", 2).await.unwrap();
     let entries = store.announcements().await.unwrap();

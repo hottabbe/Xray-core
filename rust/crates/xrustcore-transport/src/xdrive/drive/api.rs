@@ -48,10 +48,15 @@ struct Clock {
 
 pub(super) struct Api {
     client: service::Client,
+    priority: service::Client,
+    media: service::Client,
     form: Bytes,
-    cache: Mutex<Cache>,
-    clock: Mutex<Clock>,
+    cache: Arc<Mutex<Cache>>,
+    clock: Arc<Mutex<Clock>>,
 }
+
+#[derive(Clone, Copy)]
+struct Priority;
 
 fn quota(data: &[u8]) -> bool {
     let Ok(payload) = serde_json::from_slice::<Value>(data) else {
@@ -74,16 +79,54 @@ fn quota(data: &[u8]) -> bool {
 impl Api {
     pub(super) async fn new(
         memory: Arc<MemoryStreamConfig>,
+        front: Option<xrustcore_net::Destination>,
         pool: &service::Pool,
         form: Bytes,
     ) -> Result<Self> {
         let urls = [Uri::from_static(TOKEN_URL), Uri::from_static(FILES)];
         Ok(Self {
-            client: service::Client::new(memory, 64, pool, &urls).await?,
+            client: service::Client::new(
+                memory.clone(),
+                front.clone(),
+                48,
+                pool,
+                service::Role::DriveMetadata,
+                &urls,
+            )
+            .await?,
+            priority: service::Client::new(
+                memory.clone(),
+                front.clone(),
+                8,
+                pool,
+                service::Role::DrivePriority,
+                &urls,
+            )
+            .await?,
+            media: service::Client::new(
+                memory,
+                front,
+                (4 * pool.media_connections()).min(64),
+                pool,
+                service::Role::DriveMedia,
+                &urls,
+            )
+            .await?,
             form,
-            cache: Mutex::default(),
-            clock: Mutex::default(),
+            cache: Arc::default(),
+            clock: Arc::default(),
         })
+    }
+
+    pub(super) fn session(&self) -> Self {
+        Self {
+            client: self.client.session(),
+            priority: self.priority.session(),
+            media: self.media.session(),
+            form: self.form.clone(),
+            cache: self.cache.clone(),
+            clock: self.clock.clone(),
+        }
     }
 
     async fn cooldown(&self, headers: &HeaderMap) {
@@ -213,7 +256,14 @@ impl Api {
         range_length: Option<usize>,
     ) -> Result<Response<Bytes>> {
         for _ in 0..10 {
-            let (r, interrupted) = self.client.download(req.clone(), limit).await?;
+            let client = if range_length.is_some() || req.uri().path().starts_with("/upload/") {
+                &self.media
+            } else if req.extensions().get::<Priority>().is_some() {
+                &self.priority
+            } else {
+                &self.client
+            };
+            let (r, interrupted) = client.download(req.clone(), limit).await?;
             if let Some(e) = interrupted {
                 let expected = match r.status() {
                     StatusCode::OK if range_length.is_some() => limit,
@@ -250,6 +300,15 @@ impl Api {
         limit: usize,
     ) -> Result<Response<Bytes>> {
         self.execute(req, limit, None).await
+    }
+
+    pub(super) async fn priority(
+        &self,
+        mut req: Request<Bytes>,
+        limit: usize,
+    ) -> Result<Response<Bytes>> {
+        req.extensions_mut().insert(Priority);
+        self.request(req, limit).await
     }
 
     pub(super) async fn execute(

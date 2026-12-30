@@ -72,13 +72,18 @@ impl Settings {
         Ok(Self {
             folder: c.remote_folder,
             form: form.into(),
-            pool: service::Pool::parse(c.xmux, 4)?,
+            pool: service::Pool::parse(c.xmux)?,
         })
     }
 
-    pub(super) async fn open(self, memory: Arc<MemoryStreamConfig>) -> Result<DriveStorage> {
+    pub(super) async fn open(
+        self,
+        memory: Arc<MemoryStreamConfig>,
+        front: Option<xrustcore_net::Destination>,
+    ) -> Result<DriveStorage> {
         Ok(DriveStorage {
-            api: api::Api::new(memory, &self.pool, self.form).await?,
+            api: api::Api::new(memory, front, &self.pool, self.form).await?,
+            media_connections: self.pool.media_connections(),
             space: if self.folder == APP_DATA {
                 APP_DATA
             } else {
@@ -92,9 +97,22 @@ impl Settings {
 
 pub(super) struct DriveStorage {
     api: api::Api,
+    media_connections: usize,
     folder: String,
     space: &'static str,
     claimant: String,
+}
+
+impl DriveStorage {
+    fn session(&self) -> Arc<Self> {
+        Arc::new(Self {
+            api: self.api.session(),
+            media_connections: self.media_connections,
+            folder: self.folder.clone(),
+            space: self.space,
+            claimant: self.claimant.clone(),
+        })
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -115,6 +133,8 @@ struct File {
 struct Properties {
     #[serde(rename = "xdriveAccepted")]
     owner: Option<String>,
+    #[serde(rename = "xdrivePrev")]
+    previous: Option<String>,
 }
 
 // Bound allocations during deserialization: a page of tiny JSON objects
@@ -393,12 +413,21 @@ impl DriveStorage {
     }
 
     async fn read(&self, binding: &Binding<'_>) -> Result<File> {
+        self.read_slot(binding, false).await
+    }
+
+    async fn read_slot(&self, binding: &Binding<'_>, priority: bool) -> Result<File> {
         let fields = "id,name,parents,trashed,mimeType,description,properties";
         let req = get(format!(
             "{FILES}/{}?fields={fields}&supportsAllDrives=true",
             binding.id
         ))?;
-        let f: File = decode(self.api.request(req, MAX_HEADER).await?.body())?;
+        let response = if priority {
+            self.api.priority(req, MAX_HEADER).await?
+        } else {
+            self.api.request(req, MAX_HEADER).await?
+        };
+        let f: File = decode(response.body())?;
         if !f.regular()
             || f.id != binding.id
             || f.name != binding.name
@@ -542,7 +571,11 @@ impl DriveStorage {
             .header(CONTENT_TYPE, typ)
             .body(body)
             .map_err(|_| invalid_data("invalid Drive file request"))?;
-        let mut result = self.api.request(req.clone(), 4096).await;
+        let mut result = if binding.name.ends_with("~w") {
+            self.api.priority(req.clone(), 4096).await
+        } else {
+            self.api.request(req.clone(), 4096).await
+        };
         if create && matches!(result, Err(TransportError::HttpStatus(500 | 502..=504))) {
             // A generated ID fences a single retry of a failed create.
             sleep(service::backoff(0)).await;
@@ -622,7 +655,7 @@ impl DriveStorage {
         timeout(RETENTION, self.write(&binding, true, md, media))
             .await
             .map_err(|_| TransportError::TimedOut(RETENTION))??;
-        Ok(Session::new(self.clone(), id, ring, None))
+        Ok(Session::new(self.session(), id, ring, None))
     }
 
     pub(super) async fn admit(
@@ -673,6 +706,6 @@ impl DriveStorage {
         };
         let md = json!({"properties":{(CLAIM): self.claimant}});
         self.write(&binding, true, md, None).await?;
-        Ok(Some(Session::new(self.clone(), id, ring, Some(parent))))
+        Ok(Some(Session::new(self.session(), id, ring, Some(parent))))
     }
 }

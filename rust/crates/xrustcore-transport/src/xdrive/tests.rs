@@ -16,6 +16,7 @@ use crate::{
 };
 
 pub(super) mod cloud;
+mod h3;
 mod s3;
 mod template;
 
@@ -52,7 +53,7 @@ pub(super) fn dial(config: &Arc<MemoryStreamConfig>) -> DialContext {
 }
 
 pub(super) async fn echo(client: BoxStream, server: BoxStream, size: usize) {
-    let data: Vec<u8> = (0..=255).cycle().take(size).collect();
+    let data: Vec<u8> = (0..251).cycle().take(size).collect();
     let (mut cr, mut cw) = client.split();
     let (mut sr, mut sw) = server.split();
     let mut result = Vec::new();
@@ -234,6 +235,36 @@ mod local {
                 t.unwrap();
             }
             l.close().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_parallel_transfer_reclaims_every_wal() {
+        timeout(LIMIT, async {
+            let root = tempdir().unwrap();
+            let mut cfg = config(root.path());
+            cfg.segment_bytes = 64 << 10;
+            cfg.session_ttl_seconds = 1;
+            let c = Arc::new(memory(cfg));
+            let registry = TransportRegistry::new();
+            let mut listener = registry.listen(bind(&c)).await.unwrap();
+            let clients =
+                futures_util::future::join_all((0..16).map(|_| registry.dial(dial(&c)))).await;
+            let mut transfers = JoinSet::new();
+            for client in clients {
+                let server = listener.accept().await.unwrap();
+                transfers.spawn(echo(client.unwrap(), server, (512 << 10) + 71));
+            }
+            transfers.join_all().await;
+            while !objects(&root.path().join("streams")).is_empty()
+                || !objects(&root.path().join("sessions")).is_empty()
+            {
+                sleep(Duration::from_millis(25)).await;
+            }
+            listener.close().await;
+            root.close().unwrap();
         })
         .await
         .unwrap();
