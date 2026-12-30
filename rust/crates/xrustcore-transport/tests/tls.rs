@@ -639,7 +639,7 @@ async fn ech_and_reality_never_fall_back_to_tls_or_cleartext() {
     .unwrap();
     assert!(matches!(
         invalid_dial(config).await,
-        TransportError::UnsupportedSecurity(SecurityType::Reality)
+        TransportError::InvalidConfig("REALITY publicKey must be 32 bytes")
     ));
 }
 

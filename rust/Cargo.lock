@@ -3018,6 +3018,7 @@ dependencies = [
 name = "xrustcore-runtime"
 version = "0.1.0"
 dependencies = [
+ "data-encoding",
  "futures-util",
  "http",
  "http-body-util",
@@ -3045,6 +3046,7 @@ dependencies = [
  "xrustcore-proxy",
  "xrustcore-router",
  "xrustcore-session",
+ "xrustcore-tls",
  "xrustcore-transport",
  "xrustcore-tun",
  "xrustcore-util",
@@ -3135,7 +3137,9 @@ dependencies = [
  "xrustcore-net",
  "xrustcore-proto",
  "xrustcore-session",
+ "xrustcore-tls",
  "xrustcore-util",
+ "xrustcore-utls",
  "zeroize",
 ]
 

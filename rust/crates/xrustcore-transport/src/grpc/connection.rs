@@ -22,7 +22,7 @@ use tokio::{
 };
 
 use super::Config;
-use crate::{BoxStream, TransportError, http_common::Metadata};
+use crate::{BoxStream, SecurityType, TransportError, http_common::Metadata};
 
 pub(super) struct Connection {
     pub metadata: Metadata,
@@ -34,11 +34,15 @@ pub(super) struct Connection {
 }
 
 impl Connection {
-    pub(super) fn new(socket: BoxStream) -> Result<(Arc<Self>, Socket), TransportError> {
+    pub(super) fn new(
+        socket: BoxStream,
+        security: SecurityType,
+    ) -> Result<(Arc<Self>, Socket), TransportError> {
         let metadata = Metadata::from_socket(&*socket);
-        if metadata
-            .tls_info()
-            .is_some_and(|tls| tls.alpn != Some(b"h2"))
+        // Xray's REALITY server sends no ALPN; gRPC uses h2 prior knowledge.
+        if let Some(tls) = metadata.tls_info()
+            && tls.alpn != Some(b"h2")
+            && !(security == SecurityType::Reality && tls.alpn.is_none())
         {
             return Err(TransportError::Grpc("expected h2 ALPN"));
         }

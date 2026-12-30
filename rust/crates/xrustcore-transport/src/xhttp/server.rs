@@ -18,7 +18,7 @@ use super::{
     wire::Route,
 };
 use crate::{
-    BoxStream, ListenContext, Listener, StreamListener, TransportError,
+    BoxStream, ListenContext, Listener, SecurityType, StreamListener, TransportError,
     http_common::{Accepted, Metadata, forwarded, multiplex, take_xff},
     raw,
 };
@@ -29,6 +29,7 @@ const PACKET_BUDGET: usize = 64 * 1024 * 1024;
 #[derive(Clone)]
 pub(super) struct Server {
     pub(super) settings: Arc<Settings>,
+    reality: bool,
     trusted: Arc<[String]>,
     streams: mpsc::Sender<Accepted>,
     sessions: Sessions,
@@ -54,10 +55,12 @@ impl StreamListener for Xhttp {
         };
         ctx.handshake_timeout = ctx.handshake_timeout.min(HEADER_TIMEOUT);
         let settings = Arc::new(settings);
+        let reality = ctx.stream_config.security_type == SecurityType::Reality;
         let server = |streams, cancel: CancellationToken| {
             Arc::new(Server {
                 sessions: Sessions::new(settings.buffered, cancel.clone()),
                 settings: settings.clone(),
+                reality,
                 trusted: trusted.into(),
                 streams,
                 cancel,
@@ -100,6 +103,9 @@ impl raw::Acceptor for Server {
         if let Some(tls) = metadata.tls_info() {
             builder = match tls.alpn {
                 Some(b"h2") => builder.http2_only(),
+                // Xray's REALITY listener accepts both HTTP/1.1 and the h2
+                // prior-knowledge preface when no ALPN was negotiated.
+                None if self.reality => builder,
                 Some(b"http/1.1") | None => builder.http1_only(),
                 _ => return Err(TransportError::UnsupportedSetting("XHTTP ALPN")),
             };

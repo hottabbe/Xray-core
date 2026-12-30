@@ -123,9 +123,11 @@ impl Stream {
                 ))
             }
             "reality" => {
-                if !matches!(name, "raw" | "xhttp" | "grpc") {
+                // In addition to Xray's RAW, XHTTP and gRPC, XRustCore can
+                // run its two HTTP/1.1 upgrades over the same secured TCP.
+                if !matches!(name, "raw" | "xhttp" | "grpc" | "websocket" | "httpupgrade") {
                     return Err(invalid(
-                        "REALITY only supports RAW, XHTTP and gRPC for now.",
+                        "REALITY requires RAW, XHTTP, gRPC, WebSocket or HTTPUpgrade",
                     ));
                 }
                 let reality = self

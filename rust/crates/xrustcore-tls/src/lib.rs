@@ -21,6 +21,7 @@ use tokio::{
 use xrustcore_utls::{Error as UtlsError, reality::RealityIdentity};
 
 pub use crypto::CipherSuite;
+pub use fallback::Fallback;
 pub use stream::RealityStream;
 pub use xrustcore_utls::{
     ClientHelloParams, P256, X25519, X25519_MLKEM768,
@@ -99,21 +100,46 @@ pub struct RealityServer {
     options: ServerOptions,
 }
 
+/// Only `Session` can be delivered to an application. A `Fallback` has
+/// connected to Dest but has not started relaying client data yet.
+pub enum Accepted<S> {
+    Session(RealityStream<S>),
+    Fallback {
+        relay: Fallback<S>,
+        reason: UtlsError,
+    },
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Accepted<S> {
+    /// Return the verified session, or run the relay inline and report
+    /// [`Error::Fallback`] on completion.
+    pub async fn finish(self) -> Result<RealityStream<S>> {
+        match self {
+            Self::Session(stream) => Ok(stream),
+            Self::Fallback { relay, reason } => {
+                relay.relay().await?;
+                Err(Error::Fallback(reason))
+            }
+        }
+    }
+}
+
 impl RealityServer {
     pub fn new(config: RealityServerConfig) -> Result<Self> {
         Self::with_options(config, ServerOptions::default())
     }
 
-    pub fn with_options(config: RealityServerConfig, options: ServerOptions) -> Result<Self> {
+    /// Validate the complete server policy without generating a listener identity.
+    pub fn validate_config(config: &RealityServerConfig) -> Result<()> {
         config.validate()?;
         if config.r#type != "tcp" {
             return Err(UtlsError::Config("REALITY Dest requires TCP").into());
         }
-        if config.limit_fallback_upload.bytes_per_sec != 0
-            || config.limit_fallback_download.bytes_per_sec != 0
-        {
-            return Err(UtlsError::Config("fallback rate limits are unsupported").into());
-        }
+        Ok(())
+    }
+
+    pub fn with_options(config: RealityServerConfig, options: ServerOptions) -> Result<Self> {
+        Self::validate_config(&config)?;
         if options.suites.is_empty()
             || options.groups.is_empty()
             || options
@@ -149,7 +175,24 @@ impl RealityServer {
         peer: SocketAddr,
         local: SocketAddr,
     ) -> Result<RealityStream<S>> {
-        handshake::server(stream, self, Some((peer, local))).await
+        self.accept_or_fallback(stream, Some((peer, local)))
+            .await?
+            .finish()
+            .await
+    }
+
+    /// Separate the handshake and Dest dial deadline from the lifetime and
+    /// concurrency budget of a transparent relay. PROXY requires the original
+    /// `(peer, local)` socket addresses.
+    pub async fn accept_or_fallback<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: S,
+        addresses: Option<(SocketAddr, SocketAddr)>,
+    ) -> Result<Accepted<S>> {
+        if self.config.xver != 0 && addresses.is_none() {
+            return Err(UtlsError::Config("PROXY requires peer and local addresses").into());
+        }
+        handshake::server(stream, self, addresses).await
     }
 }
 
@@ -159,10 +202,11 @@ pub async fn server<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     config: &RealityServer,
 ) -> Result<RealityStream<S>> {
-    if config.config.xver != 0 {
-        return Err(UtlsError::Config("PROXY requires peer and local addresses").into());
-    }
-    handshake::server(stream, config, None).await
+    config
+        .accept_or_fallback(stream, None)
+        .await?
+        .finish()
+        .await
 }
 
 pub async fn connect(

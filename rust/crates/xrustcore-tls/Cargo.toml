@@ -10,7 +10,7 @@ publish.workspace = true
 getrandom.workspace = true
 ring.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "net"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "time"] }
 tracing.workspace = true
 xrustcore-utls.workspace = true
 zeroize.workspace = true
@@ -19,7 +19,7 @@ zeroize.workspace = true
 base16ct = { workspace = true, features = ["alloc"] }
 rcgen.workspace = true
 rustls.workspace = true
-tokio = { workspace = true, features = ["macros", "process", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["process", "rt-multi-thread", "test-util"] }
 tokio-rustls.workspace = true
 
 [lints]

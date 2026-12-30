@@ -36,11 +36,13 @@ xrustcore-util.workspace = true
 xrustcore-wireguard.workspace = true
 
 [dev-dependencies]
+data-encoding.workspace = true
 prost.workspace = true
 rcgen.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["io-util", "rt-multi-thread", "test-util"] }
+tokio = { workspace = true, features = ["io-util", "process", "rt-multi-thread", "test-util"] }
 tonic-reflection.workspace = true
+xrustcore-tls.workspace = true
 
 [lints]
 workspace = true

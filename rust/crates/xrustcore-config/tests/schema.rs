@@ -549,6 +549,83 @@ fn reality_client_and_tun_settings_are_normalized() {
 }
 
 #[test]
+fn reality_build_selects_one_security_and_packs_go_fields() {
+    let mut raw = fixture("vless-reality.json");
+    let root = raw.as_json_mut().unwrap();
+    let stream = &mut root["inbounds"][0]["streamSettings"];
+    stream["tlsSettings"] = json!({"certificates":[{"keyFile":"unused.pem"}]});
+    let server = &mut stream["realitySettings"];
+    server["show"] = json!(true);
+    server["masterKeyLog"] = json!("none");
+    server["dest"] = json!("ignored.test:443");
+    server["target"] = json!(8443);
+    server["xver"] = json!(2);
+    server["minClientVer"] = json!("26.1");
+    server["maxClientVer"] = json!("26.12.22");
+    server["mldsa65Seed"] = json!("A".repeat(43));
+    let client = &mut root["outbounds"][0]["streamSettings"]["realitySettings"];
+    client["fingerprint"] = json!("YANDEX");
+    client["publicKey"] = json!("ignored in favor of password");
+    client["spiderY"] = json!([99]);
+    client["futureOption"] = json!(true);
+    let cfg = build_config(&raw).unwrap();
+    let receiver: ReceiverConfig = unpack(&cfg.inbound[0].receiver_settings);
+    let stream = receiver.stream_settings.unwrap();
+    assert_eq!(stream.security_type, reality::Config::full_name());
+    assert_eq!(stream.security_settings.len(), 1);
+    let server: reality::Config = stream.security_settings[0].unpack().unwrap();
+    assert_eq!(server.dest, "localhost:8443");
+    assert_eq!(server.r#type, "tcp");
+    assert!(server.show);
+    assert_eq!(server.master_key_log, "none");
+    assert_eq!(server.xver, 2);
+    assert_eq!(server.min_client_ver, [26, 1, 0]);
+    assert_eq!(server.max_client_ver, [26, 12, 22]);
+    assert_eq!(server.max_time_diff, 5000);
+    assert_eq!(server.short_ids, [[0; 8], [0xaa, 0xbb, 0, 0, 0, 0, 0, 0]]);
+    assert_eq!(server.mldsa65_seed, [0; 32]);
+    assert_eq!(server.limit_fallback_download.unwrap().bytes_per_sec, 65536);
+    let stream = sender(&cfg, 0).stream_settings.unwrap();
+    let client: reality::Config = stream.security_settings[0].unpack().unwrap();
+    assert_eq!(client.fingerprint, "yandex");
+    assert_eq!(client.public_key.len(), 32);
+    assert_eq!(client.spider_y, [1, 2, 0, 0, 0, 0, 0, 0, 0, 0]);
+}
+
+#[test]
+fn reality_build_rejects_bad_keys_ids_versions_and_carriers() {
+    let fixture = fixture("vless-reality.json");
+    for (side, field, value) in [
+        ("inbounds", "xver", json!(3)),
+        ("inbounds", "target", json!("no-port")),
+        ("inbounds", "privateKey", json!("bad=")),
+        ("inbounds", "serverNames", json!([])),
+        ("inbounds", "shortIds", json!([])),
+        ("inbounds", "shortIds", json!(["ab", "+1"])),
+        ("inbounds", "shortIds", json!(["0123456789abcdef00"])),
+        ("inbounds", "minClientVer", json!("26.+1")),
+        ("inbounds", "maxClientVer", json!("26.0.256")),
+        ("inbounds", "mldsa65Seed", json!("A".repeat(42))),
+        ("outbounds", "shortId", json!("123")),
+        ("outbounds", "shortId", json!("zz")),
+        ("outbounds", "password", json!("A".repeat(44))),
+        ("outbounds", "fingerprint", json!("unsafe")),
+        ("outbounds", "fingerprint", json!("unknown")),
+        ("outbounds", "spiderX", json!("relative")),
+        ("outbounds", "mldsa65Verify", json!("A".repeat(43))),
+    ] {
+        let mut bad = fixture.clone();
+        bad.as_json_mut().unwrap()[side][0]["streamSettings"]["realitySettings"][field] = value;
+        assert!(build_config(&bad).is_err(), "{side}.{field}");
+    }
+    for network in ["mkcp", "hysteria", "xdrive", "masque", "chimera"] {
+        let mut bad = fixture.clone();
+        bad.as_json_mut().unwrap()["inbounds"][0]["streamSettings"]["network"] = json!(network);
+        assert!(build_config(&bad).is_err(), "{network}");
+    }
+}
+
+#[test]
 fn xdrive_requires_encrypted_vless_and_auto_enables_multiplex() {
     let mut raw = fixture("xdrive.json");
     raw.as_json_mut().unwrap()["outbounds"][0]["settings"]["multiplex"] = Value::Null;

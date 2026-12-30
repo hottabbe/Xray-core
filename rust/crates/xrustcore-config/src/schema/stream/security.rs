@@ -326,7 +326,13 @@ impl Reality {
             }
             let mut parts = v
                 .split('.')
-                .map(|s| s.parse::<u8>().map_err(invalid))
+                .take(4)
+                .map(|s| {
+                    if !s.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(invalid("invalid REALITY client version"));
+                    }
+                    s.parse::<u8>().map_err(invalid)
+                })
                 .collect::<Result<Vec<_>>>()?;
             if parts.len() > 3 {
                 return Err(invalid("invalid REALITY client version"));

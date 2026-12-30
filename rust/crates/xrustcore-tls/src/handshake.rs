@@ -10,7 +10,7 @@ use xrustcore_utls::{
 };
 
 use crate::{
-    Error, Negotiated, Peer, RealityClientConfig, RealityServer, RealityStream, Result,
+    Accepted, Error, Negotiated, Peer, RealityClientConfig, RealityServer, RealityStream, Result,
     crypto::{Handshake, Traffic},
     fallback,
     messages::{
@@ -148,7 +148,7 @@ pub(crate) async fn server<S: AsyncRead + AsyncWrite + Unpin>(
     mut io: S,
     server: &RealityServer,
     addresses: Option<(SocketAddr, SocketAddr)>,
-) -> Result<RealityStream<S>> {
+) -> Result<Accepted<S>> {
     let mut wire = Vec::new();
     let raw = fallback::receive(&mut io, &mut wire).await;
     let auth = match raw {
@@ -162,8 +162,8 @@ pub(crate) async fn server<S: AsyncRead + AsyncWrite + Unpin>(
             if server.config.show {
                 tracing::debug!(%reason, "REALITY forwarding to Dest");
             }
-            fallback::relay(io, &server.config, addresses, &wire).await?;
-            return Err(Error::Fallback(reason));
+            let relay = fallback::connect(io, &server.config, addresses, wire).await?;
+            return Ok(Accepted::Fallback { relay, reason });
         }
     };
     // From here on TLS errors are terminal: the server has committed to
@@ -180,7 +180,9 @@ pub(crate) async fn server<S: AsyncRead + AsyncWrite + Unpin>(
     if server.config.show {
         tracing::debug!(suite = ?negotiated.suite, group = negotiated.group, "REALITY client verified");
     }
-    Ok(RealityStream::new(io, negotiated, tx, rx))
+    Ok(Accepted::Session(RealityStream::new(
+        io, negotiated, tx, rx,
+    )))
 }
 
 fn server_flight(

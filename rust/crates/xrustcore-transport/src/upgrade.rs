@@ -16,9 +16,9 @@ use xrustcore_proto::{
 };
 
 use crate::{
-    BoxStream, DialContext, ListenContext, Listener, MemoryStreamConfig, SecurityType,
-    StreamDialer, StreamListener, TransportError, TransportSettings, http_common::take_xff, raw,
-    stream::with_budget, tls, unified_protocol_name,
+    BoxStream, DialContext, ListenContext, Listener, MemoryStreamConfig, StreamDialer,
+    StreamListener, TransportError, TransportSettings, http_common::take_xff, raw,
+    stream::with_budget, unified_protocol_name,
 };
 use handshake::Socket;
 
@@ -135,17 +135,15 @@ async fn connect(
     early: Option<&[u8]>,
 ) -> Result<Socket, TransportError> {
     let started = Instant::now();
-    let client = if ctx.stream_config.security_type == SecurityType::Tls {
-        Some(tls::Client::prepare(ctx).await?)
-    } else {
-        None
-    };
+    let client = raw::Client::prepare(ctx).await?;
     let host = if !settings.host.is_empty() {
         settings.host.clone()
-    } else if let Some(client) = &client {
-        client.http_host()
     } else {
-        ctx.destination.address.to_string()
+        match &client {
+            raw::Client::Plain => ctx.destination.address.to_string(),
+            raw::Client::Tls(client) => client.http_host(),
+            raw::Client::Reality(client) => client.server_name.clone(),
+        }
     };
     let request = headers::request(settings, &host, early)?;
     // Keep the original Arc (including the TLS session cache) across dials.
@@ -153,11 +151,7 @@ async fn connect(
     if let Some(opts) = &mut sockopt {
         take_xff(opts);
     }
-    let stream = raw::dial_raw(ctx, sockopt.as_ref()).await?;
-    let mut stream = match client {
-        Some(client) => client.connect_alpn(stream, b"http/1.1").await?,
-        None => stream,
-    };
+    let mut stream = client.dial(ctx, sockopt.as_ref()).await?;
     stream.write_all(request.bytes.as_bytes()).await?;
     stream.flush().await?;
     let mut socket = Socket::new(stream);

@@ -1,11 +1,13 @@
 //! Standard TLS and the extension point for other stream handshakes.
 //!
-//! [`TlsSecurity`] consumes the TLS `TypedMessage` in the supplied context.
+//! [`TlsSecurity`] and [`RealitySecurity`] consume their corresponding
+//! security `TypedMessage` in the supplied context.
 //! RAW prepares the same client/server before opening the socket. Reuse an
 //! `Arc<MemoryStreamConfig>` to share client sessions across dials.
 
 mod certificates;
 mod config;
+pub(crate) mod reality;
 mod verify;
 
 use std::{fmt, io, str::FromStr, sync::Arc};
@@ -24,6 +26,7 @@ use crate::{
 };
 
 pub(crate) use config::{ClientIdentity, h3_server, server as server_config};
+pub use reality::RealitySecurity;
 pub use verify::PeerVerification;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -124,7 +127,7 @@ pub enum TlsVersion {
 pub struct TlsInfo<'a> {
     pub version: TlsVersion,
     pub alpn: Option<&'a [u8]>,
-    /// SNI received on the server side, if the client sent one.
+    /// SNI received on the server side, also available on REALITY clients.
     pub server_name: Option<&'a str>,
     pub resumed: bool,
 }

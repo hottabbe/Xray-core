@@ -56,6 +56,8 @@ xrustcore-geodata.workspace = true
 xrustcore-net.workspace = true
 xrustcore-proto.workspace = true
 xrustcore-session.workspace = true
+xrustcore-tls.workspace = true
+xrustcore-utls.workspace = true
 xrustcore-util.workspace = true
 zeroize.workspace = true
 

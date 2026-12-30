@@ -1,12 +1,13 @@
 //! Pre-authentication reads are replayable. Never send a TLS alert or
 //! discard a record header before deciding whether to relay to Dest.
 
-use std::{io, net::SocketAddr};
+use std::{io, net::SocketAddr, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
+    time::{Instant, sleep_until},
 };
-use xrustcore_utls::{Error as UtlsError, MAX_HELLO_LEN, agent_len};
+use xrustcore_utls::{Error as UtlsError, MAX_HELLO_LEN, agent_len, reality::LimitFallback};
 
 use crate::{Error, RealityServerConfig, Result, record::HANDSHAKE};
 
@@ -89,12 +90,22 @@ fn proxy_header(version: u64, peer: SocketAddr, local: SocketAddr) -> Result<Vec
     Ok(header)
 }
 
-pub(crate) async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
+/// The target connection, original client and exact replay prefix. Dropping
+/// this value (or its relay future) closes both sockets.
+pub struct Fallback<S> {
+    io: S,
+    dest: TcpStream,
+    prefix: Vec<u8>,
+    upload: Option<Box<Bucket>>,
+    download: Option<Box<Bucket>>,
+}
+
+pub(crate) async fn connect<S>(
     io: S,
     config: &RealityServerConfig,
     addresses: Option<(SocketAddr, SocketAddr)>,
-    prefix: &[u8],
-) -> Result<()> {
+    prefix: Vec<u8>,
+) -> Result<Fallback<S>> {
     let mut dest = TcpStream::connect(&config.dest)
         .await
         .map_err(Error::Dest)?;
@@ -104,12 +115,125 @@ pub(crate) async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
             .await
             .map_err(Error::Dest)?;
     }
-    // Include replay in the bidirectional pump: a target can start writing
-    // before consuming the prefix. Each EOF shuts down only its write half.
-    let (reader, writer) = tokio::io::split(io);
-    let mut replay = tokio::io::join(prefix.chain(reader), writer);
-    tokio::io::copy_bidirectional(&mut replay, &mut dest)
-        .await
-        .map_err(Error::Dest)?;
-    Ok(())
+    Ok(Fallback {
+        io,
+        dest,
+        prefix,
+        upload: Bucket::new(&config.limit_fallback_upload),
+        download: Bucket::new(&config.limit_fallback_download),
+    })
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Fallback<S> {
+    /// Include replay in the bidirectional pump: a target can start writing
+    /// before consuming the prefix. Each EOF shuts down only its write half.
+    pub async fn relay(mut self) -> Result<()> {
+        let (reader, writer) = tokio::io::split(self.io);
+        let (down, mut up) = self.dest.split();
+        let upload = async {
+            // Go has already mirrored this prefix before wrapping the
+            // remaining reader in NewRatelimitedConn.
+            up.write_all(&self.prefix).await?;
+            drop(self.prefix);
+            pump(reader, up, self.upload).await
+        };
+        tokio::try_join!(upload, pump(down, writer, self.download)).map_err(Error::Dest)?;
+        Ok(())
+    }
+}
+
+async fn pump(
+    mut reader: impl AsyncRead + Unpin,
+    mut writer: impl AsyncWrite + Unpin,
+    limit: Option<Box<Bucket>>,
+) -> io::Result<()> {
+    if let Some(mut bucket) = limit {
+        let mut buffer = vec![0; 8192];
+        loop {
+            let n = reader.read(&mut buffer).await?;
+            if n == 0 {
+                break;
+            }
+            bucket.wait(n).await;
+            writer.write_all(&buffer[..n]).await?;
+            writer.flush().await?;
+        }
+    } else {
+        tokio::io::copy(&mut reader, &mut writer).await?;
+    }
+    writer.shutdown().await
+}
+
+// Per direction and per connection. Store byte credits scaled by 10^9 so
+// even small reads and subsecond intervals retain fractional tokens.
+const SCALE: u128 = 1_000_000_000;
+
+struct Bucket {
+    after: u64,
+    rate: u128,
+    capacity: u128,
+    credit: u128,
+    last: Instant,
+}
+
+impl Bucket {
+    fn new(limit: &LimitFallback) -> Option<Box<Self>> {
+        let rate = limit.bytes_per_sec;
+        if rate == 0 {
+            return None;
+        }
+        let capacity = u128::from(limit.burst_bytes_per_sec.max(rate)) * SCALE;
+        Some(Box::new(Self {
+            after: limit.after_bytes,
+            rate: rate.into(),
+            capacity,
+            credit: capacity,
+            last: Instant::now(),
+        }))
+    }
+
+    async fn wait(&mut self, n: usize) {
+        if self.after > 0 {
+            // Like RatelimitedConn.Read, exempt the entire crossing read.
+            self.after = self.after.saturating_sub(n as u64);
+            return;
+        }
+        let now = Instant::now();
+        let refill = (now - self.last).as_nanos().saturating_mul(self.rate);
+        self.last = now;
+        let available = self.credit.saturating_add(refill).min(self.capacity);
+        let cost = n as u128 * SCALE;
+        self.credit = available.saturating_sub(cost);
+        if cost > available {
+            // A read is at most 8192 bytes and the rate at least 1 byte/s.
+            let nanos = (cost - available).div_ceil(self.rate);
+            self.last += Duration::from_nanos(nanos as u64);
+            sleep_until(self.last).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn fallback_budget_allows_initial_reads_burst_and_refill() {
+        assert!(Bucket::new(&LimitFallback::default()).is_none());
+        let mut bucket = Bucket::new(&LimitFallback {
+            after_bytes: 3,
+            bytes_per_sec: 10,
+            burst_bytes_per_sec: 20,
+        })
+        .unwrap();
+        let start = Instant::now();
+        bucket.wait(4).await;
+        bucket.wait(20).await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        bucket.wait(5).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(500));
+        tokio::time::advance(Duration::from_secs(3)).await;
+        bucket.wait(30).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(4500));
+    }
 }

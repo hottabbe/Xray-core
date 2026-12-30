@@ -1042,6 +1042,7 @@ fn parse_proxy_outbound(
         // The default TLS list also offers h2. For a direct HTTP proxy, offer
         // HTTP/1.1 by default; wrapped transports negotiate their own ALPN.
         if stream.protocol_name == "raw"
+            && stream.security_type == SecurityType::Tls
             && let Some(settings) = &mut stream.security_settings
         {
             let mut tls = settings.unpack::<tls::Config>()?;
@@ -1413,7 +1414,12 @@ pub(crate) fn validate_vision_transport(
     stream: &MemoryStreamConfig,
     encrypted: bool,
 ) -> SettingsResult<()> {
-    if !encrypted && stream.security_type != SecurityType::Tls {
+    if !encrypted
+        && !matches!(
+            stream.security_type,
+            SecurityType::Tls | SecurityType::Reality
+        )
+    {
         return Err("VLESS Vision requires outer TLS 1.3 or VLESS Encryption".into());
     }
     Ok(())
@@ -1452,6 +1458,10 @@ fn parse_stream(
                 .ok_or("missing TLS security settings (xray.transport.internet.tls.Config)")?
                 .unpack::<tls::Config>()?,
         ),
+        SecurityType::Reality => {
+            stream.validate_reality_settings(inbound)?;
+            None
+        }
         other => return Err(TransportError::UnsupportedSecurity(other).into()),
     };
     if ((stream.address.is_some() || stream.port.get() != 0) && stream.protocol_name != "xdrive")

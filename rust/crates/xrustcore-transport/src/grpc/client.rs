@@ -19,11 +19,10 @@ use super::{
     stream::Stream,
 };
 use crate::{
-    BoxStream, DialContext, SecurityType, StreamDialer, TransportError,
+    BoxStream, DialContext, StreamDialer, TransportError,
     http_common::{Endpoints, authority, take_xff},
     raw,
     stream::with_budget,
-    tls,
 };
 
 pub(super) type Pool = Endpoints<Option<Client>>;
@@ -63,22 +62,14 @@ pub(super) struct Client {
 impl Client {
     async fn connect(ctx: &DialContext) -> Result<Self, TransportError> {
         let settings = Settings::parse(&ctx.stream_config)?;
-        let client = if ctx.stream_config.security_type == SecurityType::Tls {
-            Some(tls::Client::prepare(ctx).await?)
-        } else {
-            None
-        };
-        let (request, mode) = request(ctx, &settings, client.as_ref())?;
+        let client = raw::Client::prepare(ctx).await?;
+        let (request, mode) = request(ctx, &settings, &client)?;
         let mut sockopt = ctx.stream_config.sockopt.clone();
         if let Some(opts) = &mut sockopt {
             take_xff(opts);
         }
-        let socket = raw::dial_raw(ctx, sockopt.as_ref()).await?;
-        let socket = match client {
-            Some(client) => client.connect_alpn(socket, b"h2").await?,
-            None => socket,
-        };
-        let (shared, socket) = Connection::new(socket)?;
+        let socket = client.dial(ctx, sockopt.as_ref()).await?;
+        let (shared, socket) = Connection::new(socket, ctx.stream_config.security_type)?;
         let mut builder = Builder::new();
         builder
             .enable_push(false)
@@ -164,16 +155,19 @@ impl Client {
 fn request(
     ctx: &DialContext,
     settings: &Settings,
-    client: Option<&tls::Client>,
+    client: &raw::Client,
 ) -> Result<(Request<()>, Mode), TransportError> {
     let dest = &ctx.destination;
     let host = if !settings.config.authority.is_empty() {
         settings.config.authority.clone()
-    } else if let Some(client) = client.filter(|c| c.explicit_name) {
+    } else if let raw::Client::Tls(client) = client
+        && client.explicit_name
+    {
         client.http_host()
     } else {
         match &dest.address {
-            Address::Domain(name) => name.clone(),
+            // With REALITY grpc-go uses the passthrough endpoint as authority.
+            Address::Domain(name) if !matches!(client, raw::Client::Reality(_)) => name.clone(),
             Address::Unix(_) => "localhost".to_owned(),
             addr => format!("{addr}:{}", dest.port),
         }

@@ -18,7 +18,7 @@ use tokio::{
     time::{Instant, sleep, sleep_until},
 };
 use xrustcore_core::async_trait;
-use xrustcore_proto::xray::transport::internet::tls::Config as TlsConfig;
+use xrustcore_proto::xray::transport::internet::{reality, tls};
 
 use super::{
     Data, InvalidConfig, Mode, Settings, TransportError, Xhttp, Xmux, http3,
@@ -30,7 +30,6 @@ use crate::{
     http_common::{Metadata, authority, take_xff},
     quic, raw,
     stream::with_budget,
-    tls,
 };
 
 pub(super) type Reply =
@@ -221,23 +220,19 @@ impl Client {
             let sender = Sender::Shared(Multiplexed::H3(http3::Channel::open(link).await?));
             return Ok((Self { sender, budget }, metadata));
         }
-        let tls = if let Some(settings) = &cfg.tcp_tls {
+        let client = if let Some(settings) = &cfg.tcp_tls {
             let mut tcp = ctx.clone();
             Arc::make_mut(&mut tcp.stream_config).security_settings = Some(settings.clone());
-            Some(tls::Client::prepare(&tcp).await?)
-        } else if ctx.stream_config.security_type == SecurityType::Tls {
-            Some(tls::Client::prepare(ctx).await?)
+            raw::Client::prepare(&tcp).await?
         } else {
-            None
+            raw::Client::prepare(ctx).await?
         };
-        let socket = raw::dial_raw(ctx, sockopt.as_ref()).await?;
-        let socket = match tls {
-            Some(tls) => tls.connect(socket).await?,
-            None => socket,
-        };
+        let socket = client.dial(ctx, sockopt.as_ref()).await?;
         let metadata = Arc::new(Metadata::from_socket(&*socket));
-        let sender = match metadata.tls_info().and_then(|tls| tls.alpn) {
-            Some(b"h2") => {
+        // decideHTTPVersion uses h2 for REALITY even when Xray omits ALPN.
+        let alpn = metadata.tls_info().and_then(|tls| tls.alpn);
+        let sender = match (alpn, ctx.stream_config.security_type) {
+            (Some(b"h2"), _) | (None, SecurityType::Reality) => {
                 let mut builder = http2::Builder::new(TokioExecutor::new());
                 builder
                     .timer(TokioTimer::new())
@@ -250,7 +245,7 @@ impl Client {
                 tokio::spawn(driver);
                 Sender::Shared(Multiplexed::H2(sender))
             }
-            Some(b"http/1.1") | None => {
+            (Some(b"http/1.1") | None, _) => {
                 let (sender, driver) = http1::Builder::new()
                     .max_buf_size(128 * 1024)
                     .handshake(TokioIo::new(socket))
@@ -393,11 +388,15 @@ impl Uplink {
 
 fn origin(ctx: &DialContext, settings: &Settings) -> Result<String, TransportError> {
     let mut host = settings.host.clone();
-    let scheme = if ctx.stream_config.security_type == SecurityType::Tls {
+    let scheme = if ctx.stream_config.security_type != SecurityType::None {
         if host.is_empty()
             && let Some(message) = &ctx.stream_config.security_settings
         {
-            host = message.unpack::<TlsConfig>()?.server_name;
+            host = if ctx.stream_config.security_type == SecurityType::Reality {
+                message.unpack::<reality::Config>()?.server_name
+            } else {
+                message.unpack::<tls::Config>()?.server_name
+            };
         }
         "https"
     } else {
@@ -435,7 +434,7 @@ impl Xhttp {
         {
             return Err(TransportError::UnsupportedDialerProxy(tag.to_owned()));
         }
-        let cfg = Settings::parse(&ctx.stream_config)?;
+        let mut cfg = Settings::parse(&ctx.stream_config)?;
         if cfg.h3 {
             ctx.destination = quic::udp(&ctx.destination)?;
         } else {
@@ -443,6 +442,9 @@ impl Xhttp {
         }
         let origin = origin(&ctx, &cfg)?;
         // Go only selects stream-one automatically with REALITY.
+        if cfg.mode == Mode::Auto && ctx.stream_config.security_type == SecurityType::Reality {
+            cfg.mode = Mode::One;
+        }
         let id = if cfg.mode == Mode::One {
             String::new()
         } else {
@@ -463,7 +465,7 @@ impl Xhttp {
                 Some(rx),
             )
         };
-        let (mut client, metadata) = if ctx.stream_config.security_type == SecurityType::Tls {
+        let (mut client, metadata) = if ctx.stream_config.security_type != SecurityType::None {
             let slot = self.clients.slot(&ctx).await;
             let mut pool = slot.lock().await;
             let client = pool.checkout(&ctx, &cfg).await?;

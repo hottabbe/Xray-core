@@ -14,18 +14,23 @@ use xrustcore_proto::{
     xray::transport::internet::{SocketConfig, headers::noop::ConnectionConfig},
 };
 use xrustcore_session::CancellationToken;
+use xrustcore_tls::{Accepted, Fallback, RealityClientConfig, RealityServer};
 
 use crate::{
     BoxStream, DialContext, ListenContext, Listener, MemoryStreamConfig, SecurityType, StreamAddr,
     StreamDialer, StreamListener, TransportError, TransportSettings,
     finalmask::{PacketIo, TcpChain},
     stream::with_budget,
-    tls,
+    tls::{self, reality},
+    unified_protocol_name,
 };
 
 // Do not let a silent ClientHello or HTTP request block the next accept, or create an
 // unbounded queue of work while the caller is busy with other connections.
 const MAX_HANDSHAKES: usize = 32;
+// Transparent relays can outlive the handshake deadline. They must neither
+// occupy all handshake slots nor create an unbounded pool of background tasks.
+const MAX_FALLBACKS: usize = 128;
 
 /// Built-in RAW transport. Dial cancellation applies until a stream is returned.
 /// A listener's socket closes on drop or cancellation; accepted streams remain
@@ -79,18 +84,48 @@ impl StreamDialer for RawTransport {
         with_budget(&ctx.cancel, ctx.timeout, async {
             validate_base(&ctx.stream_config)?;
             validate_raw(&ctx.stream_config)?;
-            let client = if ctx.stream_config.security_type == SecurityType::Tls {
-                Some(tls::Client::prepare(&ctx).await?)
-            } else {
-                None
-            };
-            let stream = dial_raw(&ctx, ctx.stream_config.sockopt.as_ref()).await?;
-            match client {
-                Some(client) => client.connect(stream).await,
-                None => Ok(stream),
-            }
+            Client::prepare(&ctx)
+                .await?
+                .dial(&ctx, ctx.stream_config.sockopt.as_ref())
+                .await
         })
         .await
+    }
+}
+
+/// Prepare security before opening a socket. All TCP carriers use the same
+/// order: FinalMask, security, then the transport-specific handshake.
+pub(crate) enum Client {
+    Plain,
+    Tls(tls::Client),
+    Reality(Box<RealityClientConfig>),
+}
+
+impl Client {
+    pub(crate) async fn prepare(ctx: &DialContext) -> Result<Self, TransportError> {
+        Ok(match ctx.stream_config.security_type {
+            SecurityType::None => Self::Plain,
+            SecurityType::Tls => Self::Tls(tls::Client::prepare(ctx).await?),
+            SecurityType::Reality => Self::Reality(Box::new(reality::client(ctx)?)),
+            other => return Err(TransportError::UnsupportedSecurity(other)),
+        })
+    }
+
+    pub(crate) async fn dial(
+        self,
+        ctx: &DialContext,
+        sockopt: Option<&SocketConfig>,
+    ) -> Result<BoxStream, TransportError> {
+        let stream = dial_raw(ctx, sockopt).await?;
+        let protocol = unified_protocol_name(&ctx.stream_config.protocol_name);
+        let upgrade = matches!(protocol, "websocket" | "httpupgrade");
+        match self {
+            Self::Plain => Ok(stream),
+            Self::Tls(client) if upgrade => client.connect_alpn(stream, b"http/1.1").await,
+            Self::Tls(client) if protocol == "grpc" => client.connect_alpn(stream, b"h2").await,
+            Self::Tls(client) => client.connect(stream).await,
+            Self::Reality(config) => reality::connect(stream, &config, upgrade).await,
+        }
     }
 }
 
@@ -167,7 +202,7 @@ impl StreamListener for RawTransport {
     }
 }
 
-/// Runs after optional TLS, within the same accept slot and deadline.
+/// Runs after optional TLS or REALITY, within the same accept slot and deadline.
 #[async_trait]
 pub(crate) trait Acceptor: Send + Sync {
     /// Multiplexers take ownership of the socket and deliver logical streams
@@ -188,10 +223,11 @@ pub(crate) async fn listen(
                 validate_raw(&ctx.stream_config)?;
             }
             let masks = ctx.stream_config.finalmask.tcp_chain()?;
-            let server = if ctx.stream_config.security_type == SecurityType::Tls {
-                Some(tls::Server::prepare(&ctx).await?)
-            } else {
-                None
+            let server = match ctx.stream_config.security_type {
+                SecurityType::None => None,
+                SecurityType::Tls => Some(Server::Tls(tls::Server::prepare(&ctx).await?)),
+                SecurityType::Reality => Some(Server::Reality(reality::server(&ctx).await?)),
+                other => return Err(TransportError::UnsupportedSecurity(other)),
             };
             Ok::<_, TransportError>((bind_raw(&ctx).await?, masks, server))
         } => result?,
@@ -227,11 +263,18 @@ fn unix_path(dest: &Destination) -> Result<&str, TransportError> {
 }
 
 pub(crate) fn validate_base(config: &MemoryStreamConfig) -> Result<(), TransportError> {
-    validate_security(config)?;
+    validate_tcp_security(config)?;
     if !config.finalmask.udp.is_empty() {
         config.finalmask.udp_chain()?;
     }
     Ok(())
+}
+
+pub(crate) fn validate_tcp_security(config: &MemoryStreamConfig) -> Result<(), TransportError> {
+    if config.security_type == SecurityType::Reality {
+        return reality::validate_transport(config);
+    }
+    validate_security(config)
 }
 
 pub(crate) fn validate_security(config: &MemoryStreamConfig) -> Result<(), TransportError> {
@@ -312,16 +355,52 @@ impl BoundSocket {
     }
 }
 
+#[derive(Clone)]
+enum Server {
+    Tls(tls::Server),
+    Reality(Arc<RealityServer>),
+}
+
+enum Handshake {
+    Stream(BoxStream),
+    Relay(Fallback<BoxStream>),
+}
+
+async fn handshake(
+    stream: BoxStream,
+    masks: TcpChain,
+    server: Option<Server>,
+    upgrade: Option<Arc<dyn Acceptor>>,
+) -> Result<Option<Handshake>, TransportError> {
+    let Some(stream) = masks.wrap_server(stream).await? else {
+        return Ok(None);
+    };
+    let stream = match server {
+        Some(Server::Tls(server)) => server.accept(stream).await?,
+        Some(Server::Reality(server)) => match reality::accept(&server, stream).await? {
+            Accepted::Session(stream) => Box::new(stream) as BoxStream,
+            Accepted::Fallback { relay, .. } => return Ok(Some(Handshake::Relay(relay))),
+        },
+        None => stream,
+    };
+    let stream = match upgrade {
+        Some(upgrade) => upgrade.accept(stream).await?,
+        None => Some(stream),
+    };
+    Ok(stream.map(Handshake::Stream))
+}
+
 struct AcceptState {
     socket: BoundSocket,
-    handshakes: JoinSet<Result<Option<BoxStream>, TransportError>>,
+    handshakes: JoinSet<Result<Option<Handshake>, TransportError>>,
+    relays: JoinSet<xrustcore_tls::Result<()>>,
 }
 
 struct RawListener {
     socket: Arc<Mutex<Option<AcceptState>>>,
     address: StreamAddr,
     masks: TcpChain,
-    server: Option<tls::Server>,
+    server: Option<Server>,
     upgrade: Option<Arc<dyn Acceptor>>,
     handshake_timeout: Duration,
     cancel: CancellationToken,
@@ -332,7 +411,7 @@ impl RawListener {
     fn new(
         socket: BoundSocket,
         masks: TcpChain,
-        server: Option<tls::Server>,
+        server: Option<Server>,
         upgrade: Option<Arc<dyn Acceptor>>,
         ctx: ListenContext,
     ) -> Result<Self, TransportError> {
@@ -340,6 +419,7 @@ impl RawListener {
         let socket = Arc::new(Mutex::new(Some(AcceptState {
             socket,
             handshakes: JoinSet::new(),
+            relays: JoinSet::new(),
         })));
         let weak_socket = Arc::downgrade(&socket);
         let cancel = ctx.cancel;
@@ -389,9 +469,17 @@ impl Listener for RawListener {
                     socket.take();
                     return Err(TransportError::Cancelled);
                 }
+                Some(result) = state.relays.join_next(), if !state.relays.is_empty() => {
+                    // A disconnect on either relay leg belongs to that peer only.
+                    let _ = result?;
+                }
                 Some(result) = state.handshakes.join_next(), if !state.handshakes.is_empty() => {
-                    if let Some(stream) = result?? {
-                        return Ok(stream);
+                    match result?? {
+                        Some(Handshake::Stream(stream)) => return Ok(stream),
+                        Some(Handshake::Relay(relay)) if state.relays.len() < MAX_FALLBACKS => {
+                            state.relays.spawn(relay.relay());
+                        }
+                        _ => continue,
                     }
                 }
                 stream = state.socket.accept(), if state.handshakes.len() < MAX_HANDSHAKES => {
@@ -405,19 +493,7 @@ impl Listener for RawListener {
                     let cancel = self.cancel.clone();
                     let timeout = self.handshake_timeout;
                     state.handshakes.spawn(async move {
-                        with_budget(&cancel, timeout, async {
-                            let Some(stream) = masks.wrap_server(stream).await? else {
-                                return Ok(None); // filtered: keep accepting
-                            };
-                            let stream = match server {
-                                Some(server) => server.accept(stream).await?,
-                                None => stream,
-                            };
-                            match upgrade {
-                                Some(upgrade) => upgrade.accept(stream).await,
-                                None => Ok(Some(stream)),
-                            }
-                        }).await
+                        with_budget(&cancel, timeout, handshake(stream, masks, server, upgrade)).await
                     });
                 }
             }

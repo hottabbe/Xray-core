@@ -56,6 +56,8 @@ pub enum TransportError {
     InvalidConfig(&'static str),
     #[error("invalid TLS certificate or key: {0}")]
     Certificate(String),
+    #[error("invalid REALITY settings: {0}")]
+    RealityConfig(#[source] xrustcore_tls::Error),
     #[error("TLS handshake failed: {0}")]
     TlsHandshake(#[source] io::Error),
     #[error("HTTP upgrade failed: {0}")]

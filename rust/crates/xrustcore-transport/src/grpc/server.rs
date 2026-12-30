@@ -20,7 +20,7 @@ use super::{
     valid_content,
 };
 use crate::{
-    BoxStream, ListenContext, Listener, StreamListener, TransportError,
+    BoxStream, ListenContext, Listener, SecurityType, StreamListener, TransportError,
     http_common::{Accepted, forwarded, multiplex, take_xff},
     raw,
 };
@@ -30,6 +30,7 @@ type Channel = server::Connection<Socket, Data>;
 #[derive(Clone)]
 struct Server {
     settings: Arc<Settings>,
+    security: SecurityType,
     trusted: Arc<[String]>,
     streams: mpsc::Sender<Accepted>,
     cancel: CancellationToken,
@@ -39,6 +40,7 @@ struct Server {
 impl StreamListener for Grpc {
     async fn listen(&self, mut ctx: ListenContext) -> Result<Box<dyn Listener>, TransportError> {
         let settings = Arc::new(Settings::parse(&ctx.stream_config)?);
+        let security = ctx.stream_config.security_type;
         let trusted = if ctx.stream_config.sockopt.is_some() {
             Arc::make_mut(&mut ctx.stream_config)
                 .sockopt
@@ -51,6 +53,7 @@ impl StreamListener for Grpc {
         multiplex(ctx, |streams, cancel| {
             Arc::new(Server {
                 settings,
+                security,
                 trusted: trusted.into(),
                 streams,
                 cancel,
@@ -63,7 +66,7 @@ impl StreamListener for Grpc {
 #[async_trait]
 impl raw::Acceptor for Server {
     async fn accept(&self, socket: BoxStream) -> Result<Option<BoxStream>, TransportError> {
-        let (shared, socket) = Connection::new(socket)?;
+        let (shared, socket) = Connection::new(socket, self.security)?;
         let mut channel = server::Builder::new()
             .max_header_list_size(MAX_HEADERS)
             .max_concurrent_streams(128)

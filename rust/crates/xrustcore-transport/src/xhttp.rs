@@ -239,7 +239,7 @@ impl Settings {
             None => Config::default(),
             _ => return Err(InvalidConfig("expected XHTTP settings")),
         };
-        raw::validate_security(memory)?;
+        raw::validate_tcp_security(memory)?;
         let mut h3 = false;
         let mut tcp_tls = None;
         if memory.security_type == SecurityType::Tls {

@@ -407,7 +407,7 @@ impl Serialize for Duration {
 }
 
 pub(super) fn hex(text: &str) -> Result<Vec<u8>> {
-    if !text.len().is_multiple_of(2) || !text.is_ascii() {
+    if !text.len().is_multiple_of(2) || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(invalid("invalid hex string"));
     }
     text.as_bytes()
