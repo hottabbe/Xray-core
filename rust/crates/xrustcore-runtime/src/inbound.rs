@@ -22,7 +22,8 @@ use xrustcore_proxy::{
         ShadowsocksServerConfig, handle_shadowsocks, udp::serve_shadowsocks_udp_with_packet_io,
     },
     shadowsocks_2022::{
-        Shadowsocks2022ServerConfig, handle_shadowsocks_2022,
+        Shadowsocks2022RelayConfig, Shadowsocks2022ServerConfig, handle_shadowsocks_2022,
+        handle_shadowsocks_2022_relay, relay::serve_shadowsocks_2022_relay_udp_with_packet_io,
         udp::serve_shadowsocks_2022_udp_with_packet_io,
     },
     socks::server::{
@@ -74,6 +75,7 @@ pub(crate) enum Protocol {
     Hysteria(Box<HysteriaInbound>),
     Shadowsocks(ShadowsocksInbound<ShadowsocksServerConfig>),
     Shadowsocks2022(ShadowsocksInbound<Shadowsocks2022ServerConfig>),
+    Shadowsocks2022Relay(ShadowsocksInbound<Shadowsocks2022RelayConfig>),
     Dokodemo(Dokodemo),
 }
 
@@ -99,6 +101,7 @@ impl Protocol {
             Self::Dokodemo(config) => (config.tcp, config.udp),
             Self::Shadowsocks(config) => (config.tcp, config.udp),
             Self::Shadowsocks2022(config) => (config.tcp, config.udp),
+            Self::Shadowsocks2022Relay(config) => (config.tcp, config.udp),
             _ => (true, false),
         }
     }
@@ -113,6 +116,7 @@ impl Protocol {
             Self::Hysteria(inbound) => inbound.server.handshake_timeout,
             Self::Shadowsocks(config) => config.server.handshake_timeout,
             Self::Shadowsocks2022(config) => config.server.handshake_timeout,
+            Self::Shadowsocks2022Relay(config) => config.server.handshake_timeout,
             Self::Dokodemo(config) => config.dial_timeout,
         }
     }
@@ -155,6 +159,7 @@ impl InboundConfig {
                     Protocol::Hysteria(_) => "hysteria",
                     Protocol::Shadowsocks(_) => "shadowsocks",
                     Protocol::Shadowsocks2022(_) => "shadowsocks-2022",
+                    Protocol::Shadowsocks2022Relay(_) => "shadowsocks-2022-relay",
                     Protocol::Dokodemo(_) => "dokodemo-door",
                 }
                 .into(),
@@ -454,6 +459,15 @@ async fn serve_udp(
             )
             .await?;
         }
+        Protocol::Shadowsocks2022Relay(config) => {
+            serve_shadowsocks_2022_relay_udp_with_packet_io(
+                socket,
+                connector,
+                config.server.clone(),
+                cancel.cancelled(),
+            )
+            .await?;
+        }
         _ => return Err(ProxyError::Unsupported("inbound UDP listener").into()),
     };
     Ok(())
@@ -603,6 +617,7 @@ async fn serve(
                 }
                 Protocol::Shadowsocks(config) => handle_shadowsocks(stream, connector, &config.server).await,
                 Protocol::Shadowsocks2022(config) => handle_shadowsocks_2022(stream, connector, &config.server).await,
+                Protocol::Shadowsocks2022Relay(config) => handle_shadowsocks_2022_relay(stream, connector, &config.server).await,
                 Protocol::Trojan(server) => {
                     let metadata = fallback_metadata(&stream, peer, local);
                     let direct = DirectFallbackConnector::new(Arc::new(DirectConnector {

@@ -25,6 +25,7 @@
 
 use std::{
     collections::HashMap,
+    future::{Future, pending},
     net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
@@ -34,10 +35,11 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional},
     net::{TcpListener, UdpSocket},
     sync::mpsc,
-    task::JoinSet,
+    task::{AbortHandle, Id, JoinSet},
     time::{MissedTickBehavior, interval, timeout},
 };
 use xrustcore_net::{Destination, Network};
+use xrustcore_transport::finalmask::PacketIo;
 
 use super::config::{Shadowsocks2022RelayConfig, Shadowsocks2022RelayDestination};
 use super::kdf::{aes_decrypt_block, aes_encrypt_block, decrypt_eih, decrypt_udp_eih};
@@ -45,7 +47,10 @@ use super::{
     AEAD_TAG_SIZE, AES_BLOCK_SIZE, MAX_UDP_PACKET_SIZE, REQUEST_HEADER_FIXED_CHUNK_LENGTH,
     Shadowsocks2022Error,
 };
-use crate::{Connector, ProxyError, timed, udp::UdpConnector};
+use crate::{
+    Connector, ProxyError, timed,
+    udp::{PacketSocket, UdpConnector},
+};
 
 /// Maximum bytes buffered from the client during the relay TCP handshake.
 ///
@@ -284,10 +289,18 @@ struct RelayUdpSession {
     destination_hash: [u8; AES_BLOCK_SIZE],
     last_active: Instant,
     sender: mpsc::Sender<Vec<u8>>,
+    worker: AbortHandle,
+}
+
+impl Drop for RelayUdpSession {
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
 }
 
 struct RelayUdpReply {
     session_id: u64,
+    worker: Id,
     payload: Vec<u8>,
 }
 
@@ -337,6 +350,7 @@ async fn run_relay_udp_flow<C>(
         return;
     }
     let mut buffer = vec![0u8; MAX_UDP_PACKET_SIZE + 1];
+    let worker = tokio::task::id();
     loop {
         tokio::select! {
             packet = packets.recv() => {
@@ -351,12 +365,13 @@ async fn run_relay_udp_flow<C>(
                 let Ok((size, _source)) = received else {
                     return;
                 };
-                let Some(payload) = buffer.get(..size) else {
+                if size > MAX_UDP_PACKET_SIZE {
                     continue;
-                };
+                }
                 let reply = RelayUdpReply {
                     session_id,
-                    payload: payload.to_vec(),
+                    worker,
+                    payload: buffer[..size].to_vec(),
                 };
                 if replies.send(reply).await.is_err() {
                     return;
@@ -385,6 +400,26 @@ pub async fn serve_shadowsocks_2022_relay_udp<C>(
 where
     C: UdpConnector + ?Sized + 'static,
 {
+    serve_relay_udp(PacketSocket::Plain(socket), connector, config, pending()).await
+}
+
+/// Serves relay UDP on a runtime packet listener, including UDP FinalMask.
+/// On shutdown, releases the listener and joins cancelled next-hop flows.
+pub async fn serve_shadowsocks_2022_relay_udp_with_packet_io<C: UdpConnector + ?Sized + 'static>(
+    socket: PacketIo,
+    connector: Arc<C>,
+    config: Arc<Shadowsocks2022RelayConfig>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), ProxyError> {
+    serve_relay_udp(PacketSocket::Masked(socket), connector, config, shutdown).await
+}
+
+async fn serve_relay_udp<C: UdpConnector + ?Sized + 'static>(
+    socket: PacketSocket,
+    connector: Arc<C>,
+    config: Arc<Shadowsocks2022RelayConfig>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), ProxyError> {
     let timeout = config.relay_timeout;
     let connect_timeout = config.handshake_timeout;
     let cleanup = cleanup_interval(timeout);
@@ -395,8 +430,10 @@ where
     let mut workers: JoinSet<()> = JoinSet::new();
     let mut buffer = vec![0u8; MAX_UDP_PACKET_SIZE + 1];
 
+    tokio::pin!(shutdown);
     let result = loop {
         tokio::select! {
+            () = &mut shutdown => break Ok(()),
             received = socket.recv_from(&mut buffer) => {
                 let (size, client) = match received {
                     Ok(packet) => packet,
@@ -433,9 +470,9 @@ where
 
                 if sessions.len() >= MAX_RELAY_UDP_SESSIONS {
                     cleanup_expired_sessions(&mut sessions, instant_now, timeout);
-                    if sessions.len() >= MAX_RELAY_UDP_SESSIONS {
-                        continue;
-                    }
+                }
+                if workers.len() >= MAX_RELAY_UDP_SESSIONS || sessions.len() >= MAX_RELAY_UDP_SESSIONS {
+                    continue;
                 }
                 let (sender, receiver) = mpsc::channel(RELAY_UDP_FLOW_QUEUE);
                 if sender.try_send(forwarded).is_err() {
@@ -445,7 +482,7 @@ where
                 target.network = Network::Udp;
                 let worker_connector = Arc::clone(&connector);
                 let reply_tx = replies_tx.clone();
-                workers.spawn(async move {
+                let worker = workers.spawn(async move {
                     run_relay_udp_flow(
                         worker_connector,
                         session_id,
@@ -465,6 +502,7 @@ where
                         destination_hash,
                         last_active: instant_now,
                         sender,
+                        worker,
                     },
                 );
             }
@@ -472,8 +510,14 @@ where
                 let Some(session) = sessions.get_mut(&reply.session_id) else {
                     continue;
                 };
+                if session.worker.id() != reply.worker {
+                    continue;
+                }
                 session.last_active = Instant::now();
-                let _ = socket.send_to(&reply.payload, session.client_addr).await;
+                tokio::select! {
+                    () = &mut shutdown => break Ok(()),
+                    _ = socket.send_to(&reply.payload, session.client_addr) => {}
+                }
             }
             Some(_joined) = workers.join_next(), if !workers.is_empty() => {
                 // Dead workers are pruned lazily on the next packet/tick.

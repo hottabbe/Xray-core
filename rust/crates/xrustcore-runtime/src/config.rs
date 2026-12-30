@@ -38,7 +38,9 @@ use xrustcore_proxy::{
     http::{HttpProxyClientConfig, server::HttpServerConfig},
     hysteria::{HysteriaClientConfig, HysteriaServerConfig},
     shadowsocks::{ShadowsocksClientConfig, ShadowsocksServerConfig},
-    shadowsocks_2022::{Shadowsocks2022ClientConfig, Shadowsocks2022ServerConfig},
+    shadowsocks_2022::{
+        Shadowsocks2022ClientConfig, Shadowsocks2022RelayConfig, Shadowsocks2022ServerConfig,
+    },
     socks::{
         Socks5ClientConfig,
         server::{SocksAuth, SocksServerConfig},
@@ -580,13 +582,31 @@ fn parse_inbound(
             })
         }
         "xray.proxy.shadowsocks_2022.ServerConfig"
-        | "xray.proxy.shadowsocks_2022.MultiUserServerConfig"
-        | "xray.proxy.shadowsocks_2022.RelayServerConfig" => {
+        | "xray.proxy.shadowsocks_2022.MultiUserServerConfig" => {
             let (mut server, (tcp, udp)) = parse_shadowsocks_2022_inbound(settings)?;
             if let Some(timeout) = handshake(policy, 0) {
                 server.handshake_timeout = timeout;
             }
             Protocol::Shadowsocks2022(ShadowsocksInbound {
+                server: Arc::new(server),
+                tcp,
+                udp,
+            })
+        }
+        "xray.proxy.shadowsocks_2022.RelayServerConfig" => {
+            let config = settings.unpack::<shadowsocks_2022::RelayServerConfig>()?;
+            let (tcp, udp) = shadowsocks_networks(&config.network, true)?;
+            if config.destinations.is_empty() {
+                return Err(
+                    "Shadowsocks 2022 relay inbound requires at least one destination".into(),
+                );
+            }
+            let mut server = Shadowsocks2022RelayConfig::try_from(config)?;
+            if let Some(timeout) = handshake(policy, 0) {
+                server.handshake_timeout = timeout;
+            }
+            server.relay_timeout = connection_idle(policy, 0);
+            Protocol::Shadowsocks2022Relay(ShadowsocksInbound {
                 server: Arc::new(server),
                 tcp,
                 udp,
@@ -706,9 +726,6 @@ fn parse_shadowsocks_2022_inbound(
         let config = settings.unpack::<shadowsocks_2022::ServerConfig>()?;
         let networks = shadowsocks_networks(&config.network, true)?;
         return Ok((Shadowsocks2022ServerConfig::try_from(config)?, networks));
-    }
-    if settings.r#type == "xray.proxy.shadowsocks_2022.RelayServerConfig" {
-        return Err("unsupported Shadowsocks 2022 relay inbound".into());
     }
     let config = settings.unpack::<shadowsocks_2022::MultiUserServerConfig>()?;
     let networks = shadowsocks_networks(&config.network, true)?;

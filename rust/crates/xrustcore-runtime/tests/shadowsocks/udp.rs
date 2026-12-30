@@ -11,22 +11,22 @@ use xrustcore_proxy::{
 
 const NO_PACKET: Duration = Duration::from_millis(100);
 
-fn destination(socket: &UdpSocket) -> Destination {
+pub(super) fn destination(socket: &UdpSocket) -> Destination {
     let addr = socket.local_addr().unwrap();
     Destination::new(Network::Udp, addr.ip().into(), Port::new(addr.port())).unwrap()
 }
 
-async fn socket() -> UdpSocket {
+pub(super) async fn socket() -> UdpSocket {
     UdpSocket::bind("127.0.0.1:0").await.unwrap()
 }
 
-async fn connected(peer: SocketAddr) -> UdpSocket {
+pub(super) async fn connected(peer: SocketAddr) -> UdpSocket {
     let socket = socket().await;
     socket.connect(peer).await.unwrap();
     socket
 }
 
-async fn serve_echo(socket: &UdpSocket, expected: &[u8]) -> SocketAddr {
+pub(super) async fn serve_echo(socket: &UdpSocket, expected: &[u8]) -> SocketAddr {
     let mut buffer = [0; 8192];
     let (size, peer) = socket.recv_from(&mut buffer).await.unwrap();
     assert_eq!(&buffer[..size], expected);
@@ -34,7 +34,7 @@ async fn serve_echo(socket: &UdpSocket, expected: &[u8]) -> SocketAddr {
     peer
 }
 
-async fn no_packet(socket: &UdpSocket) {
+pub(super) async fn no_packet(socket: &UdpSocket) {
     assert!(
         timeout(NO_PACKET, socket.recv_from(&mut [0; 8192]))
             .await
@@ -243,7 +243,7 @@ async fn modern_rejects_bad_timestamp_auth_tag_and_replay() {
     .unwrap();
 }
 
-async fn associate(proxy: SocketAddr, client: &UdpSocket) -> (TcpStream, SocketAddr) {
+pub(super) async fn associate(proxy: SocketAddr, client: &UdpSocket) -> (TcpStream, SocketAddr) {
     let mut tcp = TcpStream::connect(proxy).await.unwrap();
     tcp.write_all(&[5, 1, 0]).await.unwrap();
     assert_eq!(tcp.read_u16().await.unwrap(), 0x0500);

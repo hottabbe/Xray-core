@@ -29,6 +29,8 @@ use xrustcore_runtime::Runtime;
 use xrustcore_session::CancellationToken;
 use xrustcore_transport::{BoxStream, DialContext, TransportRegistry};
 
+#[path = "shadowsocks/relay.rs"]
+mod relay;
 #[path = "shadowsocks/udp.rs"]
 mod udp;
 
@@ -665,8 +667,8 @@ fn invalid_json_and_protobuf_fail_during_build() {
             "bad Shadowsocks 2022 key",
         ),
         (
-            json!({"method":AES128,"password":KEY16,"users":[{"password":OTHER16,"address":"127.0.0.1","port":1}]}),
-            "relay",
+            json!({"method":AES128,"password":KEY16,"users":[{"password":OTHER16,"address":"127.0.0.1","port":0}]}),
+            "port",
         ),
     ] {
         let error = Runtime::from_config_value(&ConfigValue::Json(server(settings, json!({}))))
