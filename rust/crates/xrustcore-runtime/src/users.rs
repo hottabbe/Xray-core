@@ -5,9 +5,7 @@ use xrustcore_proto::{
     TypedMessage,
     xray::{
         common::protocol::User,
-        proxy::{
-            hysteria, masque, shadowsocks, shadowsocks_2022, trojan, vless, vmess, wireguard,
-        },
+        proxy::{hysteria, masque, shadowsocks, shadowsocks_2022, trojan, vless, vmess, wireguard},
         transport::internet::hysteria as transport_hysteria,
     },
 };
