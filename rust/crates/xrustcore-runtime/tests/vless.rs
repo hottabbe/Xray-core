@@ -30,6 +30,8 @@ use xrustcore_transport::{
     TransportError, TransportRegistry,
 };
 
+#[path = "vless/chimera.rs"]
+mod chimera;
 #[path = "vless/encryption.rs"]
 mod encryption;
 #[path = "vless/fallback.rs"]

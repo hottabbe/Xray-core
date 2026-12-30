@@ -113,6 +113,34 @@ pub(crate) struct ClientIdentity {
     pub(crate) key: PrivateKeyDer<'static>,
 }
 
+/// Same trust sources and name parser as the standard TLS client. A
+/// Route12 pin is an additional check; it never replaces the trust store.
+pub(crate) fn browser_client(
+    config: Config,
+    name: &str,
+) -> Result<xrustcore_tls::browser::Client, TransportError> {
+    validate(&config)?;
+    let mut certs = certificates::load(config.certificate, false)?;
+    if !certs.identities.is_empty() {
+        return Err(TransportError::UnsupportedSetting(
+            "Chimera client certificates",
+        ));
+    }
+    if !config.disable_system_root {
+        add_default_roots(&mut certs.roots, config.use_system_ca)?;
+    }
+    let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        Arc::new(certs.roots),
+        provider(),
+    )
+    .build()
+    .map_err(invalid)?;
+    Ok(xrustcore_tls::browser::Client::new(
+        server_name(name)?,
+        verifier,
+    ))
+}
+
 pub(super) fn client(
     config: Config,
     policy: PeerVerification,
@@ -214,12 +242,13 @@ pub(crate) fn server(
     server_with_provider(config, require_client_certificate, provider())
 }
 
-pub(crate) fn h3_server(
+pub(crate) fn x25519_server(
     config: Config,
     require_client_certificate: bool,
 ) -> Result<ServerConfig, TransportError> {
-    // The quic-go Chrome profile sends an X25519 share but cannot complete
-    // a HelloRetryRequest for P-384 (preferred by rustls 0.23.49).
+    // Both quic-go and Chimera offer X25519 but cannot complete an HRR
+    // for P-384 (preferred by rustls 0.23.49). For tls13-full the signed
+    // ClientHello must be the only ClientHello on the connection.
     let mut crypto = provider();
     Arc::make_mut(&mut crypto).kx_groups = vec![ring::kx_group::X25519, ring::kx_group::SECP256R1];
     server_with_provider(config, require_client_certificate, crypto)

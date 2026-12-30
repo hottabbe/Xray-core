@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
+    sync::Arc,
 };
 
 use bytes::Bytes;
@@ -15,8 +16,9 @@ use xrustcore_session::CancellationToken;
 
 use super::{Chunk, EOF, Id, MAX_CHUNK, Operation, WINDOW, read_chunk};
 use crate::{
-    TransportError,
-    chimera::{ClientPlan, Mode, route12::Direct},
+    AsyncStream, BoxStream, TransportError,
+    chimera::{ClientPlan, HttpClient, Mode, VerifiedDial, connection, route12::Direct},
+    http_common::Metadata,
 };
 
 /// Boundary with the TLS/H2 driver. Each dial returns a new verified socket,
@@ -101,6 +103,16 @@ impl<'a, E: Exchange> BreakerClient<'a, E> {
         body: Bytes,
         prepared: Option<Attempt<E::Socket>>,
     ) -> Result<Chunk, TransportError> {
+        self.request_on(op, body, prepared, |_| {}).await
+    }
+
+    async fn request_on(
+        &self,
+        op: Operation,
+        body: Bytes,
+        prepared: Option<Attempt<E::Socket>>,
+        mut observe: impl FnMut(&E::Socket),
+    ) -> Result<Chunk, TransportError> {
         let request = op.request(self.plan, &self.id, body)?;
         let mut attempt = match prepared {
             // A pipelined socket may have waited for the preceding ACK.
@@ -119,6 +131,7 @@ impl<'a, E: Exchange> BreakerClient<'a, E> {
                 remaining,
                 deadline,
             } = attempt;
+            observe(&socket);
             let result = timeout_at(deadline, self.exchange.send(socket, request.clone()))
                 .await
                 .map_err(|_| TransportError::TimedOut(op.timeout()))
@@ -250,5 +263,37 @@ impl<'a, E: Exchange> BreakerClient<'a, E> {
                 }
             }
         }
+    }
+}
+
+impl<D: VerifiedDial + 'static> HttpClient<D> {
+    /// Finish the initial POST within the dial budget, then transfer just
+    /// the authenticated session ID and client to the independent worker.
+    pub(in crate::chimera) async fn open_breaker(
+        self: Arc<Self>,
+    ) -> Result<BoxStream, TransportError> {
+        let breaker = self.breaker()?;
+        let mut metadata = None;
+        breaker
+            .request_on(Operation::Open, Bytes::new(), None, |socket| {
+                metadata = Some(Metadata::from_socket(socket as &dyn AsyncStream));
+            })
+            .await?;
+        let meta = metadata.ok_or(TransportError::Chimera("missing breaker socket"))?;
+        let id = breaker.id;
+        let (app, worker) = tokio::io::duplex(MAX_CHUNK * 2);
+        let cancel = CancellationToken::new();
+        let stream = connection::connection(app, Arc::new(meta), None, cancel.clone(), None);
+        tokio::spawn(async move {
+            let breaker = BreakerClient {
+                exchange: &*self,
+                plan: &self.plan,
+                id,
+            };
+            if breaker.run(worker, cancel.clone()).await.is_err() {
+                cancel.cancel();
+            }
+        });
+        Ok(stream)
     }
 }

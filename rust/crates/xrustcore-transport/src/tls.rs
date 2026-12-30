@@ -25,7 +25,9 @@ use crate::{
     TransportError, stream::with_budget,
 };
 
-pub(crate) use config::{ClientIdentity, h3_server, server as server_config};
+pub(crate) use config::{
+    ClientIdentity, browser_client, x25519_server as h3_server, x25519_server as server_config,
+};
 pub use reality::RealitySecurity;
 pub use verify::PeerVerification;
 
@@ -104,6 +106,17 @@ pub struct TlsOptions {
     /// Require a client chain rooted in an explicit AUTHORITY_VERIFY certificate.
     pub require_client_certificate: bool,
     client: Mutex<Option<Box<CachedClient>>>,
+    lifetime: std::sync::OnceLock<tokio::sync::watch::Sender<()>>,
+}
+
+impl TlsOptions {
+    /// The last profile owner stops background control sockets on reload.
+    /// A receiver holds neither subscriptions nor an outbound context.
+    pub(crate) fn profile_lifetime(&self) -> tokio::sync::watch::Receiver<()> {
+        self.lifetime
+            .get_or_init(|| tokio::sync::watch::channel(()).0)
+            .subscribe()
+    }
 }
 
 impl Clone for TlsOptions {
@@ -113,6 +126,7 @@ impl Clone for TlsOptions {
             require_client_certificate: self.require_client_certificate,
             // A new configuration has its own trust and session lifetime.
             client: Mutex::default(),
+            lifetime: Default::default(),
         }
     }
 }
@@ -395,7 +409,12 @@ impl Server {
     pub(crate) async fn prepare(ctx: &ListenContext) -> Result<Self, TransportError> {
         let settings = settings(&ctx.stream_config)?.clone();
         let require = ctx.stream_config.tls.require_client_certificate;
-        let server = spawn_blocking(move || config::server(settings.unpack()?, require)).await??;
+        let build = if ctx.stream_config.protocol_name == "chimera" {
+            config::x25519_server
+        } else {
+            config::server
+        };
+        let server = spawn_blocking(move || build(settings.unpack()?, require)).await??;
         Ok(Self(TlsAcceptor::from(Arc::new(server))))
     }
 

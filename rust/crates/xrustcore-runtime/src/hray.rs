@@ -39,14 +39,15 @@ where
         for attempt in 0..attempts - 1 {
             match dial().await {
                 Ok(stream) => return Ok(stream),
-                // A transport's explicit authorization failure is permanent.
+                // Do not multiply a transport's own retry/timeout budget.
                 Err(ProxyError::Io(error))
-                    if matches!(
-                        error
-                            .get_ref()
-                            .and_then(|e| e.downcast_ref::<TransportError>()),
-                        Some(TransportError::HttpStatus(401 | 403))
-                    ) =>
+                    if error
+                        .get_ref()
+                        .and_then(|e| e.downcast_ref::<TransportError>())
+                        .is_some_and(|e| {
+                            matches!(e, TransportError::HttpStatus(401 | 403))
+                                || xrustcore_transport::chimera::no_retry(e)
+                        }) =>
                 {
                     return Err(error.into());
                 }

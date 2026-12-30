@@ -56,8 +56,10 @@ struct Secret {
 }
 
 impl Secret {
-    // All callers use fixed internal labels and at most a SHA-384 digest.
     fn expand(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<()> {
+        if label.len() > 249 || context.len() > 255 || out.len() > u16::MAX as usize {
+            return Err(CRYPTO);
+        }
         let len = (out.len() as u16).to_be_bytes();
         let info: &[&[u8]] = &[
             &len,
@@ -93,6 +95,19 @@ impl Secret {
             suite,
             prk: hkdf::Salt::new(suite.kdf(), key).extract(ikm),
         })
+    }
+}
+
+/// RFC 8446 §7.5. The exporter master secret is independent of both
+/// directions' traffic secrets, and is stable across KeyUpdates.
+pub(crate) struct Exporter(Secret);
+
+impl Exporter {
+    pub(crate) fn export(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<()> {
+        let hash = self.0.suite.hash();
+        self.0
+            .derive(label, digest::digest(hash, &[]).as_ref())?
+            .expand(b"exporter", digest::digest(hash, context).as_ref(), out)
     }
 }
 
@@ -136,6 +151,12 @@ impl Handshake {
         self.transcript.clone().finish()
     }
 
+    pub(crate) fn exporter(&self) -> Result<Exporter> {
+        Ok(Exporter(
+            self.master.derive(b"exp master", self.hash().as_ref())?,
+        ))
+    }
+
     /// Both application traffic secrets bind through *server* Finished.
     pub(crate) fn application(self) -> Result<(Traffic, Traffic)> {
         let hash = self.hash();
@@ -148,7 +169,9 @@ impl Handshake {
 
 /// One direction, one epoch. Only the next sequence number can be used.
 pub(crate) struct Traffic {
-    secret: Secret,
+    // Only TLS 1.3 supports KeyUpdate. TLS 1.2 keeps no master secret
+    // on the application stream.
+    secret: Option<Secret>,
     key: aead::LessSafeKey,
     iv: [u8; 12],
     sequence: u64,
@@ -164,23 +187,63 @@ impl Traffic {
         let mut iv = [0; 12];
         secret.expand(b"iv", &[], &mut iv)?;
         Ok(Self {
-            secret,
+            secret: Some(secret),
             key: aead::LessSafeKey::new(key),
             iv,
             sequence: 0,
         })
     }
 
+    pub(crate) fn tls12(
+        cipher: &'static aead::Algorithm,
+        key: &[u8],
+        fixed: &[u8],
+    ) -> Result<Self> {
+        let key = aead::UnboundKey::new(cipher, key).map_err(|_| CRYPTO)?;
+        let mut iv = [0; 12];
+        iv.get_mut(..fixed.len())
+            .ok_or(CRYPTO)?
+            .copy_from_slice(fixed);
+        Ok(Self {
+            secret: None,
+            key: aead::LessSafeKey::new(key),
+            iv,
+            sequence: 0,
+        })
+    }
+
+    pub(crate) fn is_tls12(&self) -> bool {
+        self.secret.is_none()
+    }
+
+    pub(crate) fn explicit_len(&self) -> usize {
+        if self.is_tls12() && self.key.algorithm() != &aead::CHACHA20_POLY1305 {
+            8
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
     pub(crate) fn finished_key(&self) -> Result<hmac::Key> {
-        let suite = self.secret.suite;
+        let secret = self.secret.as_ref().ok_or(CRYPTO)?;
+        let suite = secret.suite;
         let mut bytes = Zeroizing::new([0; 48]);
         let key = &mut bytes[..suite.hash().output_len()];
-        self.secret.expand(b"finished", &[], key)?;
+        secret.expand(b"finished", &[], key)?;
         Ok(hmac::Key::new(suite.kdf().hmac_algorithm(), key))
     }
 
     pub(crate) fn update(&mut self) -> Result<()> {
-        *self = Self::new(self.secret.derive(b"traffic upd", &[])?)?;
+        *self = Self::new(
+            self.secret
+                .as_ref()
+                .ok_or(CRYPTO)?
+                .derive(b"traffic upd", &[])?,
+        )?;
         Ok(())
     }
 
@@ -190,9 +253,24 @@ impl Traffic {
     }
 
     pub(crate) fn next(&mut self) -> Result<(&aead::LessSafeKey, aead::Nonce)> {
+        self.next_with_explicit(&[])
+    }
+
+    pub(crate) fn next_with_explicit(
+        &mut self,
+        explicit: &[u8],
+    ) -> Result<(&aead::LessSafeKey, aead::Nonce)> {
+        if self.is_tls12() && self.needs_update() {
+            return Err(Error::Protocol("TLS 1.2 record limit reached"));
+        }
         let mut nonce = self.iv;
-        for (byte, seq) in nonce[4..].iter_mut().zip(self.sequence.to_be_bytes()) {
-            *byte ^= seq;
+        if explicit.is_empty() {
+            for (byte, seq) in nonce[4..].iter_mut().zip(self.sequence.to_be_bytes()) {
+                *byte ^= seq;
+            }
+        } else {
+            // RFC 5288: the peer's explicit nonce need not be its sequence.
+            nonce[4..].copy_from_slice(explicit);
         }
         self.sequence = self
             .sequence

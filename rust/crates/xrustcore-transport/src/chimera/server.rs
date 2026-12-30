@@ -15,6 +15,7 @@ use tokio::{
     sync::{Notify, Semaphore, mpsc},
     time::timeout,
 };
+use tokio_rustls::LazyConfigAcceptor;
 use tokio_util::io::InspectWriter;
 use xrustcore_core::async_trait;
 use xrustcore_proto::TypedMessage;
@@ -27,6 +28,7 @@ use super::{
     companion::{self, HEADER, HEADER_TIMEOUT},
     connection::{self, Outgoing},
     probe::Probe,
+    route12::{Bootstrap, Direct, Gate, Route12Config},
     site::{self, Reply, Site},
     valid_http_host,
 };
@@ -39,7 +41,8 @@ use crate::{
 struct Server {
     cfg: Arc<ChimeraConfig>,
     site: Site,
-    tunnel: Option<Arc<rustls::ServerConfig>>,
+    private_tls: Option<Arc<rustls::ServerConfig>>,
+    gate: Option<Gate>,
     streams: mpsc::Sender<Accepted>,
     sessions: Sessions,
     sockets: Arc<Semaphore>,
@@ -49,52 +52,99 @@ struct Server {
 
 #[async_trait]
 impl StreamListener for Chimera {
-    async fn listen(&self, mut ctx: ListenContext) -> Result<Box<dyn Listener>, TransportError> {
-        let (cfg, tls) = ChimeraConfig::parse(&ctx.stream_config)?;
-        if cfg.route12.is_some() {
+    async fn listen(&self, ctx: ListenContext) -> Result<Box<dyn Listener>, TransportError> {
+        Ok(listen(ctx, None).await?.0)
+    }
+}
+
+/// Private endpoint with in-process Route12 admission instead of external
+/// route12d. The key is passed explicitly, never taken from listener JSON.
+/// Resume-only returns an issuer sharing the listener's rotating ticket keys.
+pub async fn listen_guarded(
+    ctx: ListenContext,
+    route: Route12Config,
+) -> Result<(Box<dyn Listener>, Option<Bootstrap>), TransportError> {
+    listen(ctx, Some(route)).await
+}
+
+async fn listen(
+    mut ctx: ListenContext,
+    route: Option<Route12Config>,
+) -> Result<(Box<dyn Listener>, Option<Bootstrap>), TransportError> {
+    let (cfg, tls) = ChimeraConfig::parse(&ctx.stream_config)?;
+    if cfg.route12.is_some() {
+        return Err(TransportError::InvalidConfig(
+            "chimera: route12 is a client setting",
+        ));
+    }
+    let cfg = Arc::new(cfg);
+    let memory = Arc::make_mut(&mut ctx.stream_config);
+    let trusted = memory.sockopt.as_mut().map(take_xff).unwrap_or_default();
+    let mut private_tls = None;
+    let mut bootstrap = None;
+    if let Some(r) = &route {
+        let t = tls
+            .as_ref()
+            .ok_or(TransportError::InvalidConfig("Route12 requires TLS"))?;
+        r.check_identity(&r.sni, &cfg.host, t.enable_session_resumption)?;
+        if cfg.tls13_tunnel != (r.direct == Direct::Tls13Full)
+            || (cfg.tls13_tunnel && !cfg.host.eq_ignore_ascii_case(&r.sni))
+            || (!cfg.tls13_tunnel
+                && (t.min_version != "1.2"
+                    || t.max_version != "1.2"
+                    || (!t.next_protocol.is_empty() && !t.next_protocol.iter().any(|p| p == "h2"))))
+            || r.bootstrap_port == Some(ctx.bind.port.get())
+        {
             return Err(TransportError::InvalidConfig(
-                "chimera: route12 is a client setting",
+                "incompatible Route12 listener policy",
             ));
         }
-        let cfg = Arc::new(cfg);
-        let memory = Arc::make_mut(&mut ctx.stream_config);
-        let trusted = memory.sockopt.as_mut().map(take_xff).unwrap_or_default();
-        let mut tunnel = None;
-        if let Some(mut settings) = tls {
-            if cfg.tls13_tunnel {
-                // RAW hands the socket to our lazy TLS acceptor: checking
-                // negotiated ALPN alone would miss unrecognized offers.
-                let require = memory.tls.require_client_certificate;
-                let mut server =
-                    tokio::task::spawn_blocking(move || tls::server_config(settings, require))
-                        .await??;
-                server.alpn_protocols.clear();
-                tunnel = Some(Arc::new(server));
-                memory.security_type = SecurityType::None;
-                memory.security_settings = None;
-            } else if settings.next_protocol.iter().any(|p| p == "h2")
-                && !settings.next_protocol.iter().any(|p| p == "http/1.1")
-            {
-                settings.next_protocol = vec!["h2".into(), "http/1.1".into()];
-                memory.security_settings = Some(TypedMessage::pack(&settings));
-            }
-        }
-        ctx.handshake_timeout = ctx.handshake_timeout.min(HEADER_TIMEOUT);
-        let site = Site::new(cfg.clone()).await?;
-        multiplex(ctx, move |streams, cancel| {
-            Arc::new(Endpoint(Arc::new(Server {
-                sessions: Sessions::new(cancel.child_token(), streams.clone()),
-                sockets: Arc::new(Semaphore::new(512)),
-                cfg,
-                site,
-                tunnel,
-                streams,
-                trusted,
-                cancel,
-            })))
-        })
-        .await
     }
+    if let Some(mut settings) = tls {
+        if cfg.tls13_tunnel || route.is_some() {
+            // RAW hands the socket to our lazy TLS acceptor: checking
+            // negotiated ALPN alone would miss unrecognized offers.
+            let require = memory.tls.require_client_certificate;
+            let mut server =
+                tokio::task::spawn_blocking(move || tls::server_config(settings, require))
+                    .await??;
+            if cfg.tls13_tunnel {
+                server.alpn_protocols.clear();
+            } else {
+                server.alpn_protocols = vec![b"h2".to_vec()];
+                server.require_ems = true;
+            }
+            let server = Arc::new(server);
+            if let Some(r) = route.as_ref().filter(|r| r.direct == Direct::ResumeOnly) {
+                bootstrap = Some(Bootstrap::new(r.sni.clone(), server.clone()));
+            }
+            private_tls = Some(server);
+            memory.security_type = SecurityType::None;
+            memory.security_settings = None;
+        } else if settings.next_protocol.iter().any(|p| p == "h2")
+            && !settings.next_protocol.iter().any(|p| p == "http/1.1")
+        {
+            settings.next_protocol = vec!["h2".into(), "http/1.1".into()];
+            memory.security_settings = Some(TypedMessage::pack(&settings));
+        }
+    }
+    ctx.handshake_timeout = ctx.handshake_timeout.min(HEADER_TIMEOUT);
+    let site = Site::new(cfg.clone()).await?;
+    let listener = multiplex(ctx, move |streams, cancel| {
+        Arc::new(Endpoint(Arc::new(Server {
+            sessions: Sessions::new(cancel.child_token(), streams.clone()),
+            sockets: Arc::new(Semaphore::new(512)),
+            cfg,
+            site,
+            private_tls,
+            gate: route.map(Gate::new),
+            streams,
+            trusted,
+            cancel,
+        })))
+    })
+    .await?;
+    Ok((listener, bootstrap))
 }
 
 struct Endpoint(Arc<Server>);
@@ -106,9 +156,23 @@ impl raw::Acceptor for Endpoint {
         let Ok(permit) = server.sockets.clone().try_acquire_owned() else {
             return Ok(None);
         };
-        if let Some(tls) = &server.tunnel {
+        if let Some(tls) = &server.private_tls {
+            let start = if let Some(gate) = &server.gate {
+                let start = gate.start(socket).await?;
+                if !server.cfg.tls13_tunnel {
+                    let socket = gate.accept12(start, tls.clone()).await?;
+                    let meta = Metadata::from_socket(&*socket);
+                    server.http(socket, meta, permit).await?;
+                    return Ok(None);
+                }
+                start
+            } else {
+                LazyConfigAcceptor::new(rustls::server::Acceptor::default(), socket)
+                    .await
+                    .map_err(TransportError::TlsHandshake)?
+            };
             if let Some((io, permit)) = companion::accept_tunnel(
-                socket,
+                start,
                 tls.clone(),
                 server.cfg.clone(),
                 server.cancel.clone(),
@@ -147,7 +211,7 @@ impl Server {
             .max_header_list_size(self.cfg.server_header_limit)
             .initial_stream_window_size(1 << 20)
             .initial_connection_window_size(2 << 20);
-        if self.tunnel.is_some() {
+        if self.private_tls.is_some() {
             builder = builder.http2_only();
         } else if let Some(tls) = meta.tls_info() {
             builder = match tls.alpn {
@@ -163,7 +227,7 @@ impl Server {
         let ping = started.clone();
         let mut frames = Frames::default();
         let mut watching =
-            self.tunnel.is_some() || meta.tls_info().is_some_and(|t| t.alpn == Some(b"h2"));
+            self.private_tls.is_some() || meta.tls_info().is_some_and(|t| t.alpn == Some(b"h2"));
         let io = InspectWriter::new(io, move |bytes: &[u8]| {
             if watching {
                 frames.inspect(bytes, |h| {

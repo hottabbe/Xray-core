@@ -1,11 +1,11 @@
 //! Hray Chimera. One authenticated HTTP/2 POST is one byte stream; the
 //! short-request breaker, probes and companion use separate connections.
 //!
-//! [`ClientPlan`] checks an outbound profile **before** opening a socket. The
-//! registered dialer fails closed until TLS can build the requested ClientHello
-//! and include the final SessionID in the handshake transcript.
+//! [`ClientPlan`] checks the outbound profile before opening a socket.
+//! [`TlsDial`] authenticates the final, signed ClientHello transcript.
 
 mod activity;
+mod backend;
 pub mod breaker;
 mod client;
 pub mod companion;
@@ -22,31 +22,129 @@ pub mod traffic;
 #[cfg(test)]
 mod tests;
 
+pub use backend::TlsDial;
 pub use client::{Handshake, HttpClient, Purpose, VerifiedDial};
 pub use config::{ChimeraConfig, ClientPlan, Mode};
 pub use headers::valid_http_host;
 pub use route12::Route12Config;
+pub use server::listen_guarded;
 pub use traffic::TrafficProfile;
 
+use std::{io, sync::Arc, time::Duration};
 use xrustcore_core::async_trait;
+use xrustcore_session::CancellationToken;
 
-use crate::{BoxStream, DialContext, StreamDialer, TransportError};
+use crate::{
+    BoxStream, DialContext, StreamDialer, TransportError, http_common::Endpoints,
+    stream::with_budget,
+};
 
-pub(crate) struct Chimera;
+pub(crate) struct Chimera {
+    pools: Endpoints<Option<Pool>>,
+    owner: CancellationToken,
+}
+
+struct Pool {
+    client: Arc<HttpClient<TlsDial>>,
+    evicted: CancellationToken,
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.evicted.cancel();
+        self.client.retire();
+    }
+}
+
+impl Chimera {
+    pub(crate) fn new(owner: CancellationToken) -> Self {
+        Self {
+            pools: Endpoints::default(),
+            owner,
+        }
+    }
+
+    async fn client(&self, ctx: &DialContext) -> Result<Arc<HttpClient<TlsDial>>, TransportError> {
+        if let Some(tag) = ctx.dialer_proxy.as_ref().filter(|s| !s.is_empty()) {
+            return Err(TransportError::UnsupportedDialerProxy(tag.clone()));
+        }
+        let slot = self.pools.slot(ctx).await;
+        let mut entry = slot.lock().await;
+        if let Some(pool) = &*entry {
+            return Ok(pool.client.clone());
+        }
+        let client = Arc::new(HttpClient::prepare(ctx).await?);
+        let cfg = client.plan.config();
+        // Standalone breaker sessions share tickets only within the same
+        // logical connection. Route12 shares the budget across all workers.
+        if cfg.mode == Mode::StreamOne || cfg.route12.is_some() {
+            let evicted = CancellationToken::new();
+            *entry = Some(Pool {
+                client: client.clone(),
+                evicted: evicted.clone(),
+            });
+            let slot = Arc::downgrade(&slot);
+            let mut profile = ctx.stream_config.tls.profile_lifetime();
+            let owner = self.owner.clone();
+            // Promptly discard ticket keys and idle lanes on profile drop,
+            // even if the registry never sees another dial.
+            tokio::spawn(async move {
+                tokio::select! {
+                    () = evicted.cancelled() => return,
+                    () = owner.cancelled() => (),
+                    _ = profile.changed() => (),
+                }
+                if let Some(slot) = slot.upgrade() {
+                    slot.lock().await.take();
+                }
+            });
+        }
+        Ok(client)
+    }
+}
+
+/// Permanent resume-only failures and an exhausted profile deadline must
+/// not be multiplied by the upper-level VLESS retry loop.
+pub fn no_retry(error: &TransportError) -> bool {
+    matches!(error, TransportError::Io(e) if e.get_ref().is_some_and(|e|
+        e.is::<OpenTimeout>() || e.downcast_ref::<session::ResumeError>().is_some_and(|err| err.no_retry())))
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Chimera openTimeoutMs exhausted")]
+struct OpenTimeout;
 
 #[async_trait]
 impl StreamDialer for Chimera {
     async fn dial(&self, ctx: DialContext) -> Result<BoxStream, TransportError> {
-        if ctx.cancel.is_cancelled() {
+        if ctx.cancel.is_cancelled() || self.owner.is_cancelled() {
             return Err(TransportError::Cancelled);
         }
-        let plan = ClientPlan::new(&ctx.stream_config, &ctx.destination)?;
-        Err(TransportError::UnsupportedSetting(
-            if plan.config().route12.is_some() {
-                "Chimera Route12 requires a TLS ClientHello transcript hook"
-            } else {
-                "Chimera requires the yandex ClientHello and browser HTTP/2 client"
-            },
-        ))
+        // Start the profile budget before waiting for a shared client and
+        // loading trust roots. Breaker has separate per-request deadlines.
+        let profile_timeout = {
+            let cfg = ChimeraConfig::settings(&ctx.stream_config)?;
+            (cfg.mode != "chimera-16kb" && cfg.open_timeout_ms != 0)
+                .then(|| Duration::from_millis(cfg.open_timeout_ms.into()))
+        };
+        let budget = profile_timeout.map_or(ctx.timeout, |d| d.min(ctx.timeout));
+        with_budget(&ctx.cancel, budget, async {
+            let client = self.client(&ctx).await?;
+            if client.plan.config.mode == Mode::Breaker {
+                return client.open_breaker().await;
+            }
+            let (stream, lease) = client.open(&ctx.cancel, budget).await?;
+            if let Some(lease) = lease {
+                tokio::spawn(client.run_companion(lease));
+            }
+            Ok(stream)
+        })
+        .await
+        .map_err(|e| match e {
+            TransportError::TimedOut(_) if profile_timeout.is_some() => {
+                TransportError::Io(io::Error::new(io::ErrorKind::TimedOut, OpenTimeout))
+            }
+            other => other,
+        })
     }
 }

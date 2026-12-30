@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use xrustcore_core::{DuplicateName, FactoryRegistry};
+use xrustcore_session::CancellationToken;
 
 use crate::{
     BoxStream, DialContext, ListenContext, Listener, StreamDialer, StreamListener, TransportError,
@@ -12,8 +13,7 @@ pub trait Transport: StreamDialer + StreamListener {}
 
 impl<T: StreamDialer + StreamListener> Transport for T {}
 
-/// Instance-local registry. The Chimera endpoint validates outbound profiles
-/// and supports inbound HTTP/2 streams.
+/// Instance-local registry, including the per-profile HTTP connection pools.
 pub struct TransportRegistry {
     raw: Arc<dyn Transport>,
     websocket: Arc<dyn Transport>,
@@ -35,6 +35,12 @@ impl Default for TransportRegistry {
 
 impl TransportRegistry {
     pub fn new() -> Self {
+        Self::with_owner(CancellationToken::new())
+    }
+
+    /// End background Chimera control sockets on runtime shutdown, even if
+    /// another component still holds the registry and its outbound profiles.
+    pub fn with_owner(owner: CancellationToken) -> Self {
         Self {
             raw: Arc::new(RawTransport),
             websocket: Arc::new(Upgrade::WebSocket),
@@ -43,7 +49,7 @@ impl TransportRegistry {
             xhttp: Arc::new(Xhttp::default()),
             mkcp: Arc::new(Mkcp::default()),
             hysteria: Arc::new(Hysteria::default()),
-            chimera: Arc::new(Chimera),
+            chimera: Arc::new(Chimera::new(owner)),
             xdrive: Arc::new(Xdrive),
             extensions: FactoryRegistry::new(),
         }

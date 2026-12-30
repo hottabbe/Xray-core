@@ -1,4 +1,5 @@
-//! TLS 1.3 with Xray REALITY authentication over an ordered byte stream.
+//! TLS 1.3 with Xray REALITY authentication, and a separate PKIX-verified
+//! [`browser`] client for final, externally constructed TLS ClientHellos.
 //!
 //! Prepare one [`RealityServer`] per listener. [`RealityServer::accept_tcp`]
 //! handles both authenticated sessions and the complete TCP Dest relay; a
@@ -6,6 +7,7 @@
 //! and concurrency limits. Dropping the handshake future drops its transport.
 //! A successful [`client`] requires a REALITY proof, never just a PKI chain.
 
+pub mod browser;
 mod crypto;
 mod fallback;
 mod handshake;
@@ -36,8 +38,10 @@ pub enum Error {
     Io(#[from] io::Error),
     #[error(transparent)]
     Reality(#[from] UtlsError),
-    #[error("TLS 1.3: {0}")]
+    #[error("TLS: {0}")]
     Protocol(&'static str),
+    #[error("TLS verification: {0}")]
+    Verification(#[from] rustls::Error),
     #[error("TLS peer alert {0}")]
     Alert(u8),
     #[error("REALITY Dest I/O: {0}")]

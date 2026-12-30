@@ -19,18 +19,21 @@ mod tests;
 /// for a response. `shutdown()` sends close_notify and closes only the
 /// write half; authenticated reads may continue. A bare transport EOF is
 /// reported as UnexpectedEof.
-pub struct RealityStream<S> {
+pub struct Stream<S, N> {
     io: S,
-    negotiated: Negotiated,
+    negotiated: N,
     rx: Traffic,
     input: Incoming,
     available: usize,
     post: Vec<u8>,
+    pub(crate) accept_tickets: bool,
     ignored: usize,
     eof: bool,
     output: Outgoing,
     failed: bool,
 }
+
+pub type RealityStream<S> = Stream<S, Negotiated>;
 
 struct Outgoing {
     tx: Traffic,
@@ -93,7 +96,7 @@ impl Outgoing {
         if data.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if self.tx.needs_update() {
+        if !self.tx.is_tls12() && self.tx.needs_update() {
             self.update(false)?;
             ready!(self.drain(io, cx))?;
         }
@@ -132,8 +135,8 @@ fn broken_pipe() -> io::Error {
     io::ErrorKind::BrokenPipe.into()
 }
 
-impl<S> RealityStream<S> {
-    pub(crate) fn new(io: S, negotiated: Negotiated, tx: Traffic, rx: Traffic) -> Self {
+impl<S, N> Stream<S, N> {
+    pub(crate) fn new(io: S, negotiated: N, tx: Traffic, rx: Traffic) -> Self {
         Self {
             io,
             negotiated,
@@ -141,6 +144,7 @@ impl<S> RealityStream<S> {
             input: Incoming::default(),
             available: 0,
             post: Vec::new(),
+            accept_tickets: false,
             ignored: 0,
             eof: false,
             output: Outgoing {
@@ -158,10 +162,16 @@ impl<S> RealityStream<S> {
         }
     }
 
-    pub fn negotiated(&self) -> &Negotiated {
+    pub fn negotiated(&self) -> &N {
         &self.negotiated
     }
 
+    pub fn get_ref(&self) -> &S {
+        &self.io
+    }
+}
+
+impl<S> RealityStream<S> {
     pub fn alpn_protocol(&self) -> Option<&[u8]> {
         self.negotiated.alpn.as_deref()
     }
@@ -169,19 +179,14 @@ impl<S> RealityStream<S> {
     pub fn server_name(&self) -> Option<&str> {
         self.negotiated.server_name.as_deref()
     }
+}
 
-    pub fn get_ref(&self) -> &S {
-        &self.io
-    }
-
+impl<S, N> Stream<S, N> {
     fn key_update_fragment(&mut self) -> Result<()> {
-        // KeyUpdate is the only supported post-handshake message. It must
-        // end at a record boundary, and may itself span several records.
-        let data = &self.input.payload;
-        if self.post.len() + data.len() > 5 {
+        // KeyUpdate must end at a record boundary, but can span records.
+        if self.post.len() > 5 {
             return Err(Error::Protocol("invalid post-handshake message"));
         }
-        self.post.extend_from_slice(data);
         if ![KEY_UPDATE, 0, 0, 1].starts_with(&self.post[..self.post.len().min(4)]) {
             return Err(Error::Protocol("expected KeyUpdate"));
         }
@@ -222,7 +227,32 @@ impl<S: AsyncWrite + Unpin> RealityStream<S> {
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> RealityStream<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin, N> Stream<S, N> {
+    fn control(&mut self) -> Result<()> {
+        if self.rx.is_tls12() {
+            return Err(Error::Protocol("TLS renegotiation is disabled"));
+        }
+        self.post.extend_from_slice(&self.input.payload);
+        while !self.post.is_empty() {
+            if self.post[0] == KEY_UPDATE {
+                return self.key_update_fragment();
+            }
+            if !self.accept_tickets || self.post[0] != 4 {
+                return Err(Error::Protocol("invalid post-handshake message"));
+            }
+            if self.post.len() < 4 {
+                break;
+            }
+            let n = crate::messages::size(&self.post)?;
+            if self.post.len() < n {
+                break;
+            }
+            crate::browser::check_ticket13(&self.post[4..n])?;
+            self.post.drain(..n);
+        }
+        Ok(())
+    }
+
     fn read_plain(&mut self, cx: &mut Context<'_>, dst: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         if dst.remaining() == 0 || self.eof {
             return Poll::Ready(Ok(()));
@@ -254,7 +284,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RealityStream<S> {
                         continue;
                     }
                 }
-                Ok(HANDSHAKE) => self.key_update_fragment()?,
+                Ok(HANDSHAKE) => self.control()?,
                 Err(Error::Alert(0)) if self.post.is_empty() => {
                     self.eof = true;
                     return Poll::Ready(Ok(()));
@@ -272,7 +302,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RealityStream<S> {
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for RealityStream<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin, N: Unpin> AsyncRead for Stream<S, N> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -290,7 +320,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for RealityStream<S> {
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for RealityStream<S> {
+impl<S: AsyncWrite + Unpin, N: Unpin> AsyncWrite for Stream<S, N> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

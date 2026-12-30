@@ -93,10 +93,34 @@ enum ControlSocket<S: AsyncStream> {
 type Lane = Arc<Mutex<Option<Arc<Channel>>>>;
 
 pub struct HttpClient<D> {
-    plan: ClientPlan,
+    pub(super) plan: ClientPlan,
     dial: D,
     pool: Option<Arc<StreamPool>>,
     lanes: Vec<Lane>,
+}
+
+impl ClientPlan {
+    pub(super) fn verify_tls(
+        &self,
+        tls: crate::tls::TlsInfo<'_>,
+        ems: bool,
+        spki: &[u8],
+        bootstrap: bool,
+    ) -> io::Result<()> {
+        if tls.resumed && !self.resumption() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if let Some(route) = &self.config.route12 {
+            route
+                .verify_handshake(tls, ems, Some(spki), bootstrap)
+                .map_err(io::Error::other)?;
+        } else if tls.alpn != Some(b"h2")
+            || (tls.version != self.versions.0 && tls.version != self.versions.1)
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
 }
 
 impl<D: VerifiedDial> HttpClient<D> {
@@ -117,27 +141,16 @@ impl<D: VerifiedDial> HttpClient<D> {
         BreakerClient::new(&self.plan, self)
     }
 
-    async fn socket(&self, purpose: Purpose) -> io::Result<D::Socket> {
+    pub(super) async fn socket(&self, purpose: Purpose) -> io::Result<D::Socket> {
         let Handshake {
             mut socket,
             extended_master_secret: ems,
             leaf_spki: spki,
         } = self.dial.connect(&self.plan, purpose).await?;
         let tls = socket.tls_info().ok_or(io::ErrorKind::PermissionDenied)?;
-        if tls.resumed && !self.plan.resumption() {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        if let Some(route) = &self.plan.config.route12 {
-            route
-                .verify_handshake(tls, ems, Some(&spki), false)
-                .map_err(io::Error::other)?;
-            if self.plan.config.tls13_full() {
-                expect_greeting(&mut socket).await?;
-            }
-        } else if tls.alpn != Some(b"h2")
-            || (tls.version != self.plan.versions.0 && tls.version != self.plan.versions.1)
-        {
-            return Err(io::ErrorKind::PermissionDenied.into());
+        self.plan.verify_tls(tls, ems, &spki, false)?;
+        if self.plan.config.tls13_full() {
+            expect_greeting(&mut socket).await?;
         }
         Ok(socket)
     }
@@ -335,11 +348,12 @@ impl<D: VerifiedDial> HttpClient<D> {
 
     /// Drive the lease returned by `open` on an independent connection.
     /// The legacy path only issues PINGs and never creates an HTTP stream.
-    pub async fn run_companion(&self, lease: Companion) {
+    pub async fn run_companion(self: Arc<Self>, lease: Companion) {
         if !self.pool.as_ref().is_some_and(|p| p.owns(&lease)) {
             return;
         }
-        lease.run(|mode| self.control_socket(mode), async |socket, round| {
+        let client = self.clone();
+        lease.run(|mode| client.control_socket(mode), async move |socket, round| {
             match socket {
                 ControlSocket::Exporter(io) => {
                     exchange_on(io, &self.plan.config.token, round, |io, label, context| {

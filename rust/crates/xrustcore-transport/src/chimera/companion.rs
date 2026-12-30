@@ -10,7 +10,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     time::{MissedTickBehavior, interval, sleep, timeout},
 };
-use tokio_rustls::{LazyConfigAcceptor, TlsStream};
+use tokio_rustls::{StartHandshake, TlsStream};
 use xrustcore_session::CancellationToken;
 use xrustcore_util::fill_random;
 use zeroize::Zeroizing;
@@ -201,15 +201,12 @@ async fn serve_round(io: &mut Secured, token: &str, round: u64) -> io::Result<()
 /// Inspect offered ALPN (not just negotiated ALPN) before ServerHello.
 /// Only the first successful control round occupies an accept slot.
 pub(super) async fn accept_tunnel(
-    socket: BoxStream,
+    start: StartHandshake<BoxStream>,
     tls: Arc<rustls::ServerConfig>,
     cfg: Arc<ChimeraConfig>,
     cancel: CancellationToken,
     permit: OwnedSemaphorePermit,
 ) -> Result<Option<(Secured, OwnedSemaphorePermit)>, TransportError> {
-    let start = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), socket)
-        .await
-        .map_err(TransportError::TlsHandshake)?;
     let hello = start.client_hello();
     if !hello
         .server_name()

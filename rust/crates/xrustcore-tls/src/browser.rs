@@ -1,0 +1,308 @@
+//! PKIX client for uTLS browser and dedicated tunnel offers. The caller
+//! owns the final ClientHello, including its SessionID, and the per-profile
+//! ticket budget. Neither reading from the network nor signing reconstructs
+//! the offer. This API deliberately has no insecure verification mode.
+
+mod tls12;
+
+use std::{future::poll_fn, sync::Arc};
+
+use rustls::{
+    DigitallySignedStruct, SignatureScheme,
+    client::{WebPkiServerVerifier, danger::ServerCertVerifier},
+    internal::msgs::codec::Codec,
+    pki_types::{CertificateDer, ServerName, UnixTime},
+};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use xrustcore_utls::{ClientHello, ClientKeys, parse_client_hello};
+
+use crate::{
+    Error, Result,
+    crypto::{Exporter, Handshake, Traffic},
+    handshake::{finished, verify_finished},
+    messages::{
+        self, CERTIFICATE, CERTIFICATE_VERIFY, ENCRYPTED_EXTENSIONS, FINISHED, INVALID, Reader,
+        SERVER_HELLO, contains,
+    },
+    record::{self, CCS, DUMMY_CCS, HANDSHAKE, Incoming},
+    stream::Stream,
+};
+
+pub use tls12::Session;
+
+pub type ClientStream<S> = Stream<S, Verified>;
+
+/// Read a bounded initial ClientHello, preserving both the exact handshake
+/// and the original records to pass on to a TLS acceptor.
+pub async fn read_client_hello<S: AsyncRead + Unpin>(io: &mut S) -> Result<(Vec<u8>, Vec<u8>)> {
+    let mut wire = Vec::new();
+    let raw = crate::fallback::receive(io, &mut wire).await?;
+    Ok((raw, wire))
+}
+
+pub struct Verified {
+    pub server_name: Option<String>,
+    pub alpn: Option<Vec<u8>>,
+    pub resumed: bool,
+    pub extended_master_secret: bool,
+    chain: Chain,
+    exporter: Option<Exporter>,
+}
+
+impl Verified {
+    pub fn leaf_der(&self) -> &[u8] {
+        &self.chain[0]
+    }
+
+    pub fn is_tls13(&self) -> bool {
+        self.exporter.is_some()
+    }
+
+    /// TLS 1.3 exporter with an explicit context (RFC 8446 §7.5).
+    pub fn export(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<()> {
+        self.exporter
+            .as_ref()
+            .ok_or(Error::Protocol("TLS 1.3 required"))?
+            .export(label, context, out)
+    }
+}
+
+type Chain = Arc<[CertificateDer<'static>]>;
+
+pub struct Client {
+    name: ServerName<'static>,
+    verifier: Arc<WebPkiServerVerifier>,
+}
+
+impl Client {
+    /// The verification name can differ from the clear SNI. Create a
+    /// separate verifier for each trust policy and destination.
+    pub fn new(name: ServerName<'static>, verifier: Arc<WebPkiServerVerifier>) -> Self {
+        Self { name, verifier }
+    }
+
+    pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        mut io: S,
+        raw: &[u8],
+        keys: Option<ClientKeys>,
+        session: Option<&Session>,
+    ) -> Result<(ClientStream<S>, Option<Session>)> {
+        let hello = parse_client_hello(raw)?;
+        if hello.session_id.len() != 32
+            || hello.extension(41).is_some()
+            || hello.extension(35).unwrap_or_default() != session.map_or(&[][..], Session::ticket)
+            || session.is_some_and(|s| !s.usable(self, &hello))
+        {
+            return Err(Error::Protocol("incompatible TLS session or offer"));
+        }
+        io.write_all(&xrustcore_utls::record(hello.raw)?).await?;
+        io.flush().await?;
+        let mut flight = Flight::default();
+        let sh = flight.read(&mut io, None, SERVER_HELLO).await?;
+        let mut r = Reader(&sh[4..]);
+        r.take(34)?;
+        r.vec8()?;
+        let suite = r.u16()?;
+        if matches!(suite, 0x1301..=0x1303) {
+            if !hello.supported_versions.contains(&0x0304) {
+                return Err(INVALID);
+            }
+            flight.boundary()?;
+            let keys = keys.ok_or(Error::Protocol("missing TLS 1.3 key share"))?;
+            Ok((self.tls13(io, hello, keys, &sh, flight).await?, None))
+        } else {
+            if !hello.supported_versions.contains(&0x0303) {
+                return Err(INVALID);
+            }
+            self.tls12(io, hello, session, &sh, flight).await
+        }
+    }
+
+    fn verify_chain(&self, chain: &[CertificateDer<'_>]) -> Result<()> {
+        let (leaf, intermediates) = chain.split_first().ok_or(INVALID)?;
+        self.verifier
+            .verify_server_cert(leaf, intermediates, &self.name, &[], UnixTime::now())?;
+        Ok(())
+    }
+
+    fn certificates(&self, body: &[u8], hello: &ClientHello<'_>, tls13: bool) -> Result<Chain> {
+        let mut r = Reader(body);
+        if tls13 && !r.vec8()?.is_empty() {
+            return Err(INVALID);
+        }
+        let mut entries = Reader(r.vec24()?);
+        r.end()?;
+        let mut chain = Vec::new();
+        while !entries.0.is_empty() {
+            let der = entries.vec24()?;
+            if chain.len() >= 32 || der.is_empty() {
+                return Err(INVALID);
+            }
+            chain.push(CertificateDer::from(der.to_vec()));
+            if tls13 {
+                let before = entries.0;
+                let len = entries.vec16()?.len() + 2;
+                for (id, _) in Reader(&before[..len]).extensions()? {
+                    if !matches!(id, 5 | 18 | 0xca34) || hello.extension(id).is_none() {
+                        return Err(Error::Protocol("unsolicited certificate extension"));
+                    }
+                }
+            }
+        }
+        self.verify_chain(&chain)?;
+        Ok(chain.into())
+    }
+
+    fn verify_signature(
+        &self,
+        hello: &ClientHello<'_>,
+        leaf: &CertificateDer<'_>,
+        data: &[u8],
+        signed: &[u8],
+        tls12_schemes: Option<&[SignatureScheme]>,
+    ) -> Result<()> {
+        // rustls exposes the signed struct's wire codec but no constructor.
+        let sig = DigitallySignedStruct::read_bytes(signed).map_err(|_| INVALID)?;
+        let offered = Reader(hello.extension(13).ok_or(INVALID)?).vec16()?;
+        if !contains(offered, sig.scheme.into()) {
+            return Err(Error::Protocol("unoffered signature algorithm"));
+        }
+        if let Some(schemes) = tls12_schemes {
+            if !schemes.contains(&sig.scheme) {
+                return Err(Error::Protocol("signature incompatible with TLS 1.2 suite"));
+            }
+            self.verifier.verify_tls12_signature(data, leaf, &sig)?;
+        } else {
+            self.verifier.verify_tls13_signature(data, leaf, &sig)?;
+        }
+        Ok(())
+    }
+
+    async fn tls13<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        mut io: S,
+        hello: ClientHello<'_>,
+        keys: ClientKeys,
+        sh: &[u8],
+        mut flight: Flight,
+    ) -> Result<ClientStream<S>> {
+        let (suite, group, response) = messages::parse_server_hello(&sh[4..], &hello)?;
+        let mut hs = {
+            let shared = keys.complete(group, response)?;
+            Handshake::new(suite, &shared, hello.raw, sh)?
+        };
+        flight.compat_ccs = true;
+        let ee = flight
+            .read(&mut io, Some(&mut hs.server), ENCRYPTED_EXTENSIONS)
+            .await?;
+        let alpn = messages::parse_encrypted_extensions(&ee[4..], &hello)?;
+        hs.update(&ee);
+        let cert = flight
+            .read(&mut io, Some(&mut hs.server), CERTIFICATE)
+            .await?;
+        let chain = self.certificates(&cert[4..], &hello, true)?;
+        hs.update(&cert);
+        let cv = flight
+            .read(&mut io, Some(&mut hs.server), CERTIFICATE_VERIFY)
+            .await?;
+        let mut signed = vec![0x20; 64];
+        signed.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
+        signed.extend_from_slice(hs.hash().as_ref());
+        self.verify_signature(&hello, &chain[0], &signed, &cv[4..], None)?;
+        hs.update(&cv);
+        let fin = flight.read(&mut io, Some(&mut hs.server), FINISHED).await?;
+        flight.boundary()?;
+        verify_finished(&hs.server, &hs, &fin)?;
+        hs.update(&fin);
+        let exporter = hs.exporter()?;
+        let mut reply = DUMMY_CCS.to_vec();
+        let client_fin = finished(&hs.client, &hs)?;
+        record::seal(&mut hs.client, HANDSHAKE, &client_fin, &mut reply)?;
+        io.write_all(&reply).await?;
+        io.flush().await?;
+        let (tx, rx) = hs.application()?;
+        let mut stream = Stream::new(
+            io,
+            Verified {
+                server_name: hello.server_name.map(str::to_owned),
+                alpn,
+                resumed: false,
+                extended_master_secret: false,
+                chain,
+                exporter: Some(exporter),
+            },
+            tx,
+            rx,
+        );
+        // RFC 8446 §4.2.9: no NewSessionTicket without psk_key_exchange_modes.
+        stream.accept_tickets = hello.extension(45).is_some();
+        Ok(stream)
+    }
+}
+
+/// Chrome 155 offers psk_key_exchange_modes but no pre_shared_key.
+/// Parse authenticated NewSessionTicket messages without changing the
+/// preset on subsequent connections. Dedicated offers have no PSK mode.
+pub(crate) fn check_ticket13(body: &[u8]) -> Result<()> {
+    let mut r = Reader(body);
+    r.take(8)?;
+    r.vec8()?;
+    if r.vec16()?.is_empty() {
+        return Err(INVALID);
+    }
+    for (id, data) in r.extensions()? {
+        if id == 42 && data.len() != 4 {
+            return Err(INVALID);
+        }
+    }
+    Ok(())
+}
+
+/// TLS 1.2 allows ServerHello and the certificate to share a record. In
+/// both versions we enforce an empty deframer at each change of keys.
+#[derive(Default)]
+struct Flight {
+    record: Incoming,
+    buffered: Vec<u8>,
+    compat_ccs: bool,
+}
+
+impl Flight {
+    fn boundary(&self) -> Result<()> {
+        Reader(&self.buffered).end()
+    }
+
+    async fn read<S: AsyncRead + Unpin>(
+        &mut self,
+        io: &mut S,
+        mut rx: Option<&mut Traffic>,
+        expected: u8,
+    ) -> Result<Vec<u8>> {
+        loop {
+            if self.buffered.first().is_some_and(|&kind| kind != expected) {
+                return Err(Error::Protocol("unexpected TLS handshake message"));
+            }
+            if let [_, hi, mid, lo, ..] = self.buffered.as_slice() {
+                if *hi != 0 {
+                    return Err(Error::Protocol("oversized TLS handshake message"));
+                }
+                let n = 4 + usize::from(u16::from_be_bytes([*mid, *lo]));
+                if self.buffered.len() >= n {
+                    return Ok(self.buffered.drain(..n).collect());
+                }
+            }
+            let kind = poll_fn(|cx| {
+                self.record
+                    .poll_record(io, cx, rx.as_deref_mut(), self.compat_ccs)
+            })
+            .await?;
+            self.compat_ccs = false;
+            match kind {
+                CCS => continue,
+                HANDSHAKE => self.buffered.extend_from_slice(&self.record.payload),
+                _ => return Err(Error::Protocol("unexpected handshake record")),
+            }
+        }
+    }
+}

@@ -133,6 +133,16 @@ pub(crate) async fn dial_raw(
     ctx: &DialContext,
     sockopt: Option<&SocketConfig>,
 ) -> Result<BoxStream, TransportError> {
+    dial_tuned(ctx, sockopt, |_| {}).await
+}
+
+/// Apply carrier-specific socket options while TCP is still concrete,
+/// before passing ownership to the ordinary FinalMask chain.
+pub(crate) async fn dial_tuned(
+    ctx: &DialContext,
+    sockopt: Option<&SocketConfig>,
+    tune: impl FnOnce(&tokio::net::TcpStream),
+) -> Result<BoxStream, TransportError> {
     if let Some(tag) = ctx
         .dialer_proxy
         .as_deref()
@@ -172,7 +182,9 @@ pub(crate) async fn dial_raw(
                 domain_strategy: ctx.resolve_strategy,
                 ..DialOptions::default()
             };
-            Box::new(options.dial_tcp(dest).await?)
+            let tcp = options.dial_tcp(dest).await?;
+            tune(&tcp);
+            Box::new(tcp)
         }
         #[cfg(unix)]
         Network::Unix => {

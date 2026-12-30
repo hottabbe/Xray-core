@@ -1,6 +1,7 @@
-//! RFC 8446 §5. No read-ahead across records (in particular, key changes).
+//! RFC 8446 §5 and RFC 5246 §6.2.3.3. Never read ahead across key changes.
 
 use ring::aead;
+use rustls::{ProtocolVersion, crypto::cipher::make_tls12_aad};
 use std::{
     io,
     pin::Pin,
@@ -34,6 +35,24 @@ pub(crate) fn plain_handshake(data: &[u8]) -> Result<Vec<u8>> {
 pub(crate) fn seal(tx: &mut Traffic, kind: u8, data: &[u8], out: &mut Vec<u8>) -> Result<()> {
     if data.len() > MAX_PLAIN {
         return Err(Error::Protocol("TLS record overflow"));
+    }
+    if tx.is_tls12() {
+        let seq = tx.sequence();
+        let explicit = tx.explicit_len();
+        let aad = make_tls12_aad(seq, kind.into(), ProtocolVersion::TLSv1_2, data.len());
+        let (key, nonce) = tx.next()?;
+        out.extend([kind, 3, 3]);
+        out.extend(((explicit + data.len() + TAG) as u16).to_be_bytes());
+        if explicit != 0 {
+            out.extend(seq.to_be_bytes());
+        }
+        let start = out.len();
+        out.extend_from_slice(data);
+        let tag = key
+            .seal_in_place_separate_tag(nonce, aead::Aad::from(aad), &mut out[start..])
+            .map_err(|_| Error::Protocol("TLS record encryption failed"))?;
+        out.extend_from_slice(tag.as_ref());
+        return Ok(());
     }
     let (key, nonce) = tx.next()?;
     let [hi, lo] = ((data.len() + 1 + TAG) as u16).to_be_bytes();
@@ -91,10 +110,14 @@ impl Incoming {
             ready!(fill(io, cx, &mut self.header, &mut self.header_read))?;
             let [kind, major, minor, hi, lo] = self.header;
             let size = usize::from(u16::from_be_bytes([hi, lo]));
-            let valid = match kind {
-                CCS => allow_ccs && size == 1,
-                APP => rx.is_some() && (TAG + 1..=MAX_CIPHER).contains(&size),
-                HANDSHAKE | ALERT => rx.is_none() && (1..=MAX_PLAIN).contains(&size),
+            let valid = match (kind, rx.as_deref()) {
+                (APP | HANDSHAKE | ALERT, Some(keys)) if keys.is_tls12() => {
+                    let overhead = TAG + keys.explicit_len();
+                    (overhead..=MAX_PLAIN + overhead).contains(&size)
+                }
+                (CCS, _) => allow_ccs && size == 1,
+                (APP, Some(_)) => (TAG + 1..=MAX_CIPHER).contains(&size),
+                (HANDSHAKE | ALERT, None) => (1..=MAX_PLAIN).contains(&size),
                 _ => false,
             };
             if !valid || [major, minor] != [3, 3] {
@@ -116,21 +139,37 @@ impl Incoming {
                 Err(Error::Protocol("invalid compatibility CCS"))
             };
         }
-        let kind = if let Some(keys) = rx {
-            let (key, nonce) = keys.next()?;
-            let inner = key
-                .open_in_place(nonce, aead::Aad::from(self.header), &mut self.payload)
-                .map_err(|_| Error::Protocol("bad TLS record MAC"))?;
-            // REALITY also uses padded, empty application records.
-            let end = inner
-                .iter()
-                .rposition(|&b| b != 0)
-                .ok_or(Error::Protocol("missing inner content type"))?;
-            let kind = inner[end];
-            self.payload.truncate(end);
-            kind
-        } else {
-            self.header[0]
+        let kind = match rx {
+            Some(keys) if keys.is_tls12() => {
+                let n = keys.explicit_len();
+                let size = self.payload.len() - n - TAG;
+                let aad = make_tls12_aad(
+                    keys.sequence(),
+                    self.header[0].into(),
+                    ProtocolVersion::TLSv1_2,
+                    size,
+                );
+                let (key, nonce) = keys.next_with_explicit(&self.payload[..n])?;
+                key.open_within(nonce, aead::Aad::from(aad), &mut self.payload, n..)
+                    .map_err(|_| Error::Protocol("bad TLS record MAC"))?;
+                self.payload.truncate(size);
+                self.header[0]
+            }
+            Some(keys) => {
+                let (key, nonce) = keys.next()?;
+                let inner = key
+                    .open_in_place(nonce, aead::Aad::from(self.header), &mut self.payload)
+                    .map_err(|_| Error::Protocol("bad TLS record MAC"))?;
+                // REALITY also uses padded, empty application records.
+                let end = inner
+                    .iter()
+                    .rposition(|&b| b != 0)
+                    .ok_or(Error::Protocol("missing inner content type"))?;
+                let kind = inner[end];
+                self.payload.truncate(end);
+                kind
+            }
+            None => self.header[0],
         };
         match kind {
             ALERT => match self.payload.as_slice() {

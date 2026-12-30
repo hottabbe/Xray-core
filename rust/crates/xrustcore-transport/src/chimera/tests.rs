@@ -16,6 +16,7 @@ use crate::{
     DialContext, MemoryStreamConfig, SecurityType, StreamConfig, TransportError, TransportRegistry,
 };
 
+mod backend;
 mod flow;
 #[cfg(unix)]
 mod relay;
@@ -559,7 +560,7 @@ fn resume_only_requires_same_name_resumption_and_distinct_port() {
 }
 
 #[tokio::test]
-async fn registered_dialer_fails_before_network() {
+async fn registered_dialer_validates_before_network() {
     let reg = TransportRegistry::new();
     let ctx = |c, t| {
         DialContext::new(
@@ -580,8 +581,15 @@ async fn registered_dialer_fails_before_network() {
         },
     ] {
         assert!(matches!(
-            reg.dial(ctx(c, Some(tls()))).await,
-            Err(TransportError::UnsupportedSetting(_))
+            reg.dial(ctx(
+                c,
+                Some(tls::Config {
+                    disable_system_root: true,
+                    ..tls()
+                })
+            ))
+            .await,
+            Err(TransportError::Certificate(_))
         ));
     }
     let d = ctx(config(), Some(tls()));

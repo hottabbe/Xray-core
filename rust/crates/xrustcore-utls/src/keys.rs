@@ -41,7 +41,7 @@ struct Hybrid {
 
 /// One offer's ephemeral secrets. Consumed on completion of key agreement.
 pub struct ClientKeys {
-    pub(crate) spec: ClientHelloSpec,
+    pub(crate) spec: Option<ClientHelloSpec>,
     classical: Option<StaticSecret>,
     hybrid: Option<Box<Hybrid>>,
     p256: Option<agreement::EphemeralPrivateKey>,
@@ -49,6 +49,22 @@ pub struct ClientKeys {
 }
 
 impl ClientKeys {
+    /// A single fresh share for a custom TLS 1.3 offer.
+    pub fn x25519() -> Result<(Self, [u8; 32])> {
+        let key = StaticSecret::from(random::<32>()?);
+        let public = PublicKey::from(&key).to_bytes();
+        Ok((
+            Self {
+                spec: None,
+                classical: Some(key),
+                hybrid: None,
+                p256: None,
+                p256_public: None,
+            },
+            public,
+        ))
+    }
+
     pub fn generate(spec: ClientHelloSpec) -> Result<Self> {
         Self::from_seeds(spec, random()?, random()?, random()?, None)
     }
@@ -84,7 +100,7 @@ impl ClientKeys {
             (_, None) => (None, None),
         };
         Ok(Self {
-            spec,
+            spec: Some(spec),
             classical: spec.extensions().contains(&51).then_some(classical),
             hybrid: spec.supports_reality().then(|| {
                 Box::new(Hybrid {

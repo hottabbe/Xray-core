@@ -11,11 +11,11 @@ pub(crate) const CERTIFICATE: u8 = 11;
 pub(crate) const CERTIFICATE_VERIFY: u8 = 15;
 pub(crate) const FINISHED: u8 = 20;
 pub(crate) const KEY_UPDATE: u8 = 24;
-const HRR: [u8; 32] = [
+pub(crate) const HRR: [u8; 32] = [
     0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
     0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
 ];
-const INVALID: Error = Error::Protocol("invalid TLS handshake encoding");
+pub(crate) const INVALID: Error = Error::Protocol("invalid TLS handshake encoding");
 
 pub(crate) fn message(kind: u8, body: &[u8]) -> Result<Vec<u8>> {
     let mut raw = vec![kind];
@@ -54,39 +54,39 @@ pub(crate) fn size(raw: &[u8]) -> Result<usize> {
     Ok(n)
 }
 
-struct Reader<'a>(&'a [u8]);
+pub(crate) struct Reader<'a>(pub(crate) &'a [u8]);
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let (field, rest) = self.0.split_at_checked(n).ok_or(INVALID)?;
         self.0 = rest;
         Ok(field)
     }
 
-    fn u16(&mut self) -> Result<u16> {
+    pub(crate) fn u16(&mut self) -> Result<u16> {
         Ok(u16::from_be_bytes(
             self.take(2)?.try_into().map_err(|_| INVALID)?,
         ))
     }
 
-    fn vec8(&mut self) -> Result<&'a [u8]> {
+    pub(crate) fn vec8(&mut self) -> Result<&'a [u8]> {
         let len = self.take(1)?[0];
         self.take(usize::from(len))
     }
 
-    fn vec16(&mut self) -> Result<&'a [u8]> {
+    pub(crate) fn vec16(&mut self) -> Result<&'a [u8]> {
         let len = self.u16()?;
         self.take(usize::from(len))
     }
 
-    fn vec24(&mut self) -> Result<&'a [u8]> {
+    pub(crate) fn vec24(&mut self) -> Result<&'a [u8]> {
         if self.take(1)? != [0] {
             return Err(INVALID);
         }
         self.vec16()
     }
 
-    fn end(&self) -> Result<()> {
+    pub(crate) fn end(&self) -> Result<()> {
         if self.0.is_empty() {
             Ok(())
         } else {
@@ -94,7 +94,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn extensions(&mut self) -> Result<Vec<(u16, &'a [u8])>> {
+    pub(crate) fn extensions(&mut self) -> Result<Vec<(u16, &'a [u8])>> {
         let mut r = Reader(self.vec16()?);
         self.end()?;
         let mut exts = Vec::new();
@@ -119,7 +119,7 @@ fn vector(bytes: &[u8]) -> Result<&[u8]> {
     Ok(items)
 }
 
-fn contains(bytes: &[u8], id: u16) -> bool {
+pub(crate) fn contains(bytes: &[u8], id: u16) -> bool {
     bytes.as_chunks::<2>().0.contains(&id.to_be_bytes())
 }
 
@@ -223,7 +223,7 @@ pub(crate) fn parse_server_hello<'a>(
     share.ok_or(Error::Protocol("missing ServerHello key share"))
 }
 
-fn protocols(data: &[u8]) -> Result<Vec<&[u8]>> {
+pub(crate) fn protocols(data: &[u8]) -> Result<Vec<&[u8]>> {
     let mut r = Reader(vector(data)?);
     let mut names = Vec::new();
     while !r.0.is_empty() {

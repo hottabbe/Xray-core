@@ -68,12 +68,12 @@ impl Flight {
     }
 }
 
-fn finished(traffic: &Traffic, hs: &Handshake) -> Result<Vec<u8>> {
+pub(crate) fn finished(traffic: &Traffic, hs: &Handshake) -> Result<Vec<u8>> {
     let tag = hmac::sign(&traffic.finished_key()?, hs.hash().as_ref());
     messages::message(FINISHED, tag.as_ref())
 }
 
-fn verify_finished(traffic: &Traffic, hs: &Handshake, raw: &[u8]) -> Result<()> {
+pub(crate) fn verify_finished(traffic: &Traffic, hs: &Handshake, raw: &[u8]) -> Result<()> {
     hmac::verify(&traffic.finished_key()?, hs.hash().as_ref(), &raw[4..])
         .map_err(|_| Error::Protocol("invalid Finished"))
 }

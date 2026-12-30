@@ -2,6 +2,10 @@
 //! caller must sign before transcript hashing. Bootstrap uses an unsigned
 //! full TLS 1.2 handshake and must not send HTTP or application data.
 
+mod gate;
+pub use gate::Bootstrap;
+pub(super) use gate::Gate;
+
 use std::time::Duration;
 
 use ring::{digest, hmac};
@@ -202,15 +206,21 @@ impl Route12Config {
     /// Verify the current and adjacent time buckets. Dispatcher replay
     /// tracking, SNI parsing and TLS authentication are distinct checks.
     pub fn verify_client_hello(&self, raw: &[u8], unix_seconds: i64) -> bool {
+        self.verified_bucket(raw, unix_seconds).is_some()
+    }
+
+    fn verified_bucket(&self, raw: &[u8], unix_seconds: i64) -> Option<i64> {
         if check_hello(raw).is_err() {
-            return false;
+            return None;
         }
         let now = unix_seconds / 30;
-        let mut ok = subtle::Choice::from(0);
+        let mut matched = None;
         for bucket in [now - 1, now, now + 1] {
-            ok |= self.tag(raw, bucket).as_ref().ct_eq(&raw[39..71]);
+            if bool::from(self.tag(raw, bucket).as_ref().ct_eq(&raw[39..71])) {
+                matched = Some(bucket);
+            }
         }
-        ok.into()
+        matched
     }
 
     /// Serialize the unsigned uTLS HelloCustom presets. Random and public

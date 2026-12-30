@@ -320,7 +320,7 @@ fn unsupported_settings_fail_before_start() {
     for (outbound, expected) in [
         (
             json!({"protocol":"freedom","streamSettings":{"network":"chimera"}}),
-            "unsupported transport",
+            "chimera requires TLS security",
         ),
         (
             json!({"protocol":"loopback","settings":{"inboundTag":"entry"}}),

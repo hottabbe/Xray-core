@@ -183,6 +183,29 @@ impl TryFrom<Config> for ChimeraConfig {
 }
 
 impl MemoryStreamConfig {
+    /// Validate the listener/outbound distinction at runtime configuration
+    /// time, including protobufs that bypassed the text schema.
+    pub fn validate_chimera_role(&self, inbound: bool) -> Result<(), TransportError> {
+        let (cfg, tls) = ChimeraConfig::parse(self)?;
+        if inbound {
+            if cfg.route12.is_some() {
+                return Err(InvalidConfig("chimera: route12 is a client setting"));
+            }
+            if tls.is_some_and(|t| {
+                !t.certificate.iter().any(|c| {
+                    c.usage == i32::from(tls::certificate::Usage::Encipherment)
+                        && (!c.key.is_empty() || !c.key_path.is_empty())
+                        && (!c.certificate.is_empty() || !c.certificate_path.is_empty())
+                })
+            }) {
+                return Err(InvalidConfig("chimera: missing TLS server identity"));
+            }
+        } else {
+            cfg.client_tls(tls.as_ref())?;
+        }
+        Ok(())
+    }
+
     /// Validate common Chimera settings (including role-specific Route12
     /// and tls13Tunnel). Use `ClientPlan::new` for destination-dependent
     /// checks and strict outbound TLS, also for standalone HTTPS.
@@ -213,6 +236,14 @@ impl ChimeraConfig {
             .is_some_and(|r| r.direct == Direct::Tls13Full)
     }
 
+    pub(super) fn settings(memory: &MemoryStreamConfig) -> Result<Config, TransportError> {
+        match &memory.transport_settings {
+            Some(TransportSettings::Typed(message)) => Ok(message.unpack()?),
+            None => Ok(Config::default()),
+            _ => Err(InvalidConfig("expected chimera settings")),
+        }
+    }
+
     pub(super) fn parse(
         memory: &MemoryStreamConfig,
     ) -> Result<(Self, Option<tls::Config>), TransportError> {
@@ -225,12 +256,7 @@ impl ChimeraConfig {
         if memory.quic_params.is_some() {
             return Err(TransportError::UnsupportedSetting("chimera quicParams"));
         }
-        let cfg = match &memory.transport_settings {
-            Some(TransportSettings::Typed(message)) => message.unpack::<Config>()?,
-            None => Config::default(),
-            _ => return Err(InvalidConfig("expected chimera settings")),
-        };
-        let cfg = Self::try_from(cfg)?;
+        let cfg = Self::try_from(Self::settings(memory)?)?;
         let tls = memory
             .security_settings
             .as_ref()
@@ -240,6 +266,11 @@ impl ChimeraConfig {
             return Err(InvalidConfig("chimera: missing TLS settings"));
         }
         if let Some(t) = &tls {
+            if !t.cipher_suites.is_empty() || !t.curve_preferences.is_empty() {
+                return Err(TransportError::UnsupportedSetting(
+                    "TLS cipherSuites/curvePreferences",
+                ));
+            }
             if !t.ech_config_list.is_empty()
                 || !t.ech_server_keys.is_empty()
                 || t.ech_socket_settings.is_some()
@@ -296,15 +327,15 @@ impl ChimeraConfig {
                 return Err(InvalidConfig("chimera: route12 requires TLS 1.2 only"));
             }
         }
+        if t.certificate
+            .iter()
+            .any(|cert| !cert.key.is_empty() || !cert.key_path.is_empty())
+        {
+            return Err(InvalidConfig(
+                "chimera: client certificates are unsupported",
+            ));
+        }
         if let Some(route) = &self.route12 {
-            if t.certificate
-                .iter()
-                .any(|cert| !cert.key.is_empty() || !cert.key_path.is_empty())
-            {
-                return Err(InvalidConfig(
-                    "chimera: route12 does not support client certificates",
-                ));
-            }
             route.check_identity(&t.server_name, &self.host, t.enable_session_resumption)?;
         }
         Ok(())

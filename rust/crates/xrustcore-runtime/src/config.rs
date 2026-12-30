@@ -976,6 +976,9 @@ pub(crate) fn parse_outbound(
                 .server
                 .take()
                 .ok_or("missing VMess server endpoint")?;
+            if stream.protocol_name == "chimera" {
+                xrustcore_transport::chimera::ClientPlan::new(&stream, &server)?;
+            }
             if let Some(timeout) = handshake(policy, client.user.level) {
                 client.handshake_timeout = timeout;
             }
@@ -995,6 +998,9 @@ pub(crate) fn parse_outbound(
                 .server
                 .take()
                 .ok_or("missing Trojan server endpoint")?;
+            if stream.protocol_name == "chimera" {
+                xrustcore_transport::chimera::ClientPlan::new(&stream, &server)?;
+            }
             if let Some(timeout) = handshake(policy, client.user.level) {
                 client.handshake_timeout = timeout;
             }
@@ -1371,6 +1377,9 @@ fn parse_vless_outbound(
         client.handshake_timeout = timeout;
     }
     let server = Destination::new(Network::Tcp, address, port)?;
+    if stream.protocol_name == "chimera" {
+        xrustcore_transport::chimera::ClientPlan::new(&stream, &server)?;
+    }
     let reverse = account
         .reverse
         .as_ref()
@@ -1528,6 +1537,7 @@ fn parse_stream(
             | "websocket"
             | "httpupgrade"
             | "grpc"
+            | "chimera"
             | "xhttp"
             | "mkcp"
             | "hysteria"
@@ -1576,6 +1586,7 @@ fn parse_stream(
     match stream.protocol_name.as_str() {
         "websocket" | "httpupgrade" => stream.validate_upgrade_settings()?,
         "grpc" => stream.validate_grpc_settings()?,
+        "chimera" => stream.validate_chimera_role(inbound)?,
         "xhttp" => stream.validate_xhttp_settings()?,
         "mkcp" => stream.validate_kcp_settings()?,
         "hysteria" => {
@@ -1627,7 +1638,7 @@ fn parse_stream(
         };
         if matches!(
             stream.protocol_name.as_str(),
-            "websocket" | "httpupgrade" | "grpc" | "xhttp"
+            "websocket" | "httpupgrade" | "grpc" | "xhttp" | "chimera"
         ) {
             supported.trusted_x_forwarded_for = socket.trusted_x_forwarded_for.clone();
         }

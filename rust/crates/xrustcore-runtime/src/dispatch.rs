@@ -863,6 +863,7 @@ impl Dispatcher {
         observations: Option<Arc<ObservationStore>>,
         user_stats: UserStats,
     ) -> Self {
+        let cancel = CancellationToken::new();
         Self {
             routing,
             events: broadcast::channel(128).0,
@@ -872,8 +873,8 @@ impl Dispatcher {
             dial_timeout: xrustcore_net::default_dial_timeout_with_env(env),
             fast_dial: xrustcore_net::hray_fast_dial(env),
             observations,
-            transports: TransportRegistry::new(),
-            cancel: CancellationToken::new(),
+            transports: TransportRegistry::with_owner(cancel.clone()),
+            cancel,
         }
     }
 

@@ -197,8 +197,21 @@ pub fn build_client_hello(
     spec: ClientHelloSpec,
     params: &ClientHelloParams<'_>,
 ) -> Result<Vec<u8>> {
-    if spec != params.keys.spec {
+    build_with_ticket(spec, params, &[])
+}
+
+/// Populate the preset's existing RFC 5077 extension, before signing or
+/// hashing the handshake. Do not append a TLS 1.3 PSK to a browser preset.
+pub fn build_with_ticket(
+    spec: ClientHelloSpec,
+    params: &ClientHelloParams<'_>,
+    ticket: &[u8],
+) -> Result<Vec<u8>> {
+    if Some(spec) != params.keys.spec {
         return Err(Error::Config("key material for a different preset"));
+    }
+    if ticket.len() > MAX_HELLO_LEN || (!ticket.is_empty() && !spec.extensions().contains(&35)) {
+        return Err(Error::Config("invalid session ticket for preset"));
     }
     let name = sni(params.server_name)?;
     let alpn = params.protocols(spec);
@@ -230,7 +243,8 @@ pub fn build_client_hello(
         let len = out.len();
         out.extend([0, 0]);
         match code {
-            G | 18 | 23 | 35 | 13172 | 30031 => {}
+            G | 18 | 23 | 13172 | 30031 => {}
+            35 => out.extend_from_slice(ticket),
             G2 | RENEG => out.push(0),
             0 => {
                 out.extend(((name.len() + 3) as u16).to_be_bytes());
