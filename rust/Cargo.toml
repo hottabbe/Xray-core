@@ -5,6 +5,7 @@ members = [
     "crates/xrustcore-buf",
     "crates/xrustcore-net",
     "crates/xrustcore-transport",
+    "crates/xrustcore-utls",
     "crates/xrustcore-dns",
     "crates/xrustcore-geodata",
     "crates/xrustcore-router",
@@ -44,6 +45,7 @@ xrustcore-router = { path = "crates/xrustcore-router" }
 xrustcore-runtime = { path = "crates/xrustcore-runtime" }
 xrustcore-session = { path = "crates/xrustcore-session" }
 xrustcore-transport = { path = "crates/xrustcore-transport" }
+xrustcore-utls = { path = "crates/xrustcore-utls" }
 xrustcore-util = { path = "crates/xrustcore-util" }
 xrustcore-wireguard = { path = "crates/xrustcore-wireguard" }
 

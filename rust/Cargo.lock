@@ -3132,6 +3132,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "xrustcore-utls"
+version = "0.1.0"
+dependencies = [
+ "base16ct",
+ "getrandom 0.4.4",
+ "ml-dsa",
+ "ml-kem",
+ "ring",
+ "thiserror",
+ "x25519-dalek",
+ "x509-parser",
+ "zeroize",
+]
+
+[[package]]
 name = "xrustcore-wireguard"
 version = "0.1.0"
 dependencies = [
