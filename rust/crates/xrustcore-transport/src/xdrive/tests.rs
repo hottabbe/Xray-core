@@ -15,11 +15,13 @@ use crate::{
     TransportError, TransportRegistry, TransportSettings,
 };
 
+pub(super) mod cloud;
+mod s3;
 mod template;
 
-const LIMIT: Duration = Duration::from_secs(15);
+pub(super) const LIMIT: Duration = Duration::from_secs(15);
 
-fn memory(c: Config) -> MemoryStreamConfig {
+pub(super) fn memory(c: Config) -> MemoryStreamConfig {
     let settings = TypedMessage::pack(&c);
     assert_eq!(settings.r#type, "xray.transport.internet.xdrive.Config");
     MemoryStreamConfig::try_from(StreamConfig {
@@ -33,7 +35,7 @@ fn memory(c: Config) -> MemoryStreamConfig {
     .unwrap()
 }
 
-fn bind(config: &Arc<MemoryStreamConfig>) -> ListenContext {
+pub(super) fn bind(config: &Arc<MemoryStreamConfig>) -> ListenContext {
     ListenContext::new(
         "127.0.0.1:0".parse().unwrap(),
         config.clone(),
@@ -41,7 +43,7 @@ fn bind(config: &Arc<MemoryStreamConfig>) -> ListenContext {
     )
 }
 
-fn dial(config: &Arc<MemoryStreamConfig>) -> DialContext {
+pub(super) fn dial(config: &Arc<MemoryStreamConfig>) -> DialContext {
     DialContext::new(
         "unused.invalid:443".parse().unwrap(),
         config.clone(),
@@ -49,7 +51,7 @@ fn dial(config: &Arc<MemoryStreamConfig>) -> DialContext {
     )
 }
 
-async fn echo(client: BoxStream, server: BoxStream, size: usize) {
+pub(super) async fn echo(client: BoxStream, server: BoxStream, size: usize) {
     let data: Vec<u8> = (0..=255).cycle().take(size).collect();
     let (mut cr, mut cw) = client.split();
     let (mut sr, mut sw) = server.split();
@@ -80,7 +82,7 @@ async fn echo(client: BoxStream, server: BoxStream, size: usize) {
 }
 
 #[test]
-fn malformed_payloads_paths_and_unsupported_services() {
+fn malformed_payloads_paths_and_missing_cloud_settings() {
     for service in ["s3", "google-drive", "Google Drive"] {
         let c = memory(Config {
             service: service.into(),
@@ -88,7 +90,7 @@ fn malformed_payloads_paths_and_unsupported_services() {
         });
         assert!(matches!(
             c.validate_xdrive_settings(),
-            Err(TransportError::UnsupportedSetting(_))
+            Err(TransportError::InvalidConfig(_))
         ));
     }
     for folder in ["", "/", ".", "..", "tmp/../other", "x\0y"] {

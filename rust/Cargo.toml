@@ -88,6 +88,7 @@ quinn-proto = { version = "0.11", default-features = false }
 rcgen = "0.14"
 regex = "1"
 ring = "0.17"
+roxmltree = { version = "0.21", default-features = false, features = ["std"] }
 rsa = { version = "0.10", features = ["pkcs1v15"] }
 rustix = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

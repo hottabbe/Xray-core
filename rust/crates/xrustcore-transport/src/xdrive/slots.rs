@@ -5,12 +5,12 @@
 use std::collections::HashSet;
 
 use data_encoding::BASE64;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::MAX_SEGMENT;
 
-const INLINE: usize = 16 << 10;
-const BLOCK: usize = 256 << 10;
+pub(super) const INLINE: usize = 16 << 10;
+pub(super) const BLOCK: usize = 256 << 10;
 const DEPTH: usize = 256;
 
 /// Cumulative ACK (-1 before frame zero), delivery rate and selective ACKs.
@@ -207,7 +207,7 @@ impl Frame {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Table {
     #[serde(rename = "s")]
     pub slots: Vec<String>,
@@ -220,6 +220,13 @@ pub struct Ring {
     pub up: Table,
     pub down: Table,
     pub first: Vec<u8>,
+}
+
+pub(super) fn valid_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
 }
 
 impl Ring {
@@ -248,12 +255,7 @@ impl Ring {
                 return None;
             }
             for id in table.slots.iter().chain([&table.watermark]) {
-                if !(1..=128).contains(&id.len())
-                    || !ids.insert(id)
-                    || !id
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
-                {
+                if !valid_id(id) || !ids.insert(id) {
                     return None;
                 }
             }

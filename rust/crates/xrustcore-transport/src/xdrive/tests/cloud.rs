@@ -1,0 +1,163 @@
+use std::{convert::Infallible, sync::Mutex};
+
+use bytes::Bytes;
+use http::{Request, Response};
+use http_body_util::{BodyExt, Full};
+use hyper::{body::Incoming, service::service_fn};
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo},
+    server::conn::auto,
+};
+use percent_encoding::percent_decode_str;
+use serde_json::json;
+use xrustcore_config::{ConfigValue, build_config};
+use xrustcore_proto::xray::{app::proxyman::SenderConfig, transport::internet::tls};
+
+use super::*;
+use crate::StreamAddr;
+
+pub(in crate::xdrive) type Reply = Response<Full<Bytes>>;
+
+pub(in crate::xdrive) fn reply(code: u16, body: impl Into<Bytes>) -> Reply {
+    Response::builder()
+        .status(code)
+        .body(Full::new(body.into()))
+        .unwrap()
+}
+
+pub(in crate::xdrive) fn param(req: &Request<Bytes>, key: &str) -> Option<String> {
+    let (_, value) = req
+        .uri()
+        .query()?
+        .split('&')
+        .filter_map(|s| s.split_once('='))
+        .find(|(k, _)| *k == key)?;
+    Some(
+        percent_decode_str(&value.replace('+', " "))
+            .decode_utf8()
+            .unwrap()
+            .into_owned(),
+    )
+}
+
+// The front is always loopback. A local CA lets the Drive tests exercise
+// the production URLs, SNI and authority separation without a URL override.
+pub(in crate::xdrive) async fn mock<T: Default + Send + 'static>(
+    config: Config,
+    secure: bool,
+    handle: fn(&mut T, Request<Bytes>) -> Reply,
+) -> (Arc<MemoryStreamConfig>, Arc<Mutex<T>>) {
+    let mut server = MemoryStreamConfig::default();
+    let mut client = memory(config);
+    if secure {
+        let pair = rcgen::generate_simple_self_signed(vec![
+            "www.googleapis.com".into(),
+            "oauth2.googleapis.com".into(),
+            "media.test".into(),
+            "my-bucket.s3.test".into(),
+        ])
+        .unwrap();
+        server.security_type = SecurityType::Tls;
+        server.security_settings = Some(TypedMessage::pack(&tls::Config {
+            certificate: vec![tls::Certificate {
+                certificate: pair.cert.pem().into_bytes(),
+                key: pair.signing_key.serialize_pem().into_bytes(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        client.security_type = SecurityType::Tls;
+        client.security_settings = Some(TypedMessage::pack(&tls::Config {
+            disable_system_root: true,
+            next_protocol: vec!["h2".into()],
+            certificate: vec![tls::Certificate {
+                certificate: pair.cert.der().to_vec(),
+                usage: tls::certificate::Usage::AuthorityVerify.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+    }
+    let mut l = TransportRegistry::new()
+        .listen(bind(&Arc::new(server)))
+        .await
+        .unwrap();
+    let StreamAddr::Ip(addr) = l.local_addr() else {
+        unreachable!()
+    };
+    client.address = Some(addr.ip().into());
+    client.port = xrustcore_net::Port::new(addr.port());
+    client.validate_xdrive_settings().unwrap();
+    let state = Arc::new(Mutex::new(T::default()));
+    let shared = state.clone();
+    tokio::spawn(async move {
+        while let Ok(socket) = l.accept().await {
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let shared = shared.clone();
+                    async move {
+                        let (parts, body) = req.into_parts();
+                        let body = body.collect().await.unwrap().to_bytes();
+                        let response = handle(
+                            &mut shared.lock().unwrap(),
+                            Request::from_parts(parts, body),
+                        );
+                        Ok::<_, Infallible>(response)
+                    }
+                });
+                let _ = auto::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(socket), service)
+                    .await;
+            });
+        }
+    });
+    (Arc::new(client), state)
+}
+
+#[test]
+fn json_build_to_transport_defaults_and_credentials() {
+    for (service, secrets, connections) in [
+        ("s3", vec!["id", "example", "session"], 1),
+        ("Google Drive", vec!["client", "example", "refresh"], 4),
+    ] {
+        let input = ConfigValue::Json(json!({"outbounds":[{
+            "protocol":"vless", "settings":{
+                "address":"127.0.0.1", "port":443, "id":"00000000-0000-4000-8000-000000000001",
+                "encryption":format!("mlkem768x25519plus.native.0rtt.{}", "A".repeat(43)),
+                "multiplex":{"maxInnerConns":8}
+            },
+            "streamSettings":{"network":"xdrive", "xdriveSettings":{
+                "remoteFolder":"folder", "service":service, "secrets":secrets,
+                "s3":{"endpoint":"https://s3.test", "bucket":"abc", "region":"auto"}
+            }}
+        }]}));
+        let built = build_config(&input).unwrap();
+        let sender: SenderConfig = built.outbound[0]
+            .sender_settings
+            .as_ref()
+            .unwrap()
+            .unpack()
+            .unwrap();
+        let memory = MemoryStreamConfig::try_from(sender.stream_settings.unwrap()).unwrap();
+        memory.validate_xdrive_settings().unwrap();
+        let Some(TransportSettings::Typed(message)) = memory.transport_settings else {
+            unreachable!()
+        };
+        let c: Config = message.unpack().unwrap();
+        assert_eq!(c.secrets, secrets);
+        assert_eq!(c.remote_folder, "folder");
+        assert_eq!(c.xmux.unwrap().max_connections.unwrap().to, connections);
+        if service == "s3" {
+            let s = c.s3.unwrap();
+            assert!(s.path_style);
+            assert_eq!(
+                (s.endpoint.as_str(), s.region.as_str(), s.bucket.as_str()),
+                ("https://s3.test", "auto", "abc")
+            );
+        } else {
+            assert_eq!(c.service, "google-drive");
+            assert!(c.s3.is_none());
+        }
+    }
+}

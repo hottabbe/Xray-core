@@ -14,7 +14,7 @@ use tokio::{
 use tokio_util::sync::PollSender;
 use xrustcore_session::CancellationToken;
 
-use super::{PLACEHOLDER, Params, Store, wal};
+use super::{PLACEHOLDER, Params, Store, drive, wal};
 use crate::{AsyncStream, BoxStream, StreamAddr, TransportError};
 
 pub(super) enum Command {
@@ -33,6 +33,25 @@ struct Stream {
     cancel: CancellationToken,
 }
 
+enum Driver {
+    Wal {
+        store: Store,
+        read: String,
+        write: String,
+        server: bool,
+    },
+    Slots(Box<drive::Session>),
+}
+
+pub(super) fn slots(
+    session: drive::Session,
+    p: Params,
+    cancel: CancellationToken,
+    lease: Option<Arc<()>>,
+) -> BoxStream {
+    spawn(Driver::Slots(Box::new(session)), p, cancel, lease)
+}
+
 pub(super) fn start(
     store: Store,
     id: &str,
@@ -48,6 +67,25 @@ pub(super) fn start(
     };
     let read = format!("streams/{id}/{read}");
     let write = format!("streams/{id}/{write}");
+    spawn(
+        Driver::Wal {
+            store,
+            read,
+            write,
+            server,
+        },
+        p,
+        cancel,
+        lease,
+    )
+}
+
+fn spawn(
+    driver: Driver,
+    p: Params,
+    cancel: CancellationToken,
+    lease: Option<Arc<()>>,
+) -> BoxStream {
     let (incoming, input) = mpsc::channel(1);
     let (output, mut outgoing) = mpsc::channel(4);
     let (done, shutdown) = oneshot::channel();
@@ -66,14 +104,29 @@ pub(super) fn start(
         let _lease = lease;
         let wake = Notify::new();
         let receive = async {
-            tokio::select! {
-                r = wal::receive(&*store, &read, p, server, &incoming, &wake) => r,
-                () = incoming.closed() => Ok(()),
+            match &driver {
+                Driver::Wal {
+                    store,
+                    read,
+                    server,
+                    ..
+                } => {
+                    tokio::select! {
+                        r = wal::receive(&**store, read, p, *server, &incoming, &wake) => r,
+                        () = incoming.closed() => Ok(()),
+                    }
+                }
+                Driver::Slots(session) => session.receive(p, &incoming, &wake).await,
             }
         };
         let mut done = Some(done);
         let send = async {
-            wal::send(&*store, &write, p, &mut outgoing, &wake).await?;
+            match &driver {
+                Driver::Wal { store, write, .. } => {
+                    wal::send(&**store, write, p, &mut outgoing, &wake).await?
+                }
+                Driver::Slots(session) => session.send(p, &mut outgoing, &wake).await?,
+            }
             if let Some(done) = done.take() {
                 let _ = done.send(());
             }
@@ -138,8 +191,7 @@ impl AsyncRead for Stream {
             let Some(data) = ready!(self.input.poll_recv(cx)) else {
                 return Poll::Ready(Err(self.closed()));
             };
-            // A zero length .seg is a hole, so only an ordered .end can
-            // enqueue this sentinel.
+            // Only an ordered WAL or Drive END can enqueue this sentinel.
             if data.is_empty() {
                 self.eof = true;
                 return Poll::Ready(Ok(()));

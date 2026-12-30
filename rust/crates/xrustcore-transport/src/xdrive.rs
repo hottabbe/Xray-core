@@ -1,11 +1,14 @@
-//! XDrive sessions over named objects. The stream is plaintext; TLS, when
+//! XDrive sessions over named objects or Drive slots. The stream is plaintext; TLS, when
 //! applicable, protects requests to the storage service. Xray requires the
 //! upper layer to use encrypted VLESS.
 
+mod drive;
 mod listener;
 #[cfg(unix)]
 mod local;
 mod params;
+mod s3;
+mod service;
 pub mod slots;
 mod stream;
 mod template;
@@ -23,6 +26,7 @@ use std::{
 
 use bytes::Bytes;
 use xrustcore_core::async_trait;
+use xrustcore_net::Destination;
 use xrustcore_proto::xray::transport::internet::{tls, xdrive::Config};
 use xrustcore_util::fill_random;
 
@@ -97,6 +101,14 @@ enum Backend {
     #[cfg(unix)]
     Local(String),
     Template(Box<template::Template>),
+    S3(Box<s3::Settings>),
+    Drive(drive::Settings),
+}
+
+#[derive(Clone)]
+enum Opened {
+    Wal(Store),
+    Drive(Arc<drive::DriveStorage>),
 }
 
 impl MemoryStreamConfig {
@@ -158,7 +170,7 @@ impl Backend {
                     "XDrive local requires Unix directory handles",
                 ));
             }
-            "template" => {
+            "template" | "s3" | "google-drive" | "Google Drive" => {
                 if memory.security_type == SecurityType::Tls {
                     let tls: tls::Config = memory
                         .security_settings
@@ -174,23 +186,39 @@ impl Backend {
                 }
                 memory.finalmask.tcp_chain()?;
                 raw::socket_options(memory.sockopt.as_ref(), true)?;
-                Self::Template(Box::new(template::Template::parse(c)?))
-            }
-            "s3" => return Err(UnsupportedSetting("XDrive S3")),
-            "google-drive" | "Google Drive" => {
-                return Err(UnsupportedSetting("XDrive Google Drive"));
+                match c.service.as_str() {
+                    "template" => Self::Template(Box::new(template::Template::parse(c)?)),
+                    "s3" => Self::S3(Box::new(s3::Settings::parse(c)?)),
+                    _ => Self::Drive(drive::Settings::parse(c)?),
+                }
             }
             _ => return Err(InvalidConfig("unknown XDrive service")),
         };
         Ok((backend, params))
     }
 
-    async fn open(memory: &Arc<MemoryStreamConfig>) -> Result<(Store, Params)> {
+    async fn open(
+        memory: &Arc<MemoryStreamConfig>,
+        front: Option<&Destination>,
+    ) -> Result<(Opened, Params)> {
         let (backend, params) = Self::parse(memory)?;
-        let store: Store = match backend {
+        // Go Dial uses the outbound destination as the default TCP front
+        // for cloud services. Host, signing authority and TLS name stay put.
+        let mut memory = memory.clone();
+        if matches!(backend, Self::S3(_) | Self::Drive(_))
+            && memory.address.is_none()
+            && let Some(dest) = front
+        {
+            let m = Arc::make_mut(&mut memory);
+            m.address = Some(dest.address.clone());
+            m.port = dest.port;
+        }
+        let store = match backend {
             #[cfg(unix)]
-            Self::Local(root) => Arc::new(local::Local::open(root).await?),
-            Self::Template(template) => Arc::new(template.open(memory.clone()).await?),
+            Self::Local(root) => Opened::Wal(Arc::new(local::Local::open(root).await?)),
+            Self::Template(template) => Opened::Wal(Arc::new(template.open(memory).await?)),
+            Self::S3(s) => Opened::Wal(Arc::new(s.open(memory).await?)),
+            Self::Drive(d) => Opened::Drive(Arc::new(d.open(memory).await?)),
         };
         Ok((store, params))
     }
@@ -203,16 +231,23 @@ impl StreamDialer for Xdrive {
             if let Some(tag) = ctx.dialer_proxy.as_ref().filter(|s| !s.is_empty()) {
                 return Err(TransportError::UnsupportedDialerProxy(tag.clone()));
             }
-            let (store, params) = Backend::open(&ctx.stream_config).await?;
+            let (store, params) = Backend::open(&ctx.stream_config, Some(&ctx.destination)).await?;
             let id = random_id()?;
             let stamp = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_err(io::Error::other)?
                 .as_nanos();
-            store
-                .put(&format!("sessions/{stamp}-{id}"), Bytes::new())
-                .await?;
-            Ok(stream::start(store, &id, params, ctx.cancel.clone(), None))
+            let name = format!("sessions/{stamp}-{id}");
+            match store {
+                Opened::Wal(store) => {
+                    store.put(&name, Bytes::new()).await?;
+                    Ok(stream::start(store, &id, params, ctx.cancel.clone(), None))
+                }
+                Opened::Drive(store) => {
+                    let session = store.announce(&id, &name, params.concurrency).await?;
+                    Ok(stream::slots(session, params, ctx.cancel.clone(), None))
+                }
+            }
         })
         .await
     }
@@ -224,7 +259,7 @@ impl StreamListener for Xdrive {
         tokio::select! {
             biased;
             () = ctx.cancel.cancelled() => Err(TransportError::Cancelled),
-            result = Backend::open(&ctx.stream_config) => {
+            result = Backend::open(&ctx.stream_config, None) => {
                 let (store, params) = result?;
                 Ok(listener::start(store, params, ctx.cancel.child_token()))
             }

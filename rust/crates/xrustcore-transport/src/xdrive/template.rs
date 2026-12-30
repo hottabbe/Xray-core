@@ -1,6 +1,5 @@
 //! HTTP operation templates from transport/internet/xdrive/template.go.
 
-mod http;
 #[cfg(test)]
 mod tests;
 
@@ -10,10 +9,9 @@ use std::{
     time::Duration,
 };
 
-use ::http::{HeaderName, HeaderValue, Method, Request, StatusCode, Uri};
 use bytes::Bytes;
 use data_encoding::BASE64;
-use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use http::{HeaderName, HeaderValue, Method, Request, StatusCode, Uri};
 use regex::bytes::{Regex, RegexBuilder};
 use serde::Deserialize;
 use serde_json::Value;
@@ -22,17 +20,13 @@ use tokio::{
     time::{Instant, sleep},
 };
 use xrustcore_core::async_trait;
-use xrustcore_proto::xray::transport::internet::{splithttp::RangeConfig, xdrive::Config};
+use xrustcore_proto::xray::transport::internet::xdrive::Config;
 
 use super::{
     InvalidConfig, MAX_ENTRIES, Result, Storage, UnsupportedSetting, invalid_data, safe_name,
+    service::{self, ATTEMPTS, LIST, MAX_HEADER, MAX_PAGES, META, Pool, query},
 };
 use crate::{MemoryStreamConfig, TransportError, http_common::headers};
-
-const META: usize = 1 << 20;
-const LIST: usize = 32 << 20;
-const MAX_PAGES: usize = 1024;
-const MAX_HEADER: usize = 64 << 10;
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -96,13 +90,12 @@ pub(super) struct Template {
     folder: String,
     secrets: Vec<String>,
     urls: Vec<Uri>,
-    lifetime: Duration,
-    requests: usize,
+    pool: Pool,
 }
 
 pub(super) struct Service {
     t: Box<Template>,
-    client: http::Client,
+    client: service::Client,
     token: Mutex<Option<(String, Instant)>>,
 }
 
@@ -121,17 +114,6 @@ fn field<'a>(value: &'a Value, path: &str) -> Option<&'a str> {
     walk(value, path)?.as_str().filter(|s| !s.is_empty())
 }
 
-fn query(input: &str) -> String {
-    const ESCAPE: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
-        .remove(b'-')
-        .remove(b'.')
-        .remove(b'_')
-        .remove(b'~');
-    utf8_percent_encode(input, ESCAPE)
-        .to_string()
-        .replace("%20", "+")
-}
-
 fn method(value: &str) -> Result<Method> {
     if value.is_empty() {
         return Ok(Method::GET);
@@ -145,22 +127,8 @@ fn url(value: &str) -> Result<Uri> {
     let uri = value
         .parse()
         .map_err(|_| InvalidConfig("invalid XDrive template URL"))?;
-    http::endpoint(&uri)?;
+    service::endpoint(&uri)?;
     Ok(uri)
-}
-
-fn range(r: Option<RangeConfig>, default: usize) -> Result<usize> {
-    let RangeConfig { from, to } = r.unwrap_or_default();
-    if from < 0 || from > to {
-        return Err(InvalidConfig("invalid XDrive xmux range"));
-    }
-    Ok(if to == 0 {
-        default
-    } else if from == to {
-        to as usize
-    } else {
-        fastrand::i32(from..to).max(1) as usize
-    })
 }
 
 impl Template {
@@ -189,24 +157,13 @@ impl Template {
         if names.captures_len() < 2 {
             return Err(InvalidConfig("XDrive namesRegex needs a capture group"));
         }
-        let xmux = c.xmux.unwrap_or_default();
-        if !matches!(
-            xmux.max_connections.unwrap_or_default(),
-            RangeConfig { from: 0, to: 0 } | RangeConfig { from: 1, to: 1 }
-        ) || xmux.max_concurrency.unwrap_or_default() != RangeConfig::default()
-            || xmux.c_max_reuse_times.unwrap_or_default() != RangeConfig::default()
-            || xmux.h_keep_alive_period != 0
-        {
-            return Err(UnsupportedSetting("XDrive template xmux pool settings"));
-        }
         let mut t = Self {
             def,
             names,
             folder: c.remote_folder,
             secrets: c.secrets,
             urls: Vec::new(),
-            lifetime: Duration::from_secs(range(xmux.h_max_reusable_secs, 3000)? as u64),
-            requests: range(xmux.h_max_request_times, usize::MAX)?,
+            pool: Pool::parse(c.xmux, 1)?,
         };
         for op in [&t.def.put, &t.def.get, &t.def.delete, &t.def.list] {
             let vars = Vars {
@@ -231,7 +188,7 @@ impl Template {
         } else {
             self.def.concurrency.min(256) as usize
         };
-        let client = http::Client::new(memory, n, self.lifetime, self.requests, &self.urls).await?;
+        let client = service::Client::new(memory, n, &self.pool, &self.urls).await?;
         Ok(Service {
             t: self,
             client,
@@ -372,11 +329,11 @@ impl Service {
             .header("Content-Type", "application/x-www-form-urlencoded")
             .body(Bytes::from(form))
             .map_err(|_| InvalidConfig("invalid XDrive OAuth request"))?;
-        let (status, payload) = self.client.request(req, META).await?;
-        if status != StatusCode::OK {
-            return Err(TransportError::HttpStatus(status.as_u16()));
+        let response = self.client.request(req, META).await?;
+        if response.status() != StatusCode::OK {
+            return Err(TransportError::HttpStatus(response.status().as_u16()));
         }
-        let response = json(&payload)?;
+        let response = json(response.body())?;
         let path = if auth.token_path.is_empty() {
             "access_token"
         } else {
@@ -405,8 +362,7 @@ impl Service {
         limit: usize,
     ) -> Result<Option<Bytes>> {
         let retry = &self.t.def.retry;
-        let mut backoff = 200;
-        for attempt in 1..=8 {
+        for attempt in 0..ATTEMPTS {
             let oauth = href.is_none() && self.t.def.auth.kind == "oauth2";
             let token = if oauth {
                 self.token().await?
@@ -423,7 +379,9 @@ impl Service {
                 body.clone(),
             )?;
             let error = match self.client.request(req, limit).await {
-                Ok((status, data)) => {
+                Ok(response) => {
+                    let status = response.status();
+                    let data = response.into_body();
                     if oauth && status == StatusCode::UNAUTHORIZED {
                         let mut cache = self.token.lock().await;
                         if cache.as_ref().is_some_and(|(t, _)| t == &token) {
@@ -442,21 +400,13 @@ impl Service {
                     }
                     TransportError::HttpStatus(status.as_u16())
                 }
-                Err(TransportError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
-                    return Err(e.into());
-                }
-                Err(
-                    e @ (TransportError::Socket(_)
-                    | TransportError::Io(_)
-                    | TransportError::TimedOut(_)),
-                ) => e,
+                Err(e) if service::transient(&e) => e,
                 Err(e) => return Err(e),
             };
-            if attempt == 8 {
+            if attempt + 1 == ATTEMPTS {
                 return Err(error);
             }
-            sleep(Duration::from_millis(fastrand::u64(backoff / 2..backoff))).await;
-            backoff = (backoff * 2).min(8000);
+            sleep(service::backoff(attempt)).await;
         }
         Err(invalid_data("XDrive HTTP retries exhausted"))
     }

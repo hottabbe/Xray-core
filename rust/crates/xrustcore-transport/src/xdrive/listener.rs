@@ -11,7 +11,7 @@ use tokio::{
 use xrustcore_core::async_trait;
 use xrustcore_session::CancellationToken;
 
-use super::{MAX_ENTRIES, PLACEHOLDER, Params, Result, Store, safe_name, stream};
+use super::{MAX_ENTRIES, Opened, PLACEHOLDER, Params, Result, drive, safe_name, stream};
 use crate::{BoxStream, Listener, StreamAddr, TransportError};
 
 const SESSION_LIMIT: usize = 64;
@@ -22,24 +22,53 @@ struct Acceptor {
     task: JoinHandle<()>,
 }
 
-pub(super) fn start(store: Store, p: Params, cancel: CancellationToken) -> Box<dyn Listener> {
+enum Cleanup {
+    Stream(String),
+    Announcement { name: String, file_id: String },
+}
+
+pub(super) fn start(store: Opened, p: Params, cancel: CancellationToken) -> Box<dyn Listener> {
     let (tx, rx) = mpsc::channel(32);
+    let (gc, mut jobs) = mpsc::channel::<(Cleanup, Arc<()>)>(SESSION_LIMIT);
     let mut server = Server {
-        store,
-        tx,
+        store: store.clone(),
+        tx: tx.clone(),
         p,
         cancel: cancel.clone(),
         live: HashMap::new(),
         handled: HashMap::new(),
         pending: HashMap::new(),
         idle: HashSet::new(),
+        gc,
+        cleaning: HashMap::new(),
+        deleting: HashMap::new(),
     };
     let stop = cancel.clone();
     let task = tokio::spawn(async move {
+        // A Drive ring may require hundreds of individually paced deletes.
+        // Do not block unrelated admissions while draining a namespace.
+        let cleanup = async {
+            while let Some((job, _lease)) = jobs.recv().await {
+                let result = match (&store, job) {
+                    (Opened::Wal(s), Cleanup::Stream(id)) => {
+                        s.delete(&format!("streams/{id}")).await
+                    }
+                    (Opened::Drive(s), Cleanup::Stream(id)) => s.delete_stream(&id).await,
+                    (Opened::Drive(s), Cleanup::Announcement { name, file_id }) => {
+                        s.delete_announcement(&name, &file_id).await
+                    }
+                    (Opened::Wal(_), Cleanup::Announcement { .. }) => continue,
+                };
+                if let Err(e) = result {
+                    let _ = tx.try_send(Err(e));
+                }
+            }
+        };
         tokio::select! {
             biased;
             () = stop.cancelled() => (),
             () = server.run() => (),
+            () = cleanup => (),
         }
     });
     Box::new(Acceptor { rx, cancel, task })
@@ -77,10 +106,10 @@ fn announcement(entry: &str) -> Option<&str> {
     safe_name(id).then_some(id)
 }
 
-// Admission and collection are serialized: a sweep cannot race the creation
-// of a session, and a live WAL driver holds its lease through the last PUT.
+// Admission and sweep decisions are serialized. Drivers and the cleanup
+// worker retain exclusive leases through their final storage operation.
 struct Server {
-    store: Store,
+    store: Opened,
     tx: mpsc::Sender<Result<BoxStream>>,
     p: Params,
     cancel: CancellationToken,
@@ -88,6 +117,9 @@ struct Server {
     handled: HashMap<String, Instant>,
     pending: HashMap<String, Instant>,
     idle: HashSet<String>,
+    gc: mpsc::Sender<(Cleanup, Arc<()>)>,
+    cleaning: HashMap<String, Weak<()>>,
+    deleting: HashMap<String, Weak<()>>,
 }
 
 impl Server {
@@ -98,6 +130,8 @@ impl Server {
         loop {
             sleep_until(next.min(sweep)).await;
             self.live.retain(|_, lease| lease.strong_count() > 0);
+            self.cleaning.retain(|_, lease| lease.strong_count() > 0);
+            self.deleting.retain(|_, lease| lease.strong_count() > 0);
             if next <= Instant::now() {
                 let accepted = match self.poll().await {
                     Ok(accepted) => accepted,
@@ -120,21 +154,40 @@ impl Server {
     }
 
     async fn poll(&mut self) -> Result<bool> {
-        let entries = self.store.list("sessions").await?;
-        // Local and template listings have no trusted creation clock. Like
-        // Go, measure admission TTL from first sight, not the peer's timestamp.
+        let entries: Vec<_> = match &self.store {
+            Opened::Wal(s) => s
+                .list("sessions")
+                .await?
+                .into_iter()
+                .map(|name| (name, None))
+                .collect(),
+            Opened::Drive(s) => s
+                .announcements()
+                .await?
+                .into_iter()
+                .map(|(name, file)| (name, Some(file)))
+                .collect(),
+        };
+        // Drive uses the listing's Date/createdTime. Other stores measure
+        // admission TTL from first sight, never from the peer's timestamp.
         let now = Instant::now();
         let mut accepted = false;
         let mut pending = HashMap::new();
-        for entry in entries {
+        for (entry, file) in entries {
             if !safe_name(&entry) {
                 continue;
             }
-            let first = self.pending.remove(&entry).unwrap_or(now);
+            let first = self
+                .pending
+                .remove(&entry)
+                .unwrap_or_else(|| file.as_ref().map_or(now, drive::Listed::created));
             if let Some(id) = announcement(&entry) {
                 let known = self.handled.contains_key(id) || self.live.contains_key(id);
                 if !known && first.elapsed() < self.p.ttl {
-                    if self.live.len() >= SESSION_LIMIT || self.handled.len() >= MAX_ENTRIES {
+                    if self.live.len() >= SESSION_LIMIT
+                        || self.handled.len() >= MAX_ENTRIES
+                        || self.cleaning.contains_key(id)
+                    {
                         pending.insert(entry, first);
                         continue;
                     }
@@ -143,15 +196,38 @@ impl Server {
                         continue;
                     };
                     let lease = Arc::new(());
+                    let stream = match (&self.store, &file) {
+                        (Opened::Wal(s), _) => stream::start(
+                            s.clone(),
+                            id,
+                            self.p,
+                            self.cancel.clone(),
+                            Some(lease.clone()),
+                        ),
+                        (Opened::Drive(s), Some(file)) => {
+                            let expires = first + self.p.ttl;
+                            match tokio::time::timeout_at(expires, s.admit(id, file)).await {
+                                Ok(Ok(Some(session))) if Instant::now() < expires => stream::slots(
+                                    session,
+                                    self.p,
+                                    self.cancel.clone(),
+                                    Some(lease.clone()),
+                                ),
+                                Ok(Err(TransportError::HttpStatus(400 | 409 | 413))) => {
+                                    self.handled.insert(id.to_owned(), now);
+                                    pending.insert(entry, first);
+                                    continue;
+                                }
+                                _ => {
+                                    pending.insert(entry, first);
+                                    continue;
+                                }
+                            }
+                        }
+                        _ => continue,
+                    };
                     self.live.insert(id.to_owned(), Arc::downgrade(&lease));
                     self.idle.remove(id);
-                    let stream = stream::start(
-                        self.store.clone(),
-                        id,
-                        self.p,
-                        self.cancel.clone(),
-                        Some(lease),
-                    );
                     permit.send(Ok(stream));
                     accepted = true;
                     self.handled.insert(id.to_owned(), now);
@@ -160,12 +236,29 @@ impl Server {
                 }
             }
             // A stale listing or failed cleanup must not cause another accept.
-            if self
-                .store
-                .delete(&format!("sessions/{entry}"))
-                .await
-                .is_err()
-            {
+            let deleted = match (&self.store, &file) {
+                (Opened::Wal(s), _) => s.delete(&format!("sessions/{entry}")).await.is_ok(),
+                // A publisher may still be verifying a lost create response.
+                (Opened::Drive(_), Some(file)) if first.elapsed() >= drive::RETENTION => {
+                    if !self.deleting.contains_key(file.id())
+                        && let Ok(job) = self.gc.try_reserve()
+                    {
+                        let lease = Arc::new(());
+                        self.deleting
+                            .insert(file.id().to_owned(), Arc::downgrade(&lease));
+                        job.send((
+                            Cleanup::Announcement {
+                                name: entry.clone(),
+                                file_id: file.id().to_owned(),
+                            },
+                            lease,
+                        ));
+                    }
+                    false
+                }
+                _ => false,
+            };
+            if !deleted {
                 pending.insert(entry, first);
             }
         }
@@ -175,14 +268,22 @@ impl Server {
 
     async fn collect(&mut self) -> Result<()> {
         let mut idle = HashSet::new();
-        for id in self.store.list("streams").await? {
-            if !safe_name(&id) || self.live.contains_key(&id) {
+        let ids = match &self.store {
+            Opened::Wal(s) => s.list("streams").await?,
+            Opened::Drive(s) => s.stream_ids().await?,
+        };
+        for id in ids {
+            if !safe_name(&id) || self.live.contains_key(&id) || self.cleaning.contains_key(&id) {
                 continue;
             }
             // Two consecutive TTL-spaced idle observations protect the last
             // downlink segments while the client is still draining them.
-            if self.idle.contains(&id) {
-                self.store.delete(&format!("streams/{id}")).await?;
+            if self.idle.contains(&id)
+                && let Ok(job) = self.gc.try_reserve()
+            {
+                let lease = Arc::new(());
+                self.cleaning.insert(id.clone(), Arc::downgrade(&lease));
+                job.send((Cleanup::Stream(id), lease));
             } else {
                 idle.insert(id);
             }

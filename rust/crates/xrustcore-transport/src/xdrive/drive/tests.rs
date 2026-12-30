@@ -1,0 +1,685 @@
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Mutex,
+};
+
+use http::{Version, header::AUTHORIZATION};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use super::*;
+use crate::{
+    TransportRegistry,
+    xdrive::{
+        slots::{Body, Credit},
+        tests::{
+            LIMIT, bind,
+            cloud::{Reply, mock, param, reply},
+            dial, echo, memory,
+        },
+    },
+};
+
+#[derive(Default)]
+struct Drive {
+    files: BTreeMap<String, (Value, Bytes)>,
+    tokens: usize,
+    calls: usize,
+    generated: usize,
+    uploads: usize,
+    patches: usize,
+    refresh_faults: VecDeque<Reply>,
+    faults: VecDeque<Reply>,
+    lists: Vec<String>,
+    ttl: Option<u64>,
+    partial: bool,
+    lost_patch: bool,
+    ranges: usize,
+    deletes: Vec<String>,
+    pages: usize,
+    app: bool,
+}
+
+fn config() -> Config {
+    Config {
+        service: "google-drive".into(),
+        remote_folder: "folder".into(),
+        secrets: vec!["client +".into(), "secret&/".into(), "refresh=?".into()],
+        concurrency: 2,
+        segment_bytes: 300 << 10,
+        poll_interval_ms: 5,
+        max_poll_interval_ms: 30,
+        ..Default::default()
+    }
+}
+
+fn json_reply(value: Value) -> Reply {
+    let mut r = reply(200, value.to_string());
+    r.headers_mut()
+        .insert(DATE, "Wed, 01 Jan 2025 00:00:00 GMT".parse().unwrap());
+    r
+}
+
+fn parts(r: &Request<Bytes>) -> (Value, Option<Bytes>) {
+    let content_type = r.headers()[CONTENT_TYPE].to_str().unwrap();
+    if content_type == "application/json" {
+        return (serde_json::from_slice(r.body()).unwrap(), None);
+    }
+    let boundary = content_type
+        .strip_prefix("multipart/related; boundary=")
+        .unwrap();
+    let start = format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n");
+    let middle = format!("\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n");
+    let end = format!("\r\n--{boundary}--\r\n");
+    let data = r
+        .body()
+        .strip_prefix(start.as_bytes())
+        .unwrap()
+        .strip_suffix(end.as_bytes())
+        .unwrap();
+    let i = data
+        .windows(middle.len())
+        .position(|v| v == middle.as_bytes())
+        .unwrap();
+    (
+        serde_json::from_slice(&data[..i]).unwrap(),
+        Some(Bytes::copy_from_slice(&data[i + middle.len()..])),
+    )
+}
+
+fn handle(s: &mut Drive, r: Request<Bytes>) -> Reply {
+    assert_eq!(r.version(), Version::HTTP_2);
+    let path = r.uri().path();
+    if r.uri().host() == Some("media.test") {
+        assert_eq!(r.method(), Method::GET);
+        assert_eq!(path, "/blob");
+        assert!(!r.headers().contains_key(AUTHORIZATION));
+        return reply(200, "redirected");
+    }
+    if path == "/token" {
+        assert_eq!(r.uri().host(), Some("oauth2.googleapis.com"));
+        assert_eq!(r.method(), Method::POST);
+        assert!(!r.headers().contains_key(AUTHORIZATION));
+        assert_eq!(
+            r.headers()[CONTENT_TYPE],
+            "application/x-www-form-urlencoded"
+        );
+        assert_eq!(
+            r.body(),
+            "client_id=client+%2B&client_secret=secret%26%2F&grant_type=refresh_token&refresh_token=refresh%3D%3F"
+        );
+        s.tokens += 1;
+        if let Some(res) = s.refresh_faults.pop_front() {
+            return res;
+        }
+        return json_reply(
+            json!({"access_token":format!("fresh-{}", s.tokens), "expires_in":s.ttl.unwrap_or(3600)}),
+        );
+    }
+    assert_eq!(r.uri().host(), Some("www.googleapis.com"));
+    assert!(
+        r.headers()[AUTHORIZATION]
+            .to_str()
+            .unwrap()
+            .starts_with("Bearer fresh-")
+    );
+    s.calls += 1;
+    if let Some(res) = s.faults.pop_front() {
+        return res;
+    }
+    let space = if s.app { APP_DATA } else { "drive" };
+    if path == "/drive/v3/files/generateIds" {
+        assert_eq!(param(&r, "space").unwrap(), space);
+        assert_eq!(param(&r, "fields").unwrap(), "ids");
+        let count = param(&r, "count").unwrap().parse::<usize>().unwrap();
+        let ids = (0..count)
+            .map(|_| {
+                s.generated += 1;
+                format!("generated-id-{:020}", s.generated)
+            })
+            .collect::<Vec<_>>();
+        return json_reply(json!({"ids":ids}));
+    }
+    assert_eq!(param(&r, "supportsAllDrives").unwrap(), "true");
+    if r.method() == Method::GET && path == "/drive/v3/files" {
+        let filter = param(&r, "q").unwrap();
+        assert!(filter.contains("in parents and trashed = false"));
+        assert!(filter.contains("mimeType != 'application/vnd.google-apps.folder'"));
+        assert_eq!(param(&r, "pageSize").unwrap(), "1000");
+        assert_eq!(param(&r, "spaces").unwrap(), space);
+        assert_eq!(param(&r, "includeItemsFromAllDrives").unwrap(), "true");
+        assert!(
+            param(&r, "fields")
+                .unwrap()
+                .starts_with("nextPageToken,incompleteSearch,files(id,name,mimeType,")
+        );
+        let value = |op| {
+            filter
+                .split_once(op)
+                .and_then(|(_, tail)| tail.split('\'').next())
+        };
+        let prefix = value("name contains '");
+        let exact = value("name = '");
+        assert!(prefix.is_some() || exact.is_some());
+        let mut files: Vec<_> = s
+            .files
+            .values()
+            .filter(|(md, _)| {
+                let name = md["name"].as_str().unwrap();
+                Some(name) == exact || prefix.is_some_and(|p| name.starts_with(p))
+            })
+            .map(|(md, _)| md.clone())
+            .collect();
+        s.lists.push(filter);
+        if let Some(token) = param(&r, "pageToken") {
+            s.pages += 1;
+            assert_eq!(token, "+/ &=?");
+            assert!(
+                r.uri()
+                    .query()
+                    .unwrap()
+                    .contains("&pageToken=%2B%2F+%26%3D%3F")
+            );
+            files = files.into_iter().skip(1).collect();
+        } else if files.len() > 1 {
+            return json_reply(json!({"files":[files[0]], "nextPageToken":"+/ &=?"}));
+        }
+        return json_reply(json!({"files":files}));
+    }
+    let id = path
+        .strip_prefix("/upload")
+        .unwrap_or(path)
+        .strip_prefix("/drive/v3/files")
+        .unwrap()
+        .trim_start_matches('/');
+    match *r.method() {
+        Method::GET => {
+            if id == "root" {
+                return json_reply(json!({"id":"canonical"}));
+            }
+            let Some((md, bytes)) = s.files.get(id) else {
+                return reply(404, "");
+            };
+            if param(&r, "alt").as_deref() == Some("media") {
+                if let Some(range) = r.headers().get(RANGE) {
+                    s.ranges += 1;
+                    let start = slots::BLOCK + 8;
+                    assert_eq!(
+                        range.to_str().unwrap(),
+                        format!("bytes={start}-{}", bytes.len() - 1)
+                    );
+                    assert_eq!(r.headers()[ACCEPT_ENCODING], "identity");
+                    let mut r = reply(206, bytes.slice(start..));
+                    r.headers_mut().insert(
+                        CONTENT_RANGE,
+                        format!("bytes {start}-{}/{}", bytes.len() - 1, bytes.len())
+                            .parse()
+                            .unwrap(),
+                    );
+                    return r;
+                }
+                if s.partial && bytes.len() > slots::BLOCK + 42 {
+                    s.partial = false;
+                    return reply(200, bytes.slice(..slots::BLOCK + 42));
+                }
+                return reply(200, bytes.clone());
+            }
+            assert!(param(&r, "fields").unwrap().contains("parents"));
+            json_reply(md.clone())
+        }
+        Method::POST | Method::PATCH => {
+            assert_eq!(param(&r, "fields").unwrap(), "id");
+            let (mut md, media) = parts(&r);
+            if media.is_some() {
+                assert!(path.starts_with("/upload/"));
+                assert_eq!(param(&r, "uploadType").unwrap(), "multipart");
+                s.uploads += 1;
+            }
+            if r.method() == Method::POST {
+                assert!(id.is_empty());
+                let id = md["id"].as_str().unwrap().to_string();
+                if s.files.contains_key(&id) {
+                    return reply(409, "");
+                }
+                assert_eq!(md["mimeType"], "application/octet-stream");
+                if md["parents"] == json!([APP_DATA]) || md["parents"] == json!(["root"]) {
+                    md["parents"] = json!(["canonical"]);
+                }
+                md["createdTime"] = json!("2025-01-01T00:00:00Z");
+                s.files.insert(id.clone(), (md, media.unwrap_or_default()));
+                json_reply(json!({"id":id}))
+            } else {
+                assert!(md.get("name").is_none());
+                let (stored, bytes) = s.files.get_mut(id).unwrap();
+                s.patches += 1;
+                if s.lost_patch {
+                    // The first confirmation GET still sees the previous lap.
+                    s.faults.push_back(json_reply(stored.clone()));
+                }
+                stored["description"] = md["description"].take();
+                if let Some(data) = media {
+                    *bytes = data;
+                }
+                if s.lost_patch {
+                    s.lost_patch = false;
+                    return reply(503, "");
+                }
+                json_reply(json!({"id":id}))
+            }
+        }
+        Method::DELETE => {
+            s.deletes.push(id.to_owned());
+            if s.files.remove(id).is_some() {
+                reply(204, "")
+            } else {
+                reply(404, "")
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+async fn setup(cfg: Config) -> (Arc<DriveStorage>, Arc<Mutex<Drive>>) {
+    let (memory, state) = mock(cfg.clone(), true, handle).await;
+    let store = Settings::parse(cfg).unwrap().open(memory).await.unwrap();
+    (Arc::new(store), state)
+}
+
+#[test]
+fn validate_google_services_and_nonempty_secrets() {
+    for service in ["Google Drive", "google-drive"] {
+        let mut c = config();
+        c.service = service.into();
+        memory(c.clone()).validate_xdrive_settings().unwrap();
+        c.secrets[1].clear();
+        assert!(memory(c.clone()).validate_xdrive_settings().is_err());
+        c.secrets.push("extra".into());
+        assert!(memory(c).validate_xdrive_settings().is_err());
+    }
+    let mut c = config();
+    c.remote_folder.clear();
+    assert!(memory(c).validate_xdrive_settings().is_err());
+}
+
+#[tokio::test]
+async fn oauth_singleflight_expiry_401_and_query_escaping() {
+    timeout(LIMIT, async {
+        let mut cfg = config();
+        cfg.remote_folder = "a'\\ +".into();
+        let (store, state) = setup(cfg).await;
+        state.lock().unwrap().ttl = Some(1);
+        let (a, b) = tokio::join!(store.stream_ids(), store.announcements());
+        assert!(a.unwrap().is_empty() && b.unwrap().is_empty());
+        assert_eq!(state.lock().unwrap().tokens, 1);
+        assert!(
+            state
+                .lock()
+                .unwrap()
+                .lists
+                .iter()
+                .all(|q| q.starts_with("'a\\'\\\\ +' in parents"))
+        );
+        sleep(Duration::from_millis(850)).await;
+        store.stream_ids().await.unwrap();
+        assert_eq!(state.lock().unwrap().tokens, 2);
+        state.lock().unwrap().faults.push_back(reply(401, ""));
+        store.stream_ids().await.unwrap();
+        assert_eq!(state.lock().unwrap().tokens, 3);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn drive_transient_quota_read_retry_and_permanent_refusal() {
+    timeout(LIMIT, async {
+        let (store, state) = setup(config()).await;
+        state.lock().unwrap().faults.extend([
+            reply(500, ""),
+            reply(
+                403,
+                r#"{"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}"#,
+            ),
+        ]);
+        store.stream_ids().await.unwrap();
+        assert_eq!(state.lock().unwrap().calls, 3);
+        state
+            .lock()
+            .unwrap()
+            .faults
+            .push_back(reply(403, r#"{"error":{"message":"denied"}}"#));
+        assert!(matches!(
+            store.stream_ids().await,
+            Err(TransportError::HttpStatus(403))
+        ));
+        assert_eq!(state.lock().unwrap().calls, 4);
+        let (store, state) = setup(config()).await;
+        state
+            .lock()
+            .unwrap()
+            .refresh_faults
+            .extend([reply(503, ""), reply(400, r#"{"error":"invalid_grant"}"#)]);
+        for _ in 0..2 {
+            assert!(matches!(
+                store.stream_ids().await,
+                Err(TransportError::HttpStatus(400))
+            ));
+        }
+        let state = state.lock().unwrap();
+        assert_eq!((state.tokens, state.calls), (2, 0));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn drive_retry_after_uses_server_clock_and_redirect_strips_bearer() {
+    timeout(LIMIT, async {
+        let (store, state) = setup(config()).await;
+        let mut limited = reply(429, "");
+        limited
+            .headers_mut()
+            .insert(DATE, "Wed, 01 Jan 2025 00:00:00 GMT".parse().unwrap());
+        limited.headers_mut().insert(
+            "retry-after",
+            "Wed, 01 Jan 2025 00:00:02 GMT".parse().unwrap(),
+        );
+        let redirect = || {
+            let mut r = reply(307, "");
+            r.headers_mut()
+                .insert("location", "https://media.test/blob".parse().unwrap());
+            r
+        };
+        state
+            .lock()
+            .unwrap()
+            .faults
+            .extend([limited, redirect(), redirect()]);
+        let start = Instant::now();
+        assert_eq!(store.media("file", 100).await.unwrap(), "redirected");
+        assert!(start.elapsed() >= Duration::from_secs(2));
+        let mutation = Request::post(FILES)
+            .body(Bytes::from_static(b"private"))
+            .unwrap();
+        assert!(matches!(
+            store.api.request(mutation, 100).await,
+            Err(TransportError::HttpStatus(307))
+        ));
+        assert_eq!(state.lock().unwrap().calls, 3);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn malformed_tokens_lists_ids_and_pagination() {
+    let (store, state) = setup(config()).await;
+    for body in [
+        "{",
+        r#"{"access_token":"","expires_in":5}"#,
+        r#"{"access_token":"a\nb","expires_in":1}"#,
+        r#"{"access_token":"test","expires_in":18446744073709551615}"#,
+    ] {
+        state
+            .lock()
+            .unwrap()
+            .refresh_faults
+            .push_back(reply(200, body));
+        assert!(store.stream_ids().await.is_err());
+    }
+    for body in [
+        "[",
+        "{}",
+        r#"{"files":[],"incompleteSearch":true}"#,
+        r#"{"files":3}"#,
+    ] {
+        state.lock().unwrap().faults.push_back(reply(200, body));
+        assert!(store.stream_ids().await.is_err());
+    }
+    for _ in 0..2 {
+        state
+            .lock()
+            .unwrap()
+            .faults
+            .push_back(json_reply(json!({"files":[], "nextPageToken":"same"})));
+    }
+    assert!(store.stream_ids().await.is_err());
+    let oversized = vec![json!({}); 1001];
+    state
+        .lock()
+        .unwrap()
+        .faults
+        .push_back(json_reply(json!({"files":oversized})));
+    assert!(store.stream_ids().await.is_err());
+    for ids in [
+        vec!["a"],
+        vec!["a", "b", "c", "d", "e", "f", "a"],
+        vec!["a", "b", "c", "d", "e", "f", "../g"],
+    ] {
+        state
+            .lock()
+            .unwrap()
+            .faults
+            .push_back(json_reply(json!({"ids":ids})));
+        assert!(store.announce("s", "sessions/1-s", 2).await.is_err());
+    }
+    assert!(state.lock().unwrap().files.is_empty());
+}
+
+#[tokio::test]
+async fn paced_gc_does_not_block_drive_admission() {
+    timeout(LIMIT, async {
+        let mut cfg = config();
+        cfg.session_ttl_seconds = 1;
+        let (c, state) = mock(cfg, true, handle).await;
+        for i in 0..32 {
+            let id = format!("old{i}");
+            let file = json!({"id":id, "name":format!("streams~old~c2s~s{i}"),
+                "parents":["folder"], "mimeType":"application/octet-stream"});
+            state.lock().unwrap().files.insert(id, (file, Bytes::new()));
+        }
+        let registry = TransportRegistry::new();
+        let mut listener = registry.listen(bind(&c)).await.unwrap();
+        while state.lock().unwrap().deletes.is_empty() {
+            sleep(Duration::from_millis(20)).await;
+        }
+        let client = registry.dial(dial(&c)).await.unwrap();
+        let server = listener.accept().await.unwrap();
+        echo(client, server, 17).await;
+        listener.close().await;
+        let s = state.lock().unwrap();
+        assert!(s.deletes.len() < 32);
+        assert!(s.deletes.iter().all(|id| id.starts_with("old")));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn scoped_announcements_duplicate_suppression_admission_fence_and_cleanup() {
+    let mut cfg = config();
+    cfg.remote_folder = APP_DATA.into();
+    let (memory, state) = mock(cfg.clone(), true, handle).await;
+    state.lock().unwrap().app = true;
+    let store = Arc::new(
+        Settings::parse(cfg.clone())
+            .unwrap()
+            .open(memory.clone())
+            .await
+            .unwrap(),
+    );
+    let other = Arc::new(Settings::parse(cfg).unwrap().open(memory).await.unwrap());
+    let _a = store.announce("abc", "sessions/1-abc", 256).await.unwrap();
+    let _b = store.announce("abcd", "sessions/2-abcd", 2).await.unwrap();
+    let entries = store.announcements().await.unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(entries[0].1.file.description.is_empty());
+    assert!(!entries[1].1.file.description.is_empty());
+    for (name, entry) in &entries {
+        let id = name.split_once('-').unwrap().1;
+        assert!(store.admit(id, entry).await.unwrap().is_some());
+        assert!(matches!(
+            other.admit(id, entry).await,
+            Err(TransportError::HttpStatus(409))
+        ));
+    }
+    assert_eq!(store.stream_ids().await.unwrap(), ["abc", "abcd"]);
+    assert!(state.lock().unwrap().pages >= 2);
+    store.delete_stream("abc").await.unwrap();
+    assert_eq!(store.stream_ids().await.unwrap(), ["abcd"]);
+    let _c = store.announce("abcd", "sessions/2-abcd", 2).await.unwrap();
+    assert_eq!(store.announcements().await.unwrap().len(), 1);
+    let (name, entry) = &entries[0];
+    store.delete_announcement(name, "replaced").await.unwrap();
+    assert_eq!(store.announcements().await.unwrap().len(), 1);
+    store.delete_announcement(name, entry.id()).await.unwrap();
+    store.delete_announcement(name, entry.id()).await.unwrap();
+    assert!(store.announcements().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn malformed_date_disqualifies_only_its_announcement_name() {
+    let (store, state) = setup(config()).await;
+    for (id, name, created) in [
+        ("bad", "1-broken", "invalid"),
+        ("dup", "1-broken", "2025-01-01T00:00:00Z"),
+        ("ok", "2-good", "2025-01-01T00:00:00Z"),
+    ] {
+        let md = json!({"id":id, "name":format!("sessions~{name}"), "createdTime":created,
+            "parents":["folder"], "mimeType":"application/octet-stream"});
+        state
+            .lock()
+            .unwrap()
+            .files
+            .insert(id.into(), (md, Bytes::new()));
+    }
+    let entries = store.announcements().await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].1.id(), "ok");
+    store.delete_announcement("1-broken", "dup").await.unwrap();
+    assert!(state.lock().unwrap().deletes.is_empty());
+}
+
+#[tokio::test]
+async fn wrong_parent_name_or_type_never_authorizes_read_or_patch() {
+    let (store, state) = setup(config()).await;
+    let binding = Binding {
+        id: "slot",
+        name: "streams~a~c2s~s0".into(),
+        parent: Some("folder"),
+    };
+    for (name, parent, mime) in [
+        ("other", "folder", "application/octet-stream"),
+        ("streams~a~c2s~s0", "outside", "application/octet-stream"),
+        (
+            "streams~a~c2s~s0",
+            "folder",
+            "application/vnd.google-apps.shortcut",
+        ),
+    ] {
+        let meta = json!({"id":"slot", "name":name, "parents":[parent], "mimeType":mime,"description":"x"});
+        state
+            .lock()
+            .unwrap()
+            .files
+            .insert("slot".into(), (meta, Bytes::new()));
+        assert!(store.read(&binding).await.is_err());
+        assert!(
+            store
+                .write(&binding, true, json!({"description":"x"}), None)
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(state.lock().unwrap().patches, 0);
+}
+
+#[tokio::test]
+async fn range_resume_tags_and_ambiguous_patch_readback() {
+    let (store, state) = setup(config()).await;
+    let data = vec![b'X'; slots::BLOCK + 8723];
+    let frame = Frame {
+        seq: 3,
+        body: Body::Stream(data.len()),
+        ack: Credit::default(),
+        request_watermark: true,
+    };
+    let binding = Binding {
+        id: "file",
+        name: "streams~demo~s2c~s1".into(),
+        parent: Some("folder"),
+    };
+    store
+        .write(&binding, true, json!({"description":"initial"}), None)
+        .await
+        .unwrap();
+    state.lock().unwrap().lost_patch = true;
+    store
+        .write(
+            &binding,
+            false,
+            json!({"description":frame.encode().unwrap()}),
+            Some((&data, Some(3))),
+        )
+        .await
+        .unwrap();
+    state.lock().unwrap().partial = true;
+    assert_eq!(
+        store.frame_media("file", &frame, data.len()).await.unwrap(),
+        data
+    );
+    assert_eq!(state.lock().unwrap().ranges, 1);
+    assert_eq!(state.lock().unwrap().patches, 1);
+    let stale = Frame { seq: 4, ..frame };
+    assert!(store.frame_media("file", &stale, data.len()).await.is_err());
+}
+
+#[tokio::test]
+async fn drive_registry_echo_media_wrap_half_close_and_old_announcement_gc() {
+    timeout(LIMIT, async {
+        let mut cfg = config();
+        cfg.remote_folder = "root".into();
+        let (c, state) = mock(cfg, true, handle).await;
+        let registry = TransportRegistry::new();
+        let mut listener = registry.listen(bind(&c)).await.unwrap();
+        let client = registry.dial(dial(&c)).await.unwrap();
+        let server = listener.accept().await.unwrap();
+        echo(client, server, 1_100_103).await;
+        {
+            let mut s = state.lock().unwrap();
+            assert!(s.uploads > 2 && s.patches > 1);
+            assert!(
+                s.files
+                    .values()
+                    .any(|(m, _)| m["name"].as_str().unwrap().ends_with("~w"))
+            );
+            assert!(
+                s.files
+                    .values()
+                    .any(|(m, _)| m["properties"][CLAIM].is_string())
+            );
+            let (md, _) = s
+                .files
+                .values_mut()
+                .find(|(md, _)| md["name"].as_str().unwrap().starts_with("sessions~"))
+                .unwrap();
+            // A second listener sees this prior announcement past its TTL.
+            md["createdTime"] = json!("2024-12-01T00:00:00Z");
+        }
+        listener.close().await;
+        let mut listener = registry.listen(bind(&c)).await.unwrap();
+        while state.lock().unwrap().deletes.is_empty() {
+            sleep(Duration::from_millis(20)).await;
+        }
+        let mut client = registry.dial(dial(&c)).await.unwrap();
+        let mut server = listener.accept().await.unwrap();
+        client.write_all(b"inline").await.unwrap();
+        client.flush().await.unwrap();
+        let mut data = [0; 6];
+        server.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"inline");
+        listener.close().await;
+        assert!(server.read_u8().await.is_err());
+    })
+    .await
+    .unwrap();
+}

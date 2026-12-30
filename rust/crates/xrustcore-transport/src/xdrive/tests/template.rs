@@ -267,7 +267,7 @@ async fn commit_is_required_and_invalid_pagination_is_bounded() {
         assert_eq!(read, b"validated");
         server.shutdown().await.unwrap();
         l.close().await;
-        let (store, _) = Backend::open(&c).await.unwrap();
+        let (crate::xdrive::Opened::Wal(store), _) = Backend::open(&c, None).await.unwrap() else { unreachable!() };
         state.lock().await.repeat_page = true;
         assert!(matches!(store.list("sessions").await, Err(TransportError::Io(e)) if e.kind() == io::ErrorKind::InvalidData));
         cancel.cancel();

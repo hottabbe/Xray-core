@@ -1,33 +1,144 @@
 //! Service connections belong to the store, never to the logical stream.
 //! A configured front changes only the TCP destination, not Host or SNI.
 
-use std::{io, sync::Arc, time::Duration};
+use std::{
+    io,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use bytes::Bytes;
-use http::{Request, StatusCode, Uri, Version, header::HOST};
+use http::{
+    HeaderMap, Request, Response, StatusCode, Uri, Version,
+    header::{DATE, HOST, RETRY_AFTER},
+};
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::{http1, http2};
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use tokio::{
     sync::{Mutex, Semaphore},
     task::JoinHandle,
     time::{Instant, timeout},
 };
 use xrustcore_net::{Address, Destination, Network, Port};
-use xrustcore_proto::{TypedMessage, xray::transport::internet::tls::Config};
+use xrustcore_proto::{
+    TypedMessage,
+    xray::transport::internet::{
+        splithttp::{RangeConfig, XmuxConfig},
+        tls::Config,
+    },
+};
 use xrustcore_session::CancellationToken;
 
-use super::super::{InvalidConfig, Result, invalid_data};
+use super::{InvalidConfig, Result, UnsupportedSetting, invalid_data};
 use crate::{DialContext, MemoryStreamConfig, SecurityType, TransportError, raw, tls};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_ERROR: usize = 64 << 10;
+pub(super) const META: usize = 1 << 20;
+pub(super) const LIST: usize = 32 << 20;
+pub(super) const MAX_PAGES: usize = 1024;
+pub(super) const MAX_HEADER: usize = 64 << 10;
+pub(super) const ATTEMPTS: u32 = 8;
+
+pub(super) const ESCAPE: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+pub(super) fn query(input: &str) -> String {
+    utf8_percent_encode(input, ESCAPE)
+        .to_string()
+        .replace("%20", "+")
+}
+
+pub(super) fn retryable(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504)
+}
+
+pub(super) fn transient(error: &TransportError) -> bool {
+    match error {
+        TransportError::Socket(_) | TransportError::TimedOut(_) => true,
+        TransportError::Io(e) => !matches!(
+            e.kind(),
+            io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput
+        ),
+        _ => false,
+    }
+}
+
+pub(super) fn backoff(attempt: u32) -> Duration {
+    let ms = (200 << attempt.min(6)).min(8000);
+    Duration::from_millis(fastrand::u64(ms / 2..ms))
+}
+
+pub(super) fn retry_after(headers: &HeaderMap, use_server_clock: bool) -> Duration {
+    let Some(value) = headers.get(RETRY_AFTER).and_then(|v| v.to_str().ok()) else {
+        return Duration::ZERO;
+    };
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Duration::from_secs(seconds);
+    }
+    let now = headers
+        .get(DATE)
+        .filter(|_| use_server_clock)
+        .and_then(|v| httpdate::parse_http_date(v.to_str().ok()?).ok())
+        .unwrap_or_else(SystemTime::now);
+    httpdate::parse_http_date(value)
+        .ok()
+        .and_then(|t| t.duration_since(now).ok())
+        .unwrap_or_default()
+}
+
+pub(super) struct Pool {
+    lifetime: Duration,
+    requests: usize,
+}
+
+fn range(r: Option<RangeConfig>, default: usize) -> Result<usize> {
+    let RangeConfig { from, to } = r.unwrap_or_default();
+    if from < 0 || from > to {
+        return Err(InvalidConfig("invalid XDrive xmux range"));
+    }
+    Ok(if to == 0 {
+        default
+    } else if from == to {
+        to as usize
+    } else {
+        fastrand::i32(from..to).max(1) as usize
+    })
+}
+
+impl Pool {
+    pub(super) fn parse(xmux: Option<XmuxConfig>, default_connections: i32) -> Result<Self> {
+        let x = xmux.unwrap_or_default();
+        let connections = x.max_connections.unwrap_or_default();
+        if (connections != RangeConfig::default()
+            && connections
+                != (RangeConfig {
+                    from: default_connections,
+                    to: default_connections,
+                }))
+            || x.max_concurrency.unwrap_or_default() != RangeConfig::default()
+            || x.c_max_reuse_times.unwrap_or_default() != RangeConfig::default()
+            || x.h_keep_alive_period != 0
+        {
+            return Err(UnsupportedSetting("XDrive xmux pool settings"));
+        }
+        Ok(Self {
+            lifetime: Duration::from_secs(range(x.h_max_reusable_secs, 3000)? as u64),
+            requests: range(x.h_max_request_times, usize::MAX)?,
+        })
+    }
+}
 
 pub(super) fn endpoint(uri: &Uri) -> Result<Destination> {
     let default_port = match uri.scheme_str() {
         Some("http") => 80,
         Some("https") => 443,
-        _ => return Err(InvalidConfig("XDrive template needs an HTTP(S) URL")),
+        _ => return Err(InvalidConfig("XDrive needs an HTTP(S) URL")),
     };
     let authority = uri
         .authority()
@@ -77,8 +188,7 @@ impl Client {
     pub(super) async fn new(
         mut config: Arc<MemoryStreamConfig>,
         concurrency: usize,
-        lifetime: Duration,
-        requests: usize,
+        pool: &Pool,
         urls: &[Uri],
     ) -> Result<Self> {
         if config.security_type == SecurityType::None {
@@ -90,8 +200,8 @@ impl Client {
             config,
             idle: Mutex::new(Vec::new()),
             permits: Semaphore::new(concurrency),
-            lifetime,
-            requests,
+            lifetime: pool.lifetime,
+            requests: pool.requests,
         };
         for uri in urls {
             if uri.scheme_str() == Some("https") {
@@ -179,7 +289,21 @@ impl Client {
         &self,
         req: Request<Bytes>,
         limit: usize,
-    ) -> Result<(StatusCode, Bytes)> {
+    ) -> Result<Response<Bytes>> {
+        let (response, interrupted) = self.download(req, limit).await?;
+        if let Some(error) = interrupted {
+            return Err(error.into());
+        }
+        Ok(response)
+    }
+
+    // Only Drive tagged media can resume at a verified block boundary. All
+    // other callers use request(), which discards an interrupted body.
+    pub(super) async fn download(
+        &self,
+        req: Request<Bytes>,
+        limit: usize,
+    ) -> Result<(Response<Bytes>, Option<io::Error>)> {
         let _permit = self
             .permits
             .acquire()
@@ -194,7 +318,7 @@ impl Client {
         &self,
         mut req: Request<Full<Bytes>>,
         limit: usize,
-    ) -> Result<(StatusCode, Bytes)> {
+    ) -> Result<(Response<Bytes>, Option<io::Error>)> {
         let mut conn = self.connect(req.uri()).await?;
         let response = match &mut conn.sender {
             Sender::H1(sender) => {
@@ -229,10 +353,19 @@ impl Client {
         } else {
             MAX_ERROR
         };
-        let mut body = response.into_body();
+        let (parts, mut body) = response.into_parts();
         let mut bytes = Vec::new();
         while let Some(frame) = body.frame().await {
-            if let Ok(data) = frame.map_err(io::Error::other)?.into_data() {
+            let frame = match frame {
+                Ok(frame) => frame,
+                Err(e) => {
+                    return Ok((
+                        Response::from_parts(parts, bytes.into()),
+                        Some(io::Error::other(e)),
+                    ));
+                }
+            };
+            if let Ok(data) = frame.into_data() {
                 if data.len() > limit - bytes.len() {
                     return Err(invalid_data("oversized XDrive HTTP response"));
                 }
@@ -246,6 +379,6 @@ impl Client {
                 idle.push(conn);
             }
         }
-        Ok((status, bytes.into()))
+        Ok((Response::from_parts(parts, bytes.into()), None))
     }
 }

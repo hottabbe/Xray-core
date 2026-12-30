@@ -1,0 +1,309 @@
+//! Drive v3 request policy. Authentication and cooldown are shared by all
+//! sessions of a listener. Only buffered reads may replay after an I/O error.
+
+use std::{sync::Arc, time::Duration};
+
+use bytes::Bytes;
+use http::{
+    HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri,
+    header::{AUTHORIZATION, CONTENT_TYPE, LOCATION, RETRY_AFTER},
+};
+use serde::Deserialize;
+use serde_json::Value;
+use tokio::{
+    sync::Mutex,
+    time::{Instant, sleep, sleep_until, timeout},
+};
+
+use super::{
+    FILES, Result, invalid_data,
+    service::{self, ATTEMPTS, META},
+};
+use crate::{MemoryStreamConfig, TransportError};
+
+const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
+const SPACING: Duration = Duration::from_micros(12_500);
+
+struct Token {
+    authorization: HeaderValue,
+    expires: Instant,
+}
+
+#[derive(Default)]
+enum Cache {
+    #[default]
+    Empty,
+    Valid(Arc<Token>),
+    Rejected(u16),
+}
+
+#[derive(Default)]
+struct Clock {
+    next: Option<Instant>,
+    delete: Option<Instant>,
+    until: Option<Instant>,
+    penalty: u64,
+}
+
+pub(super) struct Api {
+    client: service::Client,
+    form: Bytes,
+    cache: Mutex<Cache>,
+    clock: Mutex<Clock>,
+}
+
+fn quota(data: &[u8]) -> bool {
+    let Ok(payload) = serde_json::from_slice::<Value>(data) else {
+        return false;
+    };
+    let error = &payload["error"];
+    error["status"] == "RESOURCE_EXHAUSTED"
+        || error["errors"].as_array().is_some_and(|errors| {
+            errors.iter().any(|e| {
+                matches!(
+                    e["reason"].as_str(),
+                    Some(
+                        "rateLimitExceeded" | "userRateLimitExceeded" | "sharingRateLimitExceeded"
+                    )
+                )
+            })
+        })
+}
+
+impl Api {
+    pub(super) async fn new(
+        memory: Arc<MemoryStreamConfig>,
+        pool: &service::Pool,
+        form: Bytes,
+    ) -> Result<Self> {
+        let urls = [Uri::from_static(TOKEN_URL), Uri::from_static(FILES)];
+        Ok(Self {
+            client: service::Client::new(memory, 64, pool, &urls).await?,
+            form,
+            cache: Mutex::default(),
+            clock: Mutex::default(),
+        })
+    }
+
+    async fn cooldown(&self, headers: &HeaderMap) {
+        let mut clock = self.clock.lock().await;
+        let now = Instant::now();
+        let mut until = clock.until.unwrap_or(now);
+        if until <= now {
+            if now.duration_since(until) > Duration::from_secs(60) {
+                clock.penalty = 0;
+            }
+            clock.penalty = (clock.penalty * 2).clamp(2000, 30_000);
+            until = now + Duration::from_millis(fastrand::u64(clock.penalty / 2..clock.penalty));
+        }
+        let after = service::retry_after(headers, true).min(Duration::from_secs(3600));
+        clock.until = Some(until.max(now + after));
+    }
+
+    async fn pace(&self, method: &Method) {
+        loop {
+            let mut clock = self.clock.lock().await;
+            let now = Instant::now();
+            let mut ready = clock.until.unwrap_or(now);
+            if *method == Method::GET || *method == Method::DELETE {
+                ready = ready.max(clock.next.unwrap_or(now));
+            }
+            if *method == Method::DELETE {
+                ready = ready.max(clock.delete.unwrap_or(now));
+            }
+            if ready <= now {
+                if *method == Method::GET || *method == Method::DELETE {
+                    clock.next = Some(now + SPACING);
+                }
+                if *method == Method::DELETE {
+                    clock.delete = Some(now + Duration::from_millis(200));
+                }
+                return;
+            }
+            drop(clock);
+            sleep_until(ready).await;
+        }
+    }
+
+    async fn token(&self) -> Result<Arc<Token>> {
+        #[derive(Deserialize)]
+        struct OAuth {
+            access_token: String,
+            expires_in: u64,
+        }
+        let mut cache = self.cache.lock().await;
+        match &*cache {
+            Cache::Valid(token) if token.expires > Instant::now() => return Ok(token.clone()),
+            Cache::Rejected(status) => return Err(TransportError::HttpStatus(*status)),
+            _ => (),
+        }
+        for attempt in 0..ATTEMPTS {
+            self.pace(&Method::GET).await;
+            let request = Request::post(TOKEN_URL)
+                .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(self.form.clone())
+                .map_err(|_| invalid_data("invalid OAuth request"))?;
+            let result = timeout(REFRESH_TIMEOUT, self.client.request(request, META))
+                .await
+                .unwrap_or(Err(TransportError::TimedOut(REFRESH_TIMEOUT)));
+            let error = match result {
+                Err(e) if service::transient(&e) => e,
+                Err(e) => return Err(e),
+                Ok(r) if r.status() == StatusCode::OK => {
+                    let bad = || invalid_data("invalid Drive OAuth response");
+                    let token: OAuth = serde_json::from_slice(r.body()).map_err(|_| bad())?;
+                    if token.access_token.is_empty()
+                        || token.access_token.len() > service::MAX_HEADER
+                        || !(1..=i64::MAX as u64 / 1_000_000_000).contains(&token.expires_in)
+                    {
+                        return Err(bad());
+                    }
+                    let mut authorization =
+                        HeaderValue::from_str(&format!("Bearer {}", token.access_token))
+                            .map_err(|_| bad())?;
+                    authorization.set_sensitive(true);
+                    let life = Duration::from_secs(token.expires_in);
+                    let expires = Instant::now()
+                        .checked_add(life - (life / 5).min(Duration::from_secs(60)))
+                        .ok_or_else(bad)?;
+                    let token = Arc::new(Token {
+                        authorization,
+                        expires,
+                    });
+                    *cache = Cache::Valid(token.clone());
+                    return Ok(token);
+                }
+                Ok(r)
+                    if service::retryable(r.status())
+                        || r.status() == StatusCode::REQUEST_TIMEOUT =>
+                {
+                    self.cooldown(r.headers()).await;
+                    TransportError::HttpStatus(r.status().as_u16())
+                }
+                Ok(r) => {
+                    let status = r.status().as_u16();
+                    if matches!(status, 400 | 401 | 403)
+                        && serde_json::from_slice::<Value>(r.body()).is_ok_and(|v| {
+                            matches!(
+                                v["error"].as_str(),
+                                Some("invalid_grant" | "invalid_client" | "unauthorized_client")
+                            )
+                        })
+                    {
+                        *cache = Cache::Rejected(status);
+                    }
+                    return Err(TransportError::HttpStatus(status));
+                }
+            };
+            if attempt + 1 == ATTEMPTS {
+                return Err(error);
+            }
+            sleep(service::backoff(attempt)).await;
+        }
+        Err(invalid_data("Drive OAuth retries exhausted"))
+    }
+
+    // Redirects are only for reads. Never forward a refresh form, upload or
+    // bearer credential to a redirect target on another origin.
+    async fn exchange(
+        &self,
+        mut req: Request<Bytes>,
+        limit: usize,
+        range_length: Option<usize>,
+    ) -> Result<Response<Bytes>> {
+        for _ in 0..10 {
+            let (r, interrupted) = self.client.download(req.clone(), limit).await?;
+            if let Some(e) = interrupted {
+                let expected = match r.status() {
+                    StatusCode::OK if range_length.is_some() => limit,
+                    StatusCode::PARTIAL_CONTENT => range_length.unwrap_or_default(),
+                    _ => 0,
+                };
+                if r.body().is_empty() || r.body().len() >= expected {
+                    return Err(e.into());
+                }
+            }
+            if req.method() != Method::GET
+                || !matches!(r.status().as_u16(), 301 | 302 | 303 | 307 | 308)
+            {
+                return Ok(r);
+            }
+            let url: Uri = r
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok()?.parse().ok())
+                .filter(|url: &Uri| url.scheme_str() == Some("https"))
+                .ok_or_else(|| invalid_data("invalid Drive redirect"))?;
+            service::endpoint(&url)?;
+            if url.authority() != req.uri().authority() {
+                req.headers_mut().remove(AUTHORIZATION);
+            }
+            *req.uri_mut() = url;
+        }
+        Err(invalid_data("too many Drive redirects"))
+    }
+
+    pub(super) async fn request(
+        &self,
+        req: Request<Bytes>,
+        limit: usize,
+    ) -> Result<Response<Bytes>> {
+        self.execute(req, limit, None).await
+    }
+
+    pub(super) async fn execute(
+        &self,
+        mut req: Request<Bytes>,
+        limit: usize,
+        range_length: Option<usize>,
+    ) -> Result<Response<Bytes>> {
+        let read = req.method() == Method::GET;
+        let mut unauthorized = false;
+        for attempt in 0..ATTEMPTS {
+            let token = self.token().await?;
+            self.pace(req.method()).await;
+            if token.expires <= Instant::now()
+                || !matches!(&*self.cache.lock().await, Cache::Valid(t) if Arc::ptr_eq(t, &token))
+            {
+                continue;
+            }
+            req.headers_mut()
+                .insert(AUTHORIZATION, token.authorization.clone());
+            let error = match self.exchange(req.clone(), limit, range_length).await {
+                Err(e) if read && service::transient(&e) => e,
+                Err(e) => return Err(e),
+                Ok(r) if r.status().is_success() => return Ok(r),
+                Ok(r) => {
+                    let status = r.status();
+                    let error = TransportError::HttpStatus(status.as_u16());
+                    let limited = status == StatusCode::TOO_MANY_REQUESTS
+                        || status == StatusCode::FORBIDDEN && quota(r.body());
+                    if limited
+                        || service::retryable(status) && r.headers().contains_key(RETRY_AFTER)
+                    {
+                        self.cooldown(r.headers()).await;
+                    }
+                    if status == StatusCode::UNAUTHORIZED {
+                        let mut cache = self.cache.lock().await;
+                        if matches!(&*cache, Cache::Valid(t) if Arc::ptr_eq(t, &token)) {
+                            *cache = Cache::Empty;
+                        }
+                        if unauthorized {
+                            return Err(error);
+                        }
+                        unauthorized = true;
+                    } else if !(limited || read && service::retryable(status)) {
+                        return Err(error);
+                    }
+                    error
+                }
+            };
+            if attempt + 1 == ATTEMPTS {
+                return Err(error);
+            }
+            sleep(service::backoff(attempt)).await;
+        }
+        Err(invalid_data("Drive request retries exhausted"))
+    }
+}

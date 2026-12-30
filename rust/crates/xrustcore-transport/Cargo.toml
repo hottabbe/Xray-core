@@ -33,6 +33,7 @@ quinn.workspace = true
 quinn-proto.workspace = true
 regex.workspace = true
 ring.workspace = true
+roxmltree.workspace = true
 rsa.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
@@ -41,6 +42,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
+time = { workspace = true, features = ["parsing"] }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
