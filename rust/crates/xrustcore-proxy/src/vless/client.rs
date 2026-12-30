@@ -255,6 +255,46 @@ pub async fn connect_vless_with_flow<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    let flow = write_tcp_request(&mut stream, config, target).await?;
+    timed(
+        config.handshake_timeout,
+        "VLESS response",
+        read_response_header(&mut stream),
+    )
+    .await?;
+    Ok(wrap_tcp_flow(stream, config, flow))
+}
+
+/// Opens VLESS TCP without waiting for the response header before allowing writes.
+///
+/// Go can buffer its response header until the target sends data. The first
+/// read waits up to `response_start_timeout` for the first byte. The request
+/// and the remaining response header each use `config.handshake_timeout`.
+/// Because writes can reach the target before a read error, callers must not
+/// replay the stream.
+pub async fn connect_vless_with_flow_optimistic<S>(
+    mut stream: S,
+    config: &VlessClientConfig,
+    target: Destination,
+    response_start_timeout: Duration,
+) -> Result<VlessStream<impl AsyncRead + AsyncWrite + Unpin + Send + use<S>>, ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let flow = write_tcp_request(&mut stream, config, target).await?;
+    let stream = super::mux::with_pending_response(
+        stream,
+        config.handshake_timeout,
+        Some(response_start_timeout),
+    );
+    Ok(wrap_tcp_flow(stream, config, flow))
+}
+
+async fn write_tcp_request<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    config: &VlessClientConfig,
+    target: Destination,
+) -> Result<Flow, ProxyError> {
     let flow = Flow::parse_outbound(config.user.flow.as_deref().unwrap_or(""))
         .map_err(|_| ProxyError::Unsupported("VLESS flow"))?;
     match target.network {
@@ -292,20 +332,15 @@ where
         Ok::<(), ProxyError>(())
     })
     .await?;
+    Ok(flow)
+}
 
-    timed(
-        config.handshake_timeout,
-        "VLESS response",
-        read_response_header(&mut stream),
-    )
-    .await?;
-
+fn wrap_tcp_flow<S>(stream: S, config: &VlessClientConfig, flow: Flow) -> VlessStream<S> {
     if flow.is_vision() {
         let testseed = TestSeed::resolve(&config.user.testseed, &[]);
-        let vision = wrap_client(stream, config.user.id.into_bytes(), testseed);
-        Ok(VlessStream::Vision(vision))
+        VlessStream::Vision(wrap_client(stream, config.user.id.into_bytes(), testseed))
     } else {
-        Ok(VlessStream::Plain(stream))
+        VlessStream::Plain(stream)
     }
 }
 
@@ -450,7 +485,7 @@ where
 {
     write_udp_request(&mut stream, config, target).await?;
     Ok(VlessUdpStream::new(Box::new(
-        super::mux::with_pending_response(stream, config.handshake_timeout),
+        super::mux::with_pending_response(stream, config.handshake_timeout, None),
     )))
 }
 
@@ -493,6 +528,13 @@ pub(super) async fn read_response_header<S>(stream: &mut S) -> Result<(), ProxyE
 where
     S: AsyncRead + Unpin,
 {
+    read_response_version(stream).await?;
+    read_response_addons(stream).await
+}
+
+pub(super) async fn read_response_version<S: AsyncRead + Unpin>(
+    stream: &mut S,
+) -> Result<(), ProxyError> {
     let mut version = [0u8; 1];
     read_exact_vless(stream, &mut version).await?;
     if version[0] != VLESS_VERSION {
@@ -502,12 +544,17 @@ where
         }
         .into());
     }
+    Ok(())
+}
 
+pub(super) async fn read_response_addons<S: AsyncRead + Unpin>(
+    stream: &mut S,
+) -> Result<(), ProxyError> {
     let mut addons_len = [0u8; 1];
     read_exact_vless(stream, &mut addons_len).await?;
     let length = usize::from(addons_len[0]);
     let mut wire = Vec::with_capacity(2 + length);
-    wire.push(version[0]);
+    wire.push(VLESS_VERSION);
     wire.push(addons_len[0]);
     if length > 0 {
         let start = wire.len();

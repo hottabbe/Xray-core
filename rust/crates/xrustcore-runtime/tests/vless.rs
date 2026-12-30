@@ -46,6 +46,8 @@ mod mux;
 mod reverse;
 #[path = "vless/sniffing.rs"]
 mod sniffing;
+#[path = "vless/vision.rs"]
+mod vision;
 #[path = "vless/xhttp.rs"]
 mod xhttp;
 #[path = "vless/xudp.rs"]
@@ -1118,20 +1120,25 @@ async fn outbound_handles_bad_response_timeout_and_shutdown() {
 
 #[test]
 fn vless_config_reports_unsupported_options() {
+    let mut tunnel = outbound("127.0.0.1:9000".parse().unwrap());
+    tunnel["settings"]
+        .as_object_mut()
+        .unwrap()
+        .remove("multiplex");
     let config = json!({
         "inbounds": [inbound("incoming", "vless")],
-        "outbounds": [outbound("127.0.0.1:9000".parse().unwrap())]
+        "outbounds": [tunnel]
     });
     for (path, value, expected) in [
         (
             "/inbounds/0/settings/clients/0/flow",
             json!("xtls-rprx-vision"),
-            "unsupported VLESS flow",
+            "VLESS Vision requires outer TLS 1.3 or VLESS Encryption",
         ),
         (
             "/outbounds/0/settings/flow",
             json!("xtls-rprx-vision"),
-            "unsupported VLESS flow",
+            "VLESS Vision requires outer TLS 1.3 or VLESS Encryption",
         ),
         (
             "/outbounds/0/settings/port",

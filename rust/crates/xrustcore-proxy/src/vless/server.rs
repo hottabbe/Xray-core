@@ -168,6 +168,9 @@ pub struct VlessServerConfig {
     /// Inbound-level Vision `testseed`, used when an account has fewer than
     /// four values (matching Go `VLESSInboundConfig.testseed` Build).
     pub testseed: Vec<u32>,
+    /// Whether this connection's outer transport permits Vision. Defaults to
+    /// `true` for callers that manage transport security outside this handler.
+    pub allow_vision: bool,
 }
 
 impl std::fmt::Debug for VlessServerConfig {
@@ -183,6 +186,7 @@ impl std::fmt::Debug for VlessServerConfig {
                 &self.reverse_portals.keys().collect::<Vec<_>>(),
             )
             .field("testseed", &self.testseed)
+            .field("allow_vision", &self.allow_vision)
             .finish()
     }
 }
@@ -197,6 +201,7 @@ impl Default for VlessServerConfig {
             udp_connector: None,
             reverse_portals: HashMap::new(),
             testseed: Vec::new(),
+            allow_vision: true,
         }
     }
 }
@@ -443,6 +448,11 @@ where
     };
 
     let flow = validate_request_flow(&request, user)?;
+    if flow.is_vision() && !config.allow_vision {
+        return Err(ProxyError::Unsupported(
+            "VLESS Vision requires outer TLS 1.3 or VLESS Encryption",
+        ));
+    }
     if let Some(tag) = &user.reverse_tag {
         if request.command != RequestCommand::Rvs {
             return Err(ReverseError::Rejected(

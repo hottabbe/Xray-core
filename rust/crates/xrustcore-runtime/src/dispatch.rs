@@ -44,11 +44,12 @@ use xrustcore_proxy::{
     udp::{UdpConnector, UdpSession},
     vless::{
         VlessClientConfig,
-        client::connect_vless_udp_optimistic,
+        client::{connect_vless_udp_optimistic, connect_vless_with_flow_optimistic},
         connect_vless,
         encryption::{Client, EncryptionError},
         mux::connect_vless_mux_optimistic,
         reverse::{INTERNAL_DOMAIN, PublicPortal},
+        vision::Flow,
     },
     vmess::{
         OptimisticVmessMuxClient, VmessClientConfig, VmessStream, connect_vmess_optimistic,
@@ -440,6 +441,8 @@ pub(crate) struct VlessOutbound {
     pub(crate) strategy: DomainStrategy,
     pub(crate) stream: Arc<MemoryStreamConfig>,
     pub(crate) client: VlessClientConfig,
+    pub(crate) flow: Flow,
+    pub(crate) response_start_timeout: Duration,
     pub(crate) encryption: Option<Client>,
     pub(crate) mux: Option<Multiplex<MuxBoxStream>>,
     pub(crate) reverse: Option<Box<ReverseWorker>>,
@@ -459,6 +462,27 @@ impl VlessOutbound {
         } else {
             Ok(stream)
         }
+    }
+
+    async fn connect_vision(
+        &self,
+        connector: &RoutedConnector,
+        target: Destination,
+    ) -> Result<BoxStream, ProxyError> {
+        let stream = self.dial(connector).await?;
+        let peer = stream.peer_addr().ok().flatten();
+        let local = stream.local_addr().ok().flatten();
+        Ok(Box::new(ProxyOutboundStream {
+            inner: connect_vless_with_flow_optimistic(
+                stream,
+                &self.client,
+                target,
+                self.response_start_timeout,
+            )
+            .await?,
+            peer,
+            local,
+        }))
     }
 }
 
@@ -928,6 +952,10 @@ impl RoutedConnector {
                 self.log(original, outbound, AccessStatus::Accepted, None);
                 dns.tcp(self.clone(), target)
             }
+            OutboundHandler::Vless(vless) if vless.flow.is_vision() => {
+                self.log(original, outbound, AccessStatus::Accepted, None);
+                vless.connect_vision(self, target).await?
+            }
             OutboundHandler::Vless(vless) => {
                 self.log(original, outbound, AccessStatus::Accepted, None);
                 if let Some(pool) = vless.mux.as_ref().and_then(|mux| mux.tcp.as_ref()) {
@@ -1176,6 +1204,21 @@ impl RoutedConnector {
                         original,
                         outbound.traffic.clone(),
                     )))
+                }
+                OutboundHandler::Vless(vless) if vless.flow.is_vision() => {
+                    let error = if target.port.get() == 443 && vless.flow.drops_udp443() {
+                        ProxyError::from(xrustcore_mux::MuxSessionError::Udp443Rejected)
+                    } else {
+                        ProxyError::Unsupported("VLESS Vision UDP requires a Vision XUDP carrier")
+                    };
+                    self.log_from(
+                        &inbound,
+                        &original,
+                        outbound,
+                        AccessStatus::Rejected,
+                        Some(&error.to_string()),
+                    );
+                    Err(error)
                 }
                 OutboundHandler::Vless(vless) => {
                     let pool = match &vless.mux {

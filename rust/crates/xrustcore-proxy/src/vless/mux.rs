@@ -21,7 +21,9 @@ use xrustcore_net::{Address, Destination, Network, Port};
 
 use super::{
     Addons, RequestCommand, RequestHeader, VLESS_VERSION,
-    client::{VlessClientConfig, read_response_header},
+    client::{
+        VlessClientConfig, read_response_addons, read_response_header, read_response_version,
+    },
     encode_request_header,
 };
 use crate::{Connector, ProxyError, connector::ResponseReader, timed};
@@ -310,7 +312,11 @@ where
 {
     write_mux_request(&mut stream, config).await?;
     Ok(MuxClient::new(
-        Box::new(with_pending_response(stream, config.handshake_timeout)),
+        Box::new(with_pending_response(
+            stream,
+            config.handshake_timeout,
+            None,
+        )),
         options,
     ))
 }
@@ -318,15 +324,27 @@ where
 pub(super) fn with_pending_response<S>(
     stream: S,
     budget: Duration,
+    start_budget: Option<Duration>,
 ) -> impl AsyncRead + AsyncWrite + Unpin + Send
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (mut reader, writer) = split(stream);
     let response = ResponseReader::Pending(Box::pin(async move {
-        timed(budget, "VLESS response", read_response_header(&mut reader))
-            .await
-            .map_err(io::Error::other)?;
+        let response = async {
+            if let Some(start_budget) = start_budget {
+                timed(
+                    start_budget,
+                    "VLESS response start",
+                    read_response_version(&mut reader),
+                )
+                .await?;
+                timed(budget, "VLESS response", read_response_addons(&mut reader)).await
+            } else {
+                timed(budget, "VLESS response", read_response_header(&mut reader)).await
+            }
+        };
+        response.await.map_err(io::Error::other)?;
         Ok(reader)
     }));
     join(response, writer)

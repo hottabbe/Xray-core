@@ -497,7 +497,7 @@ async fn encrypted_timeout_and_shutdown(mux: bool) {
 }
 
 #[test]
-fn encryption_config_rejects_bad_keys_padding_and_vision_before_start() {
+fn encryption_config_rejects_bad_keys_padding_mux_with_vision_and_fallbacks() {
     let decryption = settings("native", "0s", PRIVATE_KEY);
     let mut tunnel = outbound("127.0.0.1:9000".parse().unwrap());
     tunnel["settings"]["encryption"] = json!(settings("native", "1rtt", PUBLIC_KEY));
@@ -536,14 +536,9 @@ fn encryption_config_rejects_bad_keys_padding_and_vision_before_start() {
             "invalid ML-KEM-768 encapsulation key",
         ),
         (
-            "/inbounds/0/settings/clients/0/flow",
-            json!("xtls-rprx-vision"),
-            "unsupported VLESS flow",
-        ),
-        (
             "/outbounds/0/settings/flow",
             json!("xtls-rprx-vision"),
-            "unsupported VLESS flow",
+            "VLESS Vision does not support multiplex",
         ),
         (
             "/inbounds/0/settings/fallbacks",

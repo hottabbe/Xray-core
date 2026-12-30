@@ -52,6 +52,7 @@ use xrustcore_proxy::{
         encryption::{Client, EncryptionConfig, Server},
         fallback::FallbackTable,
         reverse::{IntranetConfig, PublicConfig, PublicPortal},
+        vision::{Flow, TestSeed, VisionError},
     },
     vmess::{VmessClientConfig, VmessServerConfig},
 };
@@ -672,6 +673,13 @@ fn parse_inbound(
         _ => HysteriaMode::Transport,
     };
     let stream = parse_stream(receiver.stream_settings, true, hysteria)?;
+    if let Protocol::Vless {
+        server, decryption, ..
+    } = &protocol
+        && server.users.iter().any(|user| user.flow.is_some())
+    {
+        validate_vision_transport(&stream, decryption.is_some())?;
+    }
     let network = if matches!(stream.protocol_name.as_str(), "mkcp" | "hysteria") {
         let (tcp, udp) = protocol.listen_networks();
         if matches!(&protocol, Protocol::Dokodemo(config) if config.udp) || (tcp && udp) {
@@ -1097,7 +1105,11 @@ fn parse_vless_inbound(
             if !matches!(account.encryption.as_str(), "" | "none") {
                 return Err("VLESS encryption belongs to inbound decryption, not to a user".into());
             }
-            let mut user = parse_vless_user(user, &account)?;
+            // Text Build folds inbound flow and testseed defaults into Account;
+            // the VLESS inbound protobuf has neither field at the top level.
+            let flow = Flow::parse_inbound(&account.flow)
+                .map_err(|_| format!("unsupported VLESS inbound flow {:?}", account.flow))?;
+            let mut user = parse_vless_user(user, &account, flow)?;
             if let Some(reverse) = &account.reverse {
                 let public = PublicConfig::from_proto(reverse)?;
                 if decryption.is_some() || !fallbacks.is_empty() {
@@ -1132,7 +1144,7 @@ fn parse_vless_inbound(
 fn parse_vless_outbound(
     config: vless::outbound::Config,
     socket_strategy: Option<i32>,
-    stream: MemoryStreamConfig,
+    mut stream: MemoryStreamConfig,
     policy: Option<&app::policy::Config>,
     geo: &mut GeoAssets<'_>,
 ) -> SettingsResult<OutboundHandler> {
@@ -1145,13 +1157,43 @@ fn parse_vless_outbound(
     }
     let user = server.user.ok_or("missing VLESS server user")?;
     let account = vless_account(&user)?;
-    let user = parse_vless_user(user, &account)?;
+    let flow = Flow::parse_outbound(&account.flow)
+        .map_err(|_| format!("unsupported VLESS outbound flow {:?}", account.flow))?;
+    let user = parse_vless_user(user, &account, flow)?;
+    if flow.is_vision()
+        && mux.as_ref().is_some_and(|mux| {
+            mux.tcp.is_some() || mux.xudp.is_some() || mux.options.hray_no_udp_mux
+        })
+    {
+        return Err("VLESS Vision does not support multiplex".into());
+    }
     if account.reverse.is_some() && !matches!(account.encryption.as_str(), "" | "none") {
         return Err("VLESS reverse does not support encryption".into());
     }
     let encryption = EncryptionConfig::from_account(&account)?
         .map(Client::new)
         .transpose()?;
+    if flow.is_vision() {
+        validate_vision_transport(&stream, encryption.is_some())?;
+        if stream.security_type == SecurityType::Tls
+            && (encryption.is_none() || stream.protocol_name == "raw")
+        {
+            // Some transports (e.g. WS with early data) only perform the TLS
+            // handshake on first write. Require TLS 1.3 in the dialer itself.
+            let settings = stream
+                .security_settings
+                .as_mut()
+                .ok_or("missing TLS settings")?;
+            let mut tls = settings.unpack::<tls::Config>()?;
+            if tls.max_version == "1.2" {
+                return Err("VLESS Vision with outer TLS 1.2 is unsupported".into());
+            }
+            if matches!(tls.min_version.as_str(), "" | "1.2") {
+                tls.min_version = "1.3".into();
+                *settings = TypedMessage::pack(&tls);
+            }
+        }
+    }
     let mut client = VlessClientConfig {
         user,
         ..VlessClientConfig::default()
@@ -1183,6 +1225,8 @@ fn parse_vless_outbound(
         server,
         strategy: DomainStrategy::try_from(socket_strategy.unwrap_or_default())?,
         stream: Arc::new(stream),
+        flow,
+        response_start_timeout: connection_idle(policy, client.user.level),
         client,
         encryption,
         mux,
@@ -1229,21 +1273,37 @@ fn vless_account(user: &User) -> SettingsResult<vless::Account> {
         .unpack()?)
 }
 
-fn parse_vless_user(user: User, account: &vless::Account) -> SettingsResult<VlessUser> {
-    if !account.flow.is_empty() {
+fn parse_vless_user(user: User, account: &vless::Account, flow: Flow) -> SettingsResult<VlessUser> {
+    let mut parsed = VlessUser::new(account.id.parse()?).with_level(user.level);
+    if flow.is_vision() {
         if account.reverse.is_some() {
             return Err("VLESS reverse does not support flow".into());
         }
-        return Err(format!("unsupported VLESS flow {:?}", account.flow).into());
+        let seed = TestSeed::from_slice(&account.testseed).values();
+        if seed[0] != 0 && seed[1] == 0 {
+            return Err(VisionError::InvalidTestSeed(1).into());
+        }
+        if seed[3] == 0 {
+            return Err(VisionError::InvalidTestSeed(3).into());
+        }
+        parsed = parsed
+            .with_flow(flow.as_str())
+            .with_testseed(account.testseed.clone());
     }
     if account.testpre != 0 {
         return Err("unsupported VLESS testpre".into());
     }
-    let mut parsed = VlessUser::new(account.id.parse()?).with_level(user.level);
     if !user.email.is_empty() {
         parsed = parsed.with_email(user.email);
     }
     Ok(parsed)
+}
+
+fn validate_vision_transport(stream: &MemoryStreamConfig, encrypted: bool) -> SettingsResult<()> {
+    if !encrypted && stream.security_type != SecurityType::Tls {
+        return Err("VLESS Vision requires outer TLS 1.3 or VLESS Encryption".into());
+    }
+    Ok(())
 }
 
 #[derive(PartialEq)]

@@ -41,7 +41,7 @@ use xrustcore_proxy::{
 use xrustcore_session::Inbound;
 use xrustcore_transport::{
     BoxStream, ListenContext, Listener, MemoryStreamConfig, StreamAddr, TransportError,
-    finalmask::PacketIo,
+    finalmask::PacketIo, tls::TlsVersion,
 };
 
 use crate::{
@@ -627,6 +627,8 @@ async fn serve(
                 }
                 Protocol::Vless { server, decryption, fallbacks, udp_idle } => {
                     let mut server = server.as_ref().clone();
+                    server.allow_vision = decryption.is_some()
+                        || stream.tls_info().is_some_and(|tls| tls.version == TlsVersion::Tls13);
                     server.mux.cancel = Some(cancel.clone());
                     server.udp_connector = Some(Arc::new(RoutedMuxUdp::new(
                         connector.clone(), peer, *udp_idle,

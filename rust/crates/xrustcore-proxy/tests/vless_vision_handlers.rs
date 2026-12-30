@@ -16,11 +16,12 @@ use xrustcore_proxy::{
     BoxStream, Connector, DirectConnector, ProxyError,
     vless::{
         Addons, RequestCommand, RequestHeader, Uuid, VLESS_VERSION, VlessClientConfig,
-        VlessServerConfig, VlessStream, VlessUser, XRV_FLOW, connect_vless_udp,
-        connect_vless_with_flow, decode_request_header, encode_request_header,
+        VlessServerConfig, VlessStream, VlessUser, XRV_FLOW,
+        client::connect_vless_with_flow_optimistic,
+        connect_vless_udp, connect_vless_with_flow, decode_request_header, encode_request_header,
         encryption::{Client as EncryptionClient, EncryptionConfig, Server as EncryptionServer},
         handle_vless,
-        vision::TestSeed,
+        vision::{TestSeed, wrap_server},
     },
 };
 
@@ -55,6 +56,58 @@ fn plain_server_config() -> VlessServerConfig {
 
 fn vision_client_config() -> VlessClientConfig {
     VlessClientConfig::new(user_id()).with_flow(XRV_FLOW)
+}
+
+#[tokio::test]
+async fn vision_optimistic_uplink_precedes_response_header() {
+    timeout(WAIT, async {
+        let target = tcp_destination("127.0.0.1:9".parse().unwrap());
+        let mut expected = Vec::new();
+        encode_request_header(
+            &RequestHeader {
+                version: VLESS_VERSION,
+                uuid: user_id(),
+                addons: Addons {
+                    flow: XRV_FLOW.into(),
+                    ..Addons::default()
+                },
+                command: RequestCommand::Tcp,
+                destination: target.clone(),
+            },
+            &mut expected,
+        )
+        .unwrap();
+        let (io, mut peer) = tokio::io::duplex(8192);
+        let server = async {
+            let mut request = vec![0; expected.len()];
+            peer.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, expected);
+            let mut vision = wrap_server(peer, user_id().into_bytes(), TestSeed::DEFAULT);
+            let mut data = [0; 5];
+            vision.read_exact(&mut data).await.unwrap();
+            assert_eq!(&data, b"hello");
+            let mut peer = vision.into_inner();
+            peer.write_all(&[VLESS_VERSION, 0]).await.unwrap();
+            let mut vision = wrap_server(peer, user_id().into_bytes(), TestSeed::DEFAULT);
+            vision.write_all(b"world").await.unwrap();
+            vision.shutdown().await.unwrap();
+        };
+        let client = async {
+            let config = vision_client_config();
+            let mut vision = connect_vless_with_flow_optimistic(io, &config, target, WAIT)
+                .await
+                .unwrap();
+            assert!(vision.is_vision());
+            vision.write_all(b"hello").await.unwrap();
+            vision.flush().await.unwrap();
+            let mut answer = Vec::new();
+            vision.read_to_end(&mut answer).await.unwrap();
+            assert_eq!(answer, b"world");
+        };
+        tokio::join!(server, client);
+    })
+    .await
+    .unwrap();
 }
 
 fn plain_client_config() -> VlessClientConfig {

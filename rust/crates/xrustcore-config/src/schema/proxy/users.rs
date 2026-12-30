@@ -249,6 +249,7 @@ pub(super) fn vless_in(s: Settings, xdrive: bool) -> Result<TypedMessage> {
             "VLESS \"settings.flow\" doesn't support \"{flow}\" in this version"
         )));
     }
+    let default_testseed: Vec<u32> = s.read("testseed")?;
     let mut users = vec![];
     for u in s.users()? {
         let flow = with_default(u.text("flow")?, flow);
@@ -269,7 +270,7 @@ pub(super) fn vless_in(s: Settings, xdrive: bool) -> Result<TypedMessage> {
         }
         let mut testseed: Vec<u32> = u.read("testseed")?;
         if testseed.len() < 4 {
-            testseed = s.read("testseed")?;
+            testseed = default_testseed.clone();
         }
         users.push(u.user(TypedMessage::pack(&vless::Account {
             id: uuid(u)?,
