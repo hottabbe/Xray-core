@@ -137,19 +137,35 @@ async fn modern_single_user_all_methods_and_multi_user_eih() {
                 vec![json!({"password":OTHER16}), json!({"password":THIRD16})],
             ),
         ] {
-            let mut cfg = server(
-                json!({"method":method,"password":password,
-                "users":users,"network":["udp"]}),
-                json!({}),
-            );
-            cfg["inbounds"][0]["protocol"] = json!("shadowsocks-2022");
-            let proxy = runtime(cfg);
-            proxy.start().await.unwrap();
+            // Hold a TCP port while the UDP-only inbound binds the same numeric
+            // port. This avoids binding TCP on an arbitrary kernel-chosen UDP
+            // port afterwards (which could already be in use) and also proves
+            // the runtime itself does not bind TCP for this inbound.
+            let (proxy, tcp) = {
+                let mut started = None;
+                for _ in 0..8 {
+                    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let port = tcp.local_addr().unwrap().port();
+                    let mut cfg = server(
+                        json!({"method":method,"password":password,
+                        "users":users.clone(),"network":["udp"]}),
+                        json!({}),
+                    );
+                    cfg["inbounds"][0]["protocol"] = json!("shadowsocks-2022");
+                    cfg["inbounds"][0]["port"] = json!(port);
+                    let proxy = runtime(cfg);
+                    if proxy.start().await.is_ok() {
+                        started = Some((proxy, tcp));
+                        break;
+                    }
+                }
+                started.expect("could not bind a free TCP/UDP port pair")
+            };
             let addrs = proxy.local_addrs();
             assert_eq!(addrs.len(), 1);
             assert_eq!(addrs[0].network, Network::Udp);
             let peer = addrs[0].addr;
-            let tcp = TcpListener::bind(peer).await.unwrap();
+            assert_eq!(peer.port(), tcp.local_addr().unwrap().port());
             let keys = if users.is_empty() {
                 vec![password.to_string()]
             } else {
