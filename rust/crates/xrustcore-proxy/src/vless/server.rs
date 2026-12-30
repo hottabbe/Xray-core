@@ -1,4 +1,4 @@
-//! Asynchronous plain VLESS TCP, UDP and Mux server handler.
+//! Asynchronous plain VLESS TCP, UDP, Mux and reverse public handler.
 //!
 //! This handler implements the non-Vision, non-encrypted VLESS paths over an
 //! already accepted stream. TLS/REALITY transports wrap the stream outside
@@ -6,6 +6,7 @@
 //! below the proxy protocol.
 
 use std::{
+    collections::HashMap,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::Duration,
@@ -27,6 +28,7 @@ use super::{
         FallbackTable, http_request_path_incomplete, relay_fallback,
     },
     mux::ProxyMuxConnector,
+    reverse::{PublicPortal, ReverseError},
     uuid::Uuid,
 };
 use crate::{
@@ -51,6 +53,10 @@ pub struct VlessUser {
     pub email: Option<String>,
     /// User policy level.
     pub level: u32,
+    /// Reverse tag from the VLESS account `reverse` proto. Users with a
+    /// reverse tag are restricted to the `Rvs` command and routed to the
+    /// matching [`VlessServerConfig::reverse_portals`] entry.
+    pub reverse_tag: Option<String>,
 }
 
 impl VlessUser {
@@ -61,6 +67,7 @@ impl VlessUser {
             flow: None,
             email: None,
             level: 0,
+            reverse_tag: None,
         }
     }
 
@@ -80,6 +87,17 @@ impl VlessUser {
     pub fn with_level(mut self, level: u32) -> Self {
         self.level = level;
         self
+    }
+
+    /// Marks the user as a reverse-proxy account with the given tag.
+    pub fn with_reverse_tag(mut self, tag: impl Into<String>) -> Self {
+        self.reverse_tag = Some(tag.into());
+        self
+    }
+
+    /// Returns the configured reverse tag, if any.
+    pub fn reverse_tag(&self) -> Option<&str> {
+        self.reverse_tag.as_deref()
     }
 
     /// Reports whether a wire UUID matches this user like Go's validator.
@@ -120,6 +138,12 @@ pub struct VlessServerConfig {
     /// [`super::mux::DirectUdpConnector`] or a runtime UDP connector to enable
     /// datagram proxying through mux.
     pub udp_connector: Option<Arc<dyn UdpConnector>>,
+    /// Public reverse portals keyed by reverse tag.
+    ///
+    /// When a user has [`VlessUser::reverse_tag`], only the `Rvs` command is
+    /// allowed and the incoming carrier is handed to the matching portal via
+    /// [`PublicPortal::accept_rvs`].
+    pub reverse_portals: HashMap<String, Arc<PublicPortal>>,
 }
 
 impl std::fmt::Debug for VlessServerConfig {
@@ -130,6 +154,10 @@ impl std::fmt::Debug for VlessServerConfig {
             .field("relay_timeout", &self.relay_timeout)
             .field("mux", &self.mux)
             .field("udp_connector", &self.udp_connector.is_some())
+            .field(
+                "reverse_portals",
+                &self.reverse_portals.keys().collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
@@ -142,6 +170,7 @@ impl Default for VlessServerConfig {
             relay_timeout: DEFAULT_RELAY_TIMEOUT,
             mux: MuxOptions::server_default(),
             udp_connector: None,
+            reverse_portals: HashMap::new(),
         }
     }
 }
@@ -166,6 +195,12 @@ impl VlessServerConfig {
         self.udp_connector = Some(connector);
         self
     }
+
+    /// Registers a public reverse portal under its tag.
+    pub fn with_reverse_portal(mut self, portal: Arc<PublicPortal>) -> Self {
+        self.reverse_portals.insert(portal.tag().to_owned(), portal);
+        self
+    }
 }
 
 /// Handles one plain VLESS client connection.
@@ -186,9 +221,13 @@ impl VlessServerConfig {
 ///   first. UDP/XUDP mux targets use the configured UDP connector if present;
 ///   otherwise they receive `End(Error)`. The carrier runs until EOF, idle
 ///   timeout, cancellation or protocol/I/O error.
+/// - A user with [`VlessUser::reverse_tag`] may only send `Rvs`; the carrier is
+///   routed to the matching [`VlessServerConfig::reverse_portals`] entry via
+///   [`PublicPortal::accept_rvs`]. Non-reverse users still reject `Rvs`, and
+///   all non-empty flows are rejected before dialing.
 ///
-/// Rvs and all non-empty flows are rejected before dialing. Drop the future to
-/// cancel the session; streams and background mux tasks are then closed.
+/// Drop the future to cancel the session; streams and background mux tasks are
+/// then closed.
 pub async fn handle_vless<S, C>(
     stream: S,
     connector: Arc<C>,
@@ -373,6 +412,22 @@ where
 
     if !request.addons.flow.is_empty() || !user.has_plain_flow() {
         return Err(ProxyError::Unsupported("VLESS flow"));
+    }
+    if let Some(tag) = &user.reverse_tag {
+        if request.command != RequestCommand::Rvs {
+            return Err(ReverseError::Rejected(
+                "reverse user is not allowed to use forward proxy".into(),
+            )
+            .into());
+        }
+        let portal = config
+            .reverse_portals
+            .get(tag)
+            .cloned()
+            .ok_or_else(|| ReverseError::UnknownPortal(tag.clone()))?;
+        write_response_header(&mut stream, config).await?;
+        let stream = PrefixedStream::new(early_data, stream);
+        return portal.accept_rvs(stream).await;
     }
     match request.command {
         RequestCommand::Tcp => {

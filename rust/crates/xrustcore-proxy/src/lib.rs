@@ -6,8 +6,9 @@
 //! ASSOCIATE outbound client helpers, and asynchronous SOCKS5/HTTP/VLESS/VMess/
 //! Trojan and Shadowsocks (legacy AEAD and SIP022) TCP handlers, legacy/SS2022 UDP
 //! server loops and client helpers, Hysteria v2 TCP/UDP (including VMess with
-//! UDP and Mux), VLESS Encryption, pure XTLS Vision primitives and the
-//! connector abstraction.
+//! UDP and Mux), VLESS Reverse Proxy (intranet workers and public portal),
+//! VLESS Encryption, pure XTLS Vision primitives and the connector
+//! abstraction.
 
 #![cfg_attr(
     not(test),
@@ -63,11 +64,15 @@ pub use trojan::{
 };
 pub use udp::{UdpConnector, UdpSession};
 pub use vless::{
-    DirectFallbackConnector, DirectUdpConnector, FallbackConfig, FallbackConnector, FallbackError,
-    FallbackMetadata, FallbackRequest, FallbackTable, FallbackTarget, ProxyMuxConnector,
-    ProxyProtocolVersion, VlessMuxClient, VlessUdpStream, connect_vless_mux,
-    connect_vless_mux_with_options, connect_vless_udp, handle_vless_with_fallback,
-    handle_vless_with_fallback_connector,
+    ConnectorDispatcher, Control, ControlState, DirectFallbackConnector, DirectUdpConnector,
+    FallbackConfig, FallbackConnector, FallbackError, FallbackMetadata, FallbackRequest,
+    FallbackTable, FallbackTarget, FrameEndpoints, INTERNAL_DOMAIN, IntranetConfig,
+    IntranetDispatcher, IntranetHandle, IntranetWorker, ProxyMuxConnector, ProxyProtocolVersion,
+    PublicConfig, PublicPortal, PublicPortalStats, ReverseError, ReverseRequest,
+    ReverseSessionStream, VlessMuxClient, VlessUdpStream, connect_vless_mux,
+    connect_vless_mux_with_options, connect_vless_udp, control_is_active, decode_control,
+    encode_control, handle_vless_with_fallback, handle_vless_with_fallback_connector,
+    random_control, serve_intranet, spawn_intranet,
 };
 pub use vmess::{
     OptimisticVmessMuxClient, VmessBodyKeys, VmessBodyReader, VmessBodyWriter, VmessClientConfig,

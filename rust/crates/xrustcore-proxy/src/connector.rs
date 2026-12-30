@@ -138,4 +138,6 @@ pub enum ProxyError {
     Fallback(#[from] crate::vless::FallbackError),
     #[error(transparent)]
     Mux(#[from] xrustcore_mux::MuxSessionError),
+    #[error(transparent)]
+    Reverse(#[from] crate::vless::reverse::ReverseError),
 }
