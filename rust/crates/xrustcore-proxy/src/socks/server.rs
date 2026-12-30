@@ -290,22 +290,20 @@ where
         .await;
     }
 
-    let early_reply = connector.inspects_payload();
-    if early_reply {
-        timed(
-            config.handshake_timeout,
-            "SOCKS reply",
-            send_reply(&mut stream, Socks5ReplyCode::Success, None),
-        )
-        .await?;
-    }
+    let (mut uplink, mut downlink) = tokio::io::split(stream);
+    let mut early_reply = false;
+    let reply = Box::pin(async {
+        early_reply = true;
+        send_reply(&mut downlink, Socks5ReplyCode::Success, None).await
+    });
     let mut prefix = Vec::new();
     let dial = timed(
         config.handshake_timeout,
         "dial",
-        connector.connect_with_payload(request.destination, &mut stream, &mut prefix),
+        connector.connect_tunnel(request.destination, &mut uplink, &mut prefix, reply),
     )
     .await;
+    let mut stream = uplink.unsplit(downlink);
     if !early_reply {
         let (code, bound) = match &dial {
             Ok(target) => (Socks5ReplyCode::Success, target.local_addr().ok().flatten()),
@@ -366,22 +364,20 @@ where
     .await?;
 
     connector.authenticated(None, config.user_level, None);
-    let early_reply = connector.inspects_payload();
-    if early_reply {
-        timed(
-            config.handshake_timeout,
-            "SOCKS reply",
-            send_socks4_reply(&mut stream, Socks4ReplyCode::Granted),
-        )
-        .await?;
-    }
+    let (mut uplink, mut downlink) = tokio::io::split(stream);
+    let mut early_reply = false;
+    let reply = Box::pin(async {
+        early_reply = true;
+        send_socks4_reply(&mut downlink, Socks4ReplyCode::Granted).await
+    });
     let mut prefix = Vec::new();
     let dial = timed(
         config.handshake_timeout,
         "dial",
-        connector.connect_with_payload(request.destination, &mut stream, &mut prefix),
+        connector.connect_tunnel(request.destination, &mut uplink, &mut prefix, reply),
     )
     .await;
+    let mut stream = uplink.unsplit(downlink);
     if !early_reply {
         let code = if dial.is_ok() {
             Socks4ReplyCode::Granted

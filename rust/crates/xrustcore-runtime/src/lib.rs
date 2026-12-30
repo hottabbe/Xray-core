@@ -6,6 +6,7 @@ mod dns;
 mod dns_outbound;
 mod dokodemo;
 mod geo;
+mod hray;
 mod inbound;
 mod log;
 mod management;

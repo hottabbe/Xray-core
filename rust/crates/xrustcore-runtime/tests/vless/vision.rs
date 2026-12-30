@@ -3,6 +3,7 @@ use xrustcore_proto::xray::proxy::vless as proto;
 use xrustcore_proxy::vless::{
     Addons, RequestCommand, RequestHeader, VLESS_VERSION, XRV_FLOW, connect_vless_with_flow,
     encode_request_header,
+    vision::{TestSeed, wrap_server},
 };
 use xrustcore_transport::tls::{SecurityLayer, TlsSecurity};
 
@@ -72,6 +73,161 @@ fn merge(stream: &Value, tls: Value) -> Value {
         .unwrap()
         .extend(tls.as_object().unwrap().clone());
     stream
+}
+
+#[tokio::test]
+async fn hray_vision_silent_client_sends_empty_continue_before_server_first_data() {
+    timeout(LIMIT, async {
+        let key = identity();
+        let mut remote = vision_test_listener(&key).await;
+        let StreamAddr::Ip(address) = remote.local_addr() else {
+            panic!("expected IP listener")
+        };
+        let (local, socks) = start_socks(vision_outbound(
+            *address,
+            client_tls(&key, "1.3", "http/1.1"),
+            XRV_FLOW,
+        ))
+        .await;
+        let target: Destination = "127.0.0.1:1345".parse().unwrap();
+        let client = async {
+            let mut socket = through_socks(socks, &target).await;
+            let mut banner = [0; 3];
+            socket.read_exact(&mut banner).await.unwrap();
+            assert_eq!(&banner, b"hey");
+        };
+        let peer = async {
+            let mut stream = remote.accept().await.unwrap();
+            let request = super::hray::request(&mut stream).await;
+            assert_eq!(request.destination, target);
+            assert_eq!(request.addons.flow, XRV_FLOW);
+            let mut empty = [0; 21];
+            stream.read_exact(&mut empty).await.unwrap();
+            assert_eq!(&empty[..16], request.uuid.as_bytes());
+            assert_eq!(&empty[16..19], &[0, 0, 0]);
+            let padding = usize::from(u16::from_be_bytes([empty[19], empty[20]]));
+            assert!(padding > 0);
+            stream.read_exact(&mut vec![0; padding]).await.unwrap();
+            stream.write_all(&[0, 0]).await.unwrap();
+            let mut vision = wrap_server(stream, request.uuid.into_bytes(), TestSeed::DEFAULT);
+            vision.write_all(b"hey").await.unwrap();
+            vision.flush().await.unwrap();
+        };
+        tokio::join!(client, peer);
+        local.shutdown().await.unwrap();
+        remote.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+async fn vision_test_listener(
+    key: &CertifiedKey<KeyPair>,
+) -> Box<dyn xrustcore_transport::Listener> {
+    let config = build_config_with_env(&ConfigValue::Json(server_config(vision_inbound(
+        server_tls(key, "1.3"),
+    ))))
+    .unwrap()
+    .config
+    .inbound[0]
+        .receiver_settings
+        .as_ref()
+        .unwrap()
+        .unpack::<ReceiverConfig>()
+        .unwrap()
+        .stream_settings
+        .unwrap();
+    TransportRegistry::new()
+        .listen(ListenContext::new(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(config.try_into().unwrap()),
+            CancellationToken::new(),
+        ))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn hray_flow_counts_vision_direct_and_large_tails_without_padding() {
+    timeout(LIMIT, async {
+        let key = identity();
+        let mut remote = vision_test_listener(&key).await;
+        let StreamAddr::Ip(address) = remote.local_addr() else {
+            panic!("expected IP listener")
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("error.log");
+        let (local, socks) = start(json!({
+            "log": {"error": log, "loglevel": "info"},
+            "inbounds": [inbound("socks", "socks")],
+            "outbounds": [vision_outbound(*address, client_tls(&key, "1.3", "http/1.1"), XRV_FLOW)],
+        }))
+        .await;
+        let target: Destination = "127.0.0.1:1345".parse().unwrap();
+        // Minimal complete records for Vision's inner TLS classifier.
+        let client_hello = [0x16, 3, 3, 0, 1, 1];
+        let mut server_hello = [0; 87];
+        server_hello[..9].copy_from_slice(&[0x16, 3, 3, 0, 82, 2, 0, 0, 78]);
+        server_hello[43] = 32;
+        server_hello[76..78].copy_from_slice(&[0x13, 1]);
+        server_hello[81..].copy_from_slice(&[0, 0x2b, 0, 2, 3, 4]);
+        let record = [0x17, 3, 3, 0, 1, 7];
+        let up = vec![0x51; 120_000];
+        let down = vec![0x53; 145_000];
+        let client = async {
+            let mut socket = through_socks(socks, &target).await;
+            socket.write_all(&client_hello).await.unwrap();
+            let mut greeting = [0; 87];
+            socket.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, server_hello);
+            socket.write_all(&record).await.unwrap();
+            let mut first = [0; 6];
+            socket.read_exact(&mut first).await.unwrap();
+            assert_eq!(first, record);
+            socket.write_all(&up).await.unwrap();
+            socket.shutdown().await.unwrap();
+            let mut response = Vec::new();
+            socket.read_to_end(&mut response).await.unwrap();
+            assert_eq!(response, down);
+        };
+        let peer = async {
+            let mut stream = remote.accept().await.unwrap();
+            let request = super::hray::request(&mut stream).await;
+            stream.write_all(&[0, 0]).await.unwrap();
+            let mut vision = wrap_server(stream, request.uuid.into_bytes(), TestSeed::DEFAULT);
+            let mut hello = [0; 6];
+            vision.read_exact(&mut hello).await.unwrap();
+            assert_eq!(hello, client_hello);
+            vision.write_all(&server_hello).await.unwrap();
+            vision.flush().await.unwrap();
+            let mut first = [0; 6];
+            vision.read_exact(&mut first).await.unwrap();
+            assert_eq!(first, record);
+            vision.write_all(&record).await.unwrap();
+            vision.flush().await.unwrap();
+            let mut bytes = Vec::new();
+            vision.read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(bytes, up);
+            assert!(vision.is_reader_direct());
+            vision.write_all(&down).await.unwrap();
+            assert!(vision.is_writer_direct());
+            vision.shutdown().await.unwrap();
+        };
+        tokio::join!(client, peer);
+        local.shutdown().await.unwrap();
+        remote.close().await;
+        let log = std::fs::read_to_string(log).unwrap();
+        let rx = server_hello.len() + record.len() + down.len();
+        let tx = client_hello.len() + record.len() + up.len();
+        assert!(
+            log.lines()
+                .any(|line| line.contains("hray.flow")
+                    && line.ends_with(&format!("rx={rx} tx={tx}"))),
+            "{log}"
+        );
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -432,6 +588,13 @@ async fn vision_udp_policy_rejects_before_dial_including_the_alias_without_xudp(
                 .await
                 .unwrap();
         }
+        let canonical = local.local_addrs()[0].addr;
+        for _ in 0..3 {
+            client
+                .send_to(b"must drain this retransmission", canonical)
+                .await
+                .unwrap();
+        }
         assert!(
             timeout(Duration::from_millis(150), server.accept())
                 .await
@@ -440,9 +603,12 @@ async fn vision_udp_policy_rejects_before_dial_including_the_alias_without_xudp(
         local.shutdown().await.unwrap();
         let access = std::fs::read_to_string(log).unwrap();
         assert!(
-            access.lines().any(|line| line.contains("default443")
-                && line.contains("UDP/443")
-                && !line.contains("Vision XUDP")),
+            access
+                .lines()
+                .filter(|line| line.contains("default443")
+                    && line.contains("XTLS rejected UDP/443 traffic"))
+                .count()
+                == 1,
             "{access}"
         );
         for tag in ["alias443", "other"] {

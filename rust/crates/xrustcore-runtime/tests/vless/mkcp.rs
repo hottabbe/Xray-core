@@ -136,10 +136,10 @@ async fn routed_round_trip(secure: bool, header: &str, password: &str) {
     assert!(remote.local_addrs().is_empty());
     UdpSocket::bind(proxy).await.unwrap();
     if !secure {
-        // Plain KCP dial itself can succeed without a peer; VLESS CONNECT must
-        // subsequently fail rather than returning a successful SOCKS reply.
-        let (_, reply) = socks_dial(socks, target).await;
-        assert_ne!(reply, Socks5ReplyCode::Success);
+        // Plain KCP can dial without a peer; the VLESS response then times out.
+        let (stream, reply) = socks_dial(socks, target).await;
+        assert_eq!(reply, Socks5ReplyCode::Success);
+        super::expect_tunnel_closed(stream).await;
     }
     local.shutdown().await.unwrap();
     origin.await.unwrap();

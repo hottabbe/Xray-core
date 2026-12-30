@@ -226,11 +226,11 @@ impl RoutingState {
         &self,
         tag: &str,
         on_remove: impl FnOnce(),
-    ) -> Result<(), Status> {
+    ) -> Result<Option<Arc<Outbound>>, Status> {
         let _update = self.updates.lock().unwrap_or_else(|e| e.into_inner());
         let current = self.snapshot();
         let Some(outbound) = current.tagged(tag) else {
-            return Ok(());
+            return Ok(None);
         };
         if !current.configs.iter().any(|config| config.tag == tag) {
             return Err(Status::failed_precondition(
@@ -254,9 +254,12 @@ impl RoutingState {
         next.rebuild(&deferred, &self.env)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let mut active = self.current.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(warm) = outbound.warm() {
+            warm.close();
+        }
         on_remove();
         *active = Arc::new(next);
-        Ok(())
+        Ok(Some(outbound.clone()))
     }
 
     pub(crate) fn if_current(&self, outbound: &Arc<Outbound>, action: impl FnOnce()) {

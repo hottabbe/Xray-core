@@ -27,14 +27,21 @@ pub fn default_dial_timeout() -> Duration {
     default_dial_timeout_with_env(&PlatformEnv::from_process_env())
 }
 
-/// Six seconds for `xray.hray.dial.fast=true` (or `XRAY_HRAY_DIAL_FAST=true`),
+/// Six seconds when [`hray_fast_dial`] is enabled,
 /// otherwise sixteen seconds. The dotted spelling takes precedence.
 pub fn default_dial_timeout_with_env(env: &PlatformEnv) -> Duration {
-    if env.get("xray.hray.dial.fast") == Some("true") {
+    if hray_fast_dial(env) {
         Duration::from_secs(6)
     } else {
         DEFAULT_CONNECT_TIMEOUT
     }
+}
+
+/// Hray fast TCP dial budget. Accepts the XRustCore and Go flag names.
+pub fn hray_fast_dial(env: &PlatformEnv) -> bool {
+    env.get_os("xray.hray.dial.fast")
+        .or_else(|| env.get_os("hray.dial.fast"))
+        .is_some_and(|value| value == "true")
 }
 
 /// Policy for domain lookups. M2 uses the OS resolver for all three variants.

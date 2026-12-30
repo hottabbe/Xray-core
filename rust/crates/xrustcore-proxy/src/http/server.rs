@@ -422,23 +422,19 @@ async fn handle_connect<R, W, C>(
 ) -> Result<(), ProxyError>
 where
     R: AsyncRead + Unpin + Send,
-    W: AsyncWrite + Unpin,
+    W: AsyncWrite + Unpin + Send,
     C: Connector + ?Sized,
 {
-    let early_reply = connector.inspects_payload();
-    if early_reply {
-        timed(
-            config.handshake_timeout,
-            "HTTP reply",
-            write_response(&mut writer, &HttpResponse::connect_established()),
-        )
-        .await?;
-    }
+    let mut early_reply = false;
+    let reply = Box::pin(async {
+        early_reply = true;
+        write_response(&mut writer, &HttpResponse::connect_established()).await
+    });
     let mut prefix = Vec::new();
     let dial = timed(
         config.handshake_timeout,
         "dial",
-        connector.connect_with_payload(dest, &mut reader, &mut prefix),
+        connector.connect_tunnel(dest, &mut reader, &mut prefix, reply),
     )
     .await;
     let mut target = match dial {

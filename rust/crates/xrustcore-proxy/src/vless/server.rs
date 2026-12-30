@@ -10,6 +10,7 @@
 
 use std::{
     collections::HashMap,
+    io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::Duration,
@@ -536,7 +537,9 @@ where
                 Box::new(DirectUdp { socket, peer })
             };
 
-            write_response_header(&mut stream, config).await?;
+            if session.rejection().is_none() {
+                write_response_header(&mut stream, config).await?;
+            }
 
             timed(
                 config.relay_timeout,
@@ -608,45 +611,30 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     C: Connector + ?Sized + 'static,
 {
-    if connector.inspects_payload() {
-        // Send the response header before dialing so a client that waits for
-        // it before sending its first Vision block can proceed, and expose the
-        // decoded Vision uplink to the sniffing connector.
+    let early_reply = connector.inspects_payload();
+    if early_reply {
         write_response_header(&mut stream, config).await?;
-        let raw = PrefixedStream::new(early_data, stream);
-        let mut vision = wrap_server(raw, uuid, testseed);
-        let mut prefix = Vec::new();
-        let mut target = timed(
-            config.handshake_timeout,
-            "dial",
-            connector.connect_with_payload(destination, &mut vision, &mut prefix),
-        )
-        .await?;
-        let mut stream = PrefixedStream::new(prefix, vision);
-        timed(config.relay_timeout, "relay", async {
-            copy_bidirectional(&mut stream, &mut target).await?;
-            Ok::<(), ProxyError>(())
-        })
-        .await
-    } else {
-        let mut early_data = early_data;
-        let mut target = timed(
-            config.handshake_timeout,
-            "dial",
-            connector.connect_with_payload(destination, &mut stream, &mut early_data),
-        )
-        .await?;
-        write_response_header(&mut stream, config).await?;
-        // `early_data` still contains the raw outer Vision wire bytes read
-        // together with the VLESS header; they belong below the Vision layer.
-        let raw = PrefixedStream::new(early_data, stream);
-        let mut vision = wrap_server(raw, uuid, testseed);
-        timed(config.relay_timeout, "relay", async {
-            copy_bidirectional(&mut vision, &mut target).await?;
-            Ok::<(), ProxyError>(())
-        })
-        .await
     }
+    // The initial read-ahead contains encoded Vision bytes. Both sniffing and
+    // the outbound's lazy peek must operate on the decoded stream.
+    let raw = PrefixedStream::new(early_data, stream);
+    let mut vision = wrap_server(raw, uuid, testseed);
+    let mut prefix = Vec::new();
+    let mut target = timed(
+        config.handshake_timeout,
+        "dial",
+        connector.connect_with_payload(destination, &mut vision, &mut prefix),
+    )
+    .await?;
+    if !early_reply {
+        write_response_header(vision.get_mut(), config).await?;
+    }
+    let mut stream = PrefixedStream::new(prefix, vision);
+    timed(config.relay_timeout, "relay", async {
+        copy_bidirectional(&mut stream, &mut target).await?;
+        Ok::<(), ProxyError>(())
+    })
+    .await
 }
 
 struct DirectUdp {
@@ -781,6 +769,9 @@ where
                 let read = result?;
                 if read == 0 {
                     if pending.is_empty() {
+                        if let Some(reason) = session.rejection() {
+                            return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason).into());
+                        }
                         return Ok(());
                     }
                     return Err(VlessError::Truncated.into());

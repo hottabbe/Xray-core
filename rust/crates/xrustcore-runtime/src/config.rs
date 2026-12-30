@@ -145,6 +145,7 @@ impl RuntimeConfig {
                     stats.as_deref(),
                     &system,
                     &mut geo,
+                    env,
                 )
             })?;
             outbounds.push(parsed);
@@ -215,7 +216,7 @@ impl RuntimeConfig {
             router,
             dns,
             apps.fake_dns,
-            xrustcore_net::default_dial_timeout_with_env(env),
+            env,
             observations.clone(),
             crate::stats::UserStats {
                 registry: stats.clone(),
@@ -830,6 +831,7 @@ pub(crate) fn parse_outbound(
     stats: Option<&StatsRegistry>,
     system: &Stats,
     geo: &mut GeoAssets<'_>,
+    env: &PlatformEnv,
 ) -> SettingsResult<Outbound> {
     let mut socket_strategy = None;
     let mut stream = None;
@@ -877,7 +879,15 @@ pub(crate) fn parse_outbound(
             parse_proxy_outbound(settings, socket_strategy, stream, policy)?
         }
         "xray.proxy.vless.outbound.Config" => {
-            parse_vless_outbound(settings.unpack()?, socket_strategy, stream, policy, geo)?
+            let warm = (outbound.tag == crate::hray::WARM_TAG).then_some(env);
+            parse_vless_outbound(
+                settings.unpack()?,
+                socket_strategy,
+                stream,
+                policy,
+                geo,
+                warm,
+            )?
         }
         "xray.proxy.vmess.outbound.Config" => {
             let mut config = settings.unpack::<vmess::outbound::Config>()?;
@@ -1163,6 +1173,7 @@ fn parse_vless_outbound(
     mut stream: MemoryStreamConfig,
     policy: Option<&app::policy::Config>,
     geo: &mut GeoAssets<'_>,
+    warm: Option<&PlatformEnv>,
 ) -> SettingsResult<OutboundHandler> {
     let mut multiplex = config.multiplex;
     let server = config.vnext.ok_or("missing VLESS server (vnext)")?;
@@ -1262,6 +1273,19 @@ fn parse_vless_outbound(
             }))
         })
         .transpose()?;
+    let warm = warm
+        .filter(|_| reverse.is_none() && encryption.is_none() && account.testpre == 0)
+        // A preconnected carrier cannot carry the future inbound's PROXY
+        // protocol source address.
+        .filter(|_| !stream.finalmask.tcp.iter().any(|mask| {
+            mask.r#type == xrustcore_proto::xray::transport::internet::finalmask::proxyprotocol::Config::full_name()
+        }))
+        .map(|env| {
+            let refill = env.get_os("xray.hray.warm.refill")
+                .or_else(|| env.get_os("hray.warm.refill"))
+                .is_some_and(|value| value == "true");
+            crate::hray::WarmPool::new(refill)
+        });
     Ok(OutboundHandler::Vless(Box::new(VlessOutbound {
         server,
         strategy,
@@ -1272,6 +1296,7 @@ fn parse_vless_outbound(
         encryption,
         mux,
         reverse,
+        warm,
     })))
 }
 

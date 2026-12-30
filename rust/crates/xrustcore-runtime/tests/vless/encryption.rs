@@ -16,9 +16,9 @@ use xrustcore_proxy::{
 use super::{
     AsyncReadExt, AsyncWriteExt, ConfigValue, Destination, ID, LIMIT, NAME, OTHER_ID, Runtime,
     Socks5ReplyCode, TcpListener, TcpStream, TypedMessage, Value, VlessClientConfig,
-    build_config_with_env, connect_vless, echo, grpc_json, identity, inbound, json, listener,
-    outbound, round_trip, runtime, socks_dial, socks_handshake, timeout, tls_dial, tls_server,
-    transport_dial, upgrade_json, upgrade_round_trip, vless_dial,
+    build_config_with_env, connect_vless, echo, expect_tunnel_closed, grpc_json, identity, inbound,
+    json, listener, outbound, round_trip, runtime, socks_dial, socks_handshake, timeout, tls_dial,
+    tls_server, transport_dial, upgrade_json, upgrade_round_trip, vless_dial,
 };
 
 // Public test vectors only: `xray x25519 -i` with bytes [7; 32] and [8; 32].
@@ -464,10 +464,21 @@ async fn encrypted_timeout_and_shutdown(mux: bool) {
             stream.read_u8().await.unwrap();
             stream.read_to_end(&mut Vec::new()).await.unwrap();
         };
-        let ((_, reply), ()) = tokio::join!(socks_dial(proxy, target.clone()), stalled);
-        assert_ne!(reply, Socks5ReplyCode::Success);
+        let ((stream, reply), ()) = tokio::join!(socks_dial(proxy, target.clone()), stalled);
+        if mux {
+            assert_ne!(reply, Socks5ReplyCode::Success);
+        } else {
+            assert_eq!(reply, Socks5ReplyCode::Success);
+            expect_tunnel_closed(stream).await;
+        }
 
         let cancelled = async {
+            if !mux {
+                let (stream, reply) = socks_dial(proxy, target).await;
+                assert_eq!(reply, Socks5ReplyCode::Success);
+                expect_tunnel_closed(stream).await;
+                return;
+            }
             let mut client = TcpStream::connect(proxy).await.unwrap();
             client.write_all(&[5, 1, 0]).await.unwrap();
             assert_eq!(client.read_u16().await.unwrap(), 0x0500);

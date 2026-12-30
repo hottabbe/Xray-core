@@ -16,6 +16,9 @@ pub use xrustcore_transport::{AsyncStream, BoxStream};
 
 pub use crate::vless::mux::ProxyMuxConnector;
 
+/// Deferred success reply for an inbound tunnel handshake.
+pub type TunnelReply<'a> = Pin<Box<dyn Future<Output = Result<(), ProxyError>> + Send + 'a>>;
+
 /// Resolves a response handshake before exposing the first downlink bytes.
 pub(crate) enum ResponseReader<R> {
     Pending(Pin<Box<dyn Future<Output = io::Result<R>> + Send>>),
@@ -73,9 +76,9 @@ pub trait Connector: Send + Sync {
         false
     }
 
-    /// Dial with access to the decoded TCP uplink. A connector that reads any
-    /// bytes must append them to `prefix`, which already contains read-ahead
-    /// data from the handler. The caller replays the prefix during relay.
+    /// Dial with access to the decoded TCP uplink. Append any bytes read
+    /// to `prefix`, after the handler's read-ahead. A connector may send
+    /// the prefix itself and remove sent bytes; the caller replays what remains.
     async fn connect_with_payload(
         &self,
         dest: Destination,
@@ -83,6 +86,22 @@ pub trait Connector: Send + Sync {
         _prefix: &mut Vec<u8>,
     ) -> Result<BoxStream, ProxyError> {
         self.connect(dest).await
+    }
+
+    /// Like `connect_with_payload`, with the option to acknowledge the inbound
+    /// before reading its first bytes. Dropping `reply` leaves the handler
+    /// responsible for the reply, including any dial failure.
+    async fn connect_tunnel(
+        &self,
+        dest: Destination,
+        uplink: &mut (dyn AsyncRead + Unpin + Send),
+        prefix: &mut Vec<u8>,
+        reply: TunnelReply<'_>,
+    ) -> Result<BoxStream, ProxyError> {
+        if self.inspects_payload() {
+            reply.await?;
+        }
+        self.connect_with_payload(dest, uplink, prefix).await
     }
 
     /// Dial for a plain HTTP request whose protocol is known by the handler.

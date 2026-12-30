@@ -139,6 +139,15 @@ where
         &self.io
     }
 
+    pub(crate) fn get_mut(&mut self) -> &mut S {
+        &mut self.io
+    }
+
+    /// Queue the request header immediately before the initial empty block.
+    pub(crate) fn buffer_request_header(&mut self, header: &[u8]) {
+        self.out_buf.extend_from_slice(header);
+    }
+
     /// Consumes the wrapper and returns the underlying stream.
     ///
     /// Any unread decoded bytes or queued Vision output are discarded; call at

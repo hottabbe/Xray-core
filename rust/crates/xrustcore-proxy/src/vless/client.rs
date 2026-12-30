@@ -273,7 +273,7 @@ where
 /// Because writes can reach the target before a read error, callers must not
 /// replay the stream.
 pub async fn connect_vless_with_flow_optimistic<S>(
-    mut stream: S,
+    stream: S,
     config: &VlessClientConfig,
     target: Destination,
     response_start_timeout: Duration,
@@ -281,13 +281,52 @@ pub async fn connect_vless_with_flow_optimistic<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let flow = write_tcp_request(&mut stream, config, target).await?;
+    connect_vless_with_flow_optimistic_and_padding(
+        stream,
+        config,
+        target,
+        response_start_timeout,
+        false,
+    )
+    .await
+}
+
+/// When `empty_padding` is set, write the Vision request header and an empty
+/// Continue block together. Plain requests are unchanged.
+pub async fn connect_vless_with_flow_optimistic_and_padding<S>(
+    mut stream: S,
+    config: &VlessClientConfig,
+    target: Destination,
+    response_start_timeout: Duration,
+    empty_padding: bool,
+) -> Result<VlessStream<impl AsyncRead + AsyncWrite + Unpin + Send + use<S>>, ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (flow, header) = tcp_request(config, target)?;
+    let padded = flow.is_vision() && empty_padding;
+    if !padded {
+        write_request(&mut stream, config.handshake_timeout, &header).await?;
+    }
     let stream = super::mux::with_pending_response(
         stream,
         config.handshake_timeout,
         Some(response_start_timeout),
     );
-    Ok(wrap_tcp_flow(stream, config, flow))
+    let mut stream = wrap_tcp_flow(stream, config, flow);
+    if padded && let VlessStream::Vision(vision) = &mut stream {
+        vision.buffer_request_header(&header);
+        timed(
+            config.handshake_timeout,
+            "VLESS Vision initial padding",
+            async {
+                vision.write_empty_padding().await?;
+                Ok(())
+            },
+        )
+        .await?;
+    }
+    Ok(stream)
 }
 
 async fn write_tcp_request<S: AsyncWrite + Unpin>(
@@ -295,6 +334,15 @@ async fn write_tcp_request<S: AsyncWrite + Unpin>(
     config: &VlessClientConfig,
     target: Destination,
 ) -> Result<Flow, ProxyError> {
+    let (flow, header) = tcp_request(config, target)?;
+    write_request(stream, config.handshake_timeout, &header).await?;
+    Ok(flow)
+}
+
+fn tcp_request(
+    config: &VlessClientConfig,
+    target: Destination,
+) -> Result<(Flow, Vec<u8>), ProxyError> {
     let flow = Flow::parse_outbound(config.user.flow.as_deref().unwrap_or(""))
         .map_err(|_| ProxyError::Unsupported("VLESS flow"))?;
     match target.network {
@@ -325,14 +373,20 @@ async fn write_tcp_request<S: AsyncWrite + Unpin>(
     };
     let mut request_wire = Vec::new();
     encode_request_header(&header, &mut request_wire)?;
+    Ok((flow, request_wire))
+}
 
-    timed(config.handshake_timeout, "VLESS request", async {
-        stream.write_all(&request_wire).await?;
+async fn write_request(
+    stream: &mut (impl AsyncWrite + Unpin),
+    budget: Duration,
+    header: &[u8],
+) -> Result<(), ProxyError> {
+    timed(budget, "VLESS request", async {
+        stream.write_all(header).await?;
         stream.flush().await?;
         Ok::<(), ProxyError>(())
     })
-    .await?;
-    Ok(flow)
+    .await
 }
 
 fn wrap_tcp_flow<S>(stream: S, config: &VlessClientConfig, flow: Flow) -> VlessStream<S> {

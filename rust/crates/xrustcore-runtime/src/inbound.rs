@@ -346,6 +346,10 @@ impl Component for Listeners {
             }
         };
         let mut tasks = self.tasks.lock().await;
+        let table = dispatcher.routing.snapshot();
+        for outbound in &table.outbounds {
+            outbound.start_warm(&dispatcher, self.log.clone());
+        }
         if let Some(api) = api {
             *self.api_addr.lock().unwrap_or_else(|e| e.into_inner()) = api.addr;
             tasks.spawn(api.serve());
@@ -368,7 +372,6 @@ impl Component for Listeners {
                 }
             });
         }
-        let table = dispatcher.routing.snapshot();
         for outbound in &table.outbounds {
             let crate::dispatch::OutboundHandler::Vless(outbound) = &outbound.handler else {
                 continue;
@@ -422,13 +425,13 @@ impl Component for Listeners {
                 outcome = Err(error);
             }
         }
-        self.log.close();
         if let Some(dispatcher) = dispatcher {
             dispatcher.shutdown().await;
             if let Some(stats) = &dispatcher.user_stats.registry {
                 stats.clear_online();
             }
         }
+        self.log.close();
         outcome
     }
 }

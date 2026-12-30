@@ -36,6 +36,8 @@ mod encryption;
 mod fallback;
 #[path = "vless/finalmask.rs"]
 mod finalmask;
+#[path = "vless/hray.rs"]
+mod hray;
 #[path = "vless/hysteria.rs"]
 mod hysteria;
 #[path = "vless/mkcp.rs"]
@@ -165,6 +167,14 @@ async fn socks_dial(proxy: SocketAddr, target: Destination) -> (TcpStream, Socks
     let mut client = TcpStream::connect(proxy).await.unwrap();
     let reply = socks_handshake(&mut client, target).await;
     (client, reply)
+}
+
+async fn expect_tunnel_closed(mut stream: impl AsyncRead + Unpin) {
+    match stream.read(&mut [0]).await {
+        Ok(0) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+        result => panic!("expected closed tunnel, got {result:?}"),
+    }
 }
 
 async fn socks_handshake<S: AsyncRead + AsyncWrite + Unpin>(
@@ -1045,8 +1055,9 @@ async fn tls_outbound_verifies_the_server_and_uses_its_logical_address_for_sni()
         });
         let untrusted = runtime(config.clone());
         untrusted.start().await.unwrap();
-        let (_, status) = socks_dial(untrusted.local_addrs()[0].addr, target.clone()).await;
-        assert_ne!(status, Socks5ReplyCode::Success);
+        let (stream, status) = socks_dial(untrusted.local_addrs()[0].addr, target.clone()).await;
+        assert_eq!(status, Socks5ReplyCode::Success);
+        expect_tunnel_closed(stream).await;
         untrusted.shutdown().await.unwrap();
 
         config["outbounds"][0]["streamSettings"]["tlsSettings"]["certificates"][0]["certificate"] =
@@ -1080,8 +1091,9 @@ async fn outbound_handles_bad_response_timeout_and_shutdown() {
         let target: Destination = "127.0.0.1:4321".parse().unwrap();
         let requests = async {
             for _ in 0..2 {
-                let (_, status) = socks_dial(proxy, target.clone()).await;
-                assert_ne!(status, Socks5ReplyCode::Success);
+                let (stream, status) = socks_dial(proxy, target.clone()).await;
+                assert_eq!(status, Socks5ReplyCode::Success);
+                expect_tunnel_closed(stream).await;
             }
         };
         let responses = async {
@@ -1096,24 +1108,13 @@ async fn outbound_handles_bad_response_timeout_and_shutdown() {
         };
         tokio::join!(requests, responses);
 
-        let mut client = TcpStream::connect(proxy).await.unwrap();
-        client.write_all(&[5, 1, 0]).await.unwrap();
-        assert_eq!(client.read_u16().await.unwrap(), 0x0500);
-        let mut request = Vec::new();
-        encode_request(
-            &SocksRequest {
-                command: SocksCommand::Connect,
-                destination: target,
-            },
-            &mut request,
-        )
-        .unwrap();
-        client.write_all(&request).await.unwrap();
+        let (client, status) = socks_dial(proxy, target).await;
+        assert_eq!(status, Socks5ReplyCode::Success);
         let (mut stream, _) = remote.accept().await.unwrap();
         stream.read_exact(&mut [0; 26]).await.unwrap();
         local.shutdown().await.unwrap();
         assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
-        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        expect_tunnel_closed(client).await;
         TcpListener::bind(proxy).await.unwrap();
     })
     .await

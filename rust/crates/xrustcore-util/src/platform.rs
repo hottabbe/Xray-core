@@ -39,8 +39,9 @@ pub fn executable_dir() -> PathBuf {
         .unwrap_or_default()
 }
 
-/// An owned snapshot of `xray.*` and `XRAY_*` variables. Construct from
-/// key/value pairs with `PlatformEnv::from_iter` or snapshot the process.
+/// An owned snapshot of `xray.*`, `XRAY_*` and the supported Go Hray
+/// spellings. Construct from key/value pairs with `PlatformEnv::from_iter`
+/// or snapshot the process.
 #[derive(Clone, Default)]
 pub struct PlatformEnv {
     vars: HashMap<String, OsString>,
@@ -52,7 +53,16 @@ impl<K: Into<OsString>, V: Into<OsString>> FromIterator<(K, V)> for PlatformEnv 
             .into_iter()
             .filter_map(|(key, value)| {
                 let key = key.into().into_string().ok()?;
-                (key.starts_with("xray.") || key.starts_with("XRAY_")).then(|| (key, value.into()))
+                let keep = key.starts_with("xray.")
+                    || key.starts_with("XRAY_")
+                    || matches!(
+                        key.as_str(),
+                        "hray.dial.fast"
+                            | "HRAY_DIAL_FAST"
+                            | "hray.warm.refill"
+                            | "HRAY_WARM_REFILL"
+                    );
+                keep.then(|| (key, value.into()))
             })
             .collect();
         Self { vars }

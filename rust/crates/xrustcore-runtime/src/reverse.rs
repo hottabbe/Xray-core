@@ -13,8 +13,10 @@ use xrustcore_transport::MemoryStreamConfig;
 
 use crate::{
     dispatch::{Dispatcher, RoutedConnector},
+    hray::FlowLog,
     log::RuntimeLogger,
     sniff::Sniffing,
+    stats::Traffic,
 };
 
 pub(crate) struct ReverseWorker {
@@ -71,9 +73,18 @@ struct CarrierConnector {
 #[async_trait]
 impl Connector for CarrierConnector {
     async fn connect(&self, server: Destination) -> Result<BoxStream, ProxyError> {
-        self.connector
-            .connect_stream(self.stream.clone(), server, self.strategy)
-            .await
+        let flow = FlowLog::new(
+            self.connector.logger.clone(),
+            server.clone(),
+            server.clone(),
+        );
+        let stream = self
+            .connector
+            .dial_vless_transport(&self.stream, &server, self.strategy)
+            .await?;
+        // Reverse owns the carrier handshake and multiplexing. Count the
+        // carrier stream, including its command/response and control frames.
+        Ok(Traffic::disabled().wrap_flow(stream, Some(flow)))
     }
 }
 

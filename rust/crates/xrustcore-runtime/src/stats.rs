@@ -2,7 +2,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::{Arc, OnceLock},
+    sync::{Arc, OnceLock, atomic::Ordering},
     task::{Context, Poll},
 };
 
@@ -16,6 +16,8 @@ use xrustcore_net::{Address, Destination};
 use xrustcore_proto::xray::app::policy::{self, system_policy::Stats};
 use xrustcore_proxy::{AsyncStream, BoxStream, ProxyError, udp::UdpSession};
 use xrustcore_transport::{HysteriaDatagram, HysteriaIdentity, StreamAddr, tls::TlsInfo};
+
+use crate::hray::FlowLog;
 
 #[derive(Clone)]
 pub(crate) struct Traffic {
@@ -54,12 +56,17 @@ impl Traffic {
     }
 
     pub(crate) fn wrap(&self, stream: BoxStream) -> BoxStream {
-        if self.read.is_none() && self.written.is_none() {
+        self.wrap_flow(stream, None)
+    }
+
+    pub(crate) fn wrap_flow(&self, stream: BoxStream, flow: Option<FlowLog>) -> BoxStream {
+        if self.read.is_none() && self.written.is_none() && flow.is_none() {
             return stream;
         }
         Box::new(Counted {
             stream,
             traffic: self.clone(),
+            flow,
         })
     }
 
@@ -188,6 +195,7 @@ fn counter(
 struct Counted {
     stream: BoxStream,
     traffic: Traffic,
+    flow: Option<FlowLog>,
 }
 
 impl AsyncRead for Counted {
@@ -199,7 +207,11 @@ impl AsyncRead for Counted {
         let before = buf.filled().len();
         let result = Pin::new(&mut self.stream).poll_read(cx, buf);
         if let Poll::Ready(Ok(())) = result {
-            self.traffic.read(buf.filled().len() - before);
+            let size = buf.filled().len() - before;
+            self.traffic.read(size);
+            if let Some(flow) = &self.flow {
+                flow.rx.fetch_add(size as u64, Ordering::Relaxed);
+            }
         }
         result
     }
@@ -214,6 +226,9 @@ impl AsyncWrite for Counted {
         let result = Pin::new(&mut self.stream).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = result {
             self.traffic.written(n);
+            if let Some(flow) = &self.flow {
+                flow.tx.fetch_add(n as u64, Ordering::Relaxed);
+            }
         }
         result
     }

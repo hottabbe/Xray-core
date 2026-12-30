@@ -63,8 +63,13 @@ async fn finalmask_raw_tls_chains_filter_the_forwarded_source() {
             let local = runtime(config.clone());
             local.start().await.unwrap();
             let local_addr = local.local_addrs()[0].addr;
-            assert_ne!(socks_from(local_addr, "127.0.0.1", target.clone()).await.1,
-                Socks5ReplyCode::Success, "{protocol}: blocked source");
+            let (blocked, reply) = socks_from(local_addr, "127.0.0.1", target.clone()).await;
+            if protocol == "vless" {
+                assert_eq!(reply, Socks5ReplyCode::Success);
+                expect_tunnel_closed(blocked).await;
+            } else {
+                assert_ne!(reply, Socks5ReplyCode::Success, "{protocol}: blocked source");
+            }
             let (stream, reply) = socks_from(local_addr, "127.0.0.2", target.clone()).await;
             assert_eq!(reply, Socks5ReplyCode::Success, "{protocol}: allowed source");
             round_trip(stream, protocol.as_bytes()).await;
@@ -74,8 +79,9 @@ async fn finalmask_raw_tls_chains_filter_the_forwarded_source() {
                     json!("wrong-mask!");
                 let wrong = runtime(config);
                 wrong.start().await.unwrap();
-                assert_ne!(socks_from(wrong.local_addrs()[0].addr, "127.0.0.2", target.clone()).await.1,
-                    Socks5ReplyCode::Success);
+                let (blocked, reply) = socks_from(wrong.local_addrs()[0].addr, "127.0.0.2", target.clone()).await;
+                assert_eq!(reply, Socks5ReplyCode::Success);
+                expect_tunnel_closed(blocked).await;
                 wrong.shutdown().await.unwrap();
             }
             remote.shutdown().await.unwrap();

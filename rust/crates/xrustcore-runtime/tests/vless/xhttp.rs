@@ -131,8 +131,9 @@ async fn routed_round_trip(mode: &str, alpn: Option<&'static str>) {
 
     remote.shutdown().await.unwrap();
     assert!(remote.local_addrs().is_empty());
-    let (_, reply) = socks_dial(socks, target).await;
-    assert_ne!(reply, Socks5ReplyCode::Success);
+    let (stream, reply) = socks_dial(socks, target).await;
+    assert_eq!(reply, Socks5ReplyCode::Success);
+    super::expect_tunnel_closed(stream).await;
     TcpListener::bind(proxy).await.unwrap();
     local.shutdown().await.unwrap();
     origin.await.unwrap();

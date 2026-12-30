@@ -84,6 +84,11 @@ pub trait UdpConnector: Send + Sync {
 
 #[async_trait]
 pub trait UdpSession: Send + Sync {
+    /// A rejected session drains incoming datagrams without replying.
+    fn rejection(&self) -> Option<&'static str> {
+        None
+    }
+
     async fn send(&self, payload: &[u8]) -> Result<(), ProxyError>;
 
     /// Receive one datagram with its source. Dropping the future must not consume

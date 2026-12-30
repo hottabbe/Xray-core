@@ -196,6 +196,7 @@ impl CommanderConfig {
                 active_inbounds: inbounds.to_vec(),
                 dispatcher: dispatcher.clone(),
                 settings: Arc::new(settings),
+                logger: log.clone(),
             }));
         }
         if enabled(Service::Logger) {
@@ -360,6 +361,7 @@ struct Handlers {
     active_inbounds: Vec<Arc<InboundConfig>>,
     dispatcher: Arc<Dispatcher>,
     settings: Arc<HandlerSettings>,
+    logger: Arc<RuntimeLogger>,
 }
 
 pub(crate) struct HandlerSettings {
@@ -417,12 +419,13 @@ impl HandlerBackend for Handlers {
     }
 
     async fn add_outbound(&self, config: OutboundHandlerConfig) -> ApiResult<()> {
-        let routing = self.dispatcher.routing.clone();
+        let dispatcher = self.dispatcher.clone();
         let settings = self.settings.clone();
+        let logger = self.logger.clone();
         tokio::task::spawn_blocking(move || {
-            routing.add_outbound(config.clone(), || {
+            dispatcher.routing.add_outbound(config.clone(), || {
                 let outbound = parse_outbound(&config, settings.policy.as_ref(), None, &settings.system,
-                    &mut GeoAssets::new(&settings.env))
+                    &mut GeoAssets::new(&settings.env), &settings.env)
                     .map_err(|error| Status::invalid_argument(error.to_string()))?;
                 if matches!(&outbound.handler, OutboundHandler::Vless(vless) if vless.reverse.is_some()) {
                     return Err(Status::unimplemented("dynamic VLESS reverse outbound"));
@@ -430,6 +433,7 @@ impl HandlerBackend for Handlers {
                 Ok(outbound)
             }, |outbound| {
                 outbound.traffic = Traffic::outbound(settings.stats.as_deref(), &outbound.tag, &settings.system);
+                outbound.start_warm(&dispatcher, logger);
             })
         }).await.map_err(|_| Status::internal("outbound update task failed"))?
     }
@@ -438,7 +442,7 @@ impl HandlerBackend for Handlers {
         let routing = self.dispatcher.routing.clone();
         let settings = self.settings.clone();
         let tag = tag.to_owned();
-        tokio::task::spawn_blocking(move || {
+        let removed = tokio::task::spawn_blocking(move || {
             routing.remove_outbound(&tag, || {
                 for store in &settings.observations {
                     store.remove(&tag);
@@ -446,7 +450,11 @@ impl HandlerBackend for Handlers {
             })
         })
         .await
-        .map_err(|_| Status::internal("outbound update task failed"))?
+        .map_err(|_| Status::internal("outbound update task failed"))??;
+        if let Some(warm) = removed.as_deref().and_then(Outbound::warm) {
+            warm.shutdown().await;
+        }
+        Ok(())
     }
 }
 

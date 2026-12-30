@@ -21,7 +21,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 pub use codec::AddressCodec;
 pub use dial::{
     AddressFamilyPreference, DialOptions, DomainStrategy, default_dial_timeout,
-    default_dial_timeout_with_env, dial_tcp, dial_udp,
+    default_dial_timeout_with_env, dial_tcp, dial_udp, hray_fast_dial,
 };
 pub use keepalive::{TcpKeepAliveConfig, TcpKeepAliveError, hray_tcp_keepalive};
 pub use listen::{ListenOptions, listen_tcp, listen_udp};

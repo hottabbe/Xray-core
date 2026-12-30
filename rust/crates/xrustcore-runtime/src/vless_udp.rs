@@ -1,4 +1,10 @@
-use std::{collections::HashMap, io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    io,
+    net::SocketAddr,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
 use tokio::{
     io::{ReadHalf, WriteHalf},
@@ -17,17 +23,56 @@ use xrustcore_proxy::{
     vmess::{OptimisticVmessMuxClient, VmessPacketReader, VmessPacketWriter, VmessUdpStream},
 };
 
-use crate::{dispatch::RoutedConnector, stats::Traffic};
+use crate::{dispatch::RoutedConnector, hray::FlowLog, stats::Traffic};
 
 const MAX_TARGETS_PER_FLOW: usize = 16;
 const MAX_TARGETS_PER_CARRIER: usize = 256;
 const MAX_FLOWS_PER_CARRIER: usize = 1024;
 const PACKET_QUEUE: usize = 8;
 
+pub(crate) const XTLS_UDP443_REJECTED: &str = "XTLS rejected UDP/443 traffic";
+
+/// Retain the inbound association while it drains, without a carrier or
+/// replies. Ingresses with a shorter idle policy can release it sooner.
+pub(crate) struct DroppedUdp443 {
+    activity: Notify,
+    _flow: FlowLog,
+}
+
+impl DroppedUdp443 {
+    pub(crate) fn new(flow: FlowLog) -> Self {
+        Self {
+            activity: Notify::new(),
+            _flow: flow,
+        }
+    }
+}
+
+#[async_trait]
+impl UdpSession for DroppedUdp443 {
+    fn rejection(&self) -> Option<&'static str> {
+        Some(XTLS_UDP443_REJECTED)
+    }
+
+    async fn send(&self, _: &[u8]) -> Result<(), ProxyError> {
+        self.activity.notify_one();
+        Ok(())
+    }
+
+    async fn recv(&self, _: &mut [u8]) -> Result<(usize, SocketAddr), ProxyError> {
+        while timeout(Duration::from_secs(60), self.activity.notified())
+            .await
+            .is_ok()
+        {}
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, XTLS_UDP443_REJECTED).into())
+    }
+}
+
 pub(crate) struct TunnelUdp {
     link: UdpLink,
     target: Destination,
     traffic: Traffic,
+    flow: Option<FlowLog>,
 }
 
 enum UdpLink {
@@ -55,6 +100,7 @@ impl TunnelUdp {
             },
             target,
             traffic,
+            flow: None,
         }
     }
 
@@ -71,6 +117,7 @@ impl TunnelUdp {
             },
             target,
             traffic,
+            flow: None,
         }
     }
 
@@ -87,6 +134,7 @@ impl TunnelUdp {
             },
             target,
             traffic,
+            flow: None,
         }
     }
 
@@ -105,7 +153,13 @@ impl TunnelUdp {
             },
             target,
             traffic,
+            flow: None,
         }
+    }
+
+    pub(crate) fn with_flow(mut self, flow: FlowLog) -> Self {
+        self.flow = Some(flow);
+        self
     }
 }
 
@@ -127,6 +181,9 @@ impl UdpSession for TunnelUdp {
             UdpLink::Vmess { writer, .. } => writer.lock().await.send_packet(payload).await?,
         }
         self.traffic.written(payload.len());
+        if let Some(flow) = &self.flow {
+            flow.tx.fetch_add(payload.len() as u64, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -165,6 +222,9 @@ impl UdpSession for TunnelUdp {
             }
         };
         self.traffic.read(size);
+        if let Some(flow) = &self.flow {
+            flow.rx.fetch_add(size as u64, Ordering::Relaxed);
+        }
         Ok((size, source))
     }
 }
