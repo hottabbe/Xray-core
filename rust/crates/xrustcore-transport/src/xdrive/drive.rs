@@ -43,6 +43,12 @@ const CLAIM: &str = "xdriveAccepted";
 const RECONNECT_GRACE: Duration = Duration::from_secs(45);
 pub(super) const RETENTION: Duration = Duration::from_secs(60 + RECONNECT_GRACE.as_secs());
 
+fn retry_probe(error: &TransportError) -> bool {
+    service::transient(error)
+        || matches!(error, TransportError::HttpStatus(code)
+            if StatusCode::from_u16(*code).is_ok_and(service::retryable))
+}
+
 pub(super) struct Settings {
     folder: String,
     form: Bytes,
@@ -412,10 +418,6 @@ impl DriveStorage {
         Ok(())
     }
 
-    async fn read(&self, binding: &Binding<'_>) -> Result<File> {
-        self.read_slot(binding, false).await
-    }
-
     async fn read_slot(&self, binding: &Binding<'_>, priority: bool) -> Result<File> {
         let fields = "id,name,parents,trashed,mimeType,description,properties";
         let req = get(format!(
@@ -451,19 +453,30 @@ impl DriveStorage {
 
     // The slot's description has already been checked. A partial download
     // resumes at the first incomplete tagged block, never midway through it.
-    async fn frame_media(&self, id: &str, frame: &Frame, size: usize) -> Result<Bytes> {
+    async fn frame_media(
+        &self,
+        id: &str,
+        frame: &Frame,
+        size: usize,
+        session: Option<&Session>,
+    ) -> Result<Bytes> {
         if !(1..=4 << 20).contains(&size) {
             return Err(invalid_data("oversized Drive frame"));
         }
+        const BLOCK_WIRE: usize = slots::BLOCK + 8;
         let total = size + size.div_ceil(slots::BLOCK) * 8;
-        let mut wire = Vec::with_capacity(total);
+        let mut data = Vec::with_capacity(size);
+        let tag = frame.seq.to_be_bytes();
         let bad = || invalid_data("stale or invalid Drive media");
         let mut stale = false;
+        let mut alternate = false;
+        let mut previous_start = None;
         for attempt in 0..service::ATTEMPTS {
             if attempt != 0 {
                 sleep(Duration::from_millis(200)).await;
             }
-            let offset = wire.len();
+            let start = data.len();
+            let offset = start / slots::BLOCK * BLOCK_WIRE;
             let mut req = get(format!("{FILES}/{id}?alt=media&supportsAllDrives=true"))?;
             if offset != 0 {
                 let range = format!("bytes={offset}-{}", total - 1);
@@ -472,42 +485,79 @@ impl DriveStorage {
                 req.headers_mut()
                     .insert(ACCEPT_ENCODING, http::HeaderValue::from_static("identity"));
             }
-            let r = match self.api.execute(req, total, Some(total - offset)).await {
+            let response = if std::mem::take(&mut alternate) {
+                self.api.media_rescue(req, total, total - offset).await
+            } else if let Some(session) = session.filter(|_| attempt == 0) {
+                tokio::select! {
+                    biased;
+                    result = self.api.execute(req, total, Some(total - offset)) => result,
+                    () = session.rescue_media(frame.seq) => {
+                        alternate = true;
+                        continue;
+                    }
+                }
+            } else {
+                self.api.execute(req, total, Some(total - offset)).await
+            };
+            let r = match response {
                 Err(TransportError::HttpStatus(404 | 416)) if !stale => {
                     stale = true;
                     continue;
                 }
                 r => r?,
             };
-            match r.status() {
-                StatusCode::OK => wire.clear(),
+            let from = match r.status() {
+                StatusCode::OK => 0,
                 StatusCode::PARTIAL_CONTENT
                     if r.headers()
                         .get(CONTENT_RANGE)
-                        .is_some_and(|v| *v == format!("bytes {offset}-{}/{total}", total - 1)) => {
+                        .is_some_and(|v| *v == format!("bytes {offset}-{}/{total}", total - 1))
+                        && offset != 0 =>
+                {
+                    offset
                 }
                 _ => return Err(bad()),
-            }
-            if r.body().len() > total - wire.len() {
+            };
+            if r.body().len() > total - from {
                 return Err(bad());
             }
-            wire.extend_from_slice(r.body());
-            if wire.len() == total {
-                if let Some(data) = frame.media(&wire) {
-                    return Ok(data.into());
+            let mut older = false;
+            for (i, block) in r.body().chunks(BLOCK_WIRE).enumerate() {
+                let at = (from / BLOCK_WIRE + i) * slots::BLOCK;
+                let expected = (size - at).min(slots::BLOCK);
+                let Some((actual, payload)) = block.split_first_chunk::<8>() else {
+                    break;
+                };
+                if *actual != tag {
+                    older = i == 0 && (0..frame.seq).contains(&i64::from_be_bytes(*actual));
+                    if older {
+                        break;
+                    }
+                    return Err(bad());
                 }
-                wire.clear();
-            } else {
-                wire.truncate(wire.len() / (slots::BLOCK + 8) * (slots::BLOCK + 8));
+                if payload.len() < expected {
+                    break;
+                }
+                if at == data.len() {
+                    data.extend_from_slice(payload);
+                }
             }
-            if wire.len() <= offset {
+            if data.len() == size {
+                return Ok(data.into());
+            }
+            if older {
                 if stale {
                     break;
                 }
                 stale = true;
-            } else {
-                stale = false;
+            } else if attempt != 0
+                && data.len() == start
+                && previous_start.is_none_or(|previous| start <= previous)
+            {
+                break;
             }
+            stale &= data.len() == start;
+            previous_start = Some(start);
         }
         Err(bad())
     }
@@ -518,7 +568,7 @@ impl DriveStorage {
         metadata: &Value,
         media: Option<(&[u8], Option<i64>)>,
     ) -> Result<bool> {
-        let f = self.read(binding).await?;
+        let f = self.read_slot(binding, true).await?;
         if let Some(owner) = metadata["properties"][CLAIM].as_str() {
             if f.properties.owner.as_deref() != Some(owner) {
                 return Err(TransportError::HttpStatus(409));
@@ -541,8 +591,20 @@ impl DriveStorage {
         &self,
         binding: &Binding<'_>,
         create: bool,
+        metadata: Value,
+        media: Option<(&[u8], Option<i64>)>,
+    ) -> Result<()> {
+        self.write_with_receipt(binding, create, metadata, media, None)
+            .await
+    }
+
+    async fn write_with_receipt(
+        &self,
+        binding: &Binding<'_>,
+        create: bool,
         mut metadata: Value,
         media: Option<(&[u8], Option<i64>)>,
+        receipt: Option<(&Session, i64)>,
     ) -> Result<()> {
         let (method, path) = if create {
             metadata["id"] = json!(binding.id);
@@ -579,12 +641,12 @@ impl DriveStorage {
         if create && matches!(result, Err(TransportError::HttpStatus(500 | 502..=504))) {
             // A generated ID fences a single retry of a failed create.
             sleep(service::backoff(0)).await;
-            result = self.api.request(req, 4096).await;
+            result = self.api.attempt(req, 4096, None, 1).await;
         }
         let error = match result {
             Ok(r) if decode::<File>(r.body()).is_ok_and(|f| f.id == binding.id) => return Ok(()),
             Ok(_) => invalid_data("unexpected Drive ID in write response"),
-            Err(e @ TransportError::HttpStatus(400 | 401 | 403 | 404 | 413)) => return Err(e),
+            Err(e @ TransportError::HttpStatus(400 | 401 | 403 | 413)) => return Err(e),
             Err(e) => e,
         };
         // A lost mutation reply may precede visibility of the new generation.
@@ -595,13 +657,29 @@ impl DriveStorage {
                 match self.confirmed(binding, &metadata, media).await {
                     Ok(true) => return Ok(()),
                     Ok(false) | Err(TransportError::HttpStatus(404)) => (),
+                    Err(e) if retry_probe(&e) => (),
                     Err(e) => return Err(e),
                 }
                 sleep(service::backoff(attempt).min(Duration::from_secs(2))).await;
                 attempt += 1;
             }
         };
-        timeout(RECONNECT_GRACE, verify).await.unwrap_or(Err(error))
+        let received = async {
+            if let Some((session, seq)) = receipt {
+                session.confirm_write(seq).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        timeout(RECONNECT_GRACE, async {
+            tokio::select! {
+                biased;
+                () = received => Ok(()),
+                result = verify => result,
+            }
+        })
+        .await
+        .unwrap_or(Err(error))
     }
 
     pub(super) async fn announce(

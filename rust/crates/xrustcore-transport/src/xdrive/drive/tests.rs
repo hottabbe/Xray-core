@@ -20,19 +20,19 @@ use crate::{
 };
 
 #[derive(Default)]
-struct Drive {
+pub(super) struct Drive {
     files: BTreeMap<String, (Value, Bytes)>,
     tokens: usize,
     calls: usize,
     generated: usize,
     uploads: usize,
-    patches: usize,
+    pub(super) patches: usize,
     refresh_faults: VecDeque<Reply>,
     faults: VecDeque<Reply>,
     lists: Vec<String>,
     ttl: Option<u64>,
     partial: bool,
-    lost_patch: bool,
+    pub(super) lost_patch: bool,
     ranges: usize,
     deletes: Vec<String>,
     pages: usize,
@@ -40,7 +40,7 @@ struct Drive {
     upload_order: Vec<i64>,
 }
 
-fn config() -> Config {
+pub(super) fn config() -> Config {
     Config {
         service: "google-drive".into(),
         remote_folder: "folder".into(),
@@ -87,7 +87,7 @@ fn parts(r: &Request<Bytes>) -> (Value, Option<Bytes>) {
     )
 }
 
-fn handle(s: &mut Drive, r: Request<Bytes>) -> Reply {
+pub(super) fn handle(s: &mut Drive, r: Request<Bytes>) -> Reply {
     assert_eq!(r.version(), Version::HTTP_2);
     let path = r.uri().path();
     if r.uri().host() == Some("media.test") {
@@ -321,7 +321,14 @@ async fn delayed_head_does_not_serialize_drive_uploads_or_reorder_delivery() {
 }
 
 async fn setup(cfg: Config) -> (Arc<DriveStorage>, Arc<Mutex<Drive>>) {
-    let (memory, state) = mock(cfg.clone(), true, handle).await;
+    setup_with_delay(cfg, |_| Duration::ZERO).await
+}
+
+pub(super) async fn setup_with_delay(
+    cfg: Config,
+    delay: fn(&Request<Bytes>) -> Duration,
+) -> (Arc<DriveStorage>, Arc<Mutex<Drive>>) {
+    let (memory, state) = mock_with_delay(cfg.clone(), true, handle, delay).await;
     let store = Settings::parse(cfg)
         .unwrap()
         .open(memory, None)
@@ -634,7 +641,7 @@ async fn wrong_parent_name_or_type_never_authorizes_read_or_patch() {
             .unwrap()
             .files
             .insert("slot".into(), (meta, Bytes::new()));
-        assert!(store.read(&binding).await.is_err());
+        assert!(store.read_slot(&binding, false).await.is_err());
         assert!(
             store
                 .write(&binding, true, json!({"description":"x"}), None)
@@ -676,13 +683,21 @@ async fn range_resume_tags_and_ambiguous_patch_readback() {
         .unwrap();
     state.lock().unwrap().partial = true;
     assert_eq!(
-        store.frame_media("file", &frame, data.len()).await.unwrap(),
+        store
+            .frame_media("file", &frame, data.len(), None)
+            .await
+            .unwrap(),
         data
     );
     assert_eq!(state.lock().unwrap().ranges, 1);
     assert_eq!(state.lock().unwrap().patches, 1);
     let stale = Frame { seq: 4, ..frame };
-    assert!(store.frame_media("file", &stale, data.len()).await.is_err());
+    assert!(
+        store
+            .frame_media("file", &stale, data.len(), None)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]

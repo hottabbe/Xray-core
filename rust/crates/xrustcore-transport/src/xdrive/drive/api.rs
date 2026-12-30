@@ -4,6 +4,7 @@
 use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
+use futures_util::future::BoxFuture;
 use http::{
     HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri,
     header::{AUTHORIZATION, CONTENT_TYPE, LOCATION, RETRY_AFTER},
@@ -77,6 +78,14 @@ fn quota(data: &[u8]) -> bool {
 }
 
 impl Api {
+    pub(super) async fn cooling(&self) -> bool {
+        self.clock
+            .lock()
+            .await
+            .until
+            .is_some_and(|until| until > Instant::now())
+    }
+
     pub(super) async fn new(
         memory: Arc<MemoryStreamConfig>,
         front: Option<xrustcore_net::Destination>,
@@ -256,10 +265,10 @@ impl Api {
         range_length: Option<usize>,
     ) -> Result<Response<Bytes>> {
         for _ in 0..10 {
-            let client = if range_length.is_some() || req.uri().path().starts_with("/upload/") {
-                &self.media
-            } else if req.extensions().get::<Priority>().is_some() {
+            let client = if req.extensions().get::<Priority>().is_some() {
                 &self.priority
+            } else if range_length.is_some() || req.uri().path().starts_with("/upload/") {
+                &self.media
             } else {
                 &self.client
             };
@@ -313,13 +322,45 @@ impl Api {
 
     pub(super) async fn execute(
         &self,
-        mut req: Request<Bytes>,
+        req: Request<Bytes>,
         limit: usize,
         range_length: Option<usize>,
     ) -> Result<Response<Bytes>> {
+        self.attempt(req, limit, range_length, ATTEMPTS).await
+    }
+
+    pub(super) async fn media_rescue(
+        &self,
+        mut req: Request<Bytes>,
+        limit: usize,
+        range_length: usize,
+    ) -> Result<Response<Bytes>> {
+        req.extensions_mut().insert(Priority);
+        self.attempt(req, limit, Some(range_length), 1).await
+    }
+
+    pub(super) fn attempt(
+        &self,
+        req: Request<Bytes>,
+        limit: usize,
+        range_length: Option<usize>,
+        attempts: u32,
+    ) -> BoxFuture<'_, Result<Response<Bytes>>> {
+        // A Drive dial can hold a mutation, its exact probe and W1 together.
+        // Keep HTTP/TLS state out of all the enclosing futures.
+        Box::pin(self.execute_attempts(req, limit, range_length, attempts))
+    }
+
+    async fn execute_attempts(
+        &self,
+        mut req: Request<Bytes>,
+        limit: usize,
+        range_length: Option<usize>,
+        attempts: u32,
+    ) -> Result<Response<Bytes>> {
         let read = req.method() == Method::GET;
         let mut unauthorized = false;
-        for attempt in 0..ATTEMPTS {
+        for attempt in 0..attempts {
             let token = self.token().await?;
             self.pace(req.method()).await;
             if token.expires <= Instant::now()
@@ -329,7 +370,7 @@ impl Api {
             }
             req.headers_mut()
                 .insert(AUTHORIZATION, token.authorization.clone());
-            let error = match self.exchange(req.clone(), limit, range_length).await {
+            let error = match Box::pin(self.exchange(req.clone(), limit, range_length)).await {
                 Err(e) if read && service::transient(&e) => e,
                 Err(e) => return Err(e),
                 Ok(r) if r.status().is_success() => return Ok(r),
@@ -358,7 +399,7 @@ impl Api {
                     error
                 }
             };
-            if attempt + 1 == ATTEMPTS {
+            if attempt + 1 == attempts {
                 return Err(error);
             }
             sleep(service::backoff(attempt)).await;

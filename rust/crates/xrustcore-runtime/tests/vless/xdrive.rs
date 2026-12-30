@@ -10,7 +10,7 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use tokio::{net::UdpSocket, time::sleep};
 use xrustcore_proto::xray::{proxy::vless, transport::internet::xdrive};
-use xrustcore_transport::SecurityType;
+use xrustcore_transport::{SecurityType, TransportError};
 
 use super::{
     Arc, AsyncReadExt, AsyncWriteExt, CancellationToken, ConfigValue, Destination, ID, JoinSet,
@@ -79,19 +79,28 @@ async fn round_trip_large(stream: TcpStream, payload: &[u8]) {
 #[tokio::test]
 #[ignore = "requires XRUSTCORE_GO_XRAY=/path/to/xray"]
 async fn local_go_interop_both_directions() {
+    let root = tempfile::tempdir().unwrap();
+    go_interop(|| {
+        let folder = tempfile::tempdir_in(root.path()).unwrap().keep();
+        storage(json!({
+            "service":"local", "remoteFolder":folder, "segmentBytes":32768,
+            "flushIntervalMs":5, "pollIntervalMs":10, "maxPollIntervalMs":60,
+            "concurrency":6, "sessionTtlSeconds":10, "eagerWindowMs":350,
+            "holeTimeoutMs":4000, "xmux":{"maxConnections":2,"cMaxReuseTimes":"4-8"}
+        }))
+    })
+    .await;
+}
+
+#[cfg(unix)]
+async fn go_interop(stream: impl Fn() -> Value) {
     use std::{process::Stdio, time::Duration};
     use tokio::process::Command;
 
     timeout(Duration::from_secs(30), async {
         let exe = std::env::var_os("XRUSTCORE_GO_XRAY").expect("set XRUSTCORE_GO_XRAY");
         for go_server in [false, true] {
-            let root = tempfile::tempdir().unwrap();
-            let stream = storage(json!({
-                "service":"local", "remoteFolder":root.path(), "segmentBytes":32768,
-                "flushIntervalMs":5, "pollIntervalMs":10, "maxPollIntervalMs":60,
-                "concurrency":6, "sessionTtlSeconds":10, "eagerWindowMs":350,
-                "holeTimeoutMs":4000, "xmux":{"maxConnections":2,"cMaxReuseTimes":"4-8"}
-            }));
+            let stream = stream();
             let server = remote(stream.clone());
             let client = json!({
                 "inbounds":[inbound("front", "socks")], "outbounds":[tunnel(stream)]
@@ -417,6 +426,14 @@ async fn with_object_server<T>(
     identity: Option<&rcgen::CertifiedKey<rcgen::KeyPair>>,
     run: impl AsyncFnOnce(std::net::SocketAddr, Arc<Mutex<Objects>>) -> T,
 ) -> T {
+    with_storage_server(identity, object_request, run).await
+}
+
+async fn with_storage_server<T, S: Default + Send + 'static>(
+    identity: Option<&rcgen::CertifiedKey<rcgen::KeyPair>>,
+    handle: fn(&Mutex<S>, Request<Bytes>) -> Response<Bytes>,
+    run: impl AsyncFnOnce(std::net::SocketAddr, Arc<Mutex<S>>) -> T,
+) -> T {
     let mut memory = MemoryStreamConfig::default();
     if let Some(identity) = identity {
         memory.security_type = SecurityType::Tls;
@@ -442,7 +459,7 @@ async fn with_object_server<T>(
     let StreamAddr::Ip(addr) = *listener.local_addr() else {
         unreachable!()
     };
-    let objects = Arc::new(Mutex::new(Objects::default()));
+    let objects = Arc::new(Mutex::new(S::default()));
     let serve = async {
         let mut connections = JoinSet::new();
         loop {
@@ -451,14 +468,22 @@ async fn with_object_server<T>(
                 () = cancel.cancelled() => break,
                 Some(result) = connections.join_next(), if !connections.is_empty() => result.unwrap(),
                 stream = listener.accept() => {
-                    let stream = stream.unwrap();
+                    let stream = match stream {
+                        Ok(stream) => stream,
+                        // Rollback can cancel the client's connection before
+                        // its TLS handshake finishes.
+                        Err(TransportError::TlsHandshake(err))
+                            if matches!(err.kind(), std::io::ErrorKind::UnexpectedEof
+                                | std::io::ErrorKind::ConnectionReset) => continue,
+                        Err(err) => panic!("storage accept: {err}"),
+                    };
                     let objects = objects.clone();
                     connections.spawn(async move {
                         let service = service_fn(|request: Request<Incoming>| async {
                             let (parts, body) = request.into_parts();
                             let body = body.collect().await.unwrap().to_bytes();
                             Ok::<_, Infallible>(
-                                object_request(&objects, Request::from_parts(parts, body)).map(Full::new)
+                                handle(&objects, Request::from_parts(parts, body)).map(Full::new)
                             )
                         });
                         let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), service).await;
@@ -477,7 +502,7 @@ async fn with_object_server<T>(
         cancel.cancel();
         result
     };
-    tokio::join!(serve, test).1
+    tokio::join!(serve, Box::pin(test)).1
 }
 
 fn template(base: &str) -> Value {
@@ -490,6 +515,287 @@ fn template(base: &str) -> Value {
             "list":{"url":format!("{base}/list/{{prefix}}"),"namesRegex":r#""key":"([^"]+)""#}
         }
     }))
+}
+
+#[derive(Default)]
+struct DriveObjects {
+    files: BTreeMap<String, (Value, Bytes)>,
+    ids: usize,
+    lists: usize,
+    media_puts: usize,
+    media_gets: usize,
+    claims: usize,
+}
+
+fn drive_request(objects: &Mutex<DriveObjects>, req: Request<Bytes>) -> Response<Bytes> {
+    let path = req.uri().path();
+    let json_response = |value: Value| {
+        Response::builder()
+            .header("date", "Wed, 01 Jan 2025 00:00:00 GMT")
+            .body(Bytes::from(value.to_string()))
+            .unwrap()
+    };
+    let status = |code| Response::builder().status(code).body(Bytes::new()).unwrap();
+    if path == "/token" {
+        assert_eq!(req.headers()["host"], "oauth2.googleapis.com");
+        assert_eq!(req.method(), Method::POST);
+        let mut fields = std::str::from_utf8(req.body())
+            .unwrap()
+            .split('&')
+            .collect::<Vec<_>>();
+        fields.sort_unstable();
+        assert_eq!(
+            fields,
+            [
+                "client_id=test-client",
+                "client_secret=test-secret",
+                "grant_type=refresh_token",
+                "refresh_token=test-refresh"
+            ]
+        );
+        return json_response(json!({"access_token":"mock-access","expires_in":3600}));
+    }
+    assert_eq!(req.headers()["host"], "www.googleapis.com");
+    assert_eq!(req.headers()["authorization"], "Bearer mock-access");
+    let query = |key| {
+        req.uri()
+            .query()
+            .unwrap_or_default()
+            .split('&')
+            .find_map(|pair| {
+                let (name, value) = pair.split_once('=')?;
+                (key == name).then_some(value)
+            })
+    };
+    let mut store = objects.lock().unwrap();
+    if path == "/drive/v3/files/generateIds" {
+        assert_eq!(req.method(), Method::GET);
+        assert_eq!(query("space"), Some("drive"));
+        let count = query("count").unwrap().parse::<usize>().unwrap();
+        let ids = (store.ids..store.ids + count)
+            .map(|id| format!("mock-drive-id-{id:016}"))
+            .collect::<Vec<_>>();
+        store.ids += count;
+        return json_response(json!({"ids":ids}));
+    }
+    let id = path
+        .strip_prefix("/upload")
+        .unwrap_or(path)
+        .strip_prefix("/drive/v3/files")
+        .unwrap()
+        .trim_start_matches('/');
+    match *req.method() {
+        Method::GET if id.is_empty() => {
+            store.lists += 1;
+            let filter = query("q").unwrap();
+            assert!(filter.starts_with("%27mock-folder%27+in+parents"));
+            let operand = |op| {
+                filter
+                    .split_once(op)
+                    .map(|(_, tail)| tail.split_once("%27").unwrap().0.replace("%7E", "~"))
+            };
+            let prefix = operand("name+contains+%27");
+            let exact = operand("name+%3D+%27");
+            let files = store
+                .files
+                .values()
+                .filter_map(|(metadata, _)| {
+                    let name = metadata["name"].as_str().unwrap();
+                    (exact.as_deref() == Some(name)
+                        || prefix.as_ref().is_some_and(|p| name.starts_with(p)))
+                    .then_some(metadata)
+                })
+                .collect::<Vec<_>>();
+            json_response(json!({"files":files}))
+        }
+        Method::GET => {
+            if query("alt") == Some("media") {
+                store.media_gets += 1;
+            }
+            let Some((metadata, data)) = store.files.get(id) else {
+                return status(404);
+            };
+            if query("alt") == Some("media") {
+                // Drive is allowed to ignore Range and return the entire generation.
+                Response::new(data.clone())
+            } else {
+                json_response(metadata.clone())
+            }
+        }
+        Method::POST | Method::PATCH => {
+            let content_type = req.headers()["content-type"].to_str().unwrap();
+            let (mut metadata, media) = if let Some(boundary) =
+                content_type.strip_prefix("multipart/related; boundary=")
+            {
+                assert_eq!(query("uploadType"), Some("multipart"));
+                let start = format!(
+                    "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"
+                );
+                let part =
+                    format!("\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n");
+                let end = format!("\r\n--{boundary}--\r\n");
+                let body = req
+                    .body()
+                    .strip_prefix(start.as_bytes())
+                    .unwrap()
+                    .strip_suffix(end.as_bytes())
+                    .unwrap();
+                let split = body
+                    .windows(part.len())
+                    .position(|v| v == part.as_bytes())
+                    .unwrap();
+                store.media_puts += 1;
+                (
+                    serde_json::from_slice::<Value>(&body[..split]).unwrap(),
+                    Some(Bytes::copy_from_slice(&body[split + part.len()..])),
+                )
+            } else {
+                assert_eq!(content_type, "application/json");
+                (serde_json::from_slice(req.body()).unwrap(), None)
+            };
+            if req.method() == Method::POST {
+                let id = metadata["id"].as_str().unwrap().to_owned();
+                if store.files.contains_key(&id) {
+                    return status(409);
+                }
+                assert_eq!(metadata["parents"], json!(["mock-folder"]));
+                if metadata["properties"]["xdriveAccepted"].is_string() {
+                    store.claims += 1;
+                }
+                metadata["createdTime"] = json!("2025-01-01T00:00:00Z");
+                store
+                    .files
+                    .insert(id.clone(), (metadata, media.unwrap_or_default()));
+                json_response(json!({"id":id}))
+            } else {
+                let Some((stored, data)) = store.files.get_mut(id) else {
+                    return status(404);
+                };
+                stored
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(metadata.as_object_mut().unwrap().clone());
+                if let Some(media) = media {
+                    *data = media;
+                }
+                json_response(json!({"id":id}))
+            }
+        }
+        Method::DELETE => {
+            if store.files.remove(id).is_some() {
+                status(204)
+            } else {
+                status(404)
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn drive_identity() -> rcgen::CertifiedKey<rcgen::KeyPair> {
+    rcgen::generate_simple_self_signed(vec![
+        "www.googleapis.com".into(),
+        "oauth2.googleapis.com".into(),
+    ])
+    .unwrap()
+}
+
+fn drive_stream(
+    addr: std::net::SocketAddr,
+    identity: &rcgen::CertifiedKey<rcgen::KeyPair>,
+) -> Value {
+    let mut stream = storage(json!({
+        "service":"google-drive","remoteFolder":"mock-folder",
+        "secrets":["test-client","test-secret","test-refresh"],"segmentBytes":262144,
+        "maxPollIntervalMs":75,"eagerWindowMs":1200,"sessionTtlSeconds":4,
+        "xmux":{"maxConnections":2}
+    }));
+    stream["address"] = json!(addr.ip().to_string());
+    stream["port"] = json!(addr.port());
+    stream["security"] = json!("tls");
+    stream["tlsSettings"] = json!({
+        "alpn":["http/1.1"],"disableSystemRoot":true,
+        "certificates":[{"usage":"verify", "certificate":identity.cert.pem().lines().collect::<Vec<_>>()}]
+    });
+    stream
+}
+
+#[tokio::test]
+async fn drive_mock_tls_vless_round_trip_and_bind_rollback() {
+    let identity = drive_identity();
+    timeout(
+        Duration::from_secs(30),
+        with_storage_server(Some(&identity), drive_request, async |addr, objects| {
+            let stream = drive_stream(addr, &identity);
+            let config = remote(stream.clone());
+            let held = listener().await;
+            let mut broken = config.clone();
+            let mut front = inbound("blocked", "socks");
+            front["port"] = json!(held.local_addr().unwrap().port());
+            broken["inbounds"].as_array_mut().unwrap().push(front);
+            let broken = runtime(broken);
+            assert!(broken.start().await.is_err());
+            assert!(broken.local_addrs().is_empty());
+            let polls = objects.lock().unwrap().lists;
+            sleep(Duration::from_millis(200)).await;
+            assert_eq!(objects.lock().unwrap().lists, polls);
+
+            let server = runtime(config.clone());
+            let client = runtime(json!({
+                "inbounds":[inbound("front", "socks")], "outbounds":[tunnel(stream)]
+            }));
+            server.start().await.unwrap();
+            client.start().await.unwrap();
+            let proxy = client.local_addrs()[0].addr;
+            let origin = listener().await;
+            let target: Destination = origin.local_addr().unwrap().to_string().parse().unwrap();
+            let transfer =
+                futures_util::future::join_all([17, 650_019, 820_073].into_iter().map(|size| {
+                    let target = target.clone();
+                    async move {
+                        let (client, reply) = socks_dial(proxy, target).await;
+                        assert_eq!(reply, Socks5ReplyCode::Success);
+                        let payload: Vec<u8> = (0..251).cycle().take(size).collect();
+                        round_trip_large(client, &payload).await;
+                    }
+                }));
+            tokio::join!(echo(origin, 3), transfer);
+            client.shutdown().await.unwrap();
+            server.shutdown().await.unwrap();
+            {
+                let mut state = objects.lock().unwrap();
+                assert!(state.claims > 0 && state.media_puts > 2 && state.media_gets > 2);
+                for (metadata, _) in state.files.values_mut() {
+                    metadata["createdTime"] = json!("2024-12-01T00:00:00Z");
+                }
+            }
+            let collector = runtime(config);
+            collector.start().await.unwrap();
+            while !objects.lock().unwrap().files.is_empty() {
+                sleep(Duration::from_millis(50)).await;
+            }
+            collector.shutdown().await.unwrap();
+        }),
+    )
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires XRUSTCORE_GO_XRAY=/path/to/xray"]
+async fn drive_mock_go_interop_both_directions() {
+    let identity = drive_identity();
+    timeout(
+        Duration::from_secs(40),
+        with_storage_server(Some(&identity), drive_request, async |addr, objects| {
+            Box::pin(go_interop(|| drive_stream(addr, &identity))).await;
+            let state = objects.lock().unwrap();
+            assert!(state.claims >= 2 && state.media_puts > 2 && state.media_gets > 2);
+        }),
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
