@@ -3137,6 +3137,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "xrustcore-tun"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "thiserror",
+ "tokio",
+ "xrustcore-util",
+]
+
+[[package]]
 name = "xrustcore-util"
 version = "0.1.0"
 dependencies = [
