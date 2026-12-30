@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, convert::Infallible, sync::Mutex, time::Duratio
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::{
-    body::{Bytes, Incoming},
+    body::{Buf, Bytes, Incoming},
     server::conn::http1,
     service::service_fn,
 };
@@ -54,6 +54,131 @@ fn storage(settings: Value) -> Value {
         .unwrap()
         .extend(settings.as_object().unwrap().clone());
     stream
+}
+
+async fn round_trip_large(stream: TcpStream, payload: &[u8]) {
+    let (mut reader, mut writer) = stream.into_split();
+    let mut response = vec![0; payload.len()];
+    tokio::join!(
+        async {
+            writer.write_all(payload).await.unwrap();
+            writer.flush().await.unwrap();
+        },
+        async {
+            reader.read_exact(&mut response).await.unwrap();
+        }
+    );
+    assert_eq!(response, payload);
+    writer.shutdown().await.unwrap();
+    response.clear();
+    reader.read_to_end(&mut response).await.unwrap();
+    assert_eq!(response, b"!");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires XRUSTCORE_GO_XRAY=/path/to/xray"]
+async fn local_go_interop_both_directions() {
+    use std::{process::Stdio, time::Duration};
+    use tokio::process::Command;
+
+    timeout(Duration::from_secs(30), async {
+        let exe = std::env::var_os("XRUSTCORE_GO_XRAY").expect("set XRUSTCORE_GO_XRAY");
+        for go_server in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let stream = storage(json!({
+                "service":"local", "remoteFolder":root.path(), "segmentBytes":32768,
+                "flushIntervalMs":5, "pollIntervalMs":10, "maxPollIntervalMs":60,
+                "concurrency":6, "sessionTtlSeconds":10, "eagerWindowMs":350,
+                "holeTimeoutMs":4000, "xmux":{"maxConnections":2,"cMaxReuseTimes":"4-8"}
+            }));
+            let server = remote(stream.clone());
+            let client = json!({
+                "inbounds":[inbound("front", "socks")], "outbounds":[tunnel(stream)]
+            });
+            let ready = listener().await.local_addr().unwrap();
+            let mut go_config = if go_server {
+                server.clone()
+            } else {
+                client.clone()
+            };
+            if go_server {
+                go_config["outbounds"][0]["settings"] = json!({
+                    "firewall":[{"action":"allow","ip":["127.0.0.1/32"]}]
+                });
+                go_config["inbounds"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(inbound("ready", "socks"));
+            }
+            go_config["inbounds"][usize::from(go_server)]["port"] = json!(ready.port());
+            let mut go = Command::new(&exe)
+                .args(["run", "-c", "stdin:"])
+                .stdin(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            go.stdin
+                .take()
+                .unwrap()
+                .write_all(go_config.to_string().as_bytes())
+                .await
+                .unwrap();
+            loop {
+                assert!(
+                    go.try_wait().unwrap().is_none(),
+                    "Go Xray exited before readiness"
+                );
+                if TcpStream::connect(ready).await.is_ok() {
+                    break;
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+            let rust = runtime(if go_server { client } else { server });
+            rust.start().await.unwrap();
+            let proxy = if go_server {
+                rust.local_addrs()[0].addr
+            } else {
+                ready
+            };
+            let origin = listener().await;
+            let target: Destination = origin.local_addr().unwrap().to_string().parse().unwrap();
+            let exercise = futures_util::future::join_all((0..2).map(|i| {
+                let target = target.clone();
+                async move {
+                    let (mut client, reply) = socks_dial(proxy, target).await;
+                    assert_eq!(reply, Socks5ReplyCode::Success, "Go server: {go_server}");
+                    let mut banner = [0; 6];
+                    client.read_exact(&mut banner).await.unwrap();
+                    assert_eq!(&banner, b"ready!");
+                    let payload: Vec<u8> = (0..251).cycle().take(400_019 + 8 * i).collect();
+                    let mut received = vec![0; payload.len()];
+                    let (mut reader, mut writer) = client.into_split();
+                    tokio::join!(async { writer.write_all(&payload).await.unwrap() }, async {
+                        reader.read_exact(&mut received).await.unwrap()
+                    },);
+                    assert_eq!(received, payload);
+                }
+            }));
+            let serve = async {
+                let mut tasks = JoinSet::new();
+                for _ in 0..2 {
+                    let (mut socket, _) = origin.accept().await.unwrap();
+                    tasks.spawn(async move {
+                        socket.write_all(b"ready!").await.unwrap();
+                        let (mut reader, mut writer) = socket.split();
+                        tokio::io::copy(&mut reader, &mut writer).await.unwrap();
+                    });
+                }
+                tasks.join_all().await;
+            };
+            tokio::join!(serve, exercise);
+            rust.shutdown().await.unwrap();
+            go.kill().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[cfg(unix)]
@@ -188,14 +313,11 @@ async fn local_storage_bind_rollback_and_missing_listener() {
 struct Objects {
     values: BTreeMap<String, Bytes>,
     signed_puts: usize,
+    allow_s3: bool,
 }
 
-async fn object_request(
-    objects: Arc<Mutex<Objects>>,
-    req: Request<Incoming>,
-) -> Response<Full<Bytes>> {
+fn object_request(objects: &Mutex<Objects>, req: Request<Bytes>) -> Response<Bytes> {
     let (parts, body) = req.into_parts();
-    let body = body.collect().await.unwrap().to_bytes();
     let mut objects = objects.lock().unwrap();
     let path = parts.uri.path();
     let (code, body) = if let Some(key) = path.strip_prefix("/objects/") {
@@ -223,8 +345,6 @@ async fn object_request(
             .collect::<Vec<_>>();
         (StatusCode::OK, json!(names).to_string().into())
     } else {
-        // S3 requests come through a resolved TCP front with their original Host.
-        assert_eq!(parts.method, Method::PUT);
         assert_eq!(parts.headers["host"], "s3.example.test");
         assert!(
             parts.headers["authorization"]
@@ -232,14 +352,65 @@ async fn object_request(
                 .unwrap()
                 .starts_with("AWS4-HMAC-SHA256 ")
         );
-        assert!(path.starts_with("/bucket/prefix/sessions/"));
-        objects.signed_puts += 1;
-        (StatusCode::FORBIDDEN, Bytes::new())
+        if parts.method == Method::PUT {
+            objects.signed_puts += 1;
+        }
+        if objects.allow_s3 {
+            match parts.method {
+                Method::GET if path == "/bucket/" => {
+                    let query = parts.uri.query().unwrap();
+                    assert!(query.contains("list-type=2"));
+                    let prefix = query
+                        .split('&')
+                        .find_map(|p| p.strip_prefix("prefix="))
+                        .unwrap()
+                        .replace("%2F", "/");
+                    let children = query.contains("delimiter=%2F");
+                    let mut xml = String::from("<ListBucketResult>");
+                    for key in objects.values.keys().filter(|k| k.starts_with(&prefix)) {
+                        if let Some((dir, _)) = key[prefix.len()..].split_once('/')
+                            && children
+                        {
+                            xml.push_str(&format!(
+                                "<CommonPrefixes><Prefix>{prefix}{dir}/</Prefix></CommonPrefixes>"
+                            ));
+                        } else {
+                            xml.push_str(&format!("<Contents><Key>{key}</Key></Contents>"));
+                        }
+                    }
+                    xml.push_str("</ListBucketResult>");
+                    (StatusCode::OK, xml.into())
+                }
+                Method::PUT => {
+                    objects
+                        .values
+                        .insert(path.strip_prefix("/bucket/").unwrap().to_owned(), body);
+                    (StatusCode::OK, Bytes::new())
+                }
+                Method::GET => {
+                    let key = path.strip_prefix("/bucket/").unwrap();
+                    objects
+                        .values
+                        .get(key)
+                        .map_or((StatusCode::NOT_FOUND, Bytes::new()), |data| {
+                            (StatusCode::OK, data.clone())
+                        })
+                }
+                Method::DELETE => {
+                    objects
+                        .values
+                        .remove(path.strip_prefix("/bucket/").unwrap());
+                    (StatusCode::NO_CONTENT, Bytes::new())
+                }
+                _ => unreachable!(),
+            }
+        } else {
+            assert_eq!(parts.method, Method::PUT);
+            assert!(path.starts_with("/bucket/prefix/sessions/"));
+            (StatusCode::FORBIDDEN, Bytes::new())
+        }
     };
-    Response::builder()
-        .status(code)
-        .body(Full::new(body))
-        .unwrap()
+    Response::builder().status(code).body(body).unwrap()
 }
 
 async fn with_object_server<T>(
@@ -283,8 +454,12 @@ async fn with_object_server<T>(
                     let stream = stream.unwrap();
                     let objects = objects.clone();
                     connections.spawn(async move {
-                        let service = service_fn(|request| async {
-                            Ok::<_, Infallible>(object_request(objects.clone(), request).await)
+                        let service = service_fn(|request: Request<Incoming>| async {
+                            let (parts, body) = request.into_parts();
+                            let body = body.collect().await.unwrap().to_bytes();
+                            Ok::<_, Infallible>(
+                                object_request(&objects, Request::from_parts(parts, body)).map(Full::new)
+                            )
                         });
                         let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), service).await;
                     });
@@ -318,6 +493,122 @@ fn template(base: &str) -> Value {
 }
 
 #[tokio::test]
+async fn encrypted_vless_xdrive_template_uses_h3_storage() {
+    timeout(Duration::from_secs(25), async {
+        let pair = identity();
+        #[allow(deprecated, reason = "The XDrive TLS client uses the classical ring provider")]
+        let provider = rustls::crypto::ring::default_provider();
+        let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13]).unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![pair.cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(pair.signing_key.serialize_der()).into(),
+            ).unwrap();
+        server.alpn_protocols = vec![b"h3".to_vec()];
+        let socket = quinn::Endpoint::server(
+            quinn::ServerConfig::with_crypto(Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(server).unwrap())),
+            "127.0.0.1:0".parse().unwrap(),
+        ).unwrap();
+        let addr = socket.local_addr().unwrap();
+        let mut stream = template(&format!("https://{NAME}"));
+        stream["address"] = json!(addr.ip().to_string());
+        stream["port"] = json!(addr.port());
+        stream["security"] = json!("tls");
+        stream["tlsSettings"] = json!({
+            "alpn":["h3"], "disableSystemRoot":true,
+            "certificates":[{"usage":"verify", "certificate":pair.cert.pem().lines().collect::<Vec<_>>()}]
+        });
+        let xdrive = &mut stream["xdriveSettings"];
+        xdrive["segmentBytes"] = json!(65536);
+        xdrive["pollIntervalMs"] = json!(15);
+        xdrive["maxPollIntervalMs"] = json!(50);
+        xdrive["holeTimeoutMs"] = json!(4000);
+        xdrive["xmux"] = json!({"maxConnections":2, "hMaxRequestTimes":1000});
+        let remote = runtime(remote(stream.clone()));
+        let front = runtime(json!({
+            "inbounds":[inbound("socks","socks")], "outbounds":[tunnel(stream)]
+        }));
+        let objects = Arc::new(Mutex::new(Objects::default()));
+        let serve = async {
+            let mut connections = JoinSet::new();
+            loop {
+                tokio::select! {
+                    Some(done) = connections.join_next(), if !connections.is_empty() => done.unwrap(),
+                    incoming = socket.accept() => match incoming {
+                        None => break,
+                        Some(incoming) => {
+                            let objects = objects.clone();
+                            connections.spawn(async move {
+                                let Ok(conn) = incoming.await else { return };
+                                let mut h3 = h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(conn)).await.unwrap();
+                                let mut jobs = JoinSet::new();
+                                loop {
+                                    tokio::select! {
+                                        result = h3.accept() => match result {
+                                            Ok(Some(resolver)) => {
+                                                let objects = objects.clone();
+                                                jobs.spawn(async move {
+                                                    let (req, mut stream) = resolver.resolve_request().await?;
+                                                    assert_eq!(req.uri().host(), Some(NAME));
+                                                    let (parts, ()) = req.into_parts();
+                                                    let mut body = Vec::new();
+                                                    while let Some(mut chunk) = stream.recv_data().await? {
+                                                        let start = body.len();
+                                                        body.resize(start + chunk.remaining(), 0);
+                                                        chunk.copy_to_slice(&mut body[start..]);
+                                                    }
+                                                    let (parts, data) = object_request(&objects, Request::from_parts(parts, body.into())).into_parts();
+                                                    stream.send_response(Response::from_parts(parts, ())).await?;
+                                                    if !data.is_empty() {
+                                                        stream.send_data(data).await?;
+                                                    }
+                                                    stream.finish().await
+                                                });
+                                            }
+                                            _ => break,
+                                        },
+                                        Some(done) = jobs.join_next(), if !jobs.is_empty() => { let _ = done.unwrap(); }
+                                    }
+                                }
+                                while let Some(done) = jobs.join_next().await {
+                                    let _ = done.unwrap();
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+            while let Some(done) = connections.join_next().await {
+                done.unwrap();
+            }
+        };
+        let run = async {
+            remote.start().await.unwrap();
+            front.start().await.unwrap();
+            let proxy = front.local_addrs()[0].addr;
+            let origin = listener().await;
+            let target: Destination = origin.local_addr().unwrap().to_string().parse().unwrap();
+            let exercise = futures_util::future::join_all((0..2).map(|i| {
+                let target = target.clone();
+                async move {
+                    let (client, reply) = socks_dial(proxy, target).await;
+                    assert_eq!(reply, Socks5ReplyCode::Success);
+                    let payload: Vec<u8> = (0..251).cycle().take((128 << 10) + i * 19).collect();
+                    round_trip_large(client, &payload).await;
+                }
+            }));
+            timeout(Duration::from_secs(18), async { tokio::join!(echo(origin, 2), exercise) })
+                .await.expect("VLESS transfer over template H3");
+            front.shutdown().await.unwrap();
+            remote.shutdown().await.unwrap();
+            socket.close(0u32.into(), b"test complete");
+        };
+        tokio::join!(serve, run);
+        socket.wait_idle().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn https_template_carries_socks_and_http_connect_with_routing_and_xudp() {
     timeout(LIMIT, async {
         let key = identity();
@@ -327,8 +618,12 @@ async fn https_template_carries_socks_and_http_connect_with_routing_and_xudp() {
             stream["port"] = json!(addr.port());
             stream["security"] = json!("tls");
             stream["tlsSettings"] = json!({
-                "alpn":["http/1.1"], "disableSystemRoot":true,
+                "alpn":["h3","http/1.1"], "disableSystemRoot":true,
                 "certificates":[{"usage":"verify", "certificate":key.cert.pem().lines().collect::<Vec<_>>()}]
+            });
+            stream["finalmask"] = json!({"quicParams":{"congestion":"reno"}});
+            stream["xdriveSettings"]["xmux"] = json!({
+                "maxConnections":2, "cMaxReuseTimes":"4-8", "hMaxRequestTimes":80
             });
             let mut config = remote(stream.clone());
             config["inbounds"][0]["port"] = json!(addr.port()); // Already held by the mock.
@@ -395,6 +690,68 @@ async fn https_template_carries_socks_and_http_connect_with_routing_and_xudp() {
             UdpSocket::bind(addresses[2].addr).await.unwrap();
         }).await;
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn s3_mock_vless_round_trip_through_xmux_and_wal_cleanup() {
+    timeout(
+        Duration::from_secs(25),
+        with_object_server(None, async |addr, objects| {
+            objects.lock().unwrap().allow_s3 = true;
+            let mut stream = storage(json!({
+                "service":"s3", "remoteFolder":"prefix", "secrets":["test-key","test-secret"],
+                "segmentBytes":65536,"pollIntervalMs":15,"maxPollIntervalMs":50,"holeTimeoutMs":4000,
+                "s3":{"endpoint":"http://s3.example.test","bucket":"bucket","region":"test-region"},
+                "xmux":{"maxConcurrency":2,"hMaxRequestTimes":"400-600","hKeepAlivePeriod":-1}
+            }));
+            stream["address"] = json!(addr.ip().to_string());
+            stream["port"] = json!(addr.port());
+            let server_config = remote(stream.clone());
+            let server = runtime(server_config.clone());
+            let client = runtime(json!({
+                "inbounds":[inbound("front", "socks")], "outbounds":[tunnel(stream)]
+            }));
+            server.start().await.unwrap();
+            client.start().await.unwrap();
+            let proxy = client.local_addrs()[0].addr;
+            let origin = listener().await;
+            let target: Destination = origin.local_addr().unwrap().to_string().parse().unwrap();
+            let exercise = futures_util::future::join_all((0..3).map(|i| {
+                let target = target.clone();
+                async move {
+                    let (client, reply) = socks_dial(proxy, target).await;
+                    assert_eq!(reply, Socks5ReplyCode::Success);
+                    let payload: Vec<u8> = (0..251).cycle().take(180_003 + i * 19).collect();
+                    round_trip_large(client, &payload).await;
+                }
+            }));
+            timeout(Duration::from_secs(18), async {
+                tokio::join!(echo(origin, 3), exercise)
+            })
+            .await
+            .expect("VLESS transfer over S3");
+            client.shutdown().await.unwrap();
+            server.shutdown().await.unwrap();
+            // Owner cancellation can interrupt END publication on a warm
+            // VLESS carrier. A new listener must collect the abandoned WAL.
+            let server = runtime(server_config);
+            server.start().await.unwrap();
+            loop {
+                let empty = {
+                    let state = objects.lock().unwrap();
+                    assert!(state.signed_puts > 16);
+                    state.values.is_empty()
+                };
+                if empty {
+                    break;
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+            server.shutdown().await.unwrap();
+        }),
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -564,12 +921,12 @@ fn xdrive_json_and_typed_settings_validation() {
     assert!(error.contains("URL"), "{error}");
     bad = template("https://example.test");
     bad["security"] = json!("tls");
-    bad["tlsSettings"] = json!({"alpn":["h3"]});
+    bad["tlsSettings"] = json!({"alpn":["h3"], "maxVersion":"1.2"});
     let error = Runtime::from_config_value(&ConfigValue::Json(remote(bad)))
         .err()
         .unwrap()
         .to_string();
-    assert!(error.contains("XDrive HTTP/3"), "{error}");
+    assert!(error.contains("TLS 1.3"), "{error}");
 
     let mut config = from_json(stream);
     // Protobuf callers also get VLESS policy checks and the default mux.
