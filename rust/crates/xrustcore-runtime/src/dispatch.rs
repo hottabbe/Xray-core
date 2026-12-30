@@ -92,6 +92,7 @@ pub(crate) enum OutboundHandler {
     Vmess(Box<VmessOutbound>),
     Trojan(Box<TrojanOutbound>),
     Hysteria(Box<HysteriaOutbound>),
+    WireGuard(Box<crate::wireguard::Client>),
     Shadowsocks(Box<ShadowsocksOutbound>),
     Proxy(Box<ProxyOutbound>),
     Dns(Arc<DnsOutbound>),
@@ -651,6 +652,7 @@ pub(crate) struct Dispatcher {
     fast_dial: bool,
     observations: Option<Arc<ObservationStore>>,
     pub(crate) transports: TransportRegistry,
+    pub(crate) cancel: CancellationToken,
 }
 
 impl Dispatcher {
@@ -672,6 +674,7 @@ impl Dispatcher {
             fast_dial: xrustcore_net::hray_fast_dial(env),
             observations,
             transports: TransportRegistry::new(),
+            cancel: CancellationToken::new(),
         }
     }
 
@@ -751,7 +754,7 @@ impl Dispatcher {
         Some(outbound.clone())
     }
 
-    async fn resolve_endpoint(
+    pub(crate) async fn resolve_endpoint(
         &self,
         target: &Destination,
         strategy: DomainStrategy,
@@ -802,6 +805,7 @@ impl Dispatcher {
     }
 
     pub(crate) async fn shutdown(&self) {
+        self.cancel.cancel();
         for outbound in &self.routing.snapshot().outbounds {
             match &outbound.handler {
                 OutboundHandler::Vless(vless) => {
@@ -817,6 +821,7 @@ impl Dispatcher {
                         mux.shutdown().await;
                     }
                 }
+                OutboundHandler::WireGuard(client) => client.shutdown().await,
                 _ => {}
             }
         }
@@ -1295,6 +1300,15 @@ impl RoutedConnector {
                 connect_hysteria(hysteria.dial(self, false).await?, &hysteria.client, target)
                     .await?
             }
+            OutboundHandler::WireGuard(client) => {
+                let stream = client.tcp(self, target, &outbound.traffic).await?;
+                self.log(original, outbound, AccessStatus::Accepted, None);
+                return Ok(Box::new(ProxyOutboundStream {
+                    peer: Some(StreamAddr::Ip(stream.remote_addr())),
+                    local: Some(StreamAddr::Ip(stream.local_addr())),
+                    inner: xrustcore_buf::IdleTimeout::new(stream, client.idle()),
+                }));
+            }
             OutboundHandler::Vmess(vmess) => {
                 self.log(original, outbound, AccessStatus::Accepted, None);
                 if let Some(pool) = vmess.mux.as_ref().and_then(|mux| mux.tcp.as_ref()) {
@@ -1538,6 +1552,11 @@ impl RoutedConnector {
                         original,
                         outbound.traffic.clone(),
                     )))
+                }
+                OutboundHandler::WireGuard(client) => {
+                    let session = client.udp(self, target, &outbound.traffic).await?;
+                    self.log_from(&inbound, &original, outbound, AccessStatus::Accepted, None);
+                    Ok(Some(session))
                 }
                 OutboundHandler::Vless(vless) if vless.flow.is_vision() => {
                     let flow =

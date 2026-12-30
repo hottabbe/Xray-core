@@ -149,7 +149,20 @@ pub(super) fn wireguard(s: Settings, is_client: bool) -> Result<TypedMessage> {
         });
     let mut peers = Vec::new();
     let mut users = Vec::new();
-    for peer in s.list("peers")? {
+    let peer_list = if !is_client && s.field("users").is_some() {
+        if s.field("peers").is_some() {
+            return Err(invalid(
+                "WireGuard inbound cannot specify both peers and users",
+            ));
+        }
+        s.list("users")?
+    } else {
+        if is_client && s.field("users").is_some() {
+            return Err(invalid("WireGuard outbound requires peers, not users"));
+        }
+        s.list("peers")?
+    };
+    for peer in peer_list {
         let cfg = wireguard::PeerConfig {
             public_key: wg_key(peer.text("publicKey")?)?,
             pre_shared_key: wg_key(peer.text("preSharedKey")?)?,
@@ -176,7 +189,7 @@ pub(super) fn wireguard(s: Settings, is_client: bool) -> Result<TypedMessage> {
     if !matches!(reserved.len(), 0 | 3) {
         return Err(invalid("\"reserved\" should be empty or 3 bytes"));
     }
-    Ok(TypedMessage::pack(&wireguard::DeviceConfig {
+    let config = wireguard::DeviceConfig {
         secret_key,
         endpoint,
         peers,
@@ -189,7 +202,11 @@ pub(super) fn wireguard(s: Settings, is_client: bool) -> Result<TypedMessage> {
         },
         no_kernel_tun: s.read("noKernelTun")?,
         dns: remote_dns(s, "WireGuard")?,
-    }))
+    };
+    xrustcore_wireguard::DeviceConfig::try_from(config.clone())
+        .and_then(xrustcore_wireguard::WireGuardDevice::new)
+        .map_err(invalid)?;
+    Ok(TypedMessage::pack(&config))
 }
 
 pub(super) fn tun(s: Settings) -> Result<TypedMessage> {

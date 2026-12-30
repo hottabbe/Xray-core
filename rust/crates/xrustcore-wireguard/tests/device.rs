@@ -100,9 +100,12 @@ fn staged_ip_confirms_keys_and_flushes_in_order() {
     assert_eq!(a.encapsulate_ip(&second, at), Ok(None));
     let response = tx(b.handle_udp_packet(addr(1), &init.bytes, at).unwrap());
     // Responder is receive-only until the first authenticated transport.
+    assert!(!b.session_ready(key(1), at));
+    assert!(!a.session_ready(key(2), at));
     let reverse = ip6(2, 1);
     assert_eq!(b.encapsulate_ip(&reverse, at), Ok(None));
     let confirm = tx(a.handle_udp_packet(addr(2), &response.bytes, at).unwrap());
+    assert!(a.session_ready(key(2), at));
     assert_eq!(confirm.bytes.len(), 32 + 32);
     assert_eq!(
         b.handle_udp_packet(addr(1), &confirm.bytes, at),
@@ -111,6 +114,7 @@ fn staged_ip_confirms_keys_and_flushes_in_order() {
             packet: first
         })
     );
+    assert!(b.session_ready(key(1), at));
     let next = a.poll_timeout(at).unwrap().unwrap();
     assert_eq!(next.bytes.len(), 32 + 48);
     assert_eq!(

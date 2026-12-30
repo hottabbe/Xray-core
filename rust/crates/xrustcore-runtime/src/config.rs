@@ -81,6 +81,7 @@ use crate::{
     routing,
     sniff::Sniffing,
     stats::Traffic,
+    wireguard,
 };
 
 pub(crate) struct RuntimeConfig {
@@ -565,6 +566,9 @@ fn parse_inbound(
             }
             Protocol::Hysteria(Box::new(server))
         }
+        "xray.proxy.wireguard.DeviceConfig" => Protocol::WireGuard(Arc::new(
+            wireguard::Server::new(settings.unpack()?, policy)?,
+        )),
         "xray.proxy.shadowsocks.ServerConfig" => {
             let config = settings.unpack::<shadowsocks::ServerConfig>()?;
             let (tcp, udp) = shadowsocks_networks(&config.network, false)?;
@@ -633,6 +637,10 @@ fn parse_inbound(
         _ => HysteriaMode::Transport,
     };
     let stream = parse_stream(receiver.stream_settings, true, hysteria)?;
+    let wireguard = matches!(protocol, Protocol::WireGuard(_));
+    if wireguard {
+        validate_wireguard_stream(&stream)?;
+    }
     let xdrive = stream.protocol_name == "xdrive";
     if xdrive {
         let Protocol::Vless {
@@ -683,7 +691,9 @@ fn parse_inbound(
     {
         validate_vision_transport(&stream, decryption.is_some())?;
     }
-    let network = if matches!(stream.protocol_name.as_str(), "mkcp" | "hysteria") {
+    let network = if wireguard {
+        Network::Udp
+    } else if matches!(stream.protocol_name.as_str(), "mkcp" | "hysteria") {
         let (tcp, udp) = protocol.listen_networks();
         if matches!(&protocol, Protocol::Dokodemo(config) if config.udp) || (tcp && udp) {
             let name = if matches!(protocol, Protocol::Dokodemo(_)) {
@@ -705,7 +715,7 @@ fn parse_inbound(
     } else {
         Network::Tcp
     };
-    let mut ports = if xdrive_unix_name {
+    let mut ports = if xdrive_unix_name || wireguard {
         receiver.port_list.unwrap_or_default()
     } else {
         receiver.port_list.ok_or("missing listen ports")?
@@ -716,13 +726,19 @@ fn parse_inbound(
     }
     let mut endpoints = Vec::new();
     let mut seen = HashSet::new();
-    for range in ports.range {
+    // WireGuard binds the inbound Source port (the first range's From in Go).
+    let ranges = ports
+        .range
+        .into_iter()
+        .take(if wireguard { 1 } else { usize::MAX });
+    for range in ranges {
         let from = Port::try_from(range.from)?.get();
         let to = Port::try_from(range.to)?.get();
         if from > to {
             return Err(format!("invalid listen port range {from}-{to}").into());
         }
-        for port in from..=to {
+        let last = if wireguard { from } else { to };
+        for port in from..=last {
             if seen.insert(port) {
                 endpoints.push(Destination::new(network, address.clone(), Port::new(port))?);
             }
@@ -864,6 +880,15 @@ pub(crate) fn parse_outbound(
     }
     let handler = match settings.r#type.as_str() {
         "xray.proxy.freedom.Config" => parse_freedom(settings.unpack()?, socket_strategy, stream)?,
+        "xray.proxy.wireguard.DeviceConfig" => {
+            validate_wireguard_stream(&stream)?;
+            OutboundHandler::WireGuard(Box::new(wireguard::Client::new(
+                settings.unpack()?,
+                stream,
+                DomainStrategy::try_from(socket_strategy.unwrap_or_default())?,
+                policy,
+            )?))
+        }
         "xray.proxy.dns.Config" => {
             let config: xrustcore_proto::xray::proxy::dns::Config = settings.unpack()?;
             let idle = connection_idle(policy, config.user_level);
@@ -1040,6 +1065,16 @@ fn parse_proxy_outbound(
         strategy: DomainStrategy::try_from(socket_strategy.unwrap_or_default())?,
         stream: Arc::new(stream),
     })))
+}
+
+fn validate_wireguard_stream(stream: &MemoryStreamConfig) -> SettingsResult<()> {
+    if stream.protocol_name != "raw"
+        || stream.security_type != SecurityType::None
+        || !stream.finalmask.tcp.is_empty()
+    {
+        return Err("WireGuard uses UDP; configure only UDP FinalMask in streamSettings".into());
+    }
+    Ok(())
 }
 
 fn parse_freedom(

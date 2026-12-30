@@ -454,6 +454,9 @@ impl HandlerBackend for Handlers {
         if let Some(warm) = removed.as_deref().and_then(Outbound::warm) {
             warm.shutdown().await;
         }
+        if let Some(OutboundHandler::WireGuard(client)) = removed.as_deref().map(|o| &o.handler) {
+            client.shutdown().await;
+        }
         Ok(())
     }
 }

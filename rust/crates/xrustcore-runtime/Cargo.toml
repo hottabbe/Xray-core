@@ -31,7 +31,9 @@ xrustcore-proxy.workspace = true
 xrustcore-router.workspace = true
 xrustcore-session.workspace = true
 xrustcore-transport.workspace = true
+xrustcore-tun.workspace = true
 xrustcore-util.workspace = true
+xrustcore-wireguard.workspace = true
 
 [dev-dependencies]
 prost.workspace = true

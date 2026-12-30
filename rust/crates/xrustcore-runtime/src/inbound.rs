@@ -76,6 +76,7 @@ pub(crate) enum Protocol {
     Shadowsocks2022(ShadowsocksInbound<Shadowsocks2022ServerConfig>),
     Shadowsocks2022Relay(ShadowsocksInbound<Shadowsocks2022RelayConfig>),
     Dokodemo(Dokodemo),
+    WireGuard(Arc<crate::wireguard::Server>),
 }
 
 #[derive(Clone)]
@@ -98,6 +99,7 @@ impl Protocol {
             Self::Shadowsocks(config) => (config.tcp, config.udp),
             Self::Shadowsocks2022(config) => (config.tcp, config.udp),
             Self::Shadowsocks2022Relay(config) => (config.tcp, config.udp),
+            Self::WireGuard(_) => (false, true),
             _ => (true, false),
         }
     }
@@ -114,6 +116,7 @@ impl Protocol {
             Self::Shadowsocks2022(config) => config.server.handshake_timeout,
             Self::Shadowsocks2022Relay(config) => config.server.handshake_timeout,
             Self::Dokodemo(config) => config.dial_timeout,
+            Self::WireGuard(_) => Duration::ZERO,
         }
     }
 }
@@ -157,6 +160,7 @@ impl InboundConfig {
                     Protocol::Shadowsocks2022(_) => "shadowsocks-2022",
                     Protocol::Shadowsocks2022Relay(_) => "shadowsocks-2022-relay",
                     Protocol::Dokodemo(_) => "dokodemo-door",
+                    Protocol::WireGuard(_) => "wireguard",
                 }
                 .into(),
                 ..Inbound::default()
@@ -280,13 +284,24 @@ impl Listeners {
                             .is_some_and(|socket| socket.v6only),
                     };
                     let masks = inbound.stream.finalmask.udp_chain()?;
-                    let socket = options.listen_udp(&endpoint).await.map_err(|error| {
+                    let bind_error = |error: &dyn std::fmt::Display| {
                         format!(
                             "inbound {:?}: could not bind {endpoint}: {error}",
                             inbound.tag
                         )
-                    })?;
-                    let socket = masks.wrap_server(socket)?;
+                    };
+                    let socket = if matches!(protocol.as_ref(), Protocol::WireGuard(_)) {
+                        masks
+                            .listen(&options, &endpoint)
+                            .await
+                            .map_err(|error| bind_error(&error))?
+                    } else {
+                        let socket = options
+                            .listen_udp(&endpoint)
+                            .await
+                            .map_err(|error| bind_error(&error))?;
+                        masks.wrap_server(socket)?
+                    };
                     addresses.push(BoundInbound {
                         tag: inbound.tag.clone(),
                         addr: socket.local_addr()?,
@@ -328,15 +343,26 @@ impl Component for Listeners {
             None => None,
         };
         let mut listeners = Vec::new();
+        let table = dispatcher.routing.snapshot();
         let bound: SettingsResult<_> = async {
             let addresses = self.bind(&dispatcher, &mut listeners).await?;
             self.log.start()?;
+            for outbound in &table.outbounds {
+                if let crate::dispatch::OutboundHandler::WireGuard(client) = &outbound.handler {
+                    client
+                        .start(&dispatcher, &self.log, &self.cancel, &outbound.traffic)
+                        .await
+                        .map_err(|error| format!("outbound {:?}: {error}", outbound.tag))?;
+                }
+            }
             Ok(addresses)
         }
         .await;
         let addresses = match bound {
             Ok(addresses) => addresses,
             Err(error) => {
+                dispatcher.shutdown().await;
+                self.log.close();
                 for (listener, _) in listeners {
                     if let BoundListener::Stream(listener) = listener {
                         listener.close().await;
@@ -346,7 +372,6 @@ impl Component for Listeners {
             }
         };
         let mut tasks = self.tasks.lock().await;
-        let table = dispatcher.routing.snapshot();
         for outbound in &table.outbounds {
             outbound.start_warm(&dispatcher, self.log.clone());
         }
@@ -444,6 +469,11 @@ async fn serve_udp(
     cancel: CancellationToken,
 ) -> ComponentResult {
     let protocol = inbound.protocol.snapshot();
+    if let Protocol::WireGuard(server) = protocol.as_ref() {
+        return server
+            .serve(socket, inbound, dispatcher, logger, cancel)
+            .await;
+    }
     if matches!(protocol.as_ref(), Protocol::Dokodemo(_)) {
         return dokodemo::serve_udp(socket, inbound, dispatcher, logger, cancel).await;
     }
@@ -686,6 +716,7 @@ async fn serve(
                     handle_vless_with_udp(stream, connector.clone(), &server, connector.as_ref(), peer).await
                 }
                 Protocol::Dokodemo(config) => config.serve_tcp(stream, &connector).await,
+                Protocol::WireGuard(_) => Err(ProxyError::Unsupported("WireGuard stream listener")),
             }
         } => result,
     };

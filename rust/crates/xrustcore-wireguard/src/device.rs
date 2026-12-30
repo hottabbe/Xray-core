@@ -115,6 +115,13 @@ impl WireGuardDevice {
         self.peers.get(&key)?.endpoint
     }
 
+    /// Whether this peer has a confirmed key that can carry outgoing IP now.
+    pub fn session_ready(&self, key: PublicKey, now: Time) -> bool {
+        self.peers
+            .get(&key)
+            .is_some_and(|peer| peer.can_send(now.monotonic))
+    }
+
     /// Set a resolved endpoint. Authenticated packets subsequently allow roaming.
     pub fn set_endpoint(&mut self, key: PublicKey, addr: SocketAddr) -> Result<()> {
         if addr.ip().is_unspecified() || addr.port() == 0 {

@@ -20,6 +20,7 @@ mod stats;
 mod tagged;
 mod users;
 mod vless_udp;
+mod wireguard;
 
 use std::{net::SocketAddr, sync::Arc};
 
@@ -52,7 +53,7 @@ pub enum RuntimeError {
 pub struct BoundInbound {
     pub tag: String,
     pub addr: SocketAddr,
-    /// Network of the listening socket (UDP for mKCP and Hysteria streams).
+    /// Network of the listening socket (UDP for WireGuard, mKCP and Hysteria).
     pub network: Network,
 }
 

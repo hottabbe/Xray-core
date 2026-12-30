@@ -5,7 +5,7 @@ use xrustcore_proto::{
     TypedMessage,
     xray::{
         common::protocol::User,
-        proxy::{hysteria, shadowsocks, shadowsocks_2022, trojan, vless, vmess},
+        proxy::{hysteria, shadowsocks, shadowsocks_2022, trojan, vless, vmess, wireguard},
         transport::internet::hysteria as transport_hysteria,
     },
 };
@@ -37,6 +37,7 @@ impl LiveProtocol {
             Protocol::Vmess(_) => Some(settings.unpack::<vmess::inbound::Config>()?.user),
             Protocol::Trojan(_) => Some(settings.unpack::<trojan::ServerConfig>()?.users),
             Protocol::Hysteria(_) => Some(settings.unpack::<hysteria::ServerConfig>()?.users),
+            Protocol::WireGuard(_) => Some(settings.unpack::<wireguard::DeviceConfig>()?.users),
             Protocol::Shadowsocks(_) => Some(settings.unpack::<shadowsocks::ServerConfig>()?.users),
             Protocol::Shadowsocks2022(config) if config.server.is_multi_user() => Some(
                 settings
@@ -102,7 +103,7 @@ fn unsupported() -> Status {
 }
 
 fn same_email(protocol: &Protocol, user: &User, email: &str) -> bool {
-    if matches!(protocol, Protocol::Hysteria(_)) {
+    if matches!(protocol, Protocol::Hysteria(_) | Protocol::WireGuard(_)) {
         user.email == email
     } else {
         user.email.to_lowercase() == email.to_lowercase()

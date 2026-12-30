@@ -2878,6 +2878,7 @@ dependencies = [
  "xrustcore-core",
  "xrustcore-proto",
  "xrustcore-util",
+ "xrustcore-wireguard",
 ]
 
 [[package]]
@@ -3045,7 +3046,9 @@ dependencies = [
  "xrustcore-router",
  "xrustcore-session",
  "xrustcore-transport",
+ "xrustcore-tun",
  "xrustcore-util",
+ "xrustcore-wireguard",
 ]
 
 [[package]]

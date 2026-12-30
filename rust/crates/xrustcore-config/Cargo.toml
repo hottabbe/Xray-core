@@ -22,6 +22,7 @@ toml = { workspace = true, features = ["preserve_order"] }
 xrustcore-core.workspace = true
 xrustcore-proto.workspace = true
 xrustcore-util.workspace = true
+xrustcore-wireguard.workspace = true
 
 [lints]
 workspace = true

@@ -6,6 +6,10 @@ use zeroize::Zeroizing;
 
 use crate::{Error, Prefix, PresharedKey, PublicKey, Result, SecretKey, wire};
 
+// IPv4's maximum UDP payload less the WireGuard transport header and tag.
+// The socket-free device may also be used with carriers that fit larger frames.
+const MAX_PROXY_MTU: usize = 65507 - 32;
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct UserInfo {
     pub email: String,
@@ -163,18 +167,33 @@ impl TryFrom<proto::DeviceConfig> for DeviceConfig {
                 .try_into()
                 .map_err(|_| Error::Config("invalid MTU"))?;
         }
+        if cfg.mtu > MAX_PROXY_MTU {
+            return Err(Error::Config("MTU exceeds WireGuard UDP payload limit"));
+        }
+        let mut local_addresses = HashSet::new();
         cfg.local_addresses = value
             .endpoint
             .iter()
             .map(|ip| {
-                if ip.contains('/') {
-                    Ok(ip.parse::<Prefix>()?.address())
+                let address: IpAddr = if ip.contains('/') {
+                    ip.parse::<Prefix>()?.address()
                 } else {
                     ip.parse()
-                        .map_err(|_| Error::Config("invalid local address"))
+                        .map_err(|_| Error::Config("invalid local address"))?
+                };
+                if address.is_unspecified()
+                    || address.is_loopback()
+                    || address.is_multicast()
+                    || !local_addresses.insert(address)
+                {
+                    return Err(Error::Config("invalid or duplicate local address"));
                 }
+                Ok(address)
             })
             .collect::<Result<_>>()?;
+        if cfg.local_addresses.is_empty() {
+            return Err(Error::Config("missing local addresses"));
+        }
         cfg.dns = value
             .dns
             .iter()
@@ -190,26 +209,54 @@ impl TryFrom<proto::DeviceConfig> for DeviceConfig {
             }
         }
         if value.is_client {
+            if !value.users.is_empty() {
+                return Err(Error::Config("outbound must use peers"));
+            }
             cfg.peers = value
                 .peers
                 .into_iter()
                 .map(PeerConfig::try_from)
                 .collect::<Result<_>>()?;
         } else {
+            if !value.peers.is_empty() {
+                return Err(Error::Config("inbound must use users"));
+            }
+            let mut emails = HashSet::new();
             for user in value.users {
-                let mut account = user
+                if !user.email.is_empty() && !emails.insert(user.email.clone()) {
+                    return Err(Error::Config("duplicate WireGuard user email"));
+                }
+                let account = user
                     .account
                     .ok_or(Error::Config("missing peer account"))?
                     .unpack::<proto::PeerConfig>()
                     .map_err(|_| Error::Config("invalid peer account"))?;
-                // Xray's inbound learns the UDP endpoint from authenticated traffic.
-                account.endpoint.clear();
                 let mut peer = PeerConfig::try_from(account)?;
+                // Xray's inbound learns the UDP endpoint from authenticated traffic.
+                peer.endpoint = None;
                 peer.user = Some(UserInfo {
                     email: user.email,
                     level: user.level,
                 });
                 cfg.peers.push(peer);
+            }
+        }
+        let mut routes = HashSet::new();
+        for peer in &cfg.peers {
+            if peer.allowed_ips.is_empty() {
+                return Err(Error::Config("empty allowed IPs"));
+            }
+            for prefix in &peer.allowed_ips {
+                let (address, v4) = match prefix.address() {
+                    IpAddr::V4(ip) => (u128::from(ip.to_bits()) << 96, true),
+                    IpAddr::V6(ip) => (ip.to_bits(), false),
+                };
+                let mask = u128::MAX
+                    .checked_shl(128 - u32::from(prefix.bits()))
+                    .unwrap_or(0);
+                if !routes.insert((v4, address & mask, prefix.bits())) {
+                    return Err(Error::Config("duplicate allowed IP prefix"));
+                }
             }
         }
         cfg.validate()?;
