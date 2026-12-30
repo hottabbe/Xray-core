@@ -1,5 +1,11 @@
 use super::*;
+use xrustcore_api::{
+    ApiClient,
+    handler::{AddUserOperation, AlterInboundRequest, RemoveUserOperation},
+    stats::GetStatsRequest,
+};
 use xrustcore_net::Port;
+use xrustcore_proto::xray::{common::protocol::User, proxy::shadowsocks_2022};
 use xrustcore_proxy::{
     shadowsocks::{ShadowsocksUdpClient, ShadowsocksUser, encode_shadowsocks_udp_response},
     shadowsocks_2022::{
@@ -178,6 +184,57 @@ async fn modern_single_user_all_methods_and_multi_user_eih() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn modern_udp_retains_active_sessions_across_user_removal() {
+    timeout(WAIT, async {
+        let echo = socket().await;
+        let target = destination(&echo);
+        let mut cfg = server(json!({"method":AES128,"password":KEY16,
+            "users":[{"password":OTHER16,"email":"base"}],"network":"udp"}), json!({}));
+        cfg["inbounds"][0]["protocol"] = json!("shadowsocks-2022");
+        cfg["api"] = json!({"tag":"api","listen":"127.0.0.1:0","services":["HandlerService","StatsService"]});
+        cfg["stats"] = json!({});
+        cfg["policy"] = json!({"levels":{"4":{"statsUserOnline":true,"statsUserUplink":true}}});
+        let proxy = runtime(cfg);
+        proxy.start().await.unwrap();
+        let peer = proxy.local_addrs()[0].addr;
+        let mut api = ApiClient::connect(&proxy.api_addrs()[0].to_string(), WAIT).await.unwrap();
+        let new_client = async || {
+            let socket = UdpSocket::bind("127.0.0.2:0").await.unwrap();
+            socket.connect(peer).await.unwrap();
+            Shadowsocks2022UdpClient::from_key(socket, CipherMethod::parse(AES128).unwrap(), &format!("{KEY16}:{THIRD16}")).unwrap()
+        };
+        let live = new_client().await;
+        live.send_to(&target, b"before").await.unwrap();
+        no_packet(&echo).await;
+        api.handler.alter_inbound(AlterInboundRequest {
+            tag:"ss".into(),
+            operation:Some(TypedMessage::pack(&AddUserOperation { user:Some(User {
+                email:"added".into(), level:4,
+                account:Some(TypedMessage::pack(&shadowsocks_2022::Account { key:THIRD16.into() })),
+            }) })),
+        }).await.unwrap();
+        live.send_to(&target, b"first").await.unwrap();
+        let upstream = serve_echo(&echo, b"first").await;
+        assert_eq!(live.recv_packet_vec().await.unwrap().0, b"first");
+        let request = GetStatsRequest { name:"user>>>added>>>online".into(), reset:false };
+        let stats = api.stats.get_stats_online_ip_list(request).await.unwrap().into_inner();
+        assert!(stats.ips["127.0.0.2"] > 0);
+        api.handler.alter_inbound(AlterInboundRequest {
+            tag:"ss".into(),
+            operation:Some(TypedMessage::pack(&RemoveUserOperation { email:"added".into() })),
+        }).await.unwrap();
+        new_client().await.send_to(&target,b"rejected").await.unwrap();
+        no_packet(&echo).await;
+        live.send_to(&target,b"second").await.unwrap();
+        assert_eq!(serve_echo(&echo,b"second").await, upstream);
+        assert_eq!(live.recv_packet_vec().await.unwrap().0, b"second");
+        assert_eq!(proxy.stats().unwrap().get("user>>>added>>>traffic>>>uplink").unwrap().value(), 11);
+        proxy.shutdown().await.unwrap();
+        assert!(proxy.stats().unwrap().online_snapshot(Some("added")).is_empty());
+    }).await.unwrap();
 }
 
 #[tokio::test]
@@ -476,7 +533,16 @@ async fn network_defaults_and_udp_bind_failure_roll_back() {
             }
             proxy.shutdown().await.unwrap();
         }
-        let occupied = socket().await;
+        // A UDP ephemeral port need not be free for TCP. Reserve both before
+        // construction so this exercises rollback after a UDP bind failure.
+        let (reserved_tcp, occupied) = loop {
+            let tcp = listener().await;
+            match UdpSocket::bind(tcp.local_addr().unwrap()).await {
+                Ok(udp) => break (tcp, udp),
+                Err(error) if error.kind() == ErrorKind::AddrInUse => continue,
+                Err(error) => panic!("test UDP bind failed: {error}"),
+            }
+        };
         let addr = occupied.local_addr().unwrap();
         let mut config = server(
             json!({"method":method,"password":password,"network":"tcp,udp"}),
@@ -484,6 +550,7 @@ async fn network_defaults_and_udp_bind_failure_roll_back() {
         );
         config["inbounds"][0]["port"] = json!(addr.port());
         let proxy = runtime(config);
+        drop(reserved_tcp);
         let error = proxy.start().await.unwrap_err().to_string();
         assert!(error.contains("could not bind udp:"), "{error}");
         assert!(proxy.local_addrs().is_empty());

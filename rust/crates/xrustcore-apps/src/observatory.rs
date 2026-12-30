@@ -82,6 +82,13 @@ impl ObservationStore {
         }
     }
 
+    pub fn remove(&self, tag: &str) {
+        self.entries
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(tag);
+    }
+
     pub fn record(&self, tag: &str, now: Instant, result: Result<Duration, String>) {
         let timestamp = SystemTime::now();
         let mut entries = self.entries.write().unwrap_or_else(|e| e.into_inner());

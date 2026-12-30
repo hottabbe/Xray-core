@@ -9,8 +9,8 @@ use crate::{ApiResult, stats::stats_service_server::StatsService, stats::*};
 /// a registered, currently offline user; missing means unknown to the manager.
 pub type OnlineUsers = BTreeMap<String, BTreeMap<String, i64>>;
 
-/// A registry alone supports traffic, resets and uptime. A runtime may
-/// supply its online-map snapshot and process metrics as well.
+/// A registry supplies traffic and online snapshots. A runtime may override
+/// how these snapshots and process metrics are collected.
 #[async_trait]
 pub trait StatsBackend: Send + Sync {
     fn counters(&self) -> &StatsRegistry;
@@ -34,9 +34,14 @@ pub trait StatsBackend: Send + Sync {
     }
 }
 
+#[async_trait]
 impl StatsBackend for StatsRegistry {
     fn counters(&self) -> &StatsRegistry {
         self
+    }
+
+    async fn online(&self, email: Option<&str>) -> ApiResult<OnlineUsers> {
+        Ok(self.online_snapshot(email))
     }
 }
 

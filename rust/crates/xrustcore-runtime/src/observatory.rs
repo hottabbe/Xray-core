@@ -182,7 +182,7 @@ impl ProbeTarget {
 }
 
 pub(crate) struct ProbeConfig {
-    pub(crate) tags: Vec<String>,
+    pub(crate) selectors: Vec<String>,
     pub(crate) target: ProbeTarget,
     pub(crate) interval: Duration,
     pub(crate) timeout: Duration,
@@ -218,14 +218,15 @@ impl Observatory {
 #[async_trait]
 impl Component for Observatory {
     async fn start(&self) -> ComponentResult {
-        if self.config.tags.is_empty() {
+        if self.config.selectors.is_empty() {
             return Ok(());
         }
         let connector = RoutedConnector {
             dispatcher: self.dispatcher.clone(),
             sniffing: Arc::new(Sniffing::default()),
             inbound: Inbound::default(),
-            user_email: None,
+            user: Arc::default(),
+            inbound_traffic: crate::stats::Traffic::disabled(),
             logger: Arc::new(crate::log::RuntimeLogger::default()),
             cancel: self.cancel.clone(),
         };
@@ -256,24 +257,42 @@ impl Component for Observatory {
 impl ProbeConfig {
     async fn run(&self, connector: &RoutedConnector) {
         loop {
+            let mut outbounds: Vec<_> = connector
+                .dispatcher
+                .routing
+                .snapshot()
+                .outbounds
+                .iter()
+                .filter(|out| {
+                    !out.tag.is_empty()
+                        && self
+                            .selectors
+                            .iter()
+                            .any(|prefix| out.tag.starts_with(prefix))
+                })
+                .cloned()
+                .collect();
+            outbounds.sort_unstable_by(|left, right| left.tag.cmp(&right.tag));
             if self.concurrent {
-                stream::iter(0..self.tags.len())
-                    .map(|index| self.probe(connector, &self.tags[index]))
+                stream::iter(outbounds)
+                    .map(|outbound| self.probe(connector, outbound))
                     .buffer_unordered(MAX_IN_FLIGHT)
                     .for_each(|()| async {})
                     .await;
                 sleep(self.interval).await;
+            } else if outbounds.is_empty() {
+                sleep(self.interval).await;
             } else {
                 // Go waits between individual probes in sequential mode.
-                for tag in &self.tags {
-                    self.probe(connector, tag).await;
+                for outbound in outbounds {
+                    self.probe(connector, outbound).await;
                     sleep(self.interval).await;
                 }
             }
         }
     }
 
-    async fn probe(&self, connector: &RoutedConnector, tag: &str) {
+    async fn probe(&self, connector: &RoutedConnector, outbound: Arc<crate::dispatch::Outbound>) {
         let start = Instant::now();
         let drain_body = self.burst && self.method == Method::GET;
         let result = timeout(self.timeout, async {
@@ -281,7 +300,7 @@ impl ProbeConfig {
             // token scoped to the component; the timeout drops just this dial
             // or logical stream.
             let stream = connector
-                .connect_tagged(self.target.destination.clone(), tag)
+                .connect_tagged(self.target.destination.clone(), &outbound)
                 .await?;
             self.target
                 .request(
@@ -307,8 +326,10 @@ impl ProbeConfig {
             // this outbound. Previous observations expire normally.
             return;
         }
-        self.observations
-            .record(tag, Instant::now().into_std(), result);
+        connector.dispatcher.routing.if_current(&outbound, || {
+            self.observations
+                .record(&outbound.tag, Instant::now().into_std(), result);
+        });
     }
 
     async fn online(&self, target: &ProbeTarget, parent: &CancellationToken) -> bool {

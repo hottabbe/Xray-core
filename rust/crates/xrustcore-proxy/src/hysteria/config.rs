@@ -185,6 +185,22 @@ impl Default for HysteriaServerConfig {
 }
 
 impl HysteriaServerConfig {
+    pub fn user_by_token(&self, candidate: &HysteriaUser) -> Option<usize> {
+        self.users
+            .iter()
+            .position(|user| user.auth == candidate.auth)
+    }
+
+    pub fn validate_shared(&self, shared: &str, auth: &str) -> Option<HysteriaIdentity> {
+        (!shared.is_empty() && bool::from(shared.as_bytes().ct_eq(auth.as_bytes()))).then_some(
+            HysteriaIdentity {
+                email: None,
+                level: 0,
+                vless_route: 0,
+            },
+        )
+    }
+
     pub fn new(users: impl IntoIterator<Item = HysteriaUser>) -> Self {
         Self {
             users: users.into_iter().collect(),

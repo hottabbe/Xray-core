@@ -3,9 +3,10 @@
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicI64, Ordering},
     },
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Debug, Default)]
@@ -32,11 +33,98 @@ impl Counter {
 #[derive(Default)]
 pub struct StatsRegistry {
     counters: RwLock<BTreeMap<String, Arc<Counter>>>,
+    online: Mutex<BTreeMap<String, Arc<OnlineMap>>>,
+}
+
+type OnlineMap = Mutex<BTreeMap<String, OnlineIp>>;
+
+struct OnlineIp {
+    sessions: usize,
+    last_seen: i64,
+}
+
+/// Registration for an active session. Drops the IP when the last session ends.
+pub struct OnlineSession {
+    ips: Arc<OnlineMap>,
+    ip: String,
+}
+
+impl Drop for OnlineSession {
+    fn drop(&mut self) {
+        let mut ips = self.ips.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = ips.get_mut(&self.ip) {
+            entry.sessions -= 1;
+            if entry.sessions == 0 {
+                ips.remove(&self.ip);
+            }
+        }
+    }
 }
 
 impl StatsRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn track_online(&self, email: &str, ip: std::net::IpAddr) -> Option<OnlineSession> {
+        let mut online = self.online.lock().unwrap_or_else(|e| e.into_inner());
+        let map = online.entry(email.to_owned()).or_default();
+        let ip = match ip.to_canonical() {
+            std::net::IpAddr::V4(ip) if ip == std::net::Ipv4Addr::LOCALHOST => return None,
+            std::net::IpAddr::V6(ip) if ip == std::net::Ipv6Addr::LOCALHOST => return None,
+            std::net::IpAddr::V4(ip) => ip.to_string(),
+            std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+        };
+        let last_seen = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let mut ips = map.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = ips.entry(ip.clone()).or_insert(OnlineIp {
+            sessions: 0,
+            last_seen,
+        });
+        entry.sessions += 1;
+        entry.last_seen = last_seen;
+        Some(OnlineSession {
+            ips: map.clone(),
+            ip,
+        })
+    }
+
+    /// Full enumeration only needs active users. Exact lookups also return
+    /// registered users with no active addresses, as in Go.
+    pub fn online_snapshot(&self, email: Option<&str>) -> BTreeMap<String, BTreeMap<String, i64>> {
+        let online = self.online.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot = |ips: &Arc<OnlineMap>| -> BTreeMap<String, i64> {
+            ips.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|(ip, entry)| (ip.clone(), entry.last_seen))
+                .collect()
+        };
+        if let Some(email) = email {
+            return online
+                .get(email)
+                .map(|ips| (email.to_owned(), snapshot(ips)))
+                .into_iter()
+                .collect();
+        }
+        online
+            .iter()
+            .filter_map(|(email, ips)| {
+                let ips = snapshot(ips);
+                (!ips.is_empty()).then(|| (email.clone(), ips))
+            })
+            .collect()
+    }
+
+    /// Drop registered names on shutdown, leaving counter handles intact.
+    pub fn clear_online(&self) {
+        self.online
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<Counter>> {

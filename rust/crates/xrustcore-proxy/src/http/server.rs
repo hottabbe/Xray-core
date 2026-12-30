@@ -36,6 +36,7 @@ const MAX_INFORMATIONAL: usize = 8;
 pub struct HttpServerConfig {
     /// With an empty map, authentication is not required.
     pub accounts: HashMap<String, String>,
+    pub user_level: u32,
     /// Allow origin-form requests using the Host header as the destination.
     pub allow_transparent: bool,
     /// Budget for each client request head. Dial and initial proxy replies each
@@ -53,6 +54,7 @@ impl Default for HttpServerConfig {
     fn default() -> Self {
         Self {
             accounts: HashMap::new(),
+            user_level: 0,
             allow_transparent: false,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             relay_timeout: DEFAULT_RELAY_TIMEOUT,
@@ -106,7 +108,7 @@ where
             }
         };
 
-        let action = match prepare_request(request, config) {
+        let (action, username) = match prepare_request(request, config) {
             Ok(action) => action,
             Err(failure) => {
                 let PrepareFailure { error, recoverable } = failure;
@@ -133,8 +135,12 @@ where
             }
         };
 
+        let session = connector.authenticated_request(username.as_deref(), config.user_level);
         match action {
             RequestAction::Connect { dest } => {
+                if let Some(session) = session {
+                    return handle_connect(reader, writer, session.as_ref(), config, dest).await;
+                }
                 return handle_connect(reader, writer, connector.as_ref(), config, dest).await;
             }
             RequestAction::Plain(plain) => {
@@ -151,11 +157,13 @@ where
                     return Err(ProxyError::InvalidMessage("HTTP request body too large"));
                 }
                 let keep_alive_requested = plain.keep_alive;
-                let dial = timed(
-                    config.handshake_timeout,
-                    "dial",
-                    connector.connect_http(plain.dest.clone()),
-                )
+                let dial = timed(config.handshake_timeout, "dial", async {
+                    let dest = plain.dest.clone();
+                    match &session {
+                        Some(session) => session.connect_http(dest).await,
+                        None => connector.connect_http(dest).await,
+                    }
+                })
                 .await;
                 let target = match dial {
                     Ok(target) => target,
@@ -234,26 +242,31 @@ impl PrepareFailure {
 fn prepare_request(
     mut request: HttpRequest,
     config: &HttpServerConfig,
-) -> Result<RequestAction, PrepareFailure> {
+) -> Result<(RequestAction, Option<String>), PrepareFailure> {
     let is_connect = request.is_connect();
     let keep_alive = !is_connect && request_wants_keep_alive(&request);
     let body_empty_hint = request_has_no_body(&request);
 
-    if !config.accounts.is_empty() {
+    let username = if !config.accounts.is_empty() {
         let authorization = request.headers.get_all("Proxy-Authorization");
-        let accepted = matches!(authorization.as_slice(), [value]
-        if parse_basic_authorization(value).is_ok_and(|auth| {
+        let credentials = match authorization.as_slice() {
+            [value] => parse_basic_authorization(value).ok(),
+            _ => None,
+        };
+        let Some(credentials) = credentials.filter(|auth| {
             config.accounts.get(&auth.username).is_some_and(|password| {
                 constant_time_eq(auth.password.as_bytes(), password.as_bytes())
             })
-        }));
-        if !accepted {
+        }) else {
             return Err(PrepareFailure {
                 error: ProxyError::Authentication,
                 recoverable: keep_alive && body_empty_hint,
             });
-        }
-    }
+        };
+        Some(credentials.username)
+    } else {
+        None
+    };
 
     let dest = request
         .destination(HTTP_DEFAULT_PORT)
@@ -270,7 +283,7 @@ fn prepare_request(
                 "CONNECT request body",
             )));
         }
-        return Ok(RequestAction::Connect { dest });
+        return Ok((RequestAction::Connect { dest }, username));
     }
     if !matches!(request.method.as_str(), "GET" | "POST") {
         return Err(PrepareFailure {
@@ -329,13 +342,16 @@ fn prepare_request(
     let version = request.version;
     let mut head = Vec::new();
     encode_request(&request, &mut head).map_err(PrepareFailure::fatal)?;
-    Ok(RequestAction::Plain(PlainRequest {
-        dest,
-        head,
-        framing,
-        keep_alive,
-        version,
-    }))
+    Ok((
+        RequestAction::Plain(PlainRequest {
+            dest,
+            head,
+            framing,
+            keep_alive,
+            version,
+        }),
+        username,
+    ))
 }
 
 fn header_has_token(headers: &Headers, name: &str, token: &str) -> bool {

@@ -112,6 +112,8 @@ where
     let response_keys = VmessBodyKeys::response(body_key, body_iv);
     let decoder = VmessBodyReader::new(security, option, &request_keys)?;
     let writer = VmessBodyWriter::new(security, option, &response_keys)?;
+    let user = &config.users[parsed.user_index];
+    connector.authenticated(user.email.as_deref(), user.level, None);
 
     match command {
         RequestCommand::Tcp => {
@@ -412,6 +414,7 @@ fn normalize_socket_addr(address: SocketAddr) -> SocketAddr {
 
 struct ParsedRequest {
     header: RequestHeader,
+    user_index: usize,
 }
 
 async fn read_request_header<S>(
@@ -467,7 +470,7 @@ where
         return Err(VmessError::SessionReplay.into());
     }
 
-    Ok(ParsedRequest { header })
+    Ok(ParsedRequest { header, user_index })
 }
 
 /// Matches the AuthID against every configured user without early exit.

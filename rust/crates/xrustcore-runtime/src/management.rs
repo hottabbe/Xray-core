@@ -31,15 +31,16 @@ use xrustcore_proto::xray::{
     app::{self, commander, router::routing_rule::TargetTag},
     common::{net::Network as ProtoNetwork, protocol::User},
     core::{Config, InboundHandlerConfig, OutboundHandlerConfig},
-    proxy::{hysteria, shadowsocks, shadowsocks_2022, trojan, vless, vmess},
 };
 use xrustcore_router::RouteContext;
 use xrustcore_session::{Content, Inbound};
 
 use crate::{
     RuntimeError, SettingsResult,
-    config::parse_ip,
+    config::{parse_ip, parse_outbound},
     dispatch::{Dispatcher, Outbound, OutboundHandler},
+    geo::GeoAssets,
+    inbound::InboundConfig,
     log::RuntimeLogger,
     observatory::observation_result,
     stats::Traffic,
@@ -169,7 +170,8 @@ impl CommanderConfig {
     pub(crate) fn build(
         self,
         config: &Config,
-        stats: Option<Arc<StatsRegistry>>,
+        inbounds: &[Arc<InboundConfig>],
+        settings: HandlerSettings,
         log: Arc<RuntimeLogger>,
         dispatcher: Arc<Dispatcher>,
         observations: Option<Arc<ObservationStore>>,
@@ -179,15 +181,22 @@ impl CommanderConfig {
             reflection: enabled(Service::Reflection),
             ..ApiServer::default()
         };
+        if enabled(Service::Stats) {
+            // Go exposes system statistics even with a no-op stats manager.
+            server.stats = Some(
+                settings
+                    .stats
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(StatsRegistry::new())),
+            );
+        }
         if enabled(Service::Handler) {
             server.handlers = Some(Arc::new(Handlers {
                 inbounds: config.inbound.clone(),
-                outbounds: config.outbound.clone(),
+                active_inbounds: inbounds.to_vec(),
+                dispatcher: dispatcher.clone(),
+                settings: Arc::new(settings),
             }));
-        }
-        if enabled(Service::Stats) {
-            // Go exposes system statistics even with a no-op stats manager.
-            server.stats = Some(stats.unwrap_or_else(|| Arc::new(StatsRegistry::new())));
         }
         if enabled(Service::Logger) {
             server.logger = Some(Arc::new(move || {
@@ -201,6 +210,7 @@ impl CommanderConfig {
             }));
         }
         if enabled(Service::Routing) {
+            server.routing_stats = Some(dispatcher.events.clone());
             server.routing = Some(Arc::new(Routing { dispatcher }));
         }
         if enabled(Service::Observatory) {
@@ -347,7 +357,27 @@ impl Connected for TaggedIo {
 
 struct Handlers {
     inbounds: Vec<InboundHandlerConfig>,
-    outbounds: Vec<OutboundHandlerConfig>,
+    active_inbounds: Vec<Arc<InboundConfig>>,
+    dispatcher: Arc<Dispatcher>,
+    settings: Arc<HandlerSettings>,
+}
+
+pub(crate) struct HandlerSettings {
+    pub(crate) stats: Option<Arc<StatsRegistry>>,
+    pub(crate) policy: Option<app::policy::Config>,
+    pub(crate) system: app::policy::system_policy::Stats,
+    pub(crate) env: xrustcore_util::PlatformEnv,
+    pub(crate) observations: Vec<Arc<ObservationStore>>,
+}
+
+impl Handlers {
+    fn inbound(&self, tag: &str) -> ApiResult<&InboundConfig> {
+        self.active_inbounds
+            .iter()
+            .find(|inbound| inbound.tag == tag)
+            .map(Arc::as_ref)
+            .ok_or_else(|| Status::not_found("unknown inbound tag"))
+    }
 }
 
 #[async_trait]
@@ -367,41 +397,56 @@ impl HandlerBackend for Handlers {
     }
 
     async fn list_outbounds(&self) -> ApiResult<Vec<OutboundHandlerConfig>> {
-        Ok(self.outbounds.clone())
+        Ok(self.dispatcher.routing.snapshot().configs.clone())
     }
 
     async fn inbound_users(&self, tag: &str, email: &str) -> ApiResult<Vec<User>> {
-        let settings = self
-            .inbounds
-            .iter()
-            .find(|inbound| inbound.tag == tag)
-            .ok_or_else(|| Status::not_found("unknown inbound tag"))?
-            .proxy_settings
-            .as_ref()
-            .ok_or_else(|| Status::internal("missing inbound proxy settings"))?;
-        macro_rules! users {
-            ($ty:ty, $field:ident) => {
-                settings
-                    .unpack::<$ty>()
-                    .map_err(|_| Status::internal("invalid inbound proxy settings"))?
-                    .$field
-            };
-        }
-        let mut users = match settings.r#type.as_str() {
-            "xray.proxy.vless.inbound.Config" => users!(vless::inbound::Config, users),
-            "xray.proxy.vmess.inbound.Config" => users!(vmess::inbound::Config, user),
-            "xray.proxy.trojan.ServerConfig" => users!(trojan::ServerConfig, users),
-            "xray.proxy.shadowsocks.ServerConfig" => users!(shadowsocks::ServerConfig, users),
-            "xray.proxy.shadowsocks_2022.MultiUserServerConfig" => {
-                users!(shadowsocks_2022::MultiUserServerConfig, users)
-            }
-            "xray.proxy.hysteria.ServerConfig" => users!(hysteria::ServerConfig, users),
-            _ => return Err(Status::failed_precondition("proxy is not a UserManager")),
-        };
-        if !email.is_empty() {
-            users.retain(|user| user.email.eq_ignore_ascii_case(email));
-        }
-        Ok(users)
+        self.inbound(tag)?.protocol.users(email)
+    }
+
+    async fn inbound_users_count(&self, tag: &str) -> ApiResult<i64> {
+        self.inbound(tag)?.protocol.count()
+    }
+
+    async fn add_user(&self, tag: &str, user: User) -> ApiResult<()> {
+        self.inbound(tag)?.add_user(user)
+    }
+
+    async fn remove_user(&self, tag: &str, email: &str) -> ApiResult<()> {
+        self.inbound(tag)?.remove_user(email)
+    }
+
+    async fn add_outbound(&self, config: OutboundHandlerConfig) -> ApiResult<()> {
+        let routing = self.dispatcher.routing.clone();
+        let settings = self.settings.clone();
+        tokio::task::spawn_blocking(move || {
+            routing.add_outbound(config.clone(), || {
+                let outbound = parse_outbound(&config, settings.policy.as_ref(), None, &settings.system,
+                    &mut GeoAssets::new(&settings.env))
+                    .map_err(|error| Status::invalid_argument(error.to_string()))?;
+                if matches!(&outbound.handler, OutboundHandler::Vless(vless) if vless.reverse.is_some()) {
+                    return Err(Status::unimplemented("dynamic VLESS reverse outbound"));
+                }
+                Ok(outbound)
+            }, |outbound| {
+                outbound.traffic = Traffic::outbound(settings.stats.as_deref(), &outbound.tag, &settings.system);
+            })
+        }).await.map_err(|_| Status::internal("outbound update task failed"))?
+    }
+
+    async fn remove_outbound(&self, tag: &str) -> ApiResult<()> {
+        let routing = self.dispatcher.routing.clone();
+        let settings = self.settings.clone();
+        let tag = tag.to_owned();
+        tokio::task::spawn_blocking(move || {
+            routing.remove_outbound(&tag, || {
+                for store in &settings.observations {
+                    store.remove(&tag);
+                }
+            })
+        })
+        .await
+        .map_err(|_| Status::internal("outbound update task failed"))?
     }
 }
 
@@ -412,29 +457,25 @@ struct Routing {
 impl Routing {
     async fn update_rules(
         &self,
-        edit: impl FnOnce(&mut app::router::Config) + Send + 'static,
+        edit: impl FnOnce(&mut app::router::Config, &mut std::collections::HashMap<String, String>)
+        + Send
+        + 'static,
     ) -> ApiResult<()> {
-        let routing = self
-            .dispatcher
-            .routing
-            .clone()
-            .ok_or_else(|| Status::failed_precondition("routing app is not configured"))?;
-        tokio::task::spawn_blocking(move || routing.update(edit))
+        let routing = self.dispatcher.routing.clone();
+        tokio::task::spawn_blocking(move || routing.update_rules(edit))
             .await
             .map_err(|_| Status::internal("routing update task failed"))?
-            .map_err(|error| Status::invalid_argument(error.to_string()))
     }
 }
 
 #[async_trait]
 impl RoutingBackend for Routing {
     async fn list_rules(&self) -> ApiResult<Vec<ListRuleItem>> {
-        let Some(routing) = &self.dispatcher.routing else {
+        let table = self.dispatcher.routing.snapshot();
+        let Some(config) = &table.config else {
             return Ok(Vec::new());
         };
-        Ok(routing
-            .snapshot()
-            .config
+        Ok(config
             .rule
             .iter()
             .map(|rule| ListRuleItem {
@@ -449,31 +490,40 @@ impl RoutingBackend for Routing {
     }
 
     async fn get_balancer_info(&self, tag: &str) -> ApiResult<BalancerMsg> {
-        let Some(routing) = &self.dispatcher.routing else {
+        let table = self.dispatcher.routing.snapshot();
+        if table.config.is_none() {
             return Ok(BalancerMsg::default());
-        };
-        let table = routing.snapshot();
-        let balancer = table
-            .compiled
-            .as_ref()
-            .and_then(|(router, _)| router.balancer(tag))
-            .ok_or_else(|| Status::not_found("unknown balancer tag"))?;
+        }
+        let unknown = || Status::not_found("unknown balancer tag");
+        let (router, _) = table.compiled.as_ref().ok_or_else(unknown)?;
+        let balancer = router.balancer(tag).ok_or_else(unknown)?;
         Ok(BalancerMsg {
-            r#override: Some(OverrideInfo::default()),
+            r#override: Some(OverrideInfo {
+                target: router.override_target(tag).unwrap_or_default().into(),
+            }),
             principle_target: Some(PrincipleTargetInfo {
-                tag: balancer.candidates().to_vec(),
+                tag: balancer.principle_targets(self.dispatcher.health().as_ref()),
             }),
         })
+    }
+
+    async fn override_balancer_target(&self, tag: &str, target: &str) -> ApiResult<()> {
+        let routing = self.dispatcher.routing.clone();
+        let (tag, target) = (tag.to_owned(), target.to_owned());
+        tokio::task::spawn_blocking(move || routing.set_override(&tag, &target))
+            .await
+            .map_err(|_| Status::internal("routing update task failed"))?
     }
 
     async fn add_rule(&self, config: app::router::Config, append: bool) -> ApiResult<()> {
         if !config.script.is_empty() {
             return Err(Status::invalid_argument("unsupported routing script"));
         }
-        self.update_rules(move |current| {
+        self.update_rules(move |current, overrides| {
             if !append {
                 current.rule.clear();
                 current.balancing_rule.clear();
+                overrides.clear();
             }
             // Go reloads the rules and balancers without changing the domain strategy.
             current.rule.extend(config.rule);
@@ -484,7 +534,7 @@ impl RoutingBackend for Routing {
 
     async fn remove_rule(&self, tag: &str) -> ApiResult<()> {
         let tag = tag.to_owned();
-        self.update_rules(move |config| config.rule.retain(|rule| rule.rule_tag != tag))
+        self.update_rules(move |config, _| config.rule.retain(|rule| rule.rule_tag != tag))
             .await
     }
 
@@ -537,12 +587,7 @@ impl RoutingBackend for Routing {
             ..Default::default()
         };
         let no_match = || Status::not_found("no matching route");
-        let table = self
-            .dispatcher
-            .routing
-            .as_ref()
-            .map(|routing| routing.snapshot())
-            .ok_or_else(no_match)?;
+        let table = self.dispatcher.routing.snapshot();
         let router = table.compiled.as_ref().ok_or_else(no_match)?;
         let route = self
             .dispatcher
@@ -562,6 +607,7 @@ impl RoutingBackend for Routing {
             return Err(no_match());
         }
         context.outbound_tag = route.outbound_tag.to_owned();
+        context.outbound_group_tags = route.balancer_tag.into_iter().map(str::to_owned).collect();
         Ok(context)
     }
 }

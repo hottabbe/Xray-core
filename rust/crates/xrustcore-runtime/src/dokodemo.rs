@@ -18,6 +18,7 @@ const MAX_CLIENTS: usize = 256;
 const PACKET_QUEUE: usize = 8;
 const PACKET_BUFFER: usize = 65_536;
 
+#[derive(Clone)]
 pub(crate) struct Dokodemo {
     pub(crate) tcp: bool,
     pub(crate) udp: bool,
@@ -68,7 +69,8 @@ pub(crate) async fn serve_udp(
     logger: Arc<RuntimeLogger>,
     cancel: CancellationToken,
 ) -> ComponentResult {
-    let crate::inbound::Protocol::Dokodemo(config) = &inbound.protocol else {
+    let protocol = inbound.protocol.snapshot();
+    let crate::inbound::Protocol::Dokodemo(config) = protocol.as_ref() else {
         return Err("UDP listener requires dokodemo".into());
     };
     let local = socket.local_addr()?;

@@ -86,7 +86,10 @@ async fn relay(
             Some(response) = responses.recv() => {
                 if let Some(client) = client {
                     match timeout_at(idle.deadline(), socket.send_to(&response, client)).await {
-                        Ok(Ok(_)) => idle.as_mut().reset(Instant::now() + idle_timeout),
+                        Ok(Ok(size)) => {
+                            connector.inbound_datagram(false, size);
+                            idle.as_mut().reset(Instant::now() + idle_timeout);
+                        }
                         Ok(Err(_)) => {}
                         Err(_) => return Ok(()),
                     }
@@ -100,6 +103,7 @@ async fn relay(
                 {
                     continue;
                 }
+                connector.inbound_datagram(true, size);
                 let packet = &wire[..size];
                 if !packet.starts_with(&[0, 0]) {
                     continue;

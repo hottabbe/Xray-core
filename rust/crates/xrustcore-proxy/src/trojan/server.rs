@@ -133,9 +133,7 @@ where
         }
     };
 
-    // Keep the matched user lookup explicit: the decoder authenticated against
-    // that entry and future runtime integration will use its email/level.
-    let _user = config
+    let user = config
         .users
         .get(user_index)
         .ok_or(ProxyError::Authentication)?;
@@ -144,6 +142,7 @@ where
         TrojanCommand::Tcp => {}
         TrojanCommand::Udp => return Err(ProxyError::Unsupported("Trojan UDP")),
     }
+    connector.authenticated(user.email.as_deref(), user.level, None);
 
     let mut target = timed(
         config.handshake_timeout,

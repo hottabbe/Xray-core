@@ -67,6 +67,7 @@ where
         .users
         .get(header.user_index)
         .ok_or(ProxyError::Authentication)?;
+    connector.authenticated(user.email.as_deref(), user.level, None);
 
     let (client_read_half, client_write_half) = tokio::io::split(stream);
     let mut client_reader = AeadReadHalf::new_server(

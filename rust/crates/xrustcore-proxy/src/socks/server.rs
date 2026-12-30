@@ -41,6 +41,7 @@ pub enum SocksAuth {
 #[derive(Clone)]
 pub struct SocksServerConfig {
     pub auth: SocksAuth,
+    pub user_level: u32,
     /// Budget for negotiation and request parsing. Dial and final reply each get
     /// a separate budget of the same duration.
     pub handshake_timeout: Duration,
@@ -52,6 +53,7 @@ impl Default for SocksServerConfig {
     fn default() -> Self {
         Self {
             auth: SocksAuth::None,
+            user_level: 0,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             relay_timeout: DEFAULT_RELAY_TIMEOUT,
         }
@@ -253,10 +255,10 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send,
     C: Connector + ?Sized,
 {
-    let request = timed_until(handshake_deadline, "SOCKS handshake", async {
-        authenticate(&mut stream, &config.auth).await?;
+    let (request, username) = timed_until(handshake_deadline, "SOCKS handshake", async {
+        let username = authenticate(&mut stream, &config.auth).await?;
         match read_request(&mut stream, udp.is_some()).await {
-            Ok(request) => Ok(request),
+            Ok(request) => Ok((request, username)),
             Err(error) => {
                 let code = match &error {
                     ProxyError::Socks(SocksError::UnknownCommand(_)) => {
@@ -273,6 +275,7 @@ where
         }
     })
     .await?;
+    connector.authenticated(username.as_deref(), config.user_level, None);
 
     if let Some((connector, options)) = udp
         && request.command == SocksCommand::UdpAssociate
@@ -362,6 +365,7 @@ where
     })
     .await?;
 
+    connector.authenticated(None, config.user_level, None);
     let early_reply = connector.inspects_payload();
     if early_reply {
         timed(
@@ -470,7 +474,7 @@ async fn send_socks4_reply(
 async fn authenticate(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     auth: &SocksAuth,
-) -> Result<(), ProxyError> {
+) -> Result<Option<String>, ProxyError> {
     let mut greeting = [0; 2];
     stream.read_exact(&mut greeting).await?;
     let [version, count] = greeting;
@@ -497,22 +501,22 @@ async fn authenticate(
     }
 
     if let SocksAuth::UsernamePassword(accounts) = auth {
-        let accepted = read_credentials(stream).await?.is_some_and(|credentials| {
+        let credentials = read_credentials(stream).await?.filter(|credentials| {
             accounts.get(&credentials.username).is_some_and(|password| {
                 constant_time_eq(credentials.password.as_bytes(), password.as_bytes())
             })
         });
-        let status = if accepted {
+        let status = if credentials.is_some() {
             SocksAuthStatus::Success
         } else {
             SocksAuthStatus::Failure
         };
         write_message(stream, &[AUTH_VERSION, status.as_u8()]).await?;
-        if !accepted {
-            return Err(ProxyError::Authentication);
-        }
+        return credentials
+            .map(|credentials| Some(credentials.username))
+            .ok_or(ProxyError::Authentication);
     }
-    Ok(())
+    Ok(None)
 }
 
 async fn read_credentials(

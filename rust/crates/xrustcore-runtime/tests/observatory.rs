@@ -15,7 +15,12 @@ use tokio::{
     task::{JoinHandle, JoinSet},
     time::{sleep, timeout},
 };
-use xrustcore_config::ConfigValue;
+use xrustcore_api::{
+    ApiClient,
+    handler::{AddOutboundRequest, RemoveOutboundRequest},
+    routing::GetBalancerInfoRequest,
+};
+use xrustcore_config::{ConfigValue, build_config_with_env};
 use xrustcore_runtime::{ObservationSnapshot, ObservatoryKind, OutboundStatus, Runtime};
 
 const LIMIT: Duration = Duration::from_secs(3);
@@ -249,6 +254,81 @@ async fn least_ping_uses_tagged_probes_and_fails_over_after_dns_routing() {
 }
 
 #[tokio::test]
+async fn observatory_and_shortlist_follow_new_and_removed_outbounds() {
+    let node = Origin::start("added", Duration::ZERO, OK).await;
+    let backup = Origin::start("backup", Duration::ZERO, OK).await;
+    let mut config = routing_config(
+        vec![backup.outbound("backup")],
+        json!({"type":"leastPing"}),
+        Some("backup"),
+    );
+    config["api"] =
+        json!({"tag":"api","listen":"127.0.0.1:0","services":["HandlerService","RoutingService"]});
+    config["observatory"] = json!({
+        "subjectSelector":["node-"], "probeUrl":"http://probe.invalid/health", "probeInterval":"20ms"
+    });
+    let runtime = runtime(config);
+    runtime.start().await.unwrap();
+    assert_eq!(via_proxy(&runtime).await, "backup");
+    let mut api = ApiClient::connect(&runtime.api_addrs()[0].to_string(), LIMIT)
+        .await
+        .unwrap();
+    let config = build_config_with_env(&ConfigValue::Json(json!({
+        "outbounds":[node.outbound("node-new")]
+    })))
+    .unwrap()
+    .config
+    .outbound
+    .pop()
+    .unwrap();
+    api.handler
+        .add_outbound(AddOutboundRequest {
+            outbound: Some(config),
+        })
+        .await
+        .unwrap();
+    wait_snapshot(&runtime, LIMIT, |snapshot| {
+        snapshot.statuses.iter().any(|entry| entry.alive)
+    })
+    .await;
+    let info = GetBalancerInfoRequest { tag: "pool".into() };
+    let shortlist = api
+        .routing
+        .get_balancer_info(info.clone())
+        .await
+        .unwrap()
+        .into_inner()
+        .balancer
+        .unwrap()
+        .principle_target
+        .unwrap()
+        .tag;
+    assert_eq!(shortlist, ["node-new"]);
+    assert_eq!(via_proxy(&runtime).await, "added");
+    api.handler
+        .remove_outbound(RemoveOutboundRequest {
+            tag: "node-new".into(),
+        })
+        .await
+        .unwrap();
+    assert!(runtime.observatory_snapshot().unwrap().statuses.is_empty());
+    let shortlist = api
+        .routing
+        .get_balancer_info(info)
+        .await
+        .unwrap()
+        .into_inner()
+        .balancer
+        .unwrap()
+        .principle_target
+        .unwrap()
+        .tag;
+    assert_eq!(shortlist, [""]);
+    assert_eq!(via_proxy(&runtime).await, "backup");
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn basic_probe_concurrency_and_shutdown_cancel_in_flight_requests() {
     for concurrent in [false, true] {
         let mut first = Origin::start("first", Duration::ZERO, HANG).await;
@@ -437,11 +517,6 @@ fn malformed_observatory_configs_fail_at_construction() {
             "observatory",
             json!({"probeInterval":"-1s"}),
             "probeInterval",
-        ),
-        (
-            "observatory",
-            json!({"subjectSelector":["unknown"]}),
-            "subjectSelector",
         ),
         (
             "burstObservatory",

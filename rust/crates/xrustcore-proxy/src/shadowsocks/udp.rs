@@ -133,7 +133,7 @@ fn random_salt(length: usize) -> Result<Vec<u8>, ProxyError> {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct FlowKey {
     client: SocketAddr,
-    user_index: usize,
+    user: ShadowsocksUser,
     target: Destination,
 }
 
@@ -166,7 +166,16 @@ pub async fn serve_shadowsocks_udp<C>(
 where
     C: UdpConnector + ?Sized + 'static,
 {
-    serve_udp(PacketSocket::Plain(socket), connector, config, pending()).await
+    if config.users.is_empty() {
+        return Err(ProxyError::Authentication);
+    }
+    serve_udp(
+        PacketSocket::Plain(socket),
+        connector,
+        move || config.clone(),
+        pending(),
+    )
+    .await
 }
 
 /// Serves Shadowsocks UDP on a runtime packet listener (including FinalMask).
@@ -177,19 +186,29 @@ pub async fn serve_shadowsocks_udp_with_packet_io<C: UdpConnector + ?Sized + 'st
     config: Arc<ShadowsocksServerConfig>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), ProxyError> {
+    if config.users.is_empty() {
+        return Err(ProxyError::Authentication);
+    }
+    serve_shadowsocks_udp_live(socket, connector, move || config.clone(), shutdown).await
+}
+
+/// Read the live user configuration for each new datagram.
+pub async fn serve_shadowsocks_udp_live<C: UdpConnector + ?Sized + 'static>(
+    socket: PacketIo,
+    connector: Arc<C>,
+    config: impl Fn() -> Arc<ShadowsocksServerConfig>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), ProxyError> {
     serve_udp(PacketSocket::Masked(socket), connector, config, shutdown).await
 }
 
 async fn serve_udp<C: UdpConnector + ?Sized + 'static>(
     socket: PacketSocket,
     connector: Arc<C>,
-    config: Arc<ShadowsocksServerConfig>,
+    config: impl Fn() -> Arc<ShadowsocksServerConfig>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), ProxyError> {
-    if config.users.is_empty() {
-        return Err(ProxyError::Authentication);
-    }
-    let timeout = config.relay_timeout;
+    let timeout = config().relay_timeout;
     let cleanup = cleanup_interval(timeout);
     let mut ticker = interval(cleanup);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -208,20 +227,34 @@ async fn serve_udp<C: UdpConnector + ?Sized + 'static>(
                     Ok(packet) => packet,
                     Err(error) => break Err(error.into()),
                 };
+                connector.inbound_datagram(true, size);
                 if size > MAX_UDP_PACKET_SIZE {
                     continue;
                 }
                 let packet = &buffer[..size];
-                let Ok((user_index, decoded)) =
-                    decode_shadowsocks_udp_request(&config.users, packet)
-                else {
+                let config = config();
+                let decoded = decode_shadowsocks_udp_request(&config.users, packet).ok()
+                    .map(|(index, decoded)| (config.users[index].clone(), decoded));
+                let configured_user = decoded.is_some();
+                let decoded = decoded.or_else(|| {
+                    if !clients.contains_key(&client) {
+                        return None;
+                    }
+                    // Removed credentials remain valid only for matching live flows.
+                    flows.iter().filter(|(key, handle)| key.client == client && !handle.sender.is_closed())
+                        .find_map(|(key, _)| {
+                            let (_, decoded) = decode_shadowsocks_udp_request(std::slice::from_ref(&key.user), packet).ok()?;
+                            (decoded.destination == key.target).then(|| (key.user.clone(), decoded))
+                        })
+                });
+                let Some((user, decoded)) = decoded else {
                     continue;
                 };
                 let target = decoded.destination;
                 let payload = decoded.payload;
                 let key = FlowKey {
                     client,
-                    user_index,
+                    user,
                     target,
                 };
                 if let Some(handle) = flows.get_mut(&key)
@@ -229,6 +262,9 @@ async fn serve_udp<C: UdpConnector + ?Sized + 'static>(
                 {
                     handle.last_active = Instant::now();
                     let _ = handle.sender.try_send(payload);
+                    continue;
+                }
+                if !configured_user {
                     continue;
                 }
                 remove_flow(&key, &mut flows, &mut clients);
@@ -273,15 +309,14 @@ async fn serve_udp<C: UdpConnector + ?Sized + 'static>(
                 } else {
                     continue;
                 }
-                let Some(user) = config.users.get(reply.key.user_index) else {
-                    continue;
-                };
                 if let Ok(wire) =
-                    encode_shadowsocks_udp_response(user, &reply.source, &reply.payload)
+                    encode_shadowsocks_udp_response(&reply.key.user, &reply.source, &reply.payload)
                 {
                     tokio::select! {
                         () = &mut shutdown => break Ok(()),
-                        _ = socket.send_to(&wire, reply.key.client) => {}
+                        result = socket.send_to(&wire, reply.key.client) => {
+                            if let Ok(size) = result { connector.inbound_datagram(false, size); }
+                        }
                     }
                 }
             }
@@ -350,7 +385,13 @@ async fn run_flow<C>(
     };
     let session = match timeout(
         connect_timeout,
-        connector.connect_udp_with_payload(key.client, key.target.clone(), &first),
+        connector.connect_udp_as_user(
+            key.client,
+            key.target.clone(),
+            &first,
+            key.user.email.as_deref(),
+            key.user.level,
+        ),
     )
     .await
     {

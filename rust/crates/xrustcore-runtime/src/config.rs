@@ -71,7 +71,7 @@ use crate::{
     dns_outbound::DnsOutbound,
     dokodemo::Dokodemo,
     geo::GeoAssets,
-    inbound::{HysteriaInbound, InboundConfig, Protocol, ShadowsocksInbound, SocksUdpSettings},
+    inbound::{InboundConfig, Protocol, ShadowsocksInbound, SocksUdpSettings},
     log::RuntimeLogger,
     management::{Commander, CommanderConfig},
     metrics::{Metrics, MetricsConfig},
@@ -130,20 +130,13 @@ impl RuntimeConfig {
             inbounds.push(Arc::new(config));
         }
         let mut outbounds = Vec::new();
-        let mut outbound_tags = HashMap::new();
-        let mut ordered_tags = Vec::new();
+        let mut outbound_tags = HashSet::new();
         for outbound in &config.outbound {
-            if !outbound.tag.is_empty() {
-                if outbound_tags
-                    .insert(outbound.tag.clone(), outbounds.len())
-                    .is_some()
-                {
-                    return Err(RuntimeError::Config(format!(
-                        "duplicate outbound tag {:?}",
-                        outbound.tag
-                    )));
-                }
-                ordered_tags.push(outbound.tag.clone());
+            if !outbound.tag.is_empty() && !outbound_tags.insert(outbound.tag.clone()) {
+                return Err(RuntimeError::Config(format!(
+                    "duplicate outbound tag {:?}",
+                    outbound.tag
+                )));
             }
             let parsed = scoped("outbound", &outbound.tag, || {
                 parse_outbound(
@@ -160,28 +153,24 @@ impl RuntimeConfig {
         if let Some(commander) = &mut commander
             && let Some(outbound) = commander.tagged_outbound(stats.as_deref(), &system)
         {
-            if outbound_tags.contains_key(&outbound.tag) {
+            if !outbound_tags.insert(outbound.tag.clone()) {
                 return Err(RuntimeError::Config(format!(
                     "tagged API outbound conflicts with outbound {:?}",
                     outbound.tag
                 )));
             }
-            outbound_tags.insert(outbound.tag.clone(), outbounds.len());
-            ordered_tags.push(outbound.tag.clone());
             outbounds.push(outbound);
         }
         let mut metrics = apps.metrics;
         if let Some(metrics) = &mut metrics
             && let Some(outbound) = metrics.tagged_outbound()
         {
-            if outbound_tags.contains_key(&outbound.tag) {
+            if !outbound_tags.insert(outbound.tag.clone()) {
                 return Err(RuntimeError::Config(format!(
                     "tagged metrics outbound conflicts with outbound {:?}",
                     outbound.tag
                 )));
             }
-            outbound_tags.insert(outbound.tag.clone(), outbounds.len());
-            ordered_tags.push(outbound.tag.clone());
             outbounds.push(outbound);
         }
         if !inbounds.is_empty() && outbounds.is_empty() {
@@ -192,12 +181,11 @@ impl RuntimeConfig {
         let mut portals: Vec<_> = portals.into_iter().collect();
         portals.sort_by(|(left, _), (right, _)| left.cmp(right));
         for (tag, portal) in portals {
-            if outbound_tags.insert(tag.clone(), outbounds.len()).is_some() {
+            if !outbound_tags.insert(tag.clone()) {
                 return Err(RuntimeError::Config(format!(
                     "VLESS reverse portal conflicts with outbound {tag:?}"
                 )));
             }
-            ordered_tags.push(tag.clone());
             outbounds.push(Outbound {
                 traffic: Traffic::outbound(stats.as_deref(), &tag, &system),
                 tag,
@@ -214,27 +202,41 @@ impl RuntimeConfig {
         let observatories = apps
             .observatories
             .into_iter()
-            .map(|app| app.compile(&ordered_tags).map(Arc::new))
+            .map(|app| app.compile().map(Arc::new))
             .collect::<Result<Vec<_>, _>>()?;
-        let router = apps
-            .router
-            .map(|config| routing::RoutingState::new(config, ordered_tags, geo, env).map(Arc::new))
-            .transpose()?;
+        let router = Arc::new(routing::RoutingState::new(
+            apps.router,
+            outbounds,
+            config.outbound.clone(),
+            env,
+        )?);
         let observations = observatories.first().map(|app| app.observations.clone());
         let dispatcher = Arc::new(Dispatcher::new(
-            outbounds,
-            outbound_tags,
             router,
             dns,
             apps.fake_dns,
             xrustcore_net::default_dial_timeout_with_env(env),
             observations.clone(),
+            crate::stats::UserStats {
+                registry: stats.clone(),
+                policy: apps.policy.clone(),
+            },
         ));
         let commander = commander
             .map(|api| {
                 api.build(
                     config,
-                    stats.clone(),
+                    &inbounds,
+                    crate::management::HandlerSettings {
+                        stats: stats.clone(),
+                        policy: apps.policy.clone(),
+                        system,
+                        env: env.clone(),
+                        observations: observatories
+                            .iter()
+                            .map(|probe| probe.observations.clone())
+                            .collect(),
+                    },
                     log.clone(),
                     dispatcher.clone(),
                     observations.clone(),
@@ -351,7 +353,7 @@ enum ObservationApp {
 }
 
 impl ObservationApp {
-    fn compile(self, tags: &[String]) -> Result<ProbeConfig, RuntimeError> {
+    fn compile(self) -> Result<ProbeConfig, RuntimeError> {
         match self {
             Self::Basic(config) => scoped("application", "observatory", || {
                 let url = if config.probe_url.is_empty() {
@@ -360,7 +362,7 @@ impl ObservationApp {
                     &config.probe_url
                 };
                 Ok(ProbeConfig {
-                    tags: observation_tags(&config.subject_selector, tags)?,
+                    selectors: config.subject_selector,
                     target: ProbeTarget::parse(url)?,
                     interval: probe_duration(
                         config.probe_interval,
@@ -409,7 +411,7 @@ impl ObservationApp {
                     method => method.parse()?,
                 };
                 Ok(ProbeConfig {
-                    tags: observation_tags(&config.subject_selector, tags)?,
+                    selectors: config.subject_selector,
                     target: ProbeTarget::parse(destination)?,
                     interval,
                     timeout: probe_duration(ping.timeout, "pingConfig.timeout", DEFAULT_TIMEOUT)?,
@@ -422,25 +424,6 @@ impl ObservationApp {
             }),
         }
     }
-}
-
-fn observation_tags(selectors: &[String], tags: &[String]) -> SettingsResult<Vec<String>> {
-    let mut matched = HashSet::new();
-    for selector in selectors {
-        let mut matches = tags
-            .iter()
-            .filter(|tag| tag.starts_with(selector))
-            .peekable();
-        if matches.peek().is_none() {
-            return Err(
-                format!("subjectSelector prefix {selector:?} matches no tagged outbound").into(),
-            );
-        }
-        matched.extend(matches);
-    }
-    let mut tags: Vec<_> = matched.into_iter().cloned().collect();
-    tags.sort_unstable();
-    Ok(tags)
 }
 
 fn probe_duration(value: i64, field: &str, default: Duration) -> SettingsResult<Duration> {
@@ -508,6 +491,7 @@ fn parse_inbound(
                     socks::AuthType::NoAuth => SocksAuth::None,
                     socks::AuthType::Password => SocksAuth::UsernamePassword(config.accounts),
                 },
+                user_level: config.user_level,
                 ..SocksServerConfig::default()
             };
             if let Some(timeout) = handshake(policy, config.user_level) {
@@ -538,6 +522,7 @@ fn parse_inbound(
             let config = settings.unpack::<http::ServerConfig>()?;
             let mut server = HttpServerConfig {
                 accounts: config.accounts,
+                user_level: config.user_level,
                 allow_transparent: config.allow_transparent,
                 ..HttpServerConfig::default()
             };
@@ -577,17 +562,7 @@ fn parse_inbound(
             if let Some(timeout) = handshake(policy, 0) {
                 server.handshake_timeout = timeout;
             }
-            server.relay_timeout = connection_idle(policy, 0);
-            let levels = server
-                .users
-                .iter()
-                .map(|user| {
-                    let level = user.level;
-                    let handshake = handshake(policy, level).unwrap_or(server.handshake_timeout);
-                    (level, (handshake, connection_idle(policy, level)))
-                })
-                .collect();
-            Protocol::Hysteria(Box::new(HysteriaInbound { server, levels }))
+            Protocol::Hysteria(Box::new(server))
         }
         "xray.proxy.shadowsocks.ServerConfig" => {
             let config = settings.unpack::<shadowsocks::ServerConfig>()?;
@@ -652,9 +627,7 @@ fn parse_inbound(
     }
     let sniffing = Sniffing::build(receiver.sniffing_settings.unwrap_or_default(), geo)?;
     let hysteria = match &protocol {
-        Protocol::Hysteria(inbound) if !inbound.server.users.is_empty() => {
-            HysteriaMode::ProxyWithUsers
-        }
+        Protocol::Hysteria(server) if !server.users.is_empty() => HysteriaMode::ProxyWithUsers,
         Protocol::Hysteria(_) => HysteriaMode::Proxy,
         _ => HysteriaMode::Transport,
     };
@@ -756,7 +729,7 @@ fn parse_inbound(
     }
     Ok(InboundConfig {
         tag: inbound.tag.clone(),
-        protocol,
+        protocol: crate::users::LiveProtocol::new(protocol, settings)?,
         endpoints,
         stream: Arc::new(stream),
         sniffing: Arc::new(sniffing),
@@ -837,7 +810,7 @@ fn parse_dokodemo(
     })
 }
 
-fn connection_idle(policy: Option<&app::policy::Config>, level: u32) -> Duration {
+pub(crate) fn connection_idle(policy: Option<&app::policy::Config>, level: u32) -> Duration {
     let idle = policy
         .and_then(|policy| policy.level.get(&level))
         .and_then(|policy| policy.timeout.as_ref())
@@ -846,12 +819,12 @@ fn connection_idle(policy: Option<&app::policy::Config>, level: u32) -> Duration
     Duration::from_secs(idle.into())
 }
 
-fn handshake(policy: Option<&app::policy::Config>, level: u32) -> Option<Duration> {
+pub(crate) fn handshake(policy: Option<&app::policy::Config>, level: u32) -> Option<Duration> {
     let timeout = policy?.level.get(&level)?.timeout.as_ref()?.handshake?;
     Some(Duration::from_secs(timeout.value.into()))
 }
 
-fn parse_outbound(
+pub(crate) fn parse_outbound(
     outbound: &OutboundHandlerConfig,
     policy: Option<&app::policy::Config>,
     stats: Option<&StatsRegistry>,
@@ -1135,21 +1108,14 @@ fn parse_vless_inbound(
     let fallbacks = FallbackTable::from_proto(&config.fallbacks)?;
     let decryption = EncryptionConfig::from_inbound(&config)?
         .map(Server::new)
-        .transpose()?;
+        .transpose()?
+        .map(Arc::new);
     let mut inbound_portals = HashMap::new();
     let users = config
         .users
         .into_iter()
         .map(|user| {
-            let account = vless_account(&user)?;
-            if !matches!(account.encryption.as_str(), "" | "none") {
-                return Err("VLESS encryption belongs to inbound decryption, not to a user".into());
-            }
-            // Text Build folds inbound flow and testseed defaults into Account;
-            // the VLESS inbound protobuf has neither field at the top level.
-            let flow = Flow::parse_inbound(&account.flow)
-                .map_err(|_| format!("unsupported VLESS inbound flow {:?}", account.flow))?;
-            let mut user = parse_vless_user(user, &account, flow)?;
+            let (mut user, account) = parse_inbound_vless_user(user)?;
             if let Some(reverse) = &account.reverse {
                 let public = PublicConfig::from_proto(reverse)?;
                 if decryption.is_some() || !fallbacks.is_empty() {
@@ -1179,6 +1145,16 @@ fn parse_vless_inbound(
         fallbacks,
         udp_idle: connection_idle(policy, 0),
     })
+}
+
+pub(crate) fn parse_inbound_vless_user(user: User) -> SettingsResult<(VlessUser, vless::Account)> {
+    let account = vless_account(&user)?;
+    if !matches!(account.encryption.as_str(), "" | "none") {
+        return Err("VLESS encryption belongs to inbound decryption, not to a user".into());
+    }
+    let flow = Flow::parse_inbound(&account.flow)
+        .map_err(|_| format!("unsupported VLESS inbound flow {:?}", account.flow))?;
+    Ok((parse_vless_user(user, &account, flow)?, account))
 }
 
 fn parse_vless_outbound(
@@ -1373,7 +1349,10 @@ fn parse_vless_user(user: User, account: &vless::Account, flow: Flow) -> Setting
     Ok(parsed)
 }
 
-fn validate_vision_transport(stream: &MemoryStreamConfig, encrypted: bool) -> SettingsResult<()> {
+pub(crate) fn validate_vision_transport(
+    stream: &MemoryStreamConfig,
+    encrypted: bool,
+) -> SettingsResult<()> {
     if !encrypted && stream.security_type != SecurityType::Tls {
         return Err("VLESS Vision requires outer TLS 1.3 or VLESS Encryption".into());
     }

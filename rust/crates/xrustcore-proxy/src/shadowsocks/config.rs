@@ -28,7 +28,7 @@ use super::{LegacyMethod, ShadowsocksError, derive_key_for_method};
 use crate::{DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_RELAY_TIMEOUT};
 
 /// A configured legacy Shadowsocks AEAD user.
-#[derive(Clone)]
+#[derive(Clone, Eq, Hash, PartialEq)]
 pub struct ShadowsocksUser {
     /// Cipher method for this user.
     pub method: LegacyMethod,

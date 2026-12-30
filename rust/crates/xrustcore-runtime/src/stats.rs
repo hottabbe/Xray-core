@@ -1,14 +1,20 @@
 use std::{
     io,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     task::{Context, Poll},
 };
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use xrustcore_apps::stats::{Counter, Direction, StatsRegistry, inbound_traffic, outbound_traffic};
-use xrustcore_proto::xray::app::policy::system_policy::Stats;
-use xrustcore_proxy::{AsyncStream, BoxStream};
+use xrustcore_apps::stats::{
+    Counter, Direction, OnlineSession, StatsRegistry, inbound_traffic, outbound_traffic,
+    user_traffic,
+};
+use xrustcore_core::async_trait;
+use xrustcore_net::{Address, Destination};
+use xrustcore_proto::xray::app::policy::{self, system_policy::Stats};
+use xrustcore_proxy::{AsyncStream, BoxStream, ProxyError, udp::UdpSession};
 use xrustcore_transport::{HysteriaDatagram, HysteriaIdentity, StreamAddr, tls::TlsInfo};
 
 #[derive(Clone)]
@@ -57,6 +63,18 @@ impl Traffic {
         })
     }
 
+    pub(crate) fn wrap_udp(
+        &self,
+        session: Box<dyn UdpSession>,
+        user: Arc<OnceLock<UserSession>>,
+    ) -> Box<dyn UdpSession> {
+        Box::new(CountedUdp {
+            session,
+            traffic: self.clone(),
+            _user: user,
+        })
+    }
+
     pub(crate) fn read(&self, n: usize) {
         if let Some(counter) = &self.read {
             counter.add(n as i64);
@@ -67,6 +85,93 @@ impl Traffic {
         if let Some(counter) = &self.written {
             counter.add(n as i64);
         }
+    }
+}
+
+pub(crate) struct UserStats {
+    pub(crate) registry: Option<Arc<StatsRegistry>>,
+    pub(crate) policy: Option<policy::Config>,
+}
+
+pub(crate) struct UserSession {
+    pub(crate) email: Option<String>,
+    pub(crate) level: u32,
+    pub(crate) route: Option<u16>,
+    pub(crate) traffic: Traffic,
+    _online: Option<OnlineSession>,
+}
+
+impl UserStats {
+    pub(crate) fn session(
+        &self,
+        email: Option<&str>,
+        level: u32,
+        route: Option<u16>,
+        source: Option<&Destination>,
+    ) -> UserSession {
+        let email = email.filter(|email| !email.is_empty());
+        let mut traffic = Traffic::disabled();
+        let mut online = None;
+        if let (Some(registry), Some(email), Some(policy)) = (
+            self.registry.as_deref(),
+            email,
+            self.policy
+                .as_ref()
+                .and_then(|config| config.level.get(&level))
+                .and_then(|level| level.stats.as_ref()),
+        ) {
+            traffic = Traffic {
+                read: counter(Some(registry), email, policy.user_downlink, || {
+                    user_traffic(email, Direction::Downlink)
+                }),
+                written: counter(Some(registry), email, policy.user_uplink, || {
+                    user_traffic(email, Direction::Uplink)
+                }),
+            };
+            if policy.user_online
+                && let Some(ip) = source.and_then(|source| match source.address {
+                    Address::Ipv4(ip) => Some(IpAddr::from(ip)),
+                    Address::Ipv6(ip) => Some(IpAddr::from(ip)),
+                    _ => None,
+                })
+            {
+                online = registry.track_online(email, ip);
+            }
+        }
+        UserSession {
+            email: email.map(str::to_owned),
+            level,
+            route,
+            traffic,
+            _online: online,
+        }
+    }
+}
+
+struct CountedUdp {
+    session: Box<dyn UdpSession>,
+    traffic: Traffic,
+    _user: Arc<OnceLock<UserSession>>,
+}
+
+#[async_trait]
+impl UdpSession for CountedUdp {
+    async fn send(&self, payload: &[u8]) -> Result<(), ProxyError> {
+        self.session.send(payload).await?;
+        self.traffic.written(payload.len());
+        Ok(())
+    }
+
+    async fn recv(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr), ProxyError> {
+        let result = self.session.recv(buffer).await?;
+        self.traffic.read(result.0);
+        Ok(result)
+    }
+
+    async fn recv_from(&self, buffer: &mut [u8]) -> Result<(usize, Destination), ProxyError> {
+        let result = self.session.recv_from(buffer).await?;
+        self.traffic.read(result.0);
+        Ok(result)
     }
 }
 

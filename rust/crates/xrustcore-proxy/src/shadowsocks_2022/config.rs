@@ -127,6 +127,23 @@ pub struct Shadowsocks2022ServerConfig {
 }
 
 impl Shadowsocks2022ServerConfig {
+    /// Append to a multi-user snapshot without resetting the shared replay filter.
+    pub fn add_user(&mut self, user: &ProtoUser) -> Result<(), Shadowsocks2022ConfigError> {
+        let ServerMode::MultiUser { users, .. } = &mut self.mode else {
+            return Err(Shadowsocks2022ConfigError::MissingAccount);
+        };
+        users.push(shadowsocks_2022_user_from_proto(self.method, user)?);
+        Ok(())
+    }
+
+    pub fn remove_user(&mut self, index: usize) {
+        if let ServerMode::MultiUser { users, .. } = &mut self.mode
+            && index < users.len()
+        {
+            users.remove(index);
+        }
+    }
+
     fn with_mode(method: CipherMethod, mode: ServerMode) -> Self {
         Self {
             method,

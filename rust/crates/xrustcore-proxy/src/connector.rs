@@ -54,6 +54,19 @@ impl<R: AsyncRead + Unpin> AsyncRead for ResponseReader<R> {
 pub trait Connector: Send + Sync {
     async fn connect(&self, dest: Destination) -> Result<BoxStream, ProxyError>;
 
+    /// Called by an inbound after authenticating the link, before dispatch.
+    fn authenticated(&self, _email: Option<&str>, _level: u32, _route: Option<u16>) {}
+
+    /// Scope identity to one HTTP request, which may have different
+    /// credentials from earlier requests on the same connection.
+    fn authenticated_request(
+        &self,
+        _email: Option<&str>,
+        _level: u32,
+    ) -> Option<Box<dyn Connector>> {
+        None
+    }
+
     /// Whether a tunnel must acknowledge the proxy handshake before dialing,
     /// so that a client waiting for the reply can send target traffic.
     fn inspects_payload(&self) -> bool {

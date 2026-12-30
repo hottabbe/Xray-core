@@ -59,6 +59,7 @@ where
         read_request_header(&mut stream, config, now),
     )
     .await?;
+    connector.authenticated(header.email.as_deref(), header.level, None);
 
     let (client_read_half, client_write_half) = tokio::io::split(stream);
     let mut client_reader = StreamReadHalf::new_server(client_read_half, header.reader, Vec::new());
@@ -122,6 +123,8 @@ struct Handshake {
     reader: StreamReader,
     psk: Vec<u8>,
     client_salt: Vec<u8>,
+    email: Option<String>,
+    level: u32,
 }
 
 async fn read_exact_header<S>(stream: &mut S, buffer: &mut [u8]) -> Result<(), ProxyError>
@@ -151,8 +154,13 @@ where
     let single_psk = config.single_psk().map(Vec::from);
     let master_psk = config.master_psk().map(Vec::from);
 
-    let (expected_psk, client_salt) = if let Some(psk) = single_psk {
-        (psk, read_single_salt(stream, salt_len).await?)
+    let (expected_psk, client_salt, email, level) = if let Some(psk) = single_psk {
+        (
+            psk,
+            read_single_salt(stream, salt_len).await?,
+            config.email().map(str::to_owned),
+            config.level(),
+        )
     } else if let Some(master) = master_psk {
         let salt = read_single_salt(stream, salt_len).await?;
         let mut eih = [0u8; AES_BLOCK_SIZE];
@@ -161,7 +169,7 @@ where
         let user = config
             .find_user(&hash)
             .ok_or(Shadowsocks2022Error::InvalidRequest)?;
-        (user.psk().to_vec(), salt)
+        (user.psk().to_vec(), salt, user.email.clone(), user.level)
     } else {
         return Err(Shadowsocks2022Error::InvalidRequest.into());
     };
@@ -193,6 +201,8 @@ where
         reader: decoded.reader,
         psk: expected_psk,
         client_salt: decoded.salt,
+        email,
+        level,
     })
 }
 

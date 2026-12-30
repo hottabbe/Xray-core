@@ -274,7 +274,7 @@ async fn counter_resets_are_atomic_and_query_is_a_literal_substring() {
             .await
             .unwrap_err()
             .code(),
-        Code::Unimplemented
+        Code::NotFound
     );
     let system = stats
         .get_sys_stats(SysStatsRequest {})

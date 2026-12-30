@@ -1,17 +1,18 @@
 use std::{
-    collections::HashMap,
     io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     task::{Context, Poll},
     time::Duration,
 };
 
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
+    sync::broadcast,
     time::{Instant, timeout},
 };
+use xrustcore_api::routing::RoutingContext;
 use xrustcore_apps::{
     log::{AccessRecord, AccessStatus},
     observatory::ObservationStore,
@@ -70,7 +71,7 @@ use crate::{
     reverse::ReverseWorker,
     routing::RoutingState,
     sniff::{Sniffed, Sniffing, inspect_tcp, sniff_udp},
-    stats::Traffic,
+    stats::{Traffic, UserSession, UserStats},
     tagged::TaggedIo,
     vless_udp::TunnelUdp,
 };
@@ -493,9 +494,9 @@ pub(crate) struct Outbound {
 }
 
 pub(crate) struct Dispatcher {
-    outbounds: Vec<Outbound>,
-    tags: HashMap<String, usize>,
-    pub(crate) routing: Option<Arc<RoutingState>>,
+    pub(crate) routing: Arc<RoutingState>,
+    pub(crate) events: broadcast::Sender<RoutingContext>,
+    pub(crate) user_stats: UserStats,
     pub(crate) dns: DnsClient,
     pub(crate) fake_dns: Option<Arc<FakeDnsHolder>>,
     dial_timeout: Duration,
@@ -505,18 +506,17 @@ pub(crate) struct Dispatcher {
 
 impl Dispatcher {
     pub(crate) fn new(
-        outbounds: Vec<Outbound>,
-        tags: HashMap<String, usize>,
-        routing: Option<Arc<RoutingState>>,
+        routing: Arc<RoutingState>,
         dns: DnsClient,
         fake_dns: Option<Arc<FakeDnsHolder>>,
         dial_timeout: Duration,
         observations: Option<Arc<ObservationStore>>,
+        user_stats: UserStats,
     ) -> Self {
         Self {
-            outbounds,
-            tags,
             routing,
+            events: broadcast::channel(128).0,
+            user_stats,
             dns,
             fake_dns,
             dial_timeout,
@@ -530,25 +530,7 @@ impl Dispatcher {
         (router, strategy): &'a (Router, RoutingStrategy),
         context: RouteContext<'_>,
     ) -> RouteResult<'a> {
-        let health = || -> Option<HealthSnapshot> {
-            self.observations.as_ref().map(|store| {
-                store
-                    .snapshot(Instant::now().into_std())
-                    .statuses
-                    .into_iter()
-                    .map(|status| {
-                        let health = OutboundHealth {
-                            alive: status.alive,
-                            rtt: status.delay,
-                            deviation: status.burst.map(|stats| stats.deviation),
-                            failures: status.burst.map_or(0, |stats| stats.fail),
-                            samples: status.burst.map_or(0, |stats| stats.all),
-                        };
-                        (status.outbound_tag, health)
-                    })
-                    .collect()
-            })
-        };
+        let health = || self.health();
         match (strategy, context.domain()) {
             (RoutingStrategy::IpOnDemand, Some(domain)) => {
                 router
@@ -577,19 +559,46 @@ impl Dispatcher {
         }
     }
 
-    async fn select(&self, context: RouteContext<'_>) -> Option<&Outbound> {
-        if let Some(table) = self.routing.as_ref().map(|routing| routing.snapshot())
-            && let Some(router) = &table.compiled
-        {
+    pub(crate) fn health(&self) -> Option<HealthSnapshot> {
+        self.observations.as_ref().map(|store| {
+            store
+                .snapshot(Instant::now().into_std())
+                .statuses
+                .into_iter()
+                .map(|status| {
+                    let health = OutboundHealth {
+                        alive: status.alive,
+                        rtt: status.delay,
+                        deviation: status.burst.map(|stats| stats.deviation),
+                        failures: status.burst.map_or(0, |stats| stats.fail),
+                        samples: status.burst.map_or(0, |stats| stats.all),
+                    };
+                    (status.outbound_tag, health)
+                })
+                .collect()
+        })
+    }
+
+    async fn select(&self, context: RouteContext<'_>, user_level: u32) -> Option<Arc<Outbound>> {
+        let table = self.routing.snapshot();
+        let mut group = None;
+        let outbound = if let Some(router) = &table.compiled {
             let route = self.match_route(router, context).await;
-            if !route.used_default {
-                return self
-                    .tags
-                    .get(route.outbound_tag)
-                    .and_then(|&index| self.outbounds.get(index));
+            group = route.balancer_tag;
+            if route.used_default {
+                table.default.as_ref()
+            } else {
+                table.tagged(route.outbound_tag)
             }
+        } else {
+            table.default.as_ref()
+        }?;
+        if self.events.receiver_count() > 0 {
+            let _ = self
+                .events
+                .send(routing_event(context, &outbound.tag, group, user_level));
         }
-        self.outbounds.first()
+        Some(outbound.clone())
     }
 
     async fn resolve_endpoint(
@@ -634,20 +643,8 @@ impl Dispatcher {
         Ok(self.transports.dial(ctx).await.map_err(io::Error::other)?)
     }
 
-    pub(crate) fn reverse_workers(&self) -> impl Iterator<Item = (&VlessOutbound, &ReverseWorker)> {
-        self.outbounds
-            .iter()
-            .filter_map(|outbound| match &outbound.handler {
-                OutboundHandler::Vless(vless) => vless
-                    .reverse
-                    .as_deref()
-                    .map(|reverse| (vless.as_ref(), reverse)),
-                _ => None,
-            })
-    }
-
     pub(crate) fn close_reverse_portals(&self) {
-        for outbound in &self.outbounds {
+        for outbound in &self.routing.snapshot().outbounds {
             if let OutboundHandler::ReversePortal(portal) = &outbound.handler {
                 portal.close();
             }
@@ -655,7 +652,7 @@ impl Dispatcher {
     }
 
     pub(crate) async fn shutdown(&self) {
-        for outbound in &self.outbounds {
+        for outbound in &self.routing.snapshot().outbounds {
             match &outbound.handler {
                 OutboundHandler::Vless(vless) => {
                     if let Some(mux) = &vless.mux {
@@ -673,12 +670,68 @@ impl Dispatcher {
     }
 }
 
+fn routing_event(
+    context: RouteContext<'_>,
+    tag: &str,
+    group: Option<&str>,
+    user_level: u32,
+) -> RoutingContext {
+    use xrustcore_proto::xray::common::net::Network as ProtoNetwork;
+    let ip = |destination: Option<&Destination>| -> Vec<Vec<u8>> {
+        match destination.map(|dest| &dest.address) {
+            Some(Address::Ipv4(ip)) => vec![ip.octets().to_vec()],
+            Some(Address::Ipv6(ip)) => vec![ip.octets().to_vec()],
+            _ => Vec::new(),
+        }
+    };
+    let port = |destination: Option<&Destination>| {
+        destination.map_or(0, |dest| u32::from(dest.port.get()))
+    };
+    let source = context.inbound.and_then(|inbound| inbound.source.as_ref());
+    let local = context.inbound.and_then(|inbound| inbound.local.as_ref());
+    let target = context.dial_target();
+    RoutingContext {
+        inbound_tag: context
+            .inbound
+            .map_or_else(String::new, |inbound| inbound.tag.clone()),
+        network: match context.network() {
+            Some(Network::Tcp) => ProtoNetwork::Tcp as i32,
+            Some(Network::Udp) => ProtoNetwork::Udp as i32,
+            Some(Network::Unix) => ProtoNetwork::Unix as i32,
+            _ => ProtoNetwork::Unknown as i32,
+        },
+        source_i_ps: ip(source),
+        target_i_ps: ip(target),
+        local_i_ps: ip(local),
+        source_port: port(source),
+        target_port: port(target),
+        local_port: port(local),
+        target_domain: context.domain().unwrap_or_default().into(),
+        protocol: context.protocol().unwrap_or_default().into(),
+        user: context.user.unwrap_or_default().into(),
+        user_level,
+        attributes: context
+            .content
+            .into_iter()
+            .flat_map(|content| content.attributes.iter::<String>())
+            .map(|(key, value)| (key.to_owned(), value.clone()))
+            .collect(),
+        outbound_group_tags: group.into_iter().map(str::to_owned).collect(),
+        outbound_tag: tag.into(),
+        vless_route: context
+            .inbound
+            .and_then(|inbound| inbound.vless_route)
+            .map_or(0, |port| u32::from(port.get())),
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct RoutedConnector {
     pub(crate) dispatcher: Arc<Dispatcher>,
     pub(crate) sniffing: Arc<Sniffing>,
     pub(crate) inbound: Inbound,
-    pub(crate) user_email: Option<String>,
+    pub(crate) user: Arc<OnceLock<UserSession>>,
+    pub(crate) inbound_traffic: Traffic,
     pub(crate) logger: Arc<RuntimeLogger>,
     pub(crate) cancel: CancellationToken,
 }
@@ -739,6 +792,27 @@ impl RoutedConnector {
 
 #[async_trait]
 impl Connector for RoutedConnector {
+    fn authenticated(&self, email: Option<&str>, level: u32, route: Option<u16>) {
+        if email.is_none() && level == 0 && route.is_none() {
+            return;
+        }
+        self.user.get_or_init(|| {
+            self.dispatcher
+                .user_stats
+                .session(email, level, route, self.inbound.source.as_ref())
+        });
+    }
+
+    fn authenticated_request(&self, email: Option<&str>, level: u32) -> Option<Box<dyn Connector>> {
+        if email.is_none() && level == 0 {
+            return None;
+        }
+        let mut connector = self.clone();
+        connector.user = Arc::default();
+        connector.authenticated(email, level, None);
+        Some(Box::new(connector))
+    }
+
     async fn connect(&self, target: Destination) -> Result<BoxStream, ProxyError> {
         let sniffed = self.sniff_fake_dns(&target);
         self.connect_routed(target, sniffed, "").await
@@ -840,9 +914,10 @@ impl RoutedConnector {
         protocol: &str,
     ) -> Result<BoxStream, ProxyError> {
         let (target, session, content) = self.route_targets(&original, sniffed, protocol);
+        let inbound = self.routed_inbound();
         let context = RouteContext {
-            inbound: Some(&self.inbound),
-            user: self.user_email.as_deref(),
+            inbound: Some(&inbound),
+            user: self.email(),
             outbound: Some(&session),
             content: Some(&content),
             ..RouteContext::default()
@@ -850,24 +925,22 @@ impl RoutedConnector {
         .with_target(&target);
         let outbound = self
             .dispatcher
-            .select(context)
+            .select(context, self.level())
             .await
             .ok_or_else(|| io::Error::other("no outbound selected"))?;
-        self.connect_outbound(&original, target, outbound).await
+        let stream = self.connect_outbound(&original, target, &outbound).await?;
+        Ok(match self.user.get() {
+            Some(user) => user.traffic.wrap(stream),
+            None => stream,
+        })
     }
 
     /// Probe a tagged handler without allowing a routing rule to reroute it.
     pub(crate) async fn connect_tagged(
         &self,
         target: Destination,
-        tag: &str,
+        outbound: &Outbound,
     ) -> Result<BoxStream, ProxyError> {
-        let outbound = self
-            .dispatcher
-            .tags
-            .get(tag)
-            .and_then(|&index| self.dispatcher.outbounds.get(index))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown tagged outbound"))?;
         self.connect_outbound(&target, target.clone(), outbound)
             .await
     }
@@ -1053,6 +1126,22 @@ impl RoutedConnector {
 }
 
 impl RoutedConnector {
+    fn email(&self) -> Option<&str> {
+        self.user.get().and_then(|user| user.email.as_deref())
+    }
+
+    fn level(&self) -> u32 {
+        self.user.get().map_or(0, |user| user.level)
+    }
+
+    fn routed_inbound(&self) -> Inbound {
+        let mut inbound = self.inbound.clone();
+        if let Some(route) = self.user.get().and_then(|user| user.route) {
+            inbound.vless_route = Some(Port::new(route));
+        }
+        inbound
+    }
+
     fn log(
         &self,
         target: &Destination,
@@ -1082,13 +1171,38 @@ impl RoutedConnector {
             status,
             reason,
             detour: Some(&format!("{} -> {}", inbound.tag, outbound.tag)),
-            email: self.user_email.as_deref(),
+            email: self.email(),
         });
     }
 }
 
 #[async_trait]
 impl UdpConnector for RoutedConnector {
+    fn inbound_datagram(&self, received: bool, size: usize) {
+        if received {
+            self.inbound_traffic.read(size);
+        } else {
+            self.inbound_traffic.written(size);
+        }
+    }
+
+    async fn connect_udp_as_user(
+        &self,
+        source: SocketAddr,
+        target: Destination,
+        payload: &[u8],
+        email: Option<&str>,
+        level: u32,
+    ) -> Result<Option<Box<dyn UdpSession>>, ProxyError> {
+        let mut connector = self.clone();
+        connector.inbound.source = Some(crate::inbound::endpoint(Network::Udp, source));
+        connector.user = Arc::default();
+        connector.authenticated(email, level, None);
+        connector
+            .connect_udp_with_payload(source, target, payload)
+            .await
+    }
+
     async fn connect_udp(
         &self,
         source: SocketAddr,
@@ -1126,13 +1240,13 @@ impl RoutedConnector {
                 "UDP connector requires a UDP destination",
             ));
         }
-        let mut inbound = self.inbound.clone();
+        let mut inbound = self.routed_inbound();
         inbound.source = Some(crate::inbound::endpoint(Network::Udp, source));
         let operation = async {
             let (mut target, session, content) = self.route_targets(&original, sniffed, "");
             let context = RouteContext {
                 inbound: Some(&inbound),
-                user: self.user_email.as_deref(),
+                user: self.email(),
                 outbound: Some(&session),
                 content: Some(&content),
                 ..RouteContext::default()
@@ -1140,9 +1254,10 @@ impl RoutedConnector {
             .with_target(&target);
             let outbound = self
                 .dispatcher
-                .select(context)
+                .select(context, self.level())
                 .await
                 .ok_or_else(|| io::Error::other("no outbound selected"))?;
+            let outbound = outbound.as_ref();
             match &outbound.handler {
                 OutboundHandler::Management(_) => {
                     Err(ProxyError::Unsupported("management API UDP"))
@@ -1332,7 +1447,11 @@ impl RoutedConnector {
             biased;
             () = self.cancel.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "UDP dial cancelled").into()),
             result = timeout(DialOptions::default().connect_timeout, operation) => {
-                result.map_err(|_| ProxyError::Timeout("UDP dial"))?
+                let session = result.map_err(|_| ProxyError::Timeout("UDP dial"))??;
+                Ok(match self.user.get() {
+                    Some(user) => session.map(|session| user.traffic.wrap_udp(session, self.user.clone())),
+                    None => session,
+                })
             }
         }
     }

@@ -76,11 +76,12 @@ pub struct RouteResult<'a> {
 }
 
 /// Shared, compiled routing table. Lookups only mutate round-robin cursors.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Router {
-    rules: Vec<Rule>,
-    balancers: HashMap<String, Balancer>,
+    rules: Arc<[Rule]>,
+    balancers: Arc<HashMap<String, Balancer>>,
     default_outbound: String,
+    overrides: HashMap<String, String>,
 }
 
 #[derive(Debug)]
@@ -162,14 +163,28 @@ impl Router {
         }
 
         Ok(Self {
-            rules,
-            balancers,
+            rules: rules.into(),
+            balancers: Arc::new(balancers),
             default_outbound,
+            overrides: HashMap::new(),
         })
     }
 
     pub fn balancer(&self, tag: &str) -> Option<&Balancer> {
         self.balancers.get(tag)
+    }
+
+    /// Set an override before publishing a new routing snapshot.
+    pub fn set_override(&mut self, tag: &str, target: String) {
+        if target.is_empty() {
+            self.overrides.remove(tag);
+        } else if self.balancers.contains_key(tag) {
+            self.overrides.insert(tag.to_owned(), target);
+        }
+    }
+
+    pub fn override_target(&self, tag: &str) -> Option<&str> {
+        self.overrides.get(tag).map(String::as_str)
     }
 
     pub fn match_route(&self, context: &RouteContext<'_>) -> RouteResult<'_> {
@@ -261,8 +276,10 @@ impl Router {
         let (outbound, balancer_tag) = match &rule.target {
             Target::Outbound(tag) => (Some(tag.as_str()), None),
             Target::Balancer(tag) => (
-                self.balancer(tag)
-                    .and_then(|balancer| balancer.pick(health().as_ref().map(Borrow::borrow))),
+                self.override_target(tag).or_else(|| {
+                    self.balancer(tag)
+                        .and_then(|balancer| balancer.pick(health().as_ref().map(Borrow::borrow)))
+                }),
                 Some(tag.as_str()),
             ),
         };

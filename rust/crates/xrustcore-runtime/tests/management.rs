@@ -2,8 +2,8 @@ use std::{net::SocketAddr, time::Duration};
 
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{TcpListener, TcpSocket, TcpStream},
     sync::mpsc,
     time::{sleep, timeout},
 };
@@ -15,23 +15,44 @@ use tonic_reflection::pb::v1::{
 use xrustcore_api::{
     ApiClient,
     handler::{
-        GetInboundUserRequest, ListInboundsRequest, ListOutboundsRequest, RemoveInboundRequest,
+        AddOutboundRequest, AddUserOperation, AlterInboundRequest, GetInboundUserRequest,
+        ListInboundsRequest, ListOutboundsRequest, RemoveInboundRequest, RemoveOutboundRequest,
+        RemoveUserOperation,
     },
     logger::RestartLoggerRequest,
     observatory::GetOutboundStatusRequest,
     routing::{
-        AddRuleRequest, GetBalancerInfoRequest, ListRuleRequest, RemoveRuleRequest, RoutingContext,
-        SubscribeRoutingStatsRequest, TestRouteRequest,
+        AddRuleRequest, GetBalancerInfoRequest, ListRuleRequest, OverrideBalancerTargetRequest,
+        RemoveRuleRequest, RoutingContext, SubscribeRoutingStatsRequest, TestRouteRequest,
     },
-    stats::{GetStatsRequest, QueryStatsRequest, SysStatsRequest},
+    stats::{
+        GetAllOnlineUsersRequest, GetStatsRequest, GetUsersStatsRequest, QueryStatsRequest,
+        SysStatsRequest,
+    },
     tonic::{Code, transport::Endpoint},
 };
-use xrustcore_config::ConfigValue;
+use xrustcore_config::{ConfigValue, build_config_with_env};
+use xrustcore_net::Destination;
 use xrustcore_proto::{
     TypedMessage,
-    xray::app::router::{Config, RoutingRule, routing_rule::TargetTag},
+    xray::{
+        app::router::{Config, RoutingRule, routing_rule::TargetTag},
+        common::protocol::User,
+        proxy::{shadowsocks, shadowsocks_2022, trojan, vless, vmess},
+    },
+};
+use xrustcore_proxy::{
+    ProxyError,
+    http::{HttpProxyClientConfig, connect_http_proxy},
+    shadowsocks::{LegacyMethod, connect_shadowsocks},
+    shadowsocks_2022::{CipherMethod, connect_shadowsocks_2022},
+    socks::{Socks5ClientConfig, connect_socks5},
+    trojan::{TrojanClientConfig, TrojanUser, connect_trojan},
+    vless::{VlessClientConfig, connect_vless},
+    vmess::{VmessClientConfig, connect_vmess},
 };
 use xrustcore_runtime::{Runtime, RuntimeError};
+use xrustcore_util::Uuid;
 
 const LIMIT: Duration = Duration::from_secs(8);
 const COUNTER: &str = "inbound>>>tunnel>>>traffic>>>uplink";
@@ -230,8 +251,368 @@ async fn live_route_edits_are_atomic_and_affect_dispatch() {
         traffic(proxy, &origin).await;
         api.routing.add_rule(add("direct", false)).await.unwrap();
         assert_eq!(api.routing.list_rule(ListRuleRequest {}).await.unwrap().into_inner().rules.len(), 1);
-        assert_eq!(api.routing.subscribe_routing_stats(SubscribeRoutingStatsRequest::default()).await.unwrap_err().code(), Code::Unimplemented);
         runtime.shutdown().await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn live_outbounds_overrides_and_routing_stream_share_a_snapshot() {
+    timeout(LIMIT, async {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = runtime(json!({
+            "api":{"tag":"api","listen":"127.0.0.1:0","services":["HandlerService","RoutingService","StatsService"]},
+            "inbounds":[tunnel("tunnel", 0, origin.local_addr().unwrap())],
+            "outbounds":[{"tag":"candidate","protocol":"freedom"}],
+            "stats":{},
+            "policy":{"system":{"statsOutboundUplink":true}},
+            "routing":{"balancers":[{"tag":"pool","selector":["candidate"]}],
+                "rules":[{"inboundTag":["tunnel"],"ruleTag":"bal","balancerTag":"pool"}]}
+        })).unwrap();
+        config.start().await.unwrap();
+        let proxy = config.local_addrs()[0].addr;
+        let mut api = client(config.api_addrs()[0]).await;
+        let override_target = |target: &str| OverrideBalancerTargetRequest {
+            balancer_tag: "pool".into(), target: target.into(),
+        };
+        let mut events = api.routing.subscribe_routing_stats(SubscribeRoutingStatsRequest {
+            field_selectors: ["inbound", "network", "ip_", "port", "outbound"].map(str::to_owned).into(),
+        }).await.unwrap().into_inner();
+        traffic(proxy, &origin).await;
+        let first = events.message().await.unwrap().unwrap();
+        assert_eq!(first.inbound_tag, "tunnel");
+        assert_eq!(first.outbound_tag, "candidate");
+        assert_eq!(first.outbound_group_tags, ["pool"]);
+        assert_eq!(first.source_i_ps, [vec![127, 0, 0, 1]]);
+        assert_eq!(first.target_port, u32::from(origin.local_addr().unwrap().port()));
+
+        let add = |protocol: &str| {
+            let built = build_config_with_env(&ConfigValue::Json(json!({
+                "outbounds":[{"protocol":protocol,"tag":"candidate-new"}]
+            }))).unwrap();
+            AddOutboundRequest { outbound: built.config.outbound.into_iter().next() }
+        };
+        let mut invalid = add("freedom");
+        invalid.outbound.as_mut().unwrap().proxy_settings = None;
+        assert_eq!(api.handler.add_outbound(invalid).await.unwrap_err().code(), Code::InvalidArgument);
+        assert!(config.stats().unwrap().get("outbound>>>candidate-new>>>traffic>>>uplink").is_none());
+        let mut other = api.handler.clone();
+        let (one, two) = tokio::join!(api.handler.add_outbound(add("blackhole")), other.add_outbound(add("blackhole")));
+        assert!(one.is_ok() || two.is_ok());
+        assert_eq!(one.err().or_else(|| two.err()).unwrap().code(), Code::AlreadyExists);
+        let info = |tag: &str| GetBalancerInfoRequest { tag: tag.into() };
+        let targets = api.routing.get_balancer_info(info("pool")).await.unwrap().into_inner()
+            .balancer.unwrap().principle_target.unwrap().tag;
+        assert_eq!(targets, ["candidate","candidate-new"]);
+        api.routing.override_balancer_target(override_target("candidate-new")).await.unwrap();
+        let report = api.routing.get_balancer_info(info("pool")).await.unwrap().into_inner().balancer.unwrap();
+        assert_eq!(report.r#override.unwrap().target, "candidate-new");
+        assert_eq!(TcpStream::connect(proxy).await.unwrap().read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(events.message().await.unwrap().unwrap().outbound_tag, "candidate-new");
+
+        let remove = RemoveOutboundRequest { tag: "candidate-new".into() };
+        api.handler.remove_outbound(remove.clone()).await.unwrap();
+        api.handler.remove_outbound(remove).await.unwrap();
+        assert_eq!(TcpStream::connect(proxy).await.unwrap().read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(api.handler.list_outbounds(ListOutboundsRequest {}).await.unwrap().into_inner().outbounds.len(), 1);
+        api.routing.override_balancer_target(override_target("")).await.unwrap();
+        traffic(proxy, &origin).await;
+        assert_eq!(events.message().await.unwrap().unwrap().outbound_tag, "candidate");
+        drop(events);
+        let mut shutdown_stream = api.routing.subscribe_routing_stats(SubscribeRoutingStatsRequest::default()).await.unwrap().into_inner();
+        config.shutdown().await.unwrap();
+        assert!(shutdown_stream.message().await.unwrap().is_none());
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn stalled_routing_subscriber_does_not_block_publishing() {
+    timeout(LIMIT, async {
+        let config = runtime(json!({
+            "api":{"tag":"api","listen":"127.0.0.1:0","services":["RoutingService"]},
+            "outbounds":[{"tag":"direct","protocol":"freedom"}],
+            "routing":{"rules":[{"inboundTag":["test"],"outboundTag":"direct"}]}
+        }))
+        .unwrap();
+        config.start().await.unwrap();
+        let addr = config.api_addrs()[0];
+        let channel = Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .initial_stream_window_size(1024)
+            .connect()
+            .await
+            .unwrap();
+        let mut stalled = ApiClient::from_channel(channel)
+            .routing
+            .subscribe_routing_stats(SubscribeRoutingStatsRequest::default())
+            .await
+            .unwrap()
+            .into_inner();
+        let mut writer = client(addr).await.routing;
+        let request = TestRouteRequest {
+            routing_context: Some(RoutingContext {
+                inbound_tag: "test".into(),
+                attributes: [("payload".to_owned(), "x".repeat(8192))].into(),
+                ..Default::default()
+            }),
+            publish_result: true,
+            field_selectors: vec!["outbound".into()],
+        };
+        for _ in 0..256 {
+            let result = writer
+                .test_route(request.clone())
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(result.outbound_tag, "direct");
+            assert!(result.attributes.is_empty());
+        }
+        loop {
+            match stalled.message().await {
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("expected lag to produce a gRPC status"),
+                Err(error) => {
+                    assert_eq!(error.code(), Code::ResourceExhausted);
+                    break;
+                }
+            }
+        }
+        config.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+const TEST_ID: &str = "11111111-2222-4333-8444-555555555555";
+const BASE_ID: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+const MASTER: &str = "MDEyMzQ1Njc4OWFiY2RlZg==";
+const ADDED_KEY: &str = "YWJjZGVmMDEyMzQ1Njc4OQ==";
+const BASE_KEY: &str = "OTg3NjU0MzIxMGZlZGNiYQ==";
+const ADDED_PASSWORD: &str = "dynamic-pass";
+const USER: &str = "dynamic@example.invalid";
+
+fn test_user(protocol: &str) -> User {
+    let account = match protocol {
+        "vless" => TypedMessage::pack(&vless::Account {
+            id: TEST_ID.into(),
+            ..Default::default()
+        }),
+        "vmess" => TypedMessage::pack(&vmess::Account {
+            id: TEST_ID.into(),
+            ..Default::default()
+        }),
+        "trojan" => TypedMessage::pack(&trojan::Account {
+            password: ADDED_PASSWORD.into(),
+        }),
+        "shadowsocks" => TypedMessage::pack(&shadowsocks::Account {
+            password: ADDED_PASSWORD.into(),
+            cipher_type: shadowsocks::CipherType::Aes128Gcm as i32,
+            ..Default::default()
+        }),
+        "shadowsocks-2022" => TypedMessage::pack(&shadowsocks_2022::Account {
+            key: ADDED_KEY.into(),
+        }),
+        _ => panic!("missing test account"),
+    };
+    User {
+        email: USER.into(),
+        level: 7,
+        account: Some(account),
+    }
+}
+
+fn alter<T: prost::Message + xrustcore_proto::Name>(operation: &T) -> AlterInboundRequest {
+    AlterInboundRequest {
+        tag: "users".into(),
+        operation: Some(TypedMessage::pack(operation)),
+    }
+}
+
+trait TestIo: AsyncRead + AsyncWrite + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Unpin> TestIo for T {}
+
+async fn authenticated_tcp(
+    protocol: &str,
+    proxy: SocketAddr,
+    target: Destination,
+) -> Result<Box<dyn TestIo>, ProxyError> {
+    let socket = TcpSocket::new_v4()?;
+    // Go excludes only the canonical localhost address, not every 127/8 IP.
+    socket.bind("127.0.0.2:0".parse().unwrap())?;
+    let stream = socket.connect(proxy).await?;
+    let id = Uuid::parse_xray(TEST_ID).unwrap();
+    Ok(match protocol {
+        "vless" => {
+            Box::new(connect_vless(stream, &VlessClientConfig::new(id.into()), target).await?)
+        }
+        "vmess" => {
+            Box::new(connect_vmess(stream, &VmessClientConfig::new(*id.as_bytes()), target).await?)
+        }
+        "trojan" => Box::new(
+            connect_trojan(
+                stream,
+                &TrojanClientConfig::new(TrojanUser::new(ADDED_PASSWORD)),
+                target,
+            )
+            .await?,
+        ),
+        "shadowsocks" => Box::new(
+            connect_shadowsocks(stream, LegacyMethod::Aes128Gcm, ADDED_PASSWORD, target).await?,
+        ),
+        "shadowsocks-2022" => Box::new(
+            connect_shadowsocks_2022(
+                stream,
+                CipherMethod::parse("2022-blake3-aes-128-gcm").unwrap(),
+                &format!("{MASTER}:{ADDED_KEY}"),
+                target,
+            )
+            .await?,
+        ),
+        "socks" => Box::new(
+            connect_socks5(
+                stream,
+                &Socks5ClientConfig::new().with_credentials(USER, ADDED_PASSWORD),
+                target,
+            )
+            .await?,
+        ),
+        "http" => Box::new(
+            connect_http_proxy(
+                stream,
+                &HttpProxyClientConfig::new().with_credentials(USER, ADDED_PASSWORD),
+                target,
+            )
+            .await?,
+        ),
+        _ => panic!("missing test client"),
+    })
+}
+
+async fn echo_roundtrip(stream: &mut dyn TestIo) -> std::io::Result<()> {
+    stream.write_all(b"ping").await?;
+    let mut reply = [0; 4];
+    stream.read_exact(&mut reply).await?;
+    assert_eq!(&reply, b"ping");
+    Ok(())
+}
+
+#[tokio::test]
+async fn authenticated_socks_and_http_logins_are_used_as_user_stats_labels() {
+    timeout(LIMIT, async {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = origin.local_addr().unwrap().to_string().parse::<Destination>().unwrap();
+        let proxy = runtime(json!({
+            "api":{"tag":"api","listen":"127.0.0.1:0","services":["StatsService","RoutingService"]},
+            "stats":{}, "policy":{"levels":{"7":{"statsUserOnline":true,"statsUserUplink":true}}},
+            "inbounds":[{"tag":"socks","listen":"127.0.0.1","port":0,"protocol":"socks",
+                    "settings":{"auth":"password","accounts":[{"user":USER,"pass":ADDED_PASSWORD}],"userLevel":7}},
+                {"tag":"http","listen":"127.0.0.1","port":0,"protocol":"http",
+                    "settings":{"accounts":[{"user":USER,"pass":ADDED_PASSWORD}],"userLevel":7}}],
+            "outbounds":[{"tag":"direct","protocol":"freedom"}]
+        })).unwrap();
+        proxy.start().await.unwrap();
+        let echo = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = origin.accept().await.unwrap();
+                let (mut reader, mut writer) = stream.split();
+                tokio::io::copy(&mut reader, &mut writer).await.unwrap();
+            }
+        });
+        let mut api = client(proxy.api_addrs()[0]).await;
+        let mut events = api.routing.subscribe_routing_stats(SubscribeRoutingStatsRequest {
+            field_selectors: vec!["user".into()],
+        }).await.unwrap().into_inner();
+        for info in proxy.local_addrs() {
+            let mut active = authenticated_tcp(&info.tag, info.addr, target.clone()).await.unwrap();
+            echo_roundtrip(active.as_mut()).await.unwrap();
+            let event = events.message().await.unwrap().unwrap();
+            assert_eq!(event.user, USER);
+            assert_eq!(event.user_level, 7);
+            let request = GetStatsRequest { name:format!("user>>>{USER}>>>online"), reset:false };
+            assert_eq!(api.stats.get_stats_online(request).await.unwrap().into_inner().stat.unwrap().value, 1);
+        }
+        let name = format!("user>>>{USER}>>>traffic>>>uplink");
+        assert_eq!(api.stats.get_stats(GetStatsRequest { name, reset:false }).await.unwrap().into_inner().stat.unwrap().value, 8);
+        echo.await.unwrap();
+        proxy.shutdown().await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn live_user_mutations_and_online_stats_use_authenticated_sessions() {
+    timeout(LIMIT, async {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target: Destination = origin.local_addr().unwrap().to_string().parse().unwrap();
+        let echo = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = origin.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let (mut reader, mut writer) = stream.split();
+                    let _ = tokio::io::copy(&mut reader, &mut writer).await;
+                });
+            }
+        });
+        for (protocol, settings) in [
+            ("vless", json!({"decryption":"none","clients":[{"id":BASE_ID,"email":"base"}]})),
+            ("vmess", json!({"clients":[{"id":BASE_ID,"email":"base"}]})),
+            ("trojan", json!({"clients":[{"password":"initial","email":"base"}]})),
+            ("shadowsocks", json!({"clients":[{"method":"aes-128-gcm","password":"initial","email":"base"}]})),
+            ("shadowsocks-2022", json!({"method":"2022-blake3-aes-128-gcm","password":MASTER,
+                "users":[{"password":BASE_KEY,"email":"base"}]})),
+        ] {
+            let config = runtime(json!({
+                "api":{"tag":"api","listen":"127.0.0.1:0","services":["HandlerService","StatsService"]},
+                "stats":{}, "policy":{"levels":{"7":{"statsUserOnline":true,"statsUserUplink":true,"statsUserDownlink":true}}},
+                "inbounds":[{"tag":"users","listen":"127.0.0.1","port":0,"protocol":protocol,"settings":settings}],
+                "outbounds":[{"protocol":"freedom"}]
+            })).unwrap();
+            config.start().await.unwrap();
+            let proxy = config.local_addrs()[0].addr;
+            let mut api = client(config.api_addrs()[0]).await;
+            let online_name = format!("user>>>{USER}>>>online");
+            let request = GetStatsRequest { name: online_name.clone(), reset: true };
+            assert_eq!(api.stats.get_stats_online(request.clone()).await.unwrap_err().code(), Code::NotFound);
+            api.handler.alter_inbound(alter(&AddUserOperation { user: Some(test_user(protocol)) })).await.unwrap();
+            let count = GetInboundUserRequest { tag: "users".into(), email: String::new() };
+            assert_eq!(api.handler.get_inbound_users_count(count.clone()).await.unwrap().into_inner().count, 2);
+            let mut active = authenticated_tcp(protocol, proxy, target.clone()).await.unwrap();
+            echo_roundtrip(active.as_mut()).await.unwrap();
+            let mut second = authenticated_tcp(protocol, proxy, target.clone()).await.unwrap();
+            echo_roundtrip(second.as_mut()).await.unwrap();
+            drop(second);
+            let online = api.stats.get_stats_online(request.clone()).await.unwrap().into_inner().stat.unwrap();
+            assert_eq!(online.value, 1);
+            let ips = api.stats.get_stats_online_ip_list(request.clone()).await.unwrap().into_inner().ips;
+            assert!(ips["127.0.0.2"] > 0);
+            let users = api.stats.get_all_online_users(GetAllOnlineUsersRequest {}).await.unwrap().into_inner().users;
+            assert_eq!(users, [online_name]);
+            let stats = api.stats.get_users_stats(GetUsersStatsRequest { include_traffic: true, reset: true })
+                .await.unwrap().into_inner().users.pop().unwrap();
+            assert_eq!(stats.email, USER);
+            assert_eq!(stats.ips[0].last_seen, ips["127.0.0.2"]);
+            let traffic = stats.traffic.unwrap();
+            assert_eq!((traffic.uplink, traffic.downlink), (8, 8), "{protocol}");
+            let operation = alter(&RemoveUserOperation { email: USER.to_uppercase() });
+            api.handler.alter_inbound(operation.clone()).await.unwrap();
+            assert_eq!(api.handler.alter_inbound(operation).await.unwrap_err().code(), Code::NotFound);
+            assert_eq!(api.handler.get_inbound_users_count(count).await.unwrap().into_inner().count, 1);
+            echo_roundtrip(active.as_mut()).await.unwrap();
+            if let Ok(mut rejected) = authenticated_tcp(protocol, proxy, target.clone()).await {
+                assert!(echo_roundtrip(rejected.as_mut()).await.is_err(), "{protocol}");
+            }
+            drop(active);
+            loop {
+                let online = api.stats.get_stats_online(request.clone()).await.unwrap().into_inner().stat.unwrap();
+                if online.value == 0 { break; }
+                sleep(Duration::from_millis(5)).await;
+            }
+            let name = format!("user>>>{USER}>>>traffic>>>uplink");
+            assert_eq!(api.stats.get_stats(GetStatsRequest { name, reset: false })
+                .await.unwrap().into_inner().stat.unwrap().value, 4);
+            assert!(api.stats.get_users_stats(GetUsersStatsRequest { include_traffic: true, reset: false })
+                .await.unwrap().into_inner().users.is_empty());
+            config.shutdown().await.unwrap();
+        }
+        echo.abort();
     }).await.unwrap();
 }
 

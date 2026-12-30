@@ -36,12 +36,18 @@ impl ReverseWorker {
             logger,
             cancel,
             sniffing: self.sniffing.clone(),
-            user_email: self.config.client.user.email.clone(),
+            user: Arc::default(),
+            inbound_traffic: crate::stats::Traffic::disabled(),
             inbound: Inbound {
                 name: "vless-reverse".into(),
                 ..Inbound::default()
             },
         };
+        connector.authenticated(
+            self.config.client.user.email.as_deref(),
+            self.config.client.user.level,
+            None,
+        );
         let carrier = Arc::new(CarrierConnector {
             connector: connector.clone(),
             stream,

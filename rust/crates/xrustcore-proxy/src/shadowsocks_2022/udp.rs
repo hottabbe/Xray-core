@@ -101,12 +101,19 @@ fn udp_network(mut destination: Destination) -> Destination {
 
 struct SessionState {
     client_addr: SocketAddr,
-    user_psk: Vec<u8>,
+    user: UdpUser,
     window: SlidingWindow,
     last_active: Instant,
     server_session_id: u64,
     next_server_packet_id: u64,
     flows: HashMap<Destination, FlowHandle>,
+}
+
+#[derive(Clone)]
+struct UdpUser {
+    psk: Vec<u8>,
+    email: Option<String>,
+    level: u32,
 }
 
 struct FlowHandle {
@@ -132,12 +139,12 @@ fn accept_client_packet(
     session_id: u64,
     packet_id: u64,
     source: SocketAddr,
-    user_psk: Vec<u8>,
+    user: UdpUser,
     now: Instant,
     timeout: Duration,
 ) -> Result<(), ProxyError> {
     if let Some(session) = sessions.get_mut(&session_id) {
-        if session.user_psk != user_psk {
+        if session.user.psk != user.psk {
             return Err(ProxyError::Authentication);
         }
         if !session.window.check_and_add(packet_id) {
@@ -165,7 +172,7 @@ fn accept_client_packet(
         session_id,
         SessionState {
             client_addr: source,
-            user_psk,
+            user,
             window,
             last_active: now,
             server_session_id: 0,
@@ -181,11 +188,18 @@ fn decode_client_datagram(
     sessions: &HashMap<u64, SessionState>,
     packet: &[u8],
     now: i64,
-) -> Result<(DecodedUdpPacket, Vec<u8>), ProxyError> {
+) -> Result<(DecodedUdpPacket, UdpUser), ProxyError> {
     let method = config.method();
     if let Some(psk) = config.single_psk() {
         let decoded = decode_client_udp_packet(method, psk, packet, now)?;
-        return Ok((decoded, psk.to_vec()));
+        return Ok((
+            decoded,
+            UdpUser {
+                psk: psk.to_vec(),
+                email: config.email().map(str::to_owned),
+                level: config.level(),
+            },
+        ));
     }
     let Some(master) = config.master_psk() else {
         return Err(Shadowsocks2022Error::InvalidRequest.into());
@@ -202,28 +216,33 @@ fn decode_client_datagram(
         let session_id = u64::from_be_bytes(session_bytes);
         sessions
             .get(&session_id)
-            .map(|session| session.user_psk.clone())
+            .map(|session| session.user.clone())
     } else {
         None
     };
 
-    if let Some(psk) = existing {
-        let decoded =
-            decode_client_udp_packet_multi(method, master, packet, now, |_hash| Some(psk.clone()))?;
-        return Ok((decoded, psk));
+    if let Some(user) = existing {
+        let decoded = decode_client_udp_packet_multi(method, master, packet, now, |_hash| {
+            Some(user.psk.clone())
+        })?;
+        return Ok((decoded, user));
     }
 
-    let mut found_psk: Option<Vec<u8>> = None;
+    let mut found_user = None;
     let decoded = decode_client_udp_packet_multi(method, master, packet, now, |hash| {
         let user = config.find_user(hash)?;
         let psk = user.psk().to_vec();
-        found_psk = Some(psk.clone());
+        found_user = Some(UdpUser {
+            psk: psk.clone(),
+            email: user.email.clone(),
+            level: user.level,
+        });
         Some(psk)
     })?;
-    let Some(psk) = found_psk else {
+    let Some(user) = found_user else {
         return Err(Shadowsocks2022Error::UserNotFound.into());
     };
-    Ok((decoded, psk))
+    Ok((decoded, user))
 }
 
 fn ensure_server_session_id(session: &mut SessionState) -> Result<u64, ProxyError> {
@@ -254,7 +273,13 @@ pub async fn serve_shadowsocks_2022_udp<C>(
 where
     C: UdpConnector + ?Sized + 'static,
 {
-    serve_udp(PacketSocket::Plain(socket), connector, config, pending()).await
+    serve_udp(
+        PacketSocket::Plain(socket),
+        connector,
+        move || config.clone(),
+        pending(),
+    )
+    .await
 }
 
 /// Serves Shadowsocks 2022 UDP on a runtime packet listener (including FinalMask).
@@ -265,18 +290,30 @@ pub async fn serve_shadowsocks_2022_udp_with_packet_io<C: UdpConnector + ?Sized 
     config: Arc<Shadowsocks2022ServerConfig>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), ProxyError> {
+    serve_shadowsocks_2022_udp_live(socket, connector, move || config.clone(), shutdown).await
+}
+
+/// Read the live user configuration when authenticating new UDP sessions.
+pub async fn serve_shadowsocks_2022_udp_live<C: UdpConnector + ?Sized + 'static>(
+    socket: PacketIo,
+    connector: Arc<C>,
+    config: impl Fn() -> Arc<Shadowsocks2022ServerConfig>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), ProxyError> {
     serve_udp(PacketSocket::Masked(socket), connector, config, shutdown).await
 }
 
 async fn serve_udp<C: UdpConnector + ?Sized + 'static>(
     socket: PacketSocket,
     connector: Arc<C>,
-    config: Arc<Shadowsocks2022ServerConfig>,
+    config: impl Fn() -> Arc<Shadowsocks2022ServerConfig>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), ProxyError> {
-    let method = config.method();
-    let timeout = config.relay_timeout;
-    let connect_timeout = config.handshake_timeout;
+    let initial = config();
+    let method = initial.method();
+    let timeout = initial.relay_timeout;
+    let connect_timeout = initial.handshake_timeout;
+    drop(initial);
     let cleanup = cleanup_interval(timeout);
     let mut ticker = interval(cleanup);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -294,6 +331,7 @@ async fn serve_udp<C: UdpConnector + ?Sized + 'static>(
                     Ok(packet) => packet,
                     Err(error) => break Err(error.into()),
                 };
+                connector.inbound_datagram(true, size);
                 if size > MAX_UDP_PACKET_SIZE {
                     continue;
                 }
@@ -301,8 +339,8 @@ async fn serve_udp<C: UdpConnector + ?Sized + 'static>(
                     continue;
                 };
                 let packet = &buffer[..size];
-                let Ok((decoded, user_psk)) =
-                    decode_client_datagram(&config, &sessions, packet, now)
+                let Ok((decoded, user)) =
+                    decode_client_datagram(&config(), &sessions, packet, now)
                 else {
                     continue;
                 };
@@ -316,7 +354,7 @@ async fn serve_udp<C: UdpConnector + ?Sized + 'static>(
                     session_id,
                     decoded.packet_id,
                     client,
-                    user_psk,
+                    user,
                     instant_now,
                     timeout,
                 )
@@ -350,12 +388,14 @@ async fn serve_udp<C: UdpConnector + ?Sized + 'static>(
                 let reply_tx = replies_tx.clone();
                 let flow_target = target.clone();
                 let source = session.client_addr;
+                let identity = (session.user.email.clone(), session.user.level);
                 workers.spawn(async move {
                     run_flow(
                         worker_connector,
                         session_id,
                         source,
                         flow_target,
+                        identity,
                         receiver,
                         reply_tx,
                         connect_timeout,
@@ -385,7 +425,7 @@ async fn serve_udp<C: UdpConnector + ?Sized + 'static>(
                             let mut wire = Vec::new();
                             if encode_server_udp_packet(
                                 method,
-                                &session.user_psk,
+                                &session.user.psk,
                                 server_session_id,
                                 packet_id,
                                 reply.session_id,
@@ -407,7 +447,9 @@ async fn serve_udp<C: UdpConnector + ?Sized + 'static>(
                 if let Some((wire, client_addr)) = outgoing {
                     tokio::select! {
                         () = &mut shutdown => break Ok(()),
-                        _ = socket.send_to(&wire, client_addr) => {}
+                        result = socket.send_to(&wire, client_addr) => {
+                            if let Ok(size) = result { connector.inbound_datagram(false, size); }
+                        }
                     }
                 }
             }
@@ -435,6 +477,7 @@ async fn run_flow<C>(
     session_id: u64,
     source: SocketAddr,
     target: Destination,
+    identity: (Option<String>, u32),
     mut packets: mpsc::Receiver<Vec<u8>>,
     replies: mpsc::Sender<FlowReply>,
     connect_timeout: Duration,
@@ -447,7 +490,7 @@ async fn run_flow<C>(
     };
     let session = match timeout(
         connect_timeout,
-        connector.connect_udp_with_payload(source, target, &first),
+        connector.connect_udp_as_user(source, target, &first, identity.0.as_deref(), identity.1),
     )
     .await
     {

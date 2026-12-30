@@ -8,9 +8,18 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
+use xrustcore_api::{
+    ApiClient,
+    handler::{AddUserOperation, AlterInboundRequest, RemoveUserOperation},
+};
 use xrustcore_config::{ConfigValue, build_config_with_env};
 use xrustcore_net::{Destination, Network};
-use xrustcore_proto::xray::app::proxyman::SenderConfig;
+use xrustcore_proto::{
+    TypedMessage,
+    xray::{
+        app::proxyman::SenderConfig, common::protocol::User, proxy::hysteria::account::Account,
+    },
+};
 use xrustcore_proxy::{
     hysteria::{
         HysteriaClientConfig, connect_hysteria, connect_hysteria_udp,
@@ -120,6 +129,66 @@ async fn expect_echo(mut stream: impl AsyncRead + AsyncWrite + Unpin, payload: &
     let mut received = Vec::new();
     stream.read_to_end(&mut received).await.unwrap();
     assert_eq!(received, payload);
+}
+
+#[tokio::test]
+async fn hysteria_dynamic_authentication_preserves_existing_quic_streams() {
+    timeout(LIMIT, async {
+        let key = key();
+        let mut config = server(&key, json!([]), TOKEN);
+        config["api"] = json!({"tag":"api","listen":"127.0.0.1:0","services":["HandlerService"]});
+        let runtime = runtime(config);
+        runtime.start().await.unwrap();
+        let addr = runtime.local_addrs()[0].addr;
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let destination = target
+            .local_addr()
+            .unwrap()
+            .to_string()
+            .parse::<Destination>()
+            .unwrap();
+        let echo = tokio::spawn(echo_tcp(target, 1));
+        let mut api = ApiClient::connect(&runtime.api_addrs()[0].to_string(), LIMIT)
+            .await
+            .unwrap();
+        let dial = |auth| context(addr, outbound(addr, &key, auth));
+        assert!(TransportRegistry::new().dial(dial(ID)).await.is_err());
+        api.handler
+            .alter_inbound(AlterInboundRequest {
+                tag: "hy".into(),
+                operation: Some(TypedMessage::pack(&AddUserOperation {
+                    user: Some(User {
+                        email: "live".into(),
+                        level: 0,
+                        account: Some(TypedMessage::pack(&Account { auth: ID.into() })),
+                    }),
+                })),
+            })
+            .await
+            .unwrap();
+        let registry = TransportRegistry::new();
+        let active = tcp(&registry, dial(ROUTED_ID), destination).await;
+        api.handler
+            .alter_inbound(AlterInboundRequest {
+                tag: "hy".into(),
+                operation: Some(TypedMessage::pack(&RemoveUserOperation {
+                    email: "live".into(),
+                })),
+            })
+            .await
+            .unwrap();
+        assert!(
+            TransportRegistry::new()
+                .dial(dial(ROUTED_ID))
+                .await
+                .is_err()
+        );
+        expect_echo(active, b"still active").await;
+        echo.await.unwrap();
+        runtime.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 async fn socks(

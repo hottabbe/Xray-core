@@ -1,0 +1,270 @@
+use std::sync::{Arc, RwLock};
+
+use xrustcore_api::tonic::Status;
+use xrustcore_proto::{
+    TypedMessage,
+    xray::{
+        common::protocol::User,
+        proxy::{hysteria, shadowsocks, shadowsocks_2022, trojan, vless, vmess},
+        transport::internet::hysteria as transport_hysteria,
+    },
+};
+use xrustcore_proxy::{
+    hysteria::HysteriaUser, shadowsocks::ShadowsocksServerConfig, trojan::TrojanServerConfig,
+    vmess::VmessServerConfig,
+};
+use xrustcore_transport::{HysteriaIdentity, ListenContext, TransportSettings};
+
+use crate::{
+    SettingsResult,
+    config::{parse_inbound_vless_user, validate_vision_transport},
+    inbound::{InboundConfig, Protocol},
+};
+
+pub(crate) struct LiveProtocol {
+    current: RwLock<Snapshot>,
+}
+
+struct Snapshot {
+    protocol: Arc<Protocol>,
+    users: Option<Vec<User>>,
+}
+
+impl LiveProtocol {
+    pub(crate) fn new(protocol: Protocol, settings: &TypedMessage) -> SettingsResult<Self> {
+        let users = match &protocol {
+            Protocol::Vless { .. } => Some(settings.unpack::<vless::inbound::Config>()?.users),
+            Protocol::Vmess(_) => Some(settings.unpack::<vmess::inbound::Config>()?.user),
+            Protocol::Trojan(_) => Some(settings.unpack::<trojan::ServerConfig>()?.users),
+            Protocol::Hysteria(_) => Some(settings.unpack::<hysteria::ServerConfig>()?.users),
+            Protocol::Shadowsocks(_) => Some(settings.unpack::<shadowsocks::ServerConfig>()?.users),
+            Protocol::Shadowsocks2022(config) if config.server.is_multi_user() => Some(
+                settings
+                    .unpack::<shadowsocks_2022::MultiUserServerConfig>()?
+                    .users,
+            ),
+            _ => None,
+        };
+        Ok(Self {
+            current: RwLock::new(Snapshot {
+                protocol: Arc::new(protocol),
+                users,
+            }),
+        })
+    }
+
+    pub(crate) fn snapshot(&self) -> Arc<Protocol> {
+        self.current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .protocol
+            .clone()
+    }
+
+    pub(crate) fn users(&self, email: &str) -> Result<Vec<User>, Status> {
+        let active = self.current.read().unwrap_or_else(|e| e.into_inner());
+        let users = active.users.as_ref().ok_or_else(unsupported)?;
+        if !email.is_empty() {
+            return Ok(users
+                .iter()
+                .find(|user| same_email(&active.protocol, user, email))
+                .cloned()
+                .into_iter()
+                .collect());
+        }
+        let named_only = matches!(
+            active.protocol.as_ref(),
+            Protocol::Vless { .. } | Protocol::Trojan(_) | Protocol::Shadowsocks2022(_)
+        );
+        Ok(users
+            .iter()
+            .filter(|user| !named_only || !user.email.is_empty())
+            .cloned()
+            .collect())
+    }
+
+    pub(crate) fn count(&self) -> Result<i64, Status> {
+        let active = self.current.read().unwrap_or_else(|e| e.into_inner());
+        let users = active.users.as_ref().ok_or_else(unsupported)?;
+        let named_only = matches!(
+            active.protocol.as_ref(),
+            Protocol::Vless { .. } | Protocol::Trojan(_)
+        );
+        Ok(users
+            .iter()
+            .filter(|user| !named_only || !user.email.is_empty())
+            .count() as i64)
+    }
+}
+
+fn unsupported() -> Status {
+    Status::failed_precondition("proxy is not a UserManager")
+}
+
+fn same_email(protocol: &Protocol, user: &User, email: &str) -> bool {
+    if matches!(protocol, Protocol::Hysteria(_)) {
+        user.email == email
+    } else {
+        user.email.to_lowercase() == email.to_lowercase()
+    }
+}
+
+impl InboundConfig {
+    pub(crate) fn add_user(&self, user: User) -> Result<(), Status> {
+        let mut active = self
+            .protocol
+            .current
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut next = active.protocol.as_ref().clone();
+        let users = active.users.as_mut().ok_or_else(unsupported)?;
+        if !matches!(next, Protocol::Shadowsocks(_) | Protocol::Hysteria(_))
+            && !user.email.is_empty()
+            && users
+                .iter()
+                .any(|other| same_email(&next, other, &user.email))
+        {
+            return Err(Status::already_exists(format!(
+                "User {} already exists.",
+                user.email
+            )));
+        }
+        if let Some(index) = self
+            .insert_user(&mut next, &user)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?
+        {
+            users[index] = user;
+        } else {
+            users.push(user);
+        }
+        active.protocol = Arc::new(next);
+        Ok(())
+    }
+
+    fn insert_user(&self, protocol: &mut Protocol, user: &User) -> SettingsResult<Option<usize>> {
+        match protocol {
+            Protocol::Vless {
+                server, decryption, ..
+            } => {
+                let (user, account) = parse_inbound_vless_user(user.clone())?;
+                if account.reverse.is_some() {
+                    return Err("dynamic VLESS reverse users are unsupported".into());
+                }
+                if user.flow.is_some() {
+                    if self.stream.protocol_name == "xdrive" {
+                        return Err("the xdrive transport doesn't support VLESS flow".into());
+                    }
+                    validate_vision_transport(&self.stream, decryption.is_some())?;
+                }
+                server.users.push(user);
+            }
+            Protocol::Vmess(server) => {
+                let parsed = VmessServerConfig::try_from(vmess::inbound::Config {
+                    user: vec![user.clone()],
+                    ..Default::default()
+                })?;
+                server.users.extend(parsed.users);
+            }
+            Protocol::Trojan(server) => {
+                let parsed = TrojanServerConfig::try_from(trojan::ServerConfig {
+                    users: vec![user.clone()],
+                    ..Default::default()
+                })?;
+                server.users.extend(parsed.users);
+            }
+            Protocol::Shadowsocks(config) => {
+                let parsed = ShadowsocksServerConfig::try_from(shadowsocks::ServerConfig {
+                    users: vec![user.clone()],
+                    ..Default::default()
+                })?;
+                Arc::make_mut(&mut config.server).users.extend(parsed.users);
+            }
+            Protocol::Shadowsocks2022(config) => {
+                Arc::make_mut(&mut config.server).add_user(user)?;
+            }
+            Protocol::Hysteria(server) => {
+                let parsed = HysteriaUser::try_from(user)?;
+                if let Some(index) = server.user_by_token(&parsed) {
+                    server.users[index] = parsed;
+                    return Ok(Some(index));
+                }
+                server.users.push(parsed);
+            }
+            _ => return Err("proxy is not a UserManager".into()),
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn remove_user(&self, email: &str) -> Result<(), Status> {
+        if email.is_empty() {
+            return Err(Status::invalid_argument("Email must not be empty."));
+        }
+        let mut active = self
+            .protocol
+            .current
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut next = active.protocol.as_ref().clone();
+        let users = active.users.as_mut().ok_or_else(unsupported)?;
+        let Some(index) = users.iter().position(|user| same_email(&next, user, email)) else {
+            return if matches!(next, Protocol::Hysteria(_)) {
+                Ok(())
+            } else {
+                Err(Status::not_found(format!("User {email} not found.")))
+            };
+        };
+        match &mut next {
+            Protocol::Vless { server, .. } => {
+                server.users.remove(index);
+            }
+            Protocol::Vmess(server) => {
+                server.users.remove(index);
+            }
+            Protocol::Trojan(server) => {
+                server.users.remove(index);
+            }
+            Protocol::Shadowsocks(config) => {
+                Arc::make_mut(&mut config.server).users.remove(index);
+            }
+            Protocol::Shadowsocks2022(config) => {
+                Arc::make_mut(&mut config.server).remove_user(index)
+            }
+            Protocol::Hysteria(server) => {
+                server.users.remove(index);
+            }
+            _ => return Err(unsupported()),
+        }
+        users.remove(index);
+        active.protocol = Arc::new(next);
+        Ok(())
+    }
+
+    pub(crate) fn configure_hysteria(
+        self: &Arc<Self>,
+        ctx: &mut ListenContext,
+    ) -> SettingsResult<()> {
+        let shared_auth = match &self.stream.transport_settings {
+            Some(TransportSettings::Typed(settings)) => {
+                settings.unpack::<transport_hysteria::Config>()?.auth
+            }
+            _ => String::new(),
+        };
+        let inbound = self.clone();
+        ctx.hysteria_validator = Some(Arc::new(move |auth| {
+            let protocol = inbound.protocol.snapshot();
+            let Protocol::Hysteria(server) = protocol.as_ref() else {
+                return None;
+            };
+            if server.users.is_empty() {
+                return server.validate_shared(&shared_auth, auth);
+            }
+            let (user, vless_route) = server.validate(auth)?;
+            Some(HysteriaIdentity {
+                email: user.email.clone(),
+                level: user.level,
+                vless_route,
+            })
+        }));
+        Ok(())
+    }
+}

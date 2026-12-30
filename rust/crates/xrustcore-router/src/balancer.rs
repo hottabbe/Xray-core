@@ -126,6 +126,23 @@ impl Balancer {
         &self.candidates
     }
 
+    pub fn principle_targets(&self, health: Option<&HealthSnapshot>) -> Vec<String> {
+        match self.strategy {
+            Strategy::Random | Strategy::RoundRobin => self.candidates.clone(),
+            Strategy::LeastPing => vec![
+                health
+                    .and_then(|h| self.pick_ping(h))
+                    .unwrap_or_default()
+                    .into(),
+            ],
+            Strategy::LeastLoad => health
+                .into_iter()
+                .flat_map(|h| self.load_targets(h))
+                .map(str::to_owned)
+                .collect(),
+        }
+    }
+
     /// Select a candidate or use the group's fallback. Without either,
     /// the router will use its default outbound.
     pub fn pick(&self, health: Option<&HealthSnapshot>) -> Option<&str> {
@@ -183,6 +200,11 @@ impl Balancer {
     }
 
     fn pick_load(&self, health: &HealthSnapshot) -> Option<&str> {
+        let targets = self.load_targets(health);
+        (!targets.is_empty()).then(|| targets[fastrand::usize(..targets.len())])
+    }
+
+    fn load_targets(&self, health: &HealthSnapshot) -> Vec<&str> {
         let settings = &self.least_load;
         let mut nodes: Vec<_> = self
             .candidates
@@ -229,7 +251,7 @@ impl Balancer {
                 count = count.max(expected);
             }
         }
-        (count > 0).then(|| nodes[fastrand::usize(..count)].0)
+        nodes.into_iter().take(count).map(|node| node.0).collect()
     }
 }
 

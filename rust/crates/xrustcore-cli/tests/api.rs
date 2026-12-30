@@ -13,11 +13,16 @@ use std::{
 
 use serde_json::{Value, json};
 use tokio::{
-    io::AsyncWriteExt, net::TcpListener, process::Command, task::JoinHandle, time::timeout,
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpSocket},
+    process::Command,
+    task::JoinHandle,
+    time::timeout,
 };
 use xrustcore_api::{ApiServer, ServerError, testing::MemoryBackend};
 use xrustcore_apps::stats::{Direction, user_traffic};
 use xrustcore_core::CancellationToken;
+use xrustcore_proxy::trojan::{TrojanClientConfig, TrojanUser, connect_trojan};
 
 const RUST: &str = env!("CARGO_BIN_EXE_xrustcore");
 const INBOUND: &str =
@@ -50,6 +55,87 @@ async fn run_on(address: &str, binary: impl AsRef<OsStr>, args: &[&str], input: 
         .await
         .unwrap()
         .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires XRUSTCORE_GO_XRAY=/path/to/xray"]
+async fn go_and_rust_cli_mutate_live_runtime_and_read_its_online_stats() {
+    let go = std::env::var_os("XRUSTCORE_GO_XRAY").unwrap();
+    timeout(Duration::from_secs(30), async {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = origin.local_addr().unwrap().to_string();
+        let target_worker = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = origin.accept().await.unwrap();
+                let mut payload = [0; 4];
+                stream.read_exact(&mut payload).await.unwrap();
+                stream.write_all(&payload).await.unwrap();
+                let _ = stream.read(&mut payload).await;
+            }
+        });
+        for (server_binary, api_binary) in [
+            (OsStr::new(RUST), go.as_os_str()),
+            (go.as_os_str(), OsStr::new(RUST)),
+        ] {
+            let api_socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api = api_socket.local_addr().unwrap().to_string();
+            let proxy = proxy_socket.local_addr().unwrap();
+            let config = json!({
+                "log":{"loglevel":"none"},"stats":{},
+                "policy":{"levels":{"4":{"statsUserOnline":true,"statsUserUplink":true,"statsUserDownlink":true}}},
+                "api":{"tag":"api","listen":api,"services":["HandlerService","StatsService","RoutingService"]},
+                "inbounds":[{"tag":"in","protocol":"trojan","listen":"127.0.0.1","port":proxy.port(),
+                    "settings":{"users":[{"email":"base","password":"base-password"}]}}],
+                "outbounds":[{"tag":"blocked","protocol":"blackhole"}],
+                "routing":{"balancers":[{"tag":"pool","selector":["blocked"]}],
+                    "rules":[{"inboundTag":["in"],"balancerTag":"pool"}]}
+            });
+            drop((api_socket, proxy_socket));
+            let mut server = Command::new(server_binary)
+                .args(["run", "-c", "stdin:"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .kill_on_drop(true)
+                .spawn().unwrap();
+            server.stdin.take().unwrap().write_all(config.to_string().as_bytes()).await.unwrap();
+            // Go's CLI uses a blocking gRPC dial, on either runtime.
+            let ready = run_on(&api, &go, &["statsquery", "-t=5"], "").await;
+            assert!(ready.status.success(), "{ready:?}");
+            for (args, input) in [
+                (&["adu", "stdin:"][..], USERS),
+                (&["ado", "stdin:"], r#"{"outbounds":[{"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]}"#),
+                (&["bo", "-b=pool", "direct"], ""),
+            ] {
+                let result = run_on(&api, api_binary, args, input).await;
+                assert!(result.status.success(), "{args:?} {result:?}");
+            }
+            let source = TcpSocket::new_v4().unwrap();
+            source.bind("127.0.0.2:0".parse().unwrap()).unwrap();
+            let credentials = TrojanClientConfig::new(TrojanUser::new("example"));
+            let mut stream = connect_trojan(source.connect(proxy).await.unwrap(), &credentials, target.parse().unwrap()).await.unwrap();
+            stream.write_all(b"ping").await.unwrap();
+            let mut payload = [0; 4];
+            stream.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"ping");
+            let stats = run_on(&api, api_binary, &["statsonline", "-email=a@x"], "").await;
+            assert!(stats.status.success(), "{stats:?}");
+            assert_eq!(serde_json::from_slice::<Value>(&stats.stdout).unwrap()["stat"]["value"], 1);
+            let ips = run_on(&api, api_binary, &["statsonlineiplist", "-email=a@x"], "").await;
+            assert!(ips.status.success(), "{ips:?}");
+            assert!(serde_json::from_slice::<Value>(&ips.stdout).unwrap()["ips"]["127.0.0.2"].as_i64().unwrap() > 0);
+            let users = run_on(&api, api_binary, &["statsonlineiplist", "-all", "-include-traffic"], "").await;
+            assert!(users.status.success(), "{users:?}");
+            assert_eq!(serde_json::from_slice::<Value>(&users.stdout).unwrap()["users"][0]["traffic"]["uplink"], 4);
+            drop(stream);
+            for args in [&["rmu", "-tag=in", "a@x"][..], &["rmo", "direct"], &["bo", "-b=pool", "-r"]] {
+                let result = run_on(&api, api_binary, args, "").await;
+                assert!(result.status.success(), "{args:?} {result:?}");
+            }
+            server.kill().await.unwrap();
+        }
+        target_worker.await.unwrap();
+    }).await.unwrap();
 }
 
 struct Fixture {

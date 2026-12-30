@@ -17,6 +17,7 @@ mod routing;
 pub mod sniff;
 mod stats;
 mod tagged;
+mod users;
 mod vless_udp;
 
 use std::{net::SocketAddr, sync::Arc};

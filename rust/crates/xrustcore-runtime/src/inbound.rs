@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     io,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
@@ -15,16 +14,14 @@ use xrustcore_apps::log::Level;
 use xrustcore_core::{CancellationToken, Component, ComponentResult, async_trait};
 use xrustcore_net::{Destination, ListenOptions, Network, Port};
 use xrustcore_proxy::{
-    DirectConnector, ProxyError,
+    Connector, DirectConnector, ProxyError,
     http::server::{HttpServerConfig, handle_http},
     hysteria::{HysteriaServerConfig, handle_hysteria, handle_hysteria_udp},
-    shadowsocks::{
-        ShadowsocksServerConfig, handle_shadowsocks, udp::serve_shadowsocks_udp_with_packet_io,
-    },
+    shadowsocks::{ShadowsocksServerConfig, handle_shadowsocks, udp::serve_shadowsocks_udp_live},
     shadowsocks_2022::{
         Shadowsocks2022RelayConfig, Shadowsocks2022ServerConfig, handle_shadowsocks_2022,
         handle_shadowsocks_2022_relay, relay::serve_shadowsocks_2022_relay_udp_with_packet_io,
-        udp::serve_shadowsocks_2022_udp_with_packet_io,
+        udp::serve_shadowsocks_2022_udp_live,
     },
     socks::server::{
         SocksServerConfig, SocksUdpConfig, handle_socks_auto, handle_socks_auto_with_udp,
@@ -51,6 +48,7 @@ use crate::{
     dokodemo::{self, Dokodemo},
     sniff::Sniffing,
     stats::Traffic,
+    users::LiveProtocol,
     vless_udp::RoutedMuxUdp,
 };
 
@@ -58,6 +56,7 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 const MAX_CONNECTIONS_PER_LISTENER: usize = 1024;
 
+#[derive(Clone)]
 pub(crate) enum Protocol {
     Socks {
         server: SocksServerConfig,
@@ -66,29 +65,26 @@ pub(crate) enum Protocol {
     Http(HttpServerConfig),
     Vless {
         server: Box<VlessServerConfig>,
-        decryption: Option<Server>,
+        decryption: Option<Arc<Server>>,
         fallbacks: FallbackTable,
         udp_idle: Duration,
     },
     Vmess(VmessServerConfig),
     Trojan(TrojanServerConfig),
-    Hysteria(Box<HysteriaInbound>),
+    Hysteria(Box<HysteriaServerConfig>),
     Shadowsocks(ShadowsocksInbound<ShadowsocksServerConfig>),
     Shadowsocks2022(ShadowsocksInbound<Shadowsocks2022ServerConfig>),
     Shadowsocks2022Relay(ShadowsocksInbound<Shadowsocks2022RelayConfig>),
     Dokodemo(Dokodemo),
 }
 
+#[derive(Clone)]
 pub(crate) struct SocksUdpSettings {
     pub(crate) bind_ip: Option<IpAddr>,
     pub(crate) idle_timeout: Duration,
 }
 
-pub(crate) struct HysteriaInbound {
-    pub(crate) server: HysteriaServerConfig,
-    pub(crate) levels: HashMap<u32, (Duration, Duration)>,
-}
-
+#[derive(Clone)]
 pub(crate) struct ShadowsocksInbound<S> {
     pub(crate) server: Arc<S>,
     pub(crate) tcp: bool,
@@ -113,7 +109,7 @@ impl Protocol {
             Self::Vless { server, .. } => server.handshake_timeout,
             Self::Vmess(server) => server.handshake_timeout,
             Self::Trojan(server) => server.handshake_timeout,
-            Self::Hysteria(inbound) => inbound.server.handshake_timeout,
+            Self::Hysteria(server) => server.handshake_timeout,
             Self::Shadowsocks(config) => config.server.handshake_timeout,
             Self::Shadowsocks2022(config) => config.server.handshake_timeout,
             Self::Shadowsocks2022Relay(config) => config.server.handshake_timeout,
@@ -124,7 +120,7 @@ impl Protocol {
 
 pub(crate) struct InboundConfig {
     pub(crate) tag: String,
-    pub(crate) protocol: Protocol,
+    pub(crate) protocol: LiveProtocol,
     pub(crate) endpoints: Vec<Destination>,
     pub(crate) stream: Arc<MemoryStreamConfig>,
     pub(crate) traffic: Traffic,
@@ -150,7 +146,7 @@ impl InboundConfig {
                 local: local.clone(),
                 gateway: local,
                 tag: self.tag.clone(),
-                name: match self.protocol {
+                name: match self.protocol.snapshot().as_ref() {
                     Protocol::Socks { .. } => "socks",
                     Protocol::Http(_) => "http",
                     Protocol::Vless { .. } => "vless",
@@ -165,7 +161,8 @@ impl InboundConfig {
                 .into(),
                 ..Inbound::default()
             },
-            user_email: None,
+            user: Arc::default(),
+            inbound_traffic: self.traffic.clone(),
             logger,
             cancel,
         }
@@ -231,7 +228,8 @@ impl Listeners {
     ) -> SettingsResult<Vec<BoundInbound>> {
         let mut addresses = Vec::new();
         for inbound in &self.inbounds {
-            let (stream_enabled, datagram_enabled) = inbound.protocol.listen_networks();
+            let protocol = inbound.protocol.snapshot();
+            let (stream_enabled, datagram_enabled) = protocol.listen_networks();
             for endpoint in &inbound.endpoints {
                 let mut udp_port = endpoint.port;
                 if stream_enabled {
@@ -240,9 +238,9 @@ impl Listeners {
                         inbound.stream.clone(),
                         self.cancel.clone(),
                     );
-                    ctx.handshake_timeout = inbound.protocol.handshake_timeout();
-                    if let Protocol::Hysteria(hysteria) = &inbound.protocol {
-                        hysteria.server.configure_listener(&mut ctx);
+                    ctx.handshake_timeout = protocol.handshake_timeout();
+                    if matches!(protocol.as_ref(), Protocol::Hysteria(_)) {
+                        inbound.configure_hysteria(&mut ctx)?;
                     }
                     let listener = dispatcher.transports.listen(ctx).await.map_err(|error| {
                         format!(
@@ -370,7 +368,14 @@ impl Component for Listeners {
                 }
             });
         }
-        for (outbound, reverse) in dispatcher.reverse_workers() {
+        let table = dispatcher.routing.snapshot();
+        for outbound in &table.outbounds {
+            let crate::dispatch::OutboundHandler::Vless(outbound) = &outbound.handler else {
+                continue;
+            };
+            let Some(reverse) = &outbound.reverse else {
+                continue;
+            };
             let cancel = self.cancel.child_token();
             let worker = reverse.build(
                 dispatcher.clone(),
@@ -420,6 +425,9 @@ impl Component for Listeners {
         self.log.close();
         if let Some(dispatcher) = dispatcher {
             dispatcher.shutdown().await;
+            if let Some(stats) = &dispatcher.user_stats.registry {
+                stats.clear_online();
+            }
         }
         outcome
     }
@@ -432,7 +440,8 @@ async fn serve_udp(
     logger: Arc<crate::log::RuntimeLogger>,
     cancel: CancellationToken,
 ) -> ComponentResult {
-    if matches!(inbound.protocol, Protocol::Dokodemo(_)) {
+    let protocol = inbound.protocol.snapshot();
+    if matches!(protocol.as_ref(), Protocol::Dokodemo(_)) {
         return dokodemo::serve_udp(socket, inbound, dispatcher, logger, cancel).await;
     }
     let local = socket.local_addr()?;
@@ -445,21 +454,27 @@ async fn serve_udp(
         local,
         Some(local),
     ));
-    match &inbound.protocol {
+    match protocol.as_ref() {
         Protocol::Shadowsocks(config) => {
-            serve_shadowsocks_udp_with_packet_io(
+            serve_shadowsocks_udp_live(
                 socket,
                 connector,
-                config.server.clone(),
+                || match inbound.protocol.snapshot().as_ref() {
+                    Protocol::Shadowsocks(current) => current.server.clone(),
+                    _ => config.server.clone(),
+                },
                 cancel.cancelled(),
             )
             .await?;
         }
         Protocol::Shadowsocks2022(config) => {
-            serve_shadowsocks_2022_udp_with_packet_io(
+            serve_shadowsocks_2022_udp_live(
                 socket,
                 connector,
-                config.server.clone(),
+                || match inbound.protocol.snapshot().as_ref() {
+                    Protocol::Shadowsocks2022(current) => current.server.clone(),
+                    _ => config.server.clone(),
+                },
                 cancel.cancelled(),
             )
             .await?;
@@ -560,7 +575,7 @@ async fn serve(
     };
     let datagram = stream.hysteria_datagram().is_some();
     let identity = stream.hysteria_identity();
-    let mut connector = inbound.connector(
+    let connector = inbound.connector(
         dispatcher,
         logger.clone(),
         cancel.clone(),
@@ -570,16 +585,20 @@ async fn serve(
     );
     let level = identity.map_or(0, |identity| identity.level);
     if let Some(identity) = identity {
-        connector.user_email = identity.email.clone();
-        connector.inbound.vless_route = Some(Port::new(identity.vless_route));
+        connector.authenticated(
+            identity.email.as_deref(),
+            identity.level,
+            Some(identity.vless_route),
+        );
     }
     let connector = Arc::new(connector);
     let stream = inbound.traffic.wrap(stream);
+    let protocol = inbound.protocol.snapshot();
     let result = tokio::select! {
         biased;
         () = cancel.cancelled() => return,
         result = async {
-            match &inbound.protocol {
+            match protocol.as_ref() {
                 Protocol::Socks { server, udp } => {
                     if let Some(udp) = udp
                         && let Some(local) = udp.bind_ip.map(|ip| SocketAddr::new(ip, 0)).or(local)
@@ -602,12 +621,10 @@ async fn serve(
                     server.udp_connector = Some(Arc::new(udp));
                     handle_vmess(stream, connector, &server).await
                 }
-                Protocol::Hysteria(hysteria) => {
-                    let (handshake_timeout, relay_timeout) = hysteria
-                        .levels
-                        .get(&level)
-                        .copied()
-                        .unwrap_or((hysteria.server.handshake_timeout, hysteria.server.relay_timeout));
+                Protocol::Hysteria(server) => {
+                    let policy = connector.dispatcher.user_stats.policy.as_ref();
+                    let handshake_timeout = crate::config::handshake(policy, level).unwrap_or(server.handshake_timeout);
+                    let relay_timeout = crate::config::connection_idle(policy, level);
                     let config = HysteriaServerConfig {
                         handshake_timeout,
                         relay_timeout,

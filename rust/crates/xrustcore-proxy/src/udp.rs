@@ -65,6 +65,21 @@ pub trait UdpConnector: Send + Sync {
     ) -> Result<Option<Box<dyn UdpSession>>, ProxyError> {
         self.connect_udp(source, target).await
     }
+
+    /// Like `connect_udp_with_payload`, for a protocol authenticating each flow.
+    async fn connect_udp_as_user(
+        &self,
+        source: SocketAddr,
+        target: Destination,
+        payload: &[u8],
+        _email: Option<&str>,
+        _level: u32,
+    ) -> Result<Option<Box<dyn UdpSession>>, ProxyError> {
+        self.connect_udp_with_payload(source, target, payload).await
+    }
+
+    /// Wire bytes at a native inbound UDP socket.
+    fn inbound_datagram(&self, _received: bool, _size: usize) {}
 }
 
 #[async_trait]

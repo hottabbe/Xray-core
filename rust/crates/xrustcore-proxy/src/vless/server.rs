@@ -469,6 +469,12 @@ where
         let stream = PrefixedStream::new(early_data, stream);
         return portal.accept_rvs(stream).await;
     }
+    let id = request.uuid.as_bytes();
+    connector.authenticated(
+        user.email.as_deref(),
+        user.level,
+        Some(u16::from_be_bytes([id[6], id[7]])),
+    );
     match request.command {
         RequestCommand::Tcp if flow.is_vision() => {
             let uuid = *request.uuid.as_bytes();
