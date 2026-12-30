@@ -231,7 +231,11 @@ impl StreamDialer for Xdrive {
             if let Some(tag) = ctx.dialer_proxy.as_ref().filter(|s| !s.is_empty()) {
                 return Err(TransportError::UnsupportedDialerProxy(tag.clone()));
             }
-            let (store, params) = Backend::open(&ctx.stream_config, Some(&ctx.destination)).await?;
+            let mut front = ctx.destination;
+            if let Some(ip) = ctx.resolved_addr {
+                front.address = ip.into();
+            }
+            let (store, params) = Backend::open(&ctx.stream_config, Some(&front)).await?;
             let id = random_id()?;
             let stamp = SystemTime::now()
                 .duration_since(UNIX_EPOCH)

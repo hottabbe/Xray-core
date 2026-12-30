@@ -250,17 +250,22 @@ impl Listeners {
                             inbound.tag
                         )
                     })?;
-                    let addr = match listener.local_addr() {
-                        StreamAddr::Ip(addr) => *addr,
-                        #[cfg(unix)]
-                        StreamAddr::Unix(_) => return Err("expected an IP listen address".into()),
-                    };
-                    udp_port = Port::new(addr.port());
-                    addresses.push(BoundInbound {
-                        tag: inbound.tag.clone(),
-                        addr,
-                        network: endpoint.network,
-                    });
+                    // XDrive uses storage polling and reports a synthetic address.
+                    if inbound.stream.protocol_name != "xdrive" {
+                        let addr = match listener.local_addr() {
+                            StreamAddr::Ip(addr) => *addr,
+                            #[cfg(unix)]
+                            StreamAddr::Unix(_) => {
+                                return Err("expected an IP listen address".into());
+                            }
+                        };
+                        udp_port = Port::new(addr.port());
+                        addresses.push(BoundInbound {
+                            tag: inbound.tag.clone(),
+                            addr,
+                            network: endpoint.network,
+                        });
+                    }
                     listeners.push((BoundListener::Stream(listener), inbound.clone()));
                 }
                 if datagram_enabled {

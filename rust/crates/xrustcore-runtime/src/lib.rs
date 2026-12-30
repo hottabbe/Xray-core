@@ -113,7 +113,7 @@ impl Runtime {
         })
     }
 
-    /// Bind all configured ports before starting any accept loop.
+    /// Open all configured listeners before starting the proxy accept loops.
     pub async fn start(&self) -> Result<(), RuntimeError> {
         self.instance.start().await?;
         Ok(())
@@ -129,7 +129,8 @@ impl Runtime {
         self.shutdown().await
     }
 
-    /// Addresses are available only while the instance is running.
+    /// Bound socket addresses, available only while the instance is running.
+    /// Storage-backed XDrive listeners do not bind sockets.
     pub fn local_addrs(&self) -> Vec<BoundInbound> {
         if self.instance.is_running() {
             self.listeners.local_addrs()

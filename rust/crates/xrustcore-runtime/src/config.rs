@@ -31,7 +31,7 @@ use xrustcore_proto::{
         },
         transport::internet::{
             DomainStrategy, HappyEyeballsConfig, SocketConfig, StreamConfig,
-            headers::noop::ConnectionConfig, hysteria, tls,
+            headers::noop::ConnectionConfig, hysteria, tls, xdrive,
         },
     },
 };
@@ -651,6 +651,42 @@ fn parse_inbound(
         return Err("unsupported original destination capture".into());
     }
     let sniffing = Sniffing::build(receiver.sniffing_settings.unwrap_or_default(), geo)?;
+    let hysteria = match &protocol {
+        Protocol::Hysteria(inbound) if !inbound.server.users.is_empty() => {
+            HysteriaMode::ProxyWithUsers
+        }
+        Protocol::Hysteria(_) => HysteriaMode::Proxy,
+        _ => HysteriaMode::Transport,
+    };
+    let stream = parse_stream(receiver.stream_settings, true, hysteria)?;
+    let xdrive = stream.protocol_name == "xdrive";
+    if xdrive {
+        let Protocol::Vless {
+            server, decryption, ..
+        } = &protocol
+        else {
+            return Err("the xdrive transport can only be used by VLESS".into());
+        };
+        if decryption.is_none() {
+            return Err("the xdrive transport needs VLESS decryption".into());
+        }
+        if server.users.iter().any(|user| user.flow.is_some()) {
+            return Err("the xdrive transport doesn't support VLESS flow".into());
+        }
+        if let Some(ports) = &receiver.port_list
+            && !matches!(ports.range.as_slice(), [p] if p.from == p.to && p.from != 0)
+        {
+            return Err("the xdrive transport can only listen on one port".into());
+        }
+    }
+    // Go allows a Unix-style listener name with no port. XDrive ignores
+    // the listening endpoint, including this name, and opens no socket.
+    let xdrive_unix_name = xdrive
+        && receiver.port_list.is_none()
+        && matches!(
+            receiver.listen.as_ref().and_then(|listen| listen.address.as_ref()),
+            Some(ip_or_domain::Address::Domain(path)) if path.starts_with('/') || path.starts_with('@')
+        );
     let address = match receiver.listen {
         None => Address::Ipv4(Ipv4Addr::UNSPECIFIED),
         Some(IpOrDomain {
@@ -661,18 +697,11 @@ fn parse_inbound(
                 address: Some(ip_or_domain::Address::Ip(_)),
             },
         ) => parse_address(address)?,
+        Some(_) if xdrive_unix_name => Address::Ipv4(Ipv4Addr::LOCALHOST),
         Some(_) => {
             return Err("unsupported listen address: expected an IP literal or localhost".into());
         }
     };
-    let hysteria = match &protocol {
-        Protocol::Hysteria(inbound) if !inbound.server.users.is_empty() => {
-            HysteriaMode::ProxyWithUsers
-        }
-        Protocol::Hysteria(_) => HysteriaMode::Proxy,
-        _ => HysteriaMode::Transport,
-    };
-    let stream = parse_stream(receiver.stream_settings, true, hysteria)?;
     if let Protocol::Vless {
         server, decryption, ..
     } = &protocol
@@ -702,7 +731,11 @@ fn parse_inbound(
     } else {
         Network::Tcp
     };
-    let mut ports = receiver.port_list.ok_or("missing listen ports")?;
+    let mut ports = if xdrive_unix_name {
+        receiver.port_list.unwrap_or_default()
+    } else {
+        receiver.port_list.ok_or("missing listen ports")?
+    };
     if ports.range.is_empty() {
         // The text schema encodes numeric port 0 as a present, empty list.
         ports.range.push(PortRange::default());
@@ -851,6 +884,9 @@ fn parse_outbound(
         HysteriaMode::Transport
     };
     let stream = parse_stream(stream, false, hysteria)?;
+    if stream.protocol_name == "xdrive" && settings.r#type != vless::outbound::Config::full_name() {
+        return Err("the xdrive transport can only be used by VLESS".into());
+    }
     let handler = match settings.r#type.as_str() {
         "xray.proxy.freedom.Config" => parse_freedom(settings.unpack()?, socket_strategy, stream)?,
         "xray.proxy.dns.Config" => {
@@ -872,7 +908,11 @@ fn parse_outbound(
         }
         "xray.proxy.vmess.outbound.Config" => {
             let mut config = settings.unpack::<vmess::outbound::Config>()?;
-            let mux = config.multiplex.take().map(parse_multiplex).transpose()?;
+            let mux = config
+                .multiplex
+                .take()
+                .map(|config| parse_multiplex(config, false))
+                .transpose()?;
             let mut client = VmessClientConfig::try_from(config)?;
             client.resolved_security()?;
             let server = client
@@ -1148,7 +1188,7 @@ fn parse_vless_outbound(
     policy: Option<&app::policy::Config>,
     geo: &mut GeoAssets<'_>,
 ) -> SettingsResult<OutboundHandler> {
-    let mux = config.multiplex.map(parse_multiplex).transpose()?;
+    let mut multiplex = config.multiplex;
     let server = config.vnext.ok_or("missing VLESS server (vnext)")?;
     let address = parse_address(server.address.ok_or("missing VLESS server address")?)?;
     let port = Port::try_from(server.port)?;
@@ -1157,6 +1197,31 @@ fn parse_vless_outbound(
     }
     let user = server.user.ok_or("missing VLESS server user")?;
     let account = vless_account(&user)?;
+    let mut strategy = DomainStrategy::try_from(socket_strategy.unwrap_or_default())?;
+    let xdrive = stream.protocol_name == "xdrive";
+    if xdrive {
+        if matches!(account.encryption.as_str(), "" | "none") {
+            return Err("the xdrive transport needs VLESS encryption".into());
+        }
+        if !account.flow.is_empty() {
+            return Err("the xdrive transport doesn't support VLESS flow".into());
+        }
+        let mux = multiplex.get_or_insert_with(vless::Multiplex::default);
+        if mux.xudp_proxy_udp443 == "skip" {
+            return Err("the xdrive transport does not support xudpProxyUDP443: skip".into());
+        }
+        if let Some(TransportSettings::Typed(settings)) = &stream.transport_settings {
+            let settings = settings.unpack::<xdrive::Config>()?;
+            // Only a default S3/Drive front uses the VLESS server address.
+            if stream.address.is_some() || matches!(settings.service.as_str(), "local" | "template")
+            {
+                strategy = DomainStrategy::AsIs;
+            }
+        }
+    }
+    let mux = multiplex
+        .map(|config| parse_multiplex(config, xdrive))
+        .transpose()?;
     let flow = Flow::parse_outbound(&account.flow)
         .map_err(|_| format!("unsupported VLESS outbound flow {:?}", account.flow))?;
     let user = parse_vless_user(user, &account, flow)?;
@@ -1223,7 +1288,7 @@ fn parse_vless_outbound(
         .transpose()?;
     Ok(OutboundHandler::Vless(Box::new(VlessOutbound {
         server,
-        strategy: DomainStrategy::try_from(socket_strategy.unwrap_or_default())?,
+        strategy,
         stream: Arc::new(stream),
         flow,
         response_start_timeout: connection_idle(policy, client.user.level),
@@ -1234,17 +1299,26 @@ fn parse_vless_outbound(
     })))
 }
 
-fn parse_multiplex<S>(config: vless::Multiplex) -> SettingsResult<Multiplex<S>> {
-    let max_streams = u32::try_from(config.max_inner_conns)
+fn parse_multiplex<S>(config: vless::Multiplex, xdrive: bool) -> SettingsResult<Multiplex<S>> {
+    let mut max_streams = u32::try_from(config.max_inner_conns)
         .map_err(|_| "multiplex maxInnerConns must be non-negative")?;
-    let max_reuse = u32::try_from(config.max_reuse_times)
+    let mut max_reuse = u32::try_from(config.max_reuse_times)
         .map_err(|_| "multiplex maxReuseTimes must be non-negative")?;
-    let xudp_streams = u32::try_from(config.xudp_max_inner_conns)
+    let mut xudp_streams = u32::try_from(config.xudp_max_inner_conns)
         .map_err(|_| "multiplex xudpMaxInnerConns must be non-negative")?;
-    let xudp_reuse = u32::try_from(config.xudp_max_reuse_times)
+    let mut xudp_reuse = u32::try_from(config.xudp_max_reuse_times)
         .map_err(|_| "multiplex xudpMaxReuseTimes must be non-negative")?;
     if config.hray_no_udp_mux && xudp_streams != 0 {
         return Err("multiplex hrayNoUdpMux cannot be combined with xudpMaxInnerConns".into());
+    }
+    if xdrive {
+        // Go uses wider, longer-lived native mux carriers for XDrive.
+        max_streams = max_streams.max(128);
+        max_reuse = u32::from(u16::MAX);
+        if xudp_streams != 0 {
+            xudp_streams = xudp_streams.max(128);
+            xudp_reuse = u32::from(u16::MAX);
+        }
     }
     let policy =
         xrustcore_mux::XudpProxyUdp443::parse(&config.xudp_proxy_udp443).ok_or_else(|| {
@@ -1325,7 +1399,7 @@ fn parse_stream(
     }
     if !matches!(
         protocol,
-        "raw" | "websocket" | "httpupgrade" | "grpc" | "xhttp" | "mkcp" | "hysteria"
+        "raw" | "websocket" | "httpupgrade" | "grpc" | "xhttp" | "mkcp" | "hysteria" | "xdrive"
     ) {
         return Err(TransportError::UnsupportedTransport(protocol.to_owned()).into());
     }
@@ -1341,20 +1415,25 @@ fn parse_stream(
         ),
         other => return Err(TransportError::UnsupportedSecurity(other).into()),
     };
-    if stream.address.is_some()
-        || stream.port.get() != 0
+    if ((stream.address.is_some() || stream.port.get() != 0) && stream.protocol_name != "xdrive")
         || (stream.quic_params.is_some()
-            && !matches!(stream.protocol_name.as_str(), "xhttp" | "hysteria"))
+            && !matches!(
+                stream.protocol_name.as_str(),
+                "xhttp" | "hysteria" | "xdrive"
+            ))
     {
         return Err("unsupported stream endpoint or QUIC settings".into());
     }
     // Transport validators check UDP framing against their own MTU. For a
     // TCP carrier, also validate the lists that the socket may never use.
-    if !matches!(stream.protocol_name.as_str(), "mkcp" | "hysteria") {
+    if !matches!(
+        stream.protocol_name.as_str(),
+        "mkcp" | "hysteria" | "xdrive"
+    ) {
         stream.finalmask.tcp_chain()?;
         stream.finalmask.udp_chain()?;
     }
-    if inbound && !stream.finalmask.udp.is_empty() {
+    if inbound && stream.protocol_name != "xdrive" && !stream.finalmask.udp.is_empty() {
         stream.finalmask.udp_chain()?.validate_server()?;
     }
     match stream.protocol_name.as_str() {
@@ -1418,6 +1497,9 @@ fn parse_stream(
         if *socket != supported {
             return Err("unsupported stream sockopt".into());
         }
+    }
+    if stream.protocol_name == "xdrive" {
+        stream.validate_xdrive_settings()?;
     }
     Ok(stream)
 }

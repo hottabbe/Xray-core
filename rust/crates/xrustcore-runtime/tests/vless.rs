@@ -48,6 +48,8 @@ mod reverse;
 mod sniffing;
 #[path = "vless/vision.rs"]
 mod vision;
+#[path = "vless/xdrive.rs"]
+mod xdrive;
 #[path = "vless/xhttp.rs"]
 mod xhttp;
 #[path = "vless/xudp.rs"]

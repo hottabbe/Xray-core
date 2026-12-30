@@ -22,19 +22,19 @@ use super::{
 };
 
 // Public test vectors only: `xray x25519 -i` with bytes [7; 32] and [8; 32].
-const PRIVATE_KEY: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
-const PUBLIC_KEY: &str = "E75P6uryBMf9M1j8nAByGIHRdCeBKCJ-xnTzf3_pe20";
+pub(super) const PRIVATE_KEY: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
+pub(super) const PUBLIC_KEY: &str = "E75P6uryBMf9M1j8nAByGIHRdCeBKCJ-xnTzf3_pe20";
 const WRONG_PUBLIC_KEY: &str = "MdSras7slhE3kXA3k25gcW-sVzr-lNnahKgCBEjfwRI";
 
-fn settings(mode: &str, time: &str, key: &str) -> String {
+pub(super) fn settings(mode: &str, time: &str, key: &str) -> String {
     format!("mlkem768x25519plus.{mode}.{time}.100-35-35.{key}")
 }
 
-fn client(raw: &str) -> Client {
+pub(super) fn client(raw: &str) -> Client {
     Client::new(EncryptionConfig::parse_client(raw).unwrap().unwrap()).unwrap()
 }
 
-fn encrypted_inbound(decryption: &str, stream: Value) -> Value {
+pub(super) fn encrypted_inbound(decryption: &str, stream: Value) -> Value {
     let mut incoming = inbound("encrypted", "vless");
     incoming["settings"]["decryption"] = json!(decryption);
     incoming["streamSettings"] = stream;
