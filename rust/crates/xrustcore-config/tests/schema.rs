@@ -127,6 +127,54 @@ fn fake_dns_precedes_logger_and_inbound_manager_is_last() {
 }
 
 #[test]
+fn fake_dns_single_pool_and_dns_defaults_match_go() {
+    let config = build(json!({
+        "fakeDns": {"ipPool": "240.0.0.0/12", "poolSize": 64}
+    }));
+    let fake = config.app[0]
+        .unpack::<dns::fakedns::FakeDnsPoolMulti>()
+        .unwrap();
+    assert_eq!(fake.pools.len(), 1);
+    assert_eq!(fake.pools[0].ip_pool, "240.0.0.0/12");
+    assert_eq!(fake.pools[0].lru_size, 64);
+
+    let default_dual = build(json!({"dns": {"servers": ["fakedns"]}}));
+    let fake = default_dual
+        .app
+        .iter()
+        .find(|m| m.r#type == "xray.app.dns.fakedns.FakeDnsPoolMulti")
+        .unwrap()
+        .unpack::<dns::fakedns::FakeDnsPoolMulti>()
+        .unwrap();
+    assert_eq!(
+        fake.pools
+            .iter()
+            .map(|p| (p.ip_pool.as_str(), p.lru_size))
+            .collect::<Vec<_>>(),
+        [("198.18.0.0/15", 32768), ("2001:2::/48", 32768),]
+    );
+
+    for (strategy, pool, lru) in [
+        ("UseIPv4", "198.18.0.0/15", 65535),
+        ("UseIP6", "2001:2::/48", 65535),
+    ] {
+        let config = build(json!({
+            "dns": {"servers": ["fakedns"], "queryStrategy": strategy}
+        }));
+        let fake = config
+            .app
+            .iter()
+            .find(|m| m.r#type == "xray.app.dns.fakedns.FakeDnsPoolMulti")
+            .unwrap()
+            .unpack::<dns::fakedns::FakeDnsPoolMulti>()
+            .unwrap();
+        assert_eq!(fake.pools.len(), 1);
+        assert_eq!(fake.pools[0].ip_pool, pool);
+        assert_eq!(fake.pools[0].lru_size, lru);
+    }
+}
+
+#[test]
 fn environment_is_instance_local_and_available_when_decoding_settings() {
     let before = std::env::var_os("XRUSTCORE_TEST_HOST");
     let raw = ConfigValue::Json(json!({

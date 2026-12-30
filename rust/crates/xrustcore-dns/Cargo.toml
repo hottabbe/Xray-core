@@ -12,6 +12,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 xrustcore-geodata.workspace = true
 xrustcore-net.workspace = true
+xrustcore-proto.workspace = true
 xrustcore-util.workspace = true
 
 [dev-dependencies]

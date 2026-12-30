@@ -1,6 +1,7 @@
 //! DNS messages and a direct UDP/TCP resolver.
 
 pub mod client;
+pub mod fakedns;
 mod tcp_pool;
 pub mod wire;
 
@@ -10,6 +11,7 @@ use thiserror::Error;
 use xrustcore_net::SocketError;
 
 pub use client::{DnsClient, DnsClientConfig, DomainStrategy, HostMapping, HostValue, NameServer};
+pub use fakedns::{FakeDnsEngine, FakeDnsError, FakeDnsHolder, FakeDnsPool, FakeDnsPoolConfig};
 pub use tcp_pool::TcpPoolConfig;
 use wire::RCode;
 
