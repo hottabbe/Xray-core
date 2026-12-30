@@ -1,27 +1,31 @@
 //! Direct DNS resolution with static hosts and a bounded positive cache.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::stream::{FuturesOrdered, FuturesUnordered, StreamExt};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Mutex;
 use tokio::time::{self, Instant};
+use tokio_rustls::TlsConnector;
 use xrustcore_geodata::{GeoIpMatcher, GeoSiteMatcher};
-use xrustcore_net::{Address, Destination, Network, SocketError, dial_tcp, dial_udp};
+use xrustcore_net::{Address, Destination, Network, Port, SocketError, dial_tcp, dial_udp};
 use xrustcore_util::fill_random;
 
+use crate::doh::{DohClient, DohUrl};
+use crate::doq::QuicClient;
+use crate::tls::TlsContext;
 use crate::wire::{
     MAX_MESSAGE_SIZE, Message, Name, RCode, RecordClass, RecordData, RecordType, matching_header,
 };
 use crate::{
     DnsError, FakeDnsHolder, TcpPoolConfig,
     fakedns::{FAKE_DNS_TTL_SECS, IpFamilies},
-    tcp_pool::TcpPool,
+    tcp_pool::{PooledStream, TcpPool},
 };
 
 const MAX_CNAME_HOPS: usize = 16;
@@ -51,8 +55,18 @@ impl DomainStrategy {
 }
 
 #[derive(Clone, Debug)]
+enum Transport {
+    Udp,
+    Tcp,
+    Tls,
+    Https(DohUrl),
+    Quic,
+}
+
+#[derive(Clone, Debug)]
 pub struct NameServer {
-    /// UDP (with TCP fallback) or TCP. Domain endpoints use the OS resolver.
+    /// UDP (with TCP fallback), TCP, or the socket endpoint of an encrypted
+    /// transport. Domain endpoints use the OS resolver.
     pub destination: Destination,
     /// Time budget per attempt, including dialing, TCP fallback and CNAMEs.
     pub timeout: Duration,
@@ -73,10 +87,15 @@ pub struct NameServer {
     pub policy_id: u32,
     system: bool,
     fake_dns: Option<Arc<FakeDnsHolder>>,
+    transport: Transport,
 }
 
 impl NameServer {
     pub fn new(destination: Destination) -> Self {
+        let transport = match destination.network {
+            Network::Tcp => Transport::Tcp,
+            _ => Transport::Udp,
+        };
         Self {
             destination,
             timeout: Duration::from_secs(4),
@@ -93,7 +112,45 @@ impl NameServer {
             policy_id: 0,
             system: false,
             fake_dns: None,
+            transport,
         }
+    }
+
+    /// Parses a nameserver endpoint:
+    /// `udp://`, `tcp://`, `tls://`, `https://`, `h2c://`, `quic://` (and
+    /// Go's `+local` aliases), plain `host[:port]`, `localhost`, or `fakedns`.
+    /// `fakedns` requires a FakeDNS holder and must be built with
+    /// [`NameServer::fake_dns`] instead.
+    pub fn parse(endpoint: &str) -> Result<Self, DnsError> {
+        if endpoint.is_empty() {
+            return Err(DnsError::InvalidNameServerUrl(
+                "empty DNS nameserver address",
+            ));
+        }
+        if endpoint.trim() != endpoint
+            || endpoint
+                .bytes()
+                .any(|byte| byte.is_ascii_control() || byte == b' ')
+        {
+            return Err(DnsError::InvalidNameServerUrl(
+                "whitespace in DNS nameserver address",
+            ));
+        }
+        if endpoint.eq_ignore_ascii_case("localhost") {
+            return Ok(Self::system());
+        }
+        if endpoint.eq_ignore_ascii_case("fakedns") {
+            return Err(DnsError::InvalidNameServerUrl(
+                "fakedns requires a FakeDNS holder",
+            ));
+        }
+        let server = if endpoint.contains("://") {
+            parse_url(endpoint)?
+        } else {
+            parse_plain(endpoint)?
+        };
+        server.validate()?;
+        Ok(server)
     }
 
     /// Delegate resolution to the system resolver, without a DNS wire cache.
@@ -165,6 +222,12 @@ impl NameServer {
         {
             return Err(DnsError::InvalidNameServer);
         }
+        if matches!(
+            self.transport,
+            Transport::Tls | Transport::Https(_) | Transport::Quic
+        ) {
+            let _ = crate::tls::server_name(&self.destination.address)?;
+        }
         Ok(())
     }
 
@@ -172,24 +235,29 @@ impl NameServer {
         &self,
         name: &Name,
         qtype: RecordType,
-        pool: &TcpPool,
+        runtime: &ServerRuntime,
     ) -> Result<CachedAddresses, DnsError> {
         let mut retries_left = self.retries;
         loop {
-            let result = time::timeout(self.timeout, self.lookup_once(name, qtype, pool))
+            let result = time::timeout(self.timeout, self.lookup_once(name, qtype, runtime))
                 .await
                 .map_err(|_| DnsError::Timeout)
                 .and_then(|result| result);
-            let retry = matches!(
-                result,
-                Err(DnsError::Timeout
+            let retry = match &result {
+                Err(
+                    DnsError::Timeout
                     | DnsError::Io(_)
                     | DnsError::Socket(_)
                     | DnsError::Truncated
                     | DnsError::TruncatedTcpResponse
                     | DnsError::ResponseMismatch
-                    | DnsError::ResponseCode(RCode::SERV_FAIL))
-            );
+                    | DnsError::Tls(_)
+                    | DnsError::Quic(_)
+                    | DnsError::ResponseCode(RCode::SERV_FAIL),
+                ) => true,
+                Err(DnsError::HttpStatus(status)) => *status >= 500,
+                _ => false,
+            };
             if !retry || retries_left == 0 {
                 return result;
             }
@@ -201,13 +269,13 @@ impl NameServer {
         &self,
         name: &Name,
         qtype: RecordType,
-        pool: &TcpPool,
+        runtime: &ServerRuntime,
     ) -> Result<CachedAddresses, DnsError> {
         let mut current = name.clone();
         let mut visited = HashSet::from([current.clone()]);
         let mut alias_expiry = None;
         loop {
-            let response = self.exchange(current.clone(), qtype, pool).await?;
+            let response = self.exchange(current.clone(), qtype, runtime).await?;
             let rcode = response.rcode();
             if rcode != RCode::NO_ERROR {
                 return Err(DnsError::ResponseCode(rcode));
@@ -272,25 +340,69 @@ impl NameServer {
         &self,
         name: Name,
         qtype: RecordType,
-        pool: &TcpPool,
+        runtime: &ServerRuntime,
     ) -> Result<Message, DnsError> {
-        let mut id = [0; 2];
-        fill_random(&mut id)?;
         let mut query = Message::query_name(name, qtype);
-        query.header.id = u16::from_be_bytes(id);
+        if matches!(self.transport, Transport::Https(_) | Transport::Quic) {
+            // RFC 8484 and RFC 9250 use a zero DNS ID for cacheability, as Go does.
+            query.header.id = 0;
+        } else {
+            let mut id = [0; 2];
+            fill_random(&mut id)?;
+            query.header.id = u16::from_be_bytes(id);
+        }
         let request = query.to_bytes()?;
 
+        // Boxing keeps encrypted transport futures out of the caller's state
+        // machine, so runtime DNS futures do not grow the stack.
+        match &self.transport {
+            Transport::Https(_) => Box::pin(self.exchange_doh(request, &query, runtime)).await,
+            Transport::Quic => Box::pin(self.exchange_quic(&request, &query, runtime)).await,
+            Transport::Udp | Transport::Tcp | Transport::Tls => {
+                Box::pin(self.exchange_stream(&query, &request, runtime)).await
+            }
+        }
+    }
+
+    async fn exchange_doh(
+        &self,
+        request: Vec<u8>,
+        query: &Message,
+        runtime: &ServerRuntime,
+    ) -> Result<Message, DnsError> {
+        let client = runtime.doh.as_ref().ok_or(DnsError::InvalidNameServer)?;
+        let bytes = client.post(request, self.timeout).await?;
+        parse_secure_response(&bytes, query)
+    }
+
+    async fn exchange_quic(
+        &self,
+        request: &[u8],
+        query: &Message,
+        runtime: &ServerRuntime,
+    ) -> Result<Message, DnsError> {
+        let client = runtime.doq.as_ref().ok_or(DnsError::InvalidNameServer)?;
+        let bytes = client.query(request, self.timeout).await?;
+        parse_secure_response(&bytes, query)
+    }
+
+    async fn exchange_stream(
+        &self,
+        query: &Message,
+        request: &[u8],
+        runtime: &ServerRuntime,
+    ) -> Result<Message, DnsError> {
         let mut destination = self.destination.clone();
-        if destination.network == Network::Udp {
+        if matches!(self.transport, Transport::Udp) {
             let socket = dial_udp(&self.destination).await?;
-            if socket.send(&request).await? != request.len() {
+            if socket.send(request).await? != request.len() {
                 return Err(io::Error::from(io::ErrorKind::WriteZero).into());
             }
             let mut bytes = vec![0; MAX_MESSAGE_SIZE];
             loop {
                 let len = socket.recv(&mut bytes).await?;
                 let bytes = &bytes[..len];
-                if let Some(header) = matching_header(bytes, &query)? {
+                if let Some(header) = matching_header(bytes, query)? {
                     if header.is_truncated() {
                         destination.address = Address::from(socket.peer_addr()?.ip());
                         break;
@@ -301,29 +413,227 @@ impl NameServer {
         }
 
         destination.network = Network::Tcp;
-        if let Some(mut stream) = pool.acquire(&destination) {
+        if let Some(mut stream) = runtime.pool.acquire(&destination) {
             // Only a failed exchange on a reused socket earns a fresh dial;
             // both exchanges are covered by the same outer attempt deadline.
-            if let Ok(bytes) = exchange_tcp(&mut stream, &request).await {
-                let response = parse_tcp_response(&bytes, &query)?;
-                pool.release(destination, stream);
+            if let Ok(bytes) = exchange_tcp(&mut stream, request).await {
+                let response = parse_tcp_response(&bytes, query)?;
+                runtime.pool.release(destination, stream);
                 return Ok(response);
             }
         }
-        let mut stream = dial_tcp(&destination, self.timeout)
-            .await
-            .map_err(|err| match err {
-                SocketError::TimedOut { .. } => DnsError::Timeout,
-                other => DnsError::Socket(other),
-            })?;
-        let bytes = exchange_tcp(&mut stream, &request).await?;
-        let response = parse_tcp_response(&bytes, &query)?;
-        pool.release(destination, stream);
+        let tls = match self.transport {
+            Transport::Tls => Some(runtime.dot.as_ref().ok_or(DnsError::InvalidNameServer)?),
+            _ => None,
+        };
+        let mut stream = if let Some(config) = tls {
+            let tcp = dial_tcp(&destination, self.timeout)
+                .await
+                .map_err(map_dial_error)?;
+            let name = crate::tls::server_name(&destination.address)?;
+            let stream = TlsConnector::from(config.clone())
+                .connect(name, tcp)
+                .await
+                .map_err(|error| DnsError::Tls(error.to_string()))?;
+            PooledStream::Tls(stream)
+        } else {
+            let tcp = dial_tcp(&destination, self.timeout)
+                .await
+                .map_err(map_dial_error)?;
+            PooledStream::Plain(tcp)
+        };
+        let bytes = exchange_tcp(&mut stream, request).await?;
+        let response = parse_tcp_response(&bytes, query)?;
+        runtime.pool.release(destination, stream);
         Ok(response)
     }
 }
 
-async fn exchange_tcp(stream: &mut TcpStream, request: &[u8]) -> io::Result<Vec<u8>> {
+fn map_dial_error(error: SocketError) -> DnsError {
+    match error {
+        SocketError::TimedOut { .. } => DnsError::Timeout,
+        other => DnsError::Socket(other),
+    }
+}
+
+fn parse_port(value: &str) -> Result<Port, DnsError> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(DnsError::InvalidNameServerUrl("invalid port"));
+    }
+    let port: Port = value
+        .parse()
+        .map_err(|_| DnsError::InvalidNameServerUrl("invalid port"))?;
+    if port.get() == 0 {
+        return Err(DnsError::InvalidNameServerUrl("port must be nonzero"));
+    }
+    Ok(port)
+}
+
+fn parse_authority(
+    authority: &str,
+    default_port: u16,
+) -> Result<(Address, Port, String), DnsError> {
+    if authority.is_empty() {
+        return Err(DnsError::InvalidNameServerUrl("missing host"));
+    }
+    if authority.contains('@') {
+        return Err(DnsError::InvalidNameServerUrl("userinfo is not supported"));
+    }
+    if authority
+        .bytes()
+        .any(|byte| byte.is_ascii_control() || byte == b' ' || byte == b'\\' || byte == b'#')
+    {
+        return Err(DnsError::InvalidNameServerUrl("invalid authority"));
+    }
+    let (host_part, port_part) = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or(DnsError::InvalidNameServerUrl("unterminated IPv6 host"))?;
+        let port = match tail {
+            "" => None,
+            tail => {
+                let port = tail
+                    .strip_prefix(':')
+                    .ok_or(DnsError::InvalidNameServerUrl("invalid authority"))?;
+                Some(parse_port(port)?)
+            }
+        };
+        (format!("[{host}]"), port)
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.contains(':') {
+            return Err(DnsError::InvalidNameServerUrl(
+                "IPv6 hosts must be bracketed",
+            ));
+        }
+        if host.is_empty() {
+            return Err(DnsError::InvalidNameServerUrl("missing host"));
+        }
+        (host.to_owned(), Some(parse_port(port)?))
+    } else {
+        (authority.to_owned(), None)
+    };
+    if host_part.trim() != host_part || host_part.is_empty() {
+        return Err(DnsError::InvalidNameServerUrl("invalid host"));
+    }
+    let address = Address::parse_host(&host_part)
+        .map_err(|_| DnsError::InvalidNameServerUrl("invalid host"))?;
+    let port = port_part.unwrap_or(Port::new(default_port));
+    let host_text = match &address {
+        Address::Ipv4(ip) => ip.to_string(),
+        Address::Ipv6(ip) => format!("[{ip}]"),
+        Address::Domain(host) => host.clone(),
+        Address::Unix(_) => return Err(DnsError::InvalidNameServerUrl("invalid host")),
+    };
+    let authority_text = if port_part.is_some() {
+        format!("{host_text}:{}", port.get())
+    } else {
+        host_text
+    };
+    Ok((address, port, authority_text))
+}
+
+fn parse_url(endpoint: &str) -> Result<NameServer, DnsError> {
+    let (scheme, rest) = endpoint
+        .split_once("://")
+        .ok_or(DnsError::InvalidNameServerUrl("missing scheme"))?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "udp" | "udp+local" | "tcp" | "tcp+local" => 53,
+        "tls" => 853,
+        "https" | "https+local" | "h2c" | "h2c+local" => 443,
+        "quic" | "quic+local" => 853,
+        _ => return Err(DnsError::UnsupportedNameServerScheme),
+    };
+    if rest.contains('#') {
+        return Err(DnsError::InvalidNameServerUrl(
+            "fragments are not supported",
+        ));
+    }
+    let (authority, path_and_query) = match rest.find(['/', '?']) {
+        Some(index) => {
+            let (authority, tail) = rest.split_at(index);
+            let path = if tail.starts_with('?') {
+                format!("/{tail}")
+            } else {
+                tail.to_owned()
+            };
+            (authority, Some(path))
+        }
+        None => (rest, None),
+    };
+    let (address, port, authority_text) = parse_authority(authority, default_port)?;
+    let h2c = matches!(scheme.as_str(), "h2c" | "h2c+local");
+    let (network, transport) = match scheme.as_str() {
+        "udp" | "udp+local" => (Network::Udp, Transport::Udp),
+        "tcp" | "tcp+local" => (Network::Tcp, Transport::Tcp),
+        "tls" => (Network::Tcp, Transport::Tls),
+        "https" | "https+local" | "h2c" | "h2c+local" => {
+            let path = path_and_query.unwrap_or_else(|| String::from("/"));
+            (
+                Network::Tcp,
+                Transport::Https(DohUrl::new(authority_text, path, h2c)?),
+            )
+        }
+        "quic" | "quic+local" => (Network::Udp, Transport::Quic),
+        _ => return Err(DnsError::UnsupportedNameServerScheme),
+    };
+    let destination = Destination::new(network, address, port)
+        .map_err(|_| DnsError::InvalidNameServerUrl("invalid destination"))?;
+    let mut server = NameServer::new(destination);
+    server.transport = transport;
+    Ok(server)
+}
+
+fn parse_plain(endpoint: &str) -> Result<NameServer, DnsError> {
+    if endpoint.contains(['/', '?', '#']) {
+        return Err(DnsError::InvalidNameServerUrl(
+            "invalid characters in plain nameserver address",
+        ));
+    }
+    let (address, port) = if let Ok(ip) = endpoint.parse::<Ipv6Addr>() {
+        (Address::from(IpAddr::V6(ip)), Port::new(53))
+    } else if let Some(rest) = endpoint.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or(DnsError::InvalidNameServerUrl("unterminated IPv6 host"))?;
+        let port = match tail {
+            "" => None,
+            tail => {
+                let port = tail
+                    .strip_prefix(':')
+                    .ok_or(DnsError::InvalidNameServerUrl("invalid authority"))?;
+                Some(parse_port(port)?)
+            }
+        };
+        let address = Address::parse_host(&format!("[{host}]"))
+            .map_err(|_| DnsError::InvalidNameServerUrl("invalid host"))?;
+        (address, port.unwrap_or(Port::new(53)))
+    } else if let Some((host, port)) = endpoint.rsplit_once(':') {
+        if host.contains(':') {
+            return Err(DnsError::InvalidNameServerUrl(
+                "IPv6 hosts must be bracketed",
+            ));
+        }
+        if host.is_empty() {
+            return Err(DnsError::InvalidNameServerUrl("missing host"));
+        }
+        let address = Address::parse_host(host)
+            .map_err(|_| DnsError::InvalidNameServerUrl("invalid host"))?;
+        (address, parse_port(port)?)
+    } else {
+        let address = Address::parse_host(endpoint)
+            .map_err(|_| DnsError::InvalidNameServerUrl("invalid host"))?;
+        (address, Port::new(53))
+    };
+    let destination = Destination::new(Network::Udp, address, port)
+        .map_err(|_| DnsError::InvalidNameServerUrl("invalid destination"))?;
+    Ok(NameServer::new(destination))
+}
+
+async fn exchange_tcp<S>(stream: &mut S, request: &[u8]) -> io::Result<Vec<u8>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // to_bytes enforces the maximum length representable in TCP framing.
     stream.write_u16(request.len() as u16).await?;
     stream.write_all(request).await?;
@@ -347,6 +657,14 @@ fn parse_tcp_response(bytes: &[u8], query: &Message) -> Result<Message, DnsError
     Message::parse(bytes)
 }
 
+fn parse_secure_response(bytes: &[u8], query: &Message) -> Result<Message, DnsError> {
+    let header = matching_header(bytes, query)?.ok_or(DnsError::ResponseMismatch)?;
+    if header.is_truncated() {
+        return Err(DnsError::Truncated);
+    }
+    Message::parse(bytes)
+}
+
 /// Settings independent of application and protobuf configuration.
 #[derive(Clone, Debug)]
 pub struct DnsClientConfig {
@@ -363,6 +681,10 @@ pub struct DnsClientConfig {
     /// Honor Xray application domain, skipFallback and finalQuery selection.
     pub apply_server_selection: bool,
     pub parallel_query: bool,
+    /// Additional DER-encoded root certificates for DoT, DoH and DoQ,
+    /// appended to the platform roots (or the bundled Mozilla roots when the
+    /// platform store is empty). Mostly useful for private CAs and tests.
+    pub tls_roots: Vec<Vec<u8>>,
 }
 
 #[derive(Clone, Debug)]
@@ -391,6 +713,7 @@ impl Default for DnsClientConfig {
             disable_cache: false,
             apply_server_selection: false,
             parallel_query: false,
+            tls_roots: Vec::new(),
         }
     }
 }
@@ -427,12 +750,38 @@ fn min_expiry(previous: Option<Instant>, current: Instant) -> Instant {
     previous.map_or(current, |previous| previous.min(current))
 }
 
-/// An asynchronous resolver. Share it to share its DNS cache and TCP pools.
-/// Dropping the client closes its idle connections.
+struct ServerRuntime {
+    pool: TcpPool,
+    dot: Option<Arc<rustls::ClientConfig>>,
+    doh: Option<Arc<DohClient>>,
+    doq: Option<Arc<QuicClient>>,
+}
+
+impl fmt::Debug for ServerRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerRuntime")
+            .field("pool", &self.pool)
+            .field("dot", &self.dot.is_some())
+            .field("doh", &self.doh)
+            .field("doq", &self.doq)
+            .finish()
+    }
+}
+
+fn needs_tls(transport: &Transport) -> bool {
+    match transport {
+        Transport::Tls | Transport::Quic => true,
+        Transport::Https(url) => !url.h2c,
+        Transport::Udp | Transport::Tcp => false,
+    }
+}
+
+/// An asynchronous resolver. Share it to share its DNS cache and connection
+/// pools. Dropping the client closes idle connections.
 #[derive(Debug)]
 pub struct DnsClient {
     name_servers: Vec<NameServer>,
-    tcp_pools: Vec<TcpPool>,
+    runtimes: Vec<ServerRuntime>,
     hosts: HashMap<Name, Vec<IpAddr>>,
     strategy: DomainStrategy,
     cache: Mutex<HashMap<CacheKey, CachedAddresses>>,
@@ -462,6 +811,68 @@ impl DnsClient {
         for server in &config.name_servers {
             server.validate()?;
         }
+        let needs_tls_context = !config.tls_roots.is_empty()
+            || config
+                .name_servers
+                .iter()
+                .any(|server| needs_tls(&server.transport));
+        let tls_context = if needs_tls_context {
+            Some(Arc::new(TlsContext::new(&config.tls_roots)?))
+        } else {
+            None
+        };
+        let mut runtimes = Vec::with_capacity(config.name_servers.len());
+        for server in &config.name_servers {
+            let dot = if matches!(server.transport, Transport::Tls) {
+                Some(
+                    tls_context
+                        .as_ref()
+                        .ok_or(DnsError::InvalidNameServer)?
+                        .dot
+                        .clone(),
+                )
+            } else {
+                None
+            };
+            let doh = if let Transport::Https(url) = &server.transport {
+                let tls = if url.h2c {
+                    None
+                } else {
+                    Some(
+                        tls_context
+                            .as_ref()
+                            .ok_or(DnsError::InvalidNameServer)?
+                            .doh
+                            .clone(),
+                    )
+                };
+                Some(Arc::new(DohClient::new(
+                    server.destination.clone(),
+                    url.clone(),
+                    tls,
+                )?))
+            } else {
+                None
+            };
+            let doq = if matches!(server.transport, Transport::Quic) {
+                Some(Arc::new(QuicClient::new(
+                    server.destination.clone(),
+                    tls_context
+                        .as_ref()
+                        .ok_or(DnsError::InvalidNameServer)?
+                        .doq
+                        .clone(),
+                )?))
+            } else {
+                None
+            };
+            runtimes.push(ServerRuntime {
+                pool: TcpPool::new(tcp_pool),
+                dot,
+                doh,
+                doq,
+            });
+        }
         let mut hosts: HashMap<Name, Vec<IpAddr>> = HashMap::new();
         // Stable ordering even when distinct config keys normalize to one name.
         let mut entries: Vec<_> = config.hosts.into_iter().collect();
@@ -474,11 +885,7 @@ impl DnsClient {
             ips.retain(|ip| unique.insert(*ip));
         }
         Ok(Self {
-            tcp_pools: config
-                .name_servers
-                .iter()
-                .map(|_| TcpPool::new(tcp_pool))
-                .collect(),
+            runtimes,
             name_servers: config.name_servers,
             hosts,
             strategy: config.strategy,
@@ -800,7 +1207,7 @@ impl DnsClient {
             }
         }
 
-        let entry = server.lookup(name, qtype, &self.tcp_pools[index]).await?;
+        let entry = server.lookup(name, qtype, &self.runtimes[index]).await?;
         if cache_enabled {
             self.cache_addresses(key, entry.clone()).await;
         }

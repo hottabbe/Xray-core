@@ -1,0 +1,1264 @@
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use bytes::Bytes;
+use http::{
+    Method, Request, Response, StatusCode, Version,
+    header::{ACCEPT, CONTENT_TYPE},
+};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{body::Incoming, service::service_fn};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use rcgen::generate_simple_self_signed;
+use rustls::{ServerConfig, SupportedProtocolVersion};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio::{
+    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpListener,
+    task::JoinHandle,
+    time,
+};
+use tokio_rustls::TlsAcceptor;
+use xrustcore_dns::{
+    DnsClient, DnsClientConfig, DnsError, DomainStrategy, NameServer,
+    wire::{Header, MAX_MESSAGE_SIZE, Message, RCode, Record, RecordClass, RecordData, RecordType},
+};
+use xrustcore_net::{Address, Network};
+
+const IPV4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 53);
+const IPV6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+
+type ErrorCheck = fn(&DnsError) -> bool;
+type DohErrorCase = (usize, ErrorCheck);
+type DoqErrorCase = (usize, Duration, ErrorCheck);
+
+const TLS_BOTH: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13, &rustls::version::TLS12];
+const TLS_13: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
+
+struct TestCert {
+    der: Vec<u8>,
+    key: Vec<u8>,
+}
+
+fn test_cert(names: &[&str]) -> TestCert {
+    let pair = generate_simple_self_signed(
+        names
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    TestCert {
+        der: pair.cert.der().to_vec(),
+        key: pair.signing_key.serialize_der(),
+    }
+}
+
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    #[allow(deprecated)]
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+fn server_tls(cert: &TestCert, alpn: &[&[u8]], tls13_only: bool) -> ServerConfig {
+    let versions = if tls13_only { TLS_13 } else { TLS_BOTH };
+    let mut config = ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(versions)
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(cert.der.clone())],
+            PrivateKeyDer::from(PrivatePkcs8KeyDer::from(cert.key.clone())),
+        )
+        .unwrap();
+    config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    config
+}
+
+fn reply_for(query: &Message) -> Vec<u8> {
+    let mut reply = query.clone();
+    reply.header.flags |= Header::RESPONSE;
+    for question in &reply.questions {
+        let data = match question.qtype {
+            RecordType::A => RecordData::A(IPV4),
+            RecordType::AAAA => RecordData::Aaaa(IPV6),
+            _ => continue,
+        };
+        reply.answers.push(Record {
+            name: question.name.clone(),
+            class: RecordClass::IN,
+            ttl: 60,
+            data,
+        });
+    }
+    reply.to_bytes().unwrap()
+}
+
+fn parsed_server(url: &str, timeout: Duration) -> NameServer {
+    let mut server = NameServer::parse(url).unwrap();
+    server.timeout = timeout;
+    server.retries = 0;
+    server
+}
+
+fn client_for(server: NameServer, roots: Vec<Vec<u8>>) -> DnsClient {
+    DnsClient::new(DnsClientConfig {
+        name_servers: vec![server],
+        strategy: DomainStrategy::UseIP,
+        cache_capacity: 0,
+        tls_roots: roots,
+        ..DnsClientConfig::default()
+    })
+    .unwrap()
+}
+
+#[derive(Clone)]
+enum Action {
+    Reply(Vec<u8>),
+    ReplyAndClose(Vec<u8>),
+    Stall,
+}
+
+struct ServerHandles {
+    addr: SocketAddr,
+    connections: Arc<AtomicUsize>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for ServerHandles {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn send_tcp_frame<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    reply: &[u8],
+) -> std::io::Result<()> {
+    let length =
+        u16::try_from(reply.len()).map_err(|_| std::io::Error::other("response too large"))?;
+    stream.write_u16(length).await?;
+    stream.write_all(reply).await?;
+    stream.flush().await
+}
+
+async fn spawn_dot_server<H>(
+    cert: &TestCert,
+    handler: H,
+) -> (ServerHandles, Arc<Mutex<Vec<Message>>>)
+where
+    H: Fn(Message) -> Action + Send + Sync + 'static,
+{
+    let acceptor = TlsAcceptor::from(Arc::new(server_tls(cert, &[], false)));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let handler = Arc::new(handler);
+    let conn_count = connections.clone();
+    let query_log = queries.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            conn_count.fetch_add(1, Ordering::SeqCst);
+            let acceptor = acceptor.clone();
+            let handler = handler.clone();
+            let query_log = query_log.clone();
+            tokio::spawn(async move {
+                let Ok(mut stream) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                loop {
+                    let Ok(length) = stream.read_u16().await else {
+                        return;
+                    };
+                    if length == 0 {
+                        return;
+                    }
+                    let mut bytes = vec![0; usize::from(length)];
+                    if stream.read_exact(&mut bytes).await.is_err() {
+                        return;
+                    }
+                    let Ok(query) = Message::parse(&bytes) else {
+                        return;
+                    };
+                    query_log.lock().unwrap().push(query.clone());
+                    match handler(query) {
+                        Action::Reply(reply) => {
+                            if send_tcp_frame(&mut stream, &reply).await.is_err() {
+                                return;
+                            }
+                        }
+                        Action::ReplyAndClose(reply) => {
+                            let _ = send_tcp_frame(&mut stream, &reply).await;
+                            let _ = stream.shutdown().await;
+                            return;
+                        }
+                        Action::Stall => {
+                            time::sleep(Duration::from_secs(2)).await;
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (
+        ServerHandles {
+            addr,
+            connections,
+            task,
+        },
+        queries,
+    )
+}
+
+struct DohRequest {
+    method: Method,
+    path: String,
+    version: Version,
+    accept: Option<String>,
+    content_type: Option<String>,
+    body: Vec<u8>,
+}
+
+struct DohReply {
+    status: u16,
+    content_type: Option<String>,
+    body: Vec<u8>,
+}
+
+fn ok_reply(body: Vec<u8>) -> DohReply {
+    DohReply {
+        status: 200,
+        content_type: Some("application/dns-message".into()),
+        body,
+    }
+}
+
+#[derive(Default)]
+struct DohLog {
+    queries: Mutex<Vec<Message>>,
+    paths: Mutex<Vec<String>>,
+    versions: Mutex<Vec<Version>>,
+    methods: Mutex<Vec<Method>>,
+    accepts: Mutex<Vec<Option<String>>>,
+    content_types: Mutex<Vec<Option<String>>>,
+}
+
+impl DohLog {
+    fn record(&self, request: &DohRequest) -> Message {
+        self.methods.lock().unwrap().push(request.method.clone());
+        self.paths.lock().unwrap().push(request.path.clone());
+        self.versions.lock().unwrap().push(request.version);
+        self.accepts.lock().unwrap().push(request.accept.clone());
+        self.content_types
+            .lock()
+            .unwrap()
+            .push(request.content_type.clone());
+        let query = Message::parse(&request.body).unwrap();
+        self.queries.lock().unwrap().push(query.clone());
+        query
+    }
+}
+
+type DynDohHandler = Arc<dyn Fn(DohRequest) -> DohReply + Send + Sync>;
+
+fn standard_doh_handler(log: Arc<DohLog>) -> impl Fn(DohRequest) -> DohReply + Send + Sync {
+    move |request| {
+        let query = log.record(&request);
+        ok_reply(reply_for(&query))
+    }
+}
+
+async fn doh_service_request(
+    handler: DynDohHandler,
+    request: Request<Incoming>,
+) -> Result<Response<Full<Bytes>>, std::io::Error> {
+    let (parts, body) = request.into_parts();
+    let body = Limited::new(body, 1024 * 1024)
+        .collect()
+        .await
+        .map_err(|_| std::io::Error::other("request body"))?
+        .to_bytes()
+        .to_vec();
+    let info = DohRequest {
+        method: parts.method,
+        path: parts
+            .uri
+            .path_and_query()
+            .map(|path| path.as_str().to_owned())
+            .unwrap_or_default(),
+        version: parts.version,
+        accept: parts
+            .headers
+            .get(ACCEPT)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned),
+        content_type: parts
+            .headers
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned),
+        body,
+    };
+    let reply = handler(info);
+    let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut builder = Response::builder().status(status);
+    if let Some(content_type) = reply.content_type {
+        builder = builder.header(CONTENT_TYPE, content_type);
+    }
+    builder
+        .body(Full::new(Bytes::from(reply.body)))
+        .map_err(std::io::Error::other)
+}
+
+async fn spawn_https_doh_server<H>(cert: &TestCert, alpn: &[&[u8]], handler: H) -> ServerHandles
+where
+    H: Fn(DohRequest) -> DohReply + Send + Sync + 'static,
+{
+    let acceptor = TlsAcceptor::from(Arc::new(server_tls(cert, alpn, false)));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let handler: DynDohHandler = Arc::new(handler);
+    let conn_count = connections.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            conn_count.fetch_add(1, Ordering::SeqCst);
+            let acceptor = acceptor.clone();
+            let handler = handler.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let service =
+                    service_fn(move |request| doh_service_request(handler.clone(), request));
+                let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(tls), service)
+                    .await;
+            });
+        }
+    });
+    ServerHandles {
+        addr,
+        connections,
+        task,
+    }
+}
+
+async fn spawn_h2c_doh_server<H>(handler: H) -> ServerHandles
+where
+    H: Fn(DohRequest) -> DohReply + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let handler: DynDohHandler = Arc::new(handler);
+    let conn_count = connections.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            conn_count.fetch_add(1, Ordering::SeqCst);
+            let handler = handler.clone();
+            tokio::spawn(async move {
+                let service =
+                    service_fn(move |request| doh_service_request(handler.clone(), request));
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(tcp), service)
+                    .await;
+            });
+        }
+    });
+    ServerHandles {
+        addr,
+        connections,
+        task,
+    }
+}
+
+async fn send_quic_frame(send: &mut quinn::SendStream, reply: &[u8]) -> Result<(), String> {
+    let length = u16::try_from(reply.len()).map_err(|error| error.to_string())?;
+    send.write_all(&length.to_be_bytes())
+        .await
+        .map_err(|error| error.to_string())?;
+    send.write_all(reply)
+        .await
+        .map_err(|error| error.to_string())?;
+    send.finish().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+async fn spawn_doq_server<H>(
+    cert: &TestCert,
+    alpn: &[u8],
+    handler: H,
+) -> (ServerHandles, Arc<Mutex<Vec<Message>>>)
+where
+    H: Fn(Message) -> Action + Send + Sync + 'static,
+{
+    let tls = server_tls(cert, &[alpn], true);
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+    let config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    let endpoint = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = endpoint.local_addr().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let handler = Arc::new(handler);
+    let conn_count = connections.clone();
+    let query_log = queries.clone();
+    let task = tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let handler = handler.clone();
+            let query_log = query_log.clone();
+            let conn_count = conn_count.clone();
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else {
+                    return;
+                };
+                conn_count.fetch_add(1, Ordering::SeqCst);
+                loop {
+                    let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+                        return;
+                    };
+                    let handler = handler.clone();
+                    let query_log = query_log.clone();
+                    let conn = conn.clone();
+                    tokio::spawn(async move {
+                        let mut length = [0u8; 2];
+                        if recv.read_exact(&mut length).await.is_err() {
+                            return;
+                        }
+                        let size = usize::from(u16::from_be_bytes(length));
+                        if size == 0 {
+                            return;
+                        }
+                        let mut bytes = vec![0; size];
+                        if recv.read_exact(&mut bytes).await.is_err() {
+                            return;
+                        }
+                        let Ok(query) = Message::parse(&bytes) else {
+                            return;
+                        };
+                        query_log.lock().unwrap().push(query.clone());
+                        match handler(query) {
+                            Action::Reply(reply) => {
+                                let _ = send_quic_frame(&mut send, &reply).await;
+                            }
+                            Action::ReplyAndClose(reply) => {
+                                let _ = send_quic_frame(&mut send, &reply).await;
+                                time::sleep(Duration::from_millis(30)).await;
+                                conn.close(0u32.into(), b"");
+                            }
+                            Action::Stall => {
+                                time::sleep(Duration::from_secs(2)).await;
+                            }
+                        }
+                    });
+                }
+            });
+        }
+    });
+    (
+        ServerHandles {
+            addr,
+            connections,
+            task,
+        },
+        queries,
+    )
+}
+
+fn host_address(host: &str) -> Address {
+    match host.parse::<IpAddr>() {
+        Ok(ip) => Address::from(ip),
+        Err(_) => Address::Domain(host.to_owned()),
+    }
+}
+
+#[test]
+fn nameserver_url_parsing_and_validation() {
+    let localhost = NameServer::parse("LOCALHOST").unwrap();
+    assert_eq!(localhost.retries, 0);
+    assert!(matches!(
+        NameServer::parse("fakedns"),
+        Err(DnsError::InvalidNameServerUrl(_))
+    ));
+
+    let valid = [
+        ("udp://1.1.1.1", Network::Udp, 53, "1.1.1.1"),
+        (
+            "udp+local://[2001:db8::1]:5353",
+            Network::Udp,
+            5353,
+            "2001:db8::1",
+        ),
+        ("tcp://dns.example", Network::Tcp, 53, "dns.example"),
+        (
+            "tcp+local://127.0.0.1:5300",
+            Network::Tcp,
+            5300,
+            "127.0.0.1",
+        ),
+        ("tls://dns.example", Network::Tcp, 853, "dns.example"),
+        ("tls://127.0.0.1:8853", Network::Tcp, 8853, "127.0.0.1"),
+        (
+            "https://dns.example/dns-query?x=1",
+            Network::Tcp,
+            443,
+            "dns.example",
+        ),
+        (
+            "https+local://[::1]:8443/dns-query",
+            Network::Tcp,
+            8443,
+            "::1",
+        ),
+        (
+            "h2c://dns.example:8080/query",
+            Network::Tcp,
+            8080,
+            "dns.example",
+        ),
+        ("h2c+local://127.0.0.1", Network::Tcp, 443, "127.0.0.1"),
+        ("quic://dns.example", Network::Udp, 853, "dns.example"),
+        (
+            "quic+local://127.0.0.1:8853",
+            Network::Udp,
+            8853,
+            "127.0.0.1",
+        ),
+        ("1.1.1.1", Network::Udp, 53, "1.1.1.1"),
+        ("1.1.1.1:5353", Network::Udp, 5353, "1.1.1.1"),
+        ("dns.example:5353", Network::Udp, 5353, "dns.example"),
+        ("[2001:db8::1]:5353", Network::Udp, 5353, "2001:db8::1"),
+        ("2001:db8::1", Network::Udp, 53, "2001:db8::1"),
+    ];
+    for (text, network, port, host) in valid {
+        let server = NameServer::parse(text).unwrap_or_else(|error| panic!("{text}: {error}"));
+        assert_eq!(server.destination.network, network, "{text}");
+        assert_eq!(server.destination.port.get(), port, "{text}");
+        assert_eq!(server.destination.address, host_address(host), "{text}");
+    }
+
+    for scheme in ["foo://1.1.1.1", "dot://1.1.1.1", "tls+local://1.1.1.1"] {
+        assert!(
+            matches!(
+                NameServer::parse(scheme),
+                Err(DnsError::UnsupportedNameServerScheme)
+            ),
+            "{scheme}"
+        );
+    }
+    for invalid in [
+        "",
+        " host",
+        "host ",
+        "https://",
+        "udp://:53",
+        "tcp://host:0",
+        "tcp://host:65536",
+        "tcp://host:x",
+        "https://user@host/dns-query",
+        "https://host/dns-query#fragment",
+        "https://host/bad path",
+        "https://[::1/dns-query",
+        "unix:/tmp/sock",
+        "host:",
+        "host:bad",
+        "[::1",
+        "host:53/path",
+        "https://host:443/dns-query ",
+    ] {
+        assert!(NameServer::parse(invalid).is_err(), "{invalid:?}");
+    }
+
+    let error = DnsClient::new(DnsClientConfig {
+        name_servers: vec![NameServer::parse("tls://127.0.0.1").unwrap()],
+        tls_roots: vec![vec![1, 2, 3]],
+        ..DnsClientConfig::default()
+    })
+    .unwrap_err();
+    assert!(matches!(error, DnsError::Tls(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn dot_resolves_a_aaaa_and_reuses_tls_connection() {
+    let cert = test_cert(&["localhost", "127.0.0.1"]);
+    let (server, queries) = spawn_dot_server(&cert, |query| Action::Reply(reply_for(&query))).await;
+    let name = parsed_server(
+        &format!("tls://127.0.0.1:{}", server.addr.port()),
+        Duration::from_secs(2),
+    );
+    let client = client_for(name, vec![cert.der.clone()]);
+
+    let v4 = client
+        .resolve_ip_with_strategy("dual.test", DomainStrategy::UseIPv4)
+        .await
+        .unwrap();
+    let v6 = client
+        .resolve_ip_with_strategy("dual.test", DomainStrategy::UseIPv6)
+        .await
+        .unwrap();
+    assert_eq!(v4, [IpAddr::V4(IPV4)]);
+    assert_eq!(v6, [IpAddr::V6(IPV6)]);
+    assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+    let queries = queries.lock().unwrap();
+    assert_eq!(queries.len(), 2);
+    assert_eq!(queries[0].questions[0].qtype, RecordType::A);
+    assert_eq!(queries[1].questions[0].qtype, RecordType::AAAA);
+}
+
+#[tokio::test]
+async fn dot_reconnects_after_close_and_times_out_silent_server() {
+    let cert = test_cert(&["127.0.0.1"]);
+    let (server, _) =
+        spawn_dot_server(&cert, |query| Action::ReplyAndClose(reply_for(&query))).await;
+    let client = client_for(
+        parsed_server(
+            &format!("tls://127.0.0.1:{}", server.addr.port()),
+            Duration::from_secs(2),
+        ),
+        vec![cert.der.clone()],
+    );
+    assert_eq!(
+        client
+            .resolve_ip_with_strategy("one.test", DomainStrategy::UseIPv4)
+            .await
+            .unwrap(),
+        [IpAddr::V4(IPV4)]
+    );
+    assert_eq!(
+        client
+            .resolve_ip_with_strategy("two.test", DomainStrategy::UseIPv4)
+            .await
+            .unwrap(),
+        [IpAddr::V4(IPV4)]
+    );
+    assert_eq!(server.connections.load(Ordering::SeqCst), 2);
+
+    let (stall, _) = spawn_dot_server(&cert, |_| Action::Stall).await;
+    let mut name = parsed_server(
+        &format!("tls://127.0.0.1:{}", stall.addr.port()),
+        Duration::from_millis(150),
+    );
+    name.retries = 0;
+    let client = client_for(name, vec![cert.der.clone()]);
+    assert!(matches!(
+        client
+            .resolve_ip_with_strategy("slow.test", DomainStrategy::UseIPv4)
+            .await,
+        Err(DnsError::Timeout)
+    ));
+}
+
+#[tokio::test]
+async fn dot_rejects_untrusted_and_mismatched_certificates() {
+    let good = test_cert(&["localhost", "127.0.0.1"]);
+    let (server, _) = spawn_dot_server(&good, |query| Action::Reply(reply_for(&query))).await;
+    let client = client_for(
+        parsed_server(
+            &format!("tls://127.0.0.1:{}", server.addr.port()),
+            Duration::from_secs(2),
+        ),
+        Vec::new(),
+    );
+    assert!(matches!(
+        client
+            .resolve_ip_with_strategy("x.test", DomainStrategy::UseIPv4)
+            .await,
+        Err(DnsError::Tls(_))
+    ));
+
+    let wrong = test_cert(&["other.test"]);
+    let (server, _) = spawn_dot_server(&wrong, |query| Action::Reply(reply_for(&query))).await;
+    let client = client_for(
+        parsed_server(
+            &format!("tls://127.0.0.1:{}", server.addr.port()),
+            Duration::from_secs(2),
+        ),
+        vec![wrong.der.clone()],
+    );
+    assert!(matches!(
+        client
+            .resolve_ip_with_strategy("x.test", DomainStrategy::UseIPv4)
+            .await,
+        Err(DnsError::Tls(_))
+    ));
+}
+
+#[tokio::test]
+async fn dot_rejects_wrong_id_and_truncated_response() {
+    let cert = test_cert(&["127.0.0.1"]);
+    let (bad_id, _) = spawn_dot_server(&cert, |query| {
+        let mut bytes = reply_for(&query);
+        bytes[0] ^= 1;
+        Action::Reply(bytes)
+    })
+    .await;
+    let client = client_for(
+        parsed_server(
+            &format!("tls://127.0.0.1:{}", bad_id.addr.port()),
+            Duration::from_secs(2),
+        ),
+        vec![cert.der.clone()],
+    );
+    assert!(matches!(
+        client
+            .resolve_ip_with_strategy("id.test", DomainStrategy::UseIPv4)
+            .await,
+        Err(DnsError::ResponseMismatch)
+    ));
+
+    let (truncated, _) = spawn_dot_server(&cert, |query| {
+        let mut bytes = reply_for(&query);
+        bytes[2] |= 0x02;
+        Action::Reply(bytes)
+    })
+    .await;
+    let client = client_for(
+        parsed_server(
+            &format!("tls://127.0.0.1:{}", truncated.addr.port()),
+            Duration::from_secs(2),
+        ),
+        vec![cert.der.clone()],
+    );
+    assert!(matches!(
+        client
+            .resolve_ip_with_strategy("tc.test", DomainStrategy::UseIPv4)
+            .await,
+        Err(DnsError::TruncatedTcpResponse)
+    ));
+}
+
+#[tokio::test]
+async fn doh_https_prefers_h2_and_reuses_connection() {
+    let cert = test_cert(&["127.0.0.1"]);
+    let log = Arc::new(DohLog::default());
+    let server = spawn_https_doh_server(
+        &cert,
+        &[b"h2".as_slice(), b"http/1.1".as_slice()],
+        standard_doh_handler(log.clone()),
+    )
+    .await;
+    let client = client_for(
+        parsed_server(
+            &format!("https://127.0.0.1:{}/dns-query?test=1", server.addr.port()),
+            Duration::from_secs(2),
+        ),
+        vec![cert.der.clone()],
+    );
+
+    let v4 = client
+        .resolve_ip_with_strategy("one.test", DomainStrategy::UseIPv4)
+        .await
+        .unwrap();
+    let v6 = client
+        .resolve_ip_with_strategy("one.test", DomainStrategy::UseIPv6)
+        .await
+        .unwrap();
+    assert_eq!(v4, [IpAddr::V4(IPV4)]);
+    assert_eq!(v6, [IpAddr::V6(IPV6)]);
+    assert_eq!(
+        client.resolve_ip("dual.test").await.unwrap(),
+        [IpAddr::V4(IPV4), IpAddr::V6(IPV6)]
+    );
+
+    assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+    assert!(
+        log.methods
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|method| method == Method::POST)
+    );
+    assert!(
+        log.paths
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|path| path == "/dns-query?test=1")
+    );
+    assert!(
+        log.versions
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|version| *version == Version::HTTP_2)
+    );
+    assert!(
+        log.accepts
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|value| { value.as_deref() == Some("application/dns-message") })
+    );
+    assert!(
+        log.content_types
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|value| { value.as_deref() == Some("application/dns-message") })
+    );
+    assert!(
+        log.queries
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|query| query.header.id == 0)
+    );
+}
+
+#[tokio::test]
+async fn doh_https_falls_back_to_http1_and_uses_root_path() {
+    let cert = test_cert(&["127.0.0.1"]);
+    let log = Arc::new(DohLog::default());
+    let server = spawn_https_doh_server(
+        &cert,
+        &[b"http/1.1".as_slice()],
+        standard_doh_handler(log.clone()),
+    )
+    .await;
+    let client = client_for(
+        parsed_server(
+            &format!("https://127.0.0.1:{}", server.addr.port()),
+            Duration::from_secs(2),
+        ),
+        vec![cert.der.clone()],
+    );
+    assert_eq!(
+        client
+            .resolve_ip_with_strategy("one.test", DomainStrategy::UseIPv4)
+            .await
+            .unwrap(),
+        [IpAddr::V4(IPV4)]
+    );
+    assert_eq!(log.paths.lock().unwrap().as_slice(), ["/"]);
+    assert_eq!(log.versions.lock().unwrap().as_slice(), [Version::HTTP_11]);
+}
+
+#[tokio::test]
+async fn doh_h2c_cleartext_reuses_connection() {
+    let log = Arc::new(DohLog::default());
+    let server = spawn_h2c_doh_server(standard_doh_handler(log.clone())).await;
+    let client = client_for(
+        parsed_server(
+            &format!("h2c://127.0.0.1:{}/dns-query?x=1", server.addr.port()),
+            Duration::from_secs(2),
+        ),
+        Vec::new(),
+    );
+    assert_eq!(
+        client
+            .resolve_ip_with_strategy("one.test", DomainStrategy::UseIPv4)
+            .await
+            .unwrap(),
+        [IpAddr::V4(IPV4)]
+    );
+    assert_eq!(
+        client
+            .resolve_ip_with_strategy("two.test", DomainStrategy::UseIPv6)
+            .await
+            .unwrap(),
+        [IpAddr::V6(IPV6)]
+    );
+    assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+    assert!(
+        log.versions
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|version| *version == Version::HTTP_2)
+    );
+    assert!(
+        log.paths
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|path| path == "/dns-query?x=1")
+    );
+    assert!(
+        log.queries
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|query| query.header.id == 0)
+    );
+}
+
+#[tokio::test]
+async fn doh_reports_http_status_content_type_and_body_errors() {
+    let cert = test_cert(&["127.0.0.1"]);
+    let log = Arc::new(DohLog::default());
+    let mode = Arc::new(AtomicUsize::new(0));
+    let log_handler = log.clone();
+    let mode_handler = mode.clone();
+    let handler = move |request: DohRequest| {
+        let query = log_handler.record(&request);
+        let valid = reply_for(&query);
+        match mode_handler.load(Ordering::SeqCst) {
+            1 => DohReply {
+                status: 503,
+                content_type: Some("application/dns-message".into()),
+                body: valid,
+            },
+            2 => DohReply {
+                status: 200,
+                content_type: Some("text/plain".into()),
+                body: valid,
+            },
+            3 => DohReply {
+                status: 200,
+                content_type: None,
+                body: valid,
+            },
+            4 => ok_reply(vec![0; MAX_MESSAGE_SIZE + 1]),
+            5 => ok_reply(vec![0; MAX_MESSAGE_SIZE + 100]),
+            6 => ok_reply(vec![0, 0]),
+            7 => {
+                let mut bad = valid;
+                bad[0] ^= 1;
+                ok_reply(bad)
+            }
+            8 => {
+                let mut bad = valid;
+                bad[2] |= 0x02;
+                ok_reply(bad)
+            }
+            9 => {
+                let mut failed = valid;
+                failed[3] = (failed[3] & 0xf0) | RCode::SERV_FAIL.0 as u8;
+                ok_reply(failed)
+            }
+            10 => {
+                let mut missing = valid;
+                missing[3] = (missing[3] & 0xf0) | RCode::NX_DOMAIN.0 as u8;
+                ok_reply(missing)
+            }
+            _ => ok_reply(valid),
+        }
+    };
+    let server = spawn_https_doh_server(&cert, &[b"h2".as_slice()], handler).await;
+    let url = format!("https://127.0.0.1:{}/dns-query", server.addr.port());
+    let cases: [DohErrorCase; 10] = [
+        (1, |error| matches!(error, DnsError::HttpStatus(503))),
+        (2, |error| matches!(error, DnsError::InvalidContentType)),
+        (3, |error| matches!(error, DnsError::InvalidContentType)),
+        (4, |error| matches!(error, DnsError::MessageTooLarge)),
+        (5, |error| matches!(error, DnsError::MessageTooLarge)),
+        (6, |error| matches!(error, DnsError::Truncated)),
+        (7, |error| matches!(error, DnsError::ResponseMismatch)),
+        (8, |error| matches!(error, DnsError::Truncated)),
+        (9, |error| {
+            matches!(error, DnsError::ResponseCode(RCode::SERV_FAIL))
+        }),
+        (10, |error| {
+            matches!(error, DnsError::ResponseCode(RCode::NX_DOMAIN))
+        }),
+    ];
+    for (mode_value, matches_error) in cases {
+        mode.store(mode_value, Ordering::SeqCst);
+        let client = client_for(
+            parsed_server(&url, Duration::from_secs(2)),
+            vec![cert.der.clone()],
+        );
+        let error = client
+            .resolve_ip_with_strategy("errors.test", DomainStrategy::UseIPv4)
+            .await
+            .unwrap_err();
+        assert!(matches_error(&error), "mode {mode_value}: {error:?}");
+    }
+}
+
+#[tokio::test]
+async fn doh_retries_5xx_times_out_and_caches_answers() {
+    let cert = test_cert(&["127.0.0.1"]);
+    let requests = Arc::new(AtomicUsize::new(0));
+    let log = Arc::new(DohLog::default());
+    let counter = requests.clone();
+    let log_handler = log.clone();
+    let handler = move |request: DohRequest| {
+        let query = log_handler.record(&request);
+        let index = counter.fetch_add(1, Ordering::SeqCst);
+        if index == 0 {
+            DohReply {
+                status: 503,
+                content_type: Some("application/dns-message".into()),
+                body: reply_for(&query),
+            }
+        } else {
+            ok_reply(reply_for(&query))
+        }
+    };
+    let server = spawn_https_doh_server(&cert, &[b"h2".as_slice()], handler).await;
+    let url = format!("https://127.0.0.1:{}/dns-query", server.addr.port());
+    let mut name = parsed_server(&url, Duration::from_secs(2));
+    name.retries = 1;
+    let client = client_for(name, vec![cert.der.clone()]);
+    assert_eq!(
+        client
+            .resolve_ip_with_strategy("retry.test", DomainStrategy::UseIPv4)
+            .await
+            .unwrap(),
+        [IpAddr::V4(IPV4)]
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+
+    let cached = DnsClient::new(DnsClientConfig {
+        name_servers: vec![parsed_server(&url, Duration::from_secs(2))],
+        strategy: DomainStrategy::UseIPv4,
+        cache_capacity: 4,
+        tls_roots: vec![cert.der.clone()],
+        ..DnsClientConfig::default()
+    })
+    .unwrap();
+    let before = log.queries.lock().unwrap().len();
+    assert_eq!(
+        cached.resolve_ip("cached.test").await.unwrap(),
+        [IpAddr::V4(IPV4)]
+    );
+    assert_eq!(
+        cached.resolve_ip("cached.test").await.unwrap(),
+        [IpAddr::V4(IPV4)]
+    );
+    assert_eq!(log.queries.lock().unwrap().len(), before + 1);
+
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent_addr = silent.local_addr().unwrap();
+    let silent_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = silent.accept().await {
+            held.push(stream);
+        }
+    });
+    let client = client_for(
+        parsed_server(
+            &format!("https://{silent_addr}/dns-query"),
+            Duration::from_millis(150),
+        ),
+        Vec::new(),
+    );
+    assert!(matches!(
+        client
+            .resolve_ip_with_strategy("slow.test", DomainStrategy::UseIPv4)
+            .await,
+        Err(DnsError::Timeout)
+    ));
+    silent_task.abort();
+}
+
+#[tokio::test]
+async fn doh_rejects_mismatched_and_untrusted_certificates() {
+    let wrong = test_cert(&["other.test"]);
+    let server = spawn_https_doh_server(
+        &wrong,
+        &[b"h2".as_slice()],
+        standard_doh_handler(Arc::new(DohLog::default())),
+    )
+    .await;
+    let client = client_for(
+        parsed_server(
+            &format!("https://127.0.0.1:{}/dns-query", server.addr.port()),
+            Duration::from_secs(2),
+        ),
+        vec![wrong.der.clone()],
+    );
+    assert!(matches!(
+        client
+            .resolve_ip_with_strategy("x.test", DomainStrategy::UseIPv4)
+            .await,
+        Err(DnsError::Tls(_))
+    ));
+
+    let good = test_cert(&["127.0.0.1"]);
+    let server = spawn_https_doh_server(
+        &good,
+        &[b"h2".as_slice()],
+        standard_doh_handler(Arc::new(DohLog::default())),
+    )
+    .await;
+    let client = client_for(
+        parsed_server(
+            &format!("https://127.0.0.1:{}/dns-query", server.addr.port()),
+            Duration::from_secs(2),
+        ),
+        Vec::new(),
+    );
+    assert!(matches!(
+        client
+            .resolve_ip_with_strategy("x.test", DomainStrategy::UseIPv4)
+            .await,
+        Err(DnsError::Tls(_))
+    ));
+}
+
+#[tokio::test]
+async fn doq_resolves_and_reuses_connection() {
+    let cert = test_cert(&["localhost", "127.0.0.1"]);
+    let (server, queries) =
+        spawn_doq_server(&cert, b"doq", |query| Action::Reply(reply_for(&query))).await;
+    let client = client_for(
+        parsed_server(
+            &format!("quic://127.0.0.1:{}", server.addr.port()),
+            Duration::from_secs(2),
+        ),
+        vec![cert.der.clone()],
+    );
+    let v4 = client
+        .resolve_ip_with_strategy("one.test", DomainStrategy::UseIPv4)
+        .await
+        .unwrap();
+    let v6 = client
+        .resolve_ip_with_strategy("one.test", DomainStrategy::UseIPv6)
+        .await
+        .unwrap();
+    assert_eq!(v4, [IpAddr::V4(IPV4)]);
+    assert_eq!(v6, [IpAddr::V6(IPV6)]);
+    assert_eq!(
+        client.resolve_ip("dual.test").await.unwrap(),
+        [IpAddr::V4(IPV4), IpAddr::V6(IPV6)]
+    );
+    assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+    let queries = queries.lock().unwrap();
+    assert_eq!(queries.len(), 4);
+    assert!(queries.iter().all(|query| query.header.id == 0));
+    assert_eq!(queries[0].questions[0].qtype, RecordType::A);
+    assert_eq!(queries[1].questions[0].qtype, RecordType::AAAA);
+}
+
+#[tokio::test]
+async fn doq_reconnects_after_connection_close() {
+    let cert = test_cert(&["127.0.0.1"]);
+    let first = Arc::new(AtomicUsize::new(0));
+    let first_handler = first.clone();
+    let (server, queries) = spawn_doq_server(&cert, b"doq", move |query| {
+        if first_handler.fetch_add(1, Ordering::SeqCst) == 0 {
+            Action::ReplyAndClose(reply_for(&query))
+        } else {
+            Action::Reply(reply_for(&query))
+        }
+    })
+    .await;
+    let client = client_for(
+        parsed_server(
+            &format!("quic://127.0.0.1:{}", server.addr.port()),
+            Duration::from_secs(2),
+        ),
+        vec![cert.der.clone()],
+    );
+    assert_eq!(
+        client
+            .resolve_ip_with_strategy("one.test", DomainStrategy::UseIPv4)
+            .await
+            .unwrap(),
+        [IpAddr::V4(IPV4)]
+    );
+    time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        client
+            .resolve_ip_with_strategy("two.test", DomainStrategy::UseIPv4)
+            .await
+            .unwrap(),
+        [IpAddr::V4(IPV4)]
+    );
+    assert_eq!(server.connections.load(Ordering::SeqCst), 2);
+    assert_eq!(queries.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn doq_rejects_mismatched_certificate_and_alpn() {
+    let wrong = test_cert(&["other.test"]);
+    let (server, _) =
+        spawn_doq_server(&wrong, b"doq", |query| Action::Reply(reply_for(&query))).await;
+    let client = client_for(
+        parsed_server(
+            &format!("quic://127.0.0.1:{}", server.addr.port()),
+            Duration::from_secs(2),
+        ),
+        vec![wrong.der.clone()],
+    );
+    assert!(matches!(
+        client
+            .resolve_ip_with_strategy("x.test", DomainStrategy::UseIPv4)
+            .await,
+        Err(DnsError::Quic(_))
+    ));
+
+    let cert = test_cert(&["127.0.0.1"]);
+    let (server, _) =
+        spawn_doq_server(&cert, b"h3", |query| Action::Reply(reply_for(&query))).await;
+    let client = client_for(
+        parsed_server(
+            &format!("quic://127.0.0.1:{}", server.addr.port()),
+            Duration::from_secs(2),
+        ),
+        vec![cert.der.clone()],
+    );
+    assert!(matches!(
+        client
+            .resolve_ip_with_strategy("x.test", DomainStrategy::UseIPv4)
+            .await,
+        Err(DnsError::Quic(_))
+    ));
+}
+
+#[tokio::test]
+async fn doq_times_out_and_rejects_malformed_responses() {
+    let cert = test_cert(&["127.0.0.1"]);
+    let mode = Arc::new(AtomicUsize::new(0));
+    let mode_handler = mode.clone();
+    let (server, _) = spawn_doq_server(&cert, b"doq", move |query| {
+        match mode_handler.load(Ordering::SeqCst) {
+            1 => Action::Stall,
+            2 => {
+                let mut bytes = reply_for(&query);
+                bytes[0] ^= 1;
+                Action::Reply(bytes)
+            }
+            3 => Action::Reply(Vec::new()),
+            4 => {
+                let mut bytes = reply_for(&query);
+                bytes[2] |= 0x02;
+                Action::Reply(bytes)
+            }
+            _ => Action::Reply(reply_for(&query)),
+        }
+    })
+    .await;
+    let url = format!("quic://127.0.0.1:{}", server.addr.port());
+    let cases: [DoqErrorCase; 4] = [
+        (1, Duration::from_millis(150), |error| {
+            matches!(error, DnsError::Timeout)
+        }),
+        (2, Duration::from_secs(2), |error| {
+            matches!(error, DnsError::ResponseMismatch)
+        }),
+        (3, Duration::from_secs(2), |error| {
+            matches!(error, DnsError::Truncated)
+        }),
+        (4, Duration::from_secs(2), |error| {
+            matches!(error, DnsError::Truncated)
+        }),
+    ];
+    for (mode_value, timeout, matches_error) in cases {
+        mode.store(mode_value, Ordering::SeqCst);
+        let client = client_for(parsed_server(&url, timeout), vec![cert.der.clone()]);
+        let error = client
+            .resolve_ip_with_strategy("errors.test", DomainStrategy::UseIPv4)
+            .await
+            .unwrap_err();
+        assert!(matches_error(&error), "mode {mode_value}: {error:?}");
+    }
+}

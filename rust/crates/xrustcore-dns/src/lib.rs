@@ -1,8 +1,11 @@
-//! DNS messages and a direct UDP/TCP resolver.
+//! DNS messages and a direct UDP/TCP/DoT/DoH/DoQ resolver.
 
 pub mod client;
+mod doh;
+mod doq;
 pub mod fakedns;
 mod tcp_pool;
+mod tls;
 pub mod wire;
 
 use std::io;
@@ -32,6 +35,18 @@ pub enum DnsError {
     TrailingBytes,
     #[error("invalid DNS nameserver destination")]
     InvalidNameServer,
+    #[error("invalid DNS nameserver URL: {0}")]
+    InvalidNameServerUrl(&'static str),
+    #[error("unsupported DNS nameserver scheme")]
+    UnsupportedNameServerScheme,
+    #[error("DNS over HTTPS server returned HTTP status {0}")]
+    HttpStatus(u16),
+    #[error("DNS over HTTPS response has an unexpected content type")]
+    InvalidContentType,
+    #[error("DNS TLS error: {0}")]
+    Tls(String),
+    #[error("DNS over QUIC error: {0}")]
+    Quic(String),
     #[error("no DNS nameservers configured")]
     NoNameServers,
     #[error("DNS response does not match the query")]

@@ -2893,9 +2893,21 @@ dependencies = [
 name = "xrustcore-dns"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "quinn",
+ "rcgen",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "thiserror",
  "tokio",
+ "tokio-rustls",
+ "webpki-roots",
  "xrustcore-geodata",
  "xrustcore-net",
  "xrustcore-proto",

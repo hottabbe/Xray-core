@@ -7,15 +7,27 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+bytes.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "server", "http1", "http2"] }
+hyper-util = { workspace = true, features = ["tokio", "server-auto"] }
+quinn.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+rustls-pki-types.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
 xrustcore-geodata.workspace = true
 xrustcore-net.workspace = true
 xrustcore-proto.workspace = true
 xrustcore-util.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

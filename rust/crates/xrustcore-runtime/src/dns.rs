@@ -93,12 +93,12 @@ fn nameserver(
         .address
         .and_then(|address| address.address)
         .ok_or("missing DNS address")?;
-    let mut network = match net::Network::try_from(endpoint.network)? {
+    let network = match net::Network::try_from(endpoint.network)? {
         net::Network::Unknown | net::Network::Udp => Network::Udp,
         net::Network::Tcp => Network::Tcp,
         other => return Err(format!("unsupported DNS endpoint network {other:?}").into()),
     };
-    let mut port = if endpoint.port == 0 {
+    let port = if endpoint.port == 0 {
         Port::new(53)
     } else {
         Port::try_from(endpoint.port)?
@@ -116,31 +116,17 @@ fn nameserver(
             )
         }
         address => {
-            let address = match address {
-                ip_or_domain::Address::Ip(ip) => parse_ip(&ip)?.into(),
-                ip_or_domain::Address::Domain(host) => {
-                    if let Some((scheme, authority)) = host.split_once("://") {
-                        network = match scheme.to_ascii_lowercase().as_str() {
-                            "udp" | "udp+local" => Network::Udp,
-                            "tcp" | "tcp+local" => Network::Tcp,
-                            _ => {
-                                return Err(format!(
-                                    "unsupported DNS nameserver scheme {scheme:?}"
-                                )
-                                .into());
-                            }
-                        };
-                        let (address, override_port) = authority_endpoint(authority)?;
-                        if let Some(override_port) = override_port {
-                            port = override_port;
-                        }
-                        address
-                    } else {
-                        Address::parse_host(&host)?
-                    }
-                }
-            };
-            NameServer::new(Destination::new(network, address, port)?)
+            if let ip_or_domain::Address::Domain(host) = &address
+                && host.contains("://")
+            {
+                NameServer::parse(host)?
+            } else {
+                let address = match address {
+                    ip_or_domain::Address::Ip(ip) => parse_ip(&ip)?.into(),
+                    ip_or_domain::Address::Domain(host) => Address::parse_host(&host)?,
+                };
+                NameServer::new(Destination::new(network, address, port)?)
+            }
         }
     };
     if config.timeout_ms != 0 {
@@ -174,21 +160,6 @@ fn nameserver(
     server.avoid_unexpected_ips = config.act_unprior;
     server.policy_id = config.policy_id;
     Ok(server)
-}
-
-fn authority_endpoint(authority: &str) -> SettingsResult<(Address, Option<Port>)> {
-    if authority.contains(['/', '?', '#', '@']) {
-        return Err("expected host[:port] in DNS nameserver URL".into());
-    }
-    if let Ok(socket) = authority.parse::<std::net::SocketAddr>() {
-        return Ok((socket.ip().into(), Some(Port::new(socket.port()))));
-    }
-    if let Some((host, port)) = authority.rsplit_once(':')
-        && !host.contains(':')
-    {
-        return Ok((Address::parse_host(host)?, Some(port.parse()?)));
-    }
-    Ok((Address::parse_host(authority)?, None))
 }
 
 pub(crate) fn domain(

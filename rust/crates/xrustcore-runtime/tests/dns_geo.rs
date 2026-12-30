@@ -452,11 +452,7 @@ async fn tcp_nameserver_domain_selection_and_cache_disable() {
 
 #[test]
 fn unsupported_dns_transports_are_configuration_errors() {
-    for address in [
-        "https://127.0.0.1/dns-query",
-        "tls://127.0.0.1",
-        "quic+local://127.0.0.1",
-    ] {
+    for address in ["ftp://127.0.0.1", "foo://127.0.0.1"] {
         let mut value = config();
         value["dns"] = json!({"servers":[address]});
         let error = Runtime::from_config_value(&ConfigValue::Json(value))
@@ -467,5 +463,22 @@ fn unsupported_dns_transports_are_configuration_errors() {
             error.contains("nameserver") && error.contains("supported"),
             "{error}"
         );
+    }
+}
+
+#[test]
+fn encrypted_dns_nameserver_urls_are_accepted() {
+    for address in [
+        "https://127.0.0.1/dns-query",
+        "https+local://127.0.0.1:8443/dns-query?x=1",
+        "h2c://127.0.0.1:8080/dns-query",
+        "tls://127.0.0.1",
+        "quic://127.0.0.1",
+        "quic+local://127.0.0.1:8853",
+    ] {
+        let mut value = config();
+        value["dns"] = json!({"servers":[address]});
+        Runtime::from_config_value(&ConfigValue::Json(value))
+            .unwrap_or_else(|error| panic!("{address}: {error}"));
     }
 }

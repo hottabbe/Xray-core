@@ -1,15 +1,75 @@
 use std::{
+    fmt, io,
+    pin::Pin,
     sync::{Arc, Mutex, Weak},
+    task::{Context, Poll},
     time::Duration,
 };
 
 use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
     sync::Notify,
     task::AbortHandle,
     time::{Instant, sleep_until},
 };
+use tokio_rustls::client::TlsStream;
 use xrustcore_net::Destination;
+
+/// A pooled plain TCP or DNS-over-TLS stream.
+pub(crate) enum PooledStream {
+    Plain(TcpStream),
+    Tls(TlsStream<TcpStream>),
+}
+
+impl fmt::Debug for PooledStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Plain(_) => "PooledStream::Plain",
+            Self::Tls(_) => "PooledStream::Tls",
+        })
+    }
+}
+
+impl AsyncRead for PooledStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.as_mut().get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Tls(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for PooledStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.as_mut().get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Tls(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.as_mut().get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Tls(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.as_mut().get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Tls(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}
 
 /// Idle TCP connection limits per configured DNS nameserver.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -29,25 +89,37 @@ impl Default for TcpPoolConfig {
     }
 }
 
-#[derive(Debug)]
 struct Idle {
     destination: Destination,
-    stream: TcpStream,
+    stream: PooledStream,
     expires: Instant,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct State {
     // Ordered by release time (and thus expiry), oldest first.
     idle: Vec<Idle>,
     timer: Option<AbortHandle>,
 }
 
-#[derive(Debug)]
 pub(crate) struct TcpPool {
     config: TcpPoolConfig,
     state: Arc<Mutex<State>>,
     changed: Arc<Notify>,
+}
+
+impl fmt::Debug for TcpPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let idle = self
+            .state
+            .lock()
+            .map(|state| state.idle.len())
+            .unwrap_or_default();
+        f.debug_struct("TcpPool")
+            .field("config", &self.config)
+            .field("idle", &idle)
+            .finish()
+    }
 }
 
 impl TcpPool {
@@ -59,7 +131,7 @@ impl TcpPool {
         }
     }
 
-    pub(crate) fn acquire(&self, destination: &Destination) -> Option<TcpStream> {
+    pub(crate) fn acquire(&self, destination: &Destination) -> Option<PooledStream> {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         let had_idle = !state.idle.is_empty();
         let now = Instant::now();
@@ -75,7 +147,7 @@ impl TcpPool {
         stream
     }
 
-    pub(crate) fn release(&self, destination: Destination, stream: TcpStream) {
+    pub(crate) fn release(&self, destination: Destination, stream: PooledStream) {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         let now = Instant::now();
         state.idle.retain(|entry| entry.expires > now);
@@ -156,20 +228,30 @@ mod tests {
         let first_local = first.local_addr().unwrap();
         let second_local = second.local_addr().unwrap();
         let pool = TcpPool::new(TcpPoolConfig::default());
-        pool.release(endpoint_a.clone(), first);
-        pool.release(endpoint_a.clone(), second);
-        pool.release(endpoint_b.clone(), other);
+        pool.release(endpoint_a.clone(), PooledStream::Plain(first));
+        pool.release(endpoint_a.clone(), PooledStream::Plain(second));
+        pool.release(endpoint_b.clone(), PooledStream::Plain(other));
+        let plain = |stream: PooledStream| match stream {
+            PooledStream::Plain(stream) => stream,
+            PooledStream::Tls(_) => panic!("expected a plain stream"),
+        };
         assert_eq!(
-            pool.acquire(&endpoint_a).unwrap().local_addr().unwrap(),
+            plain(pool.acquire(&endpoint_a).unwrap())
+                .local_addr()
+                .unwrap(),
             second_local
         );
         assert_eq!(
-            pool.acquire(&endpoint_a).unwrap().local_addr().unwrap(),
+            plain(pool.acquire(&endpoint_a).unwrap())
+                .local_addr()
+                .unwrap(),
             first_local
         );
         assert!(pool.acquire(&endpoint_a).is_none());
         assert_eq!(
-            pool.acquire(&endpoint_b).unwrap().peer_addr().unwrap(),
+            plain(pool.acquire(&endpoint_b).unwrap())
+                .peer_addr()
+                .unwrap(),
             address_b
         );
     }
