@@ -1,4 +1,9 @@
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    io,
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use bytes::{Buf, Bytes};
 use http::{Request, Response};
@@ -6,7 +11,7 @@ use rcgen::generate_simple_self_signed;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, UdpSocket},
-    time::timeout,
+    time::{sleep, timeout},
 };
 use xrustcore_proto::{
     TypedMessage,
@@ -461,6 +466,196 @@ async fn quic_modes_and_minimal_windows() {
 }
 
 #[tokio::test]
+async fn quic_bbr_profiles_validate_and_transfer() {
+    timeout(LIMIT, async {
+        for profile in ["standard", "conservative", "aggressive"] {
+            let (mut server, mut client) = pair(settings("secret"));
+            let q = QuicParams {
+                congestion: "bbr".into(),
+                bbr_profile: profile.into(),
+                disable_chrome_parrot: true,
+                ..Default::default()
+            };
+            server.quic_params = Some(q.clone());
+            client.quic_params = Some(q);
+            assert!(client.validate_hysteria_settings().is_ok());
+            assert!(server.validate_hysteria_settings().is_ok());
+            let registry = TransportRegistry::new();
+            let mut listener = registry.listen(bind(server)).await.unwrap();
+            let ctx = dial(ip(listener.local_addr()), client);
+            echo(
+                registry.dial(ctx).await.unwrap(),
+                listener.accept().await.unwrap(),
+                120_003,
+            )
+            .await;
+            listener.close().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn brutal_pacing_limits_loopback() {
+    timeout(LIMIT, async {
+        let q = QuicParams {
+            congestion: "brutal".into(),
+            brutal_up: 400_000,
+            brutal_down: 400_000,
+            disable_chrome_parrot: true,
+            ..Default::default()
+        };
+        let (mut server, mut client) = pair(settings("secret"));
+        server.quic_params = Some(q.clone());
+        client.quic_params = Some(q);
+        let registry = TransportRegistry::new();
+        let mut listener = registry.listen(bind(server)).await.unwrap();
+        let mut stream = registry
+            .dial(dial(ip(listener.local_addr()), client))
+            .await
+            .unwrap();
+        let mut peer = listener.accept().await.unwrap();
+        let data = vec![0x5au8; 200_000];
+        let start = Instant::now();
+        let write = async {
+            stream.write_all(&data).await.unwrap();
+            stream.shutdown().await.unwrap();
+        };
+        let read = async {
+            let mut got = Vec::with_capacity(data.len());
+            peer.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, data);
+        };
+        tokio::join!(write, read);
+        let elapsed = start.elapsed();
+        // 200_000 bytes at 400_000 B/s after a 12 KiB burst is ~470 ms.
+        assert!(
+            elapsed >= Duration::from_millis(250),
+            "Brutal pacing sent too fast: {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(5));
+        listener.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn keepalive_preserves_idle_loopback_connection() {
+    timeout(LIMIT, async {
+        let q = QuicParams {
+            max_idle_timeout: 4,
+            keep_alive_period: 2,
+            disable_chrome_parrot: true,
+            ..Default::default()
+        };
+        let (mut server, mut client) = pair(settings("secret"));
+        server.quic_params = Some(q.clone());
+        client.quic_params = Some(q);
+        let registry = TransportRegistry::new();
+        let mut listener = registry.listen(bind(server)).await.unwrap();
+        let mut stream = registry
+            .dial(dial(ip(listener.local_addr()), client))
+            .await
+            .unwrap();
+        let mut peer = listener.accept().await.unwrap();
+        stream.write_all(b"ping").await.unwrap();
+        let mut ping = [0; 4];
+        peer.read_exact(&mut ping).await.unwrap();
+        assert_eq!(&ping, b"ping");
+        // Both sides would time out after 4 s without the client's 2 s
+        // keepalive pings.
+        sleep(Duration::from_millis(5_000)).await;
+        echo(stream, peer, 4096).await;
+        listener.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn transport_parameters_respect_chrome_parrot_toggle() {
+    timeout(LIMIT, async {
+        for disable_chrome_parrot in [false, true] {
+            let (server, mut client) = pair(settings("opaque-token"));
+            let material = tls_config(&server).certificate.remove(0);
+            #[allow(deprecated)]
+            let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![material.certificate.into()],
+                rustls_pki_types::PrivatePkcs8KeyDer::from(material.key).into(),
+            )
+            .unwrap();
+            tls.alpn_protocols = vec![b"h3".to_vec()];
+            let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+            let endpoint = quinn::Endpoint::server(
+                quinn::ServerConfig::with_crypto(Arc::new(crypto)),
+                "127.0.0.1:0".parse().unwrap(),
+            )
+            .unwrap();
+            client.quic_params = Some(QuicParams {
+                disable_chrome_parrot,
+                ..Default::default()
+            });
+            let registry = TransportRegistry::new();
+            let send = async {
+                let stream = registry
+                    .dial(dial(endpoint.local_addr().unwrap(), client))
+                    .await
+                    .unwrap();
+                drop(stream);
+            };
+            let receive = async {
+                let conn = endpoint.accept().await.unwrap().await.unwrap();
+                // ChromeParrot advertises max_datagram_frame_size=65536;
+                // with disableChromeParrot the client omits the parameter.
+                assert_eq!(conn.max_datagram_size().is_some(), !disable_chrome_parrot);
+                let mut h3 = h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(
+                    conn.clone(),
+                ))
+                .await
+                .unwrap();
+                let (request, mut stream) = h3
+                    .accept()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .resolve_request()
+                    .await
+                    .unwrap();
+                assert_eq!(request.method(), "POST");
+                assert_eq!(request.headers()["hysteria-auth"], "opaque-token");
+                stream
+                    .send_response(
+                        Response::builder()
+                            .status(233)
+                            .header("hysteria-udp", "false")
+                            .body(())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                stream.finish().await.unwrap();
+                let (_tx, mut rx) = conn.accept_bi().await.unwrap();
+                let mut prefix = [0u8; 2];
+                rx.read_exact(&mut prefix).await.unwrap();
+                assert_eq!(&prefix, &[0x44, 0x01]);
+            };
+            tokio::join!(send, receive);
+            endpoint.close(0u32.into(), b"");
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn cancel_one_stream_and_close_listener_with_live_handles() {
     timeout(LIMIT, async {
         let (server, client) = pair(settings("secret"));
@@ -620,20 +815,12 @@ async fn invalid_settings_rejected_before_io() {
             ..Default::default()
         },
         QuicParams {
-            bbr_profile: "aggressive".into(),
-            ..Default::default()
-        },
-        QuicParams {
             init_stream_receive_window: 16384,
             max_stream_receive_window: 32768,
             ..Default::default()
         },
         QuicParams {
             congestion: "invalid".into(),
-            ..Default::default()
-        },
-        QuicParams {
-            disable_stateless_reset: true,
             ..Default::default()
         },
     ] {
@@ -909,7 +1096,9 @@ async fn client_wire_is_post_then_an_unframed_quic_stream() {
         };
         let receive = async {
             let conn = endpoint.accept().await.unwrap().await.unwrap();
-            assert!(conn.max_datagram_size().is_none());
+            // ChromeParrot is on by default and advertises Chrome's 65536
+            // DATAGRAM frame limit even when the peer is unmodified Quinn.
+            assert!(conn.max_datagram_size().is_some());
             let mut h3 =
                 h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(conn.clone()))
                     .await

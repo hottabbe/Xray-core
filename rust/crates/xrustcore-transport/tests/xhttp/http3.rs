@@ -47,10 +47,6 @@ fn fail_closed_for_invalid_tls_and_quic_options() {
             ..Default::default()
         },
         QuicParams {
-            bbr_profile: "aggressive".into(),
-            ..Default::default()
-        },
-        QuicParams {
             init_stream_receive_window: 16384,
             max_stream_receive_window: 32768,
             ..Default::default()
@@ -69,10 +65,6 @@ fn fail_closed_for_invalid_tls_and_quic_options() {
         },
         QuicParams {
             keep_alive_period: 1,
-            ..Default::default()
-        },
-        QuicParams {
-            disable_stateless_reset: true,
             ..Default::default()
         },
     ] {

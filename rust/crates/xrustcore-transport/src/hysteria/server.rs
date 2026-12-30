@@ -166,6 +166,9 @@ impl Server {
                     pending.push(async {
                         let (req, mut stream) = resolver.resolve_request().await?;
                         if let Some(identity) = self.authorize(&req) {
+                            // Switch congestion control/rate before 233 goes
+                            // out, matching Go's AuthHTTP before WriteHeader.
+                            link.quic.authenticated(remote_rx(req.headers()));
                             let response = Response::builder().status(AUTH_OK)
                                 .header(UDP, if self.datagrams_enabled() {"true"} else {"false"})
                                 .header(RX, link.quic.brutal_down())
@@ -183,8 +186,7 @@ impl Server {
                     });
                 }
                 Some(result) = pending.next(), if !pending.is_empty() => {
-                    if let Ok(Some((req, identity))) = result {
-                        link.quic.authenticated(remote_rx(req.headers()));
+                    if let Ok(Some((_req, identity))) = result {
                         return Ok(identity);
                     }
                 }

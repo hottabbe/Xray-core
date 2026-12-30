@@ -32,8 +32,6 @@ use crate::{
 };
 pub(crate) use congestion::Rate;
 
-pub(crate) const HYSTERIA_MAX_FRAME: u16 = 1200;
-
 #[derive(Clone, Copy)]
 pub(crate) enum Profile {
     Hysteria,
@@ -72,9 +70,6 @@ fn window(n: u64, default: u64) -> Result<VarInt, TransportError> {
 impl Settings {
     fn new(mut q: QuicParams, profile: Profile) -> Result<Self, TransportError> {
         congestion::validate(&q)?;
-        if q.disable_stateless_reset {
-            return Err(UnsupportedSetting("QUIC disableStatelessReset"));
-        }
         if !matches!(q.max_idle_timeout, 0 | 4..=120)
             || !matches!(q.keep_alive_period, 0 | 2..=60)
             || !matches!(q.max_incoming_streams, 0 | 8..=65536)
@@ -140,7 +135,65 @@ impl Settings {
     fn chrome(&self, server: bool) -> bool {
         !server
             && !self.params.disable_chrome_parrot
-            && matches!(self.profile, Profile::Xhttp { .. })
+            && matches!(self.profile, Profile::Hysteria | Profile::Xhttp { .. })
+    }
+
+    fn stream_receive_window_for(&self, server: bool) -> VarInt {
+        if self.chrome(server) {
+            (6u32 << 20).into()
+        } else {
+            self.stream_window
+        }
+    }
+
+    fn initial_receive_window(&self, server: bool) -> VarInt {
+        if self.chrome(server) {
+            (15u32 << 20).into()
+        } else {
+            self.initial_window
+        }
+    }
+
+    fn max_receive_window(&self, server: bool) -> VarInt {
+        let window = if self.chrome(server) && matches!(self.profile, Profile::Hysteria) {
+            self.window.max((15u32 << 20).into())
+        } else {
+            self.window
+        };
+        window.max(self.initial_receive_window(server))
+    }
+
+    fn initial_mtu_for(&self, server: bool) -> u16 {
+        match self.profile {
+            Profile::Hysteria => {
+                if self.chrome(server) {
+                    1250
+                } else {
+                    1280
+                }
+            }
+            Profile::Xhttp { .. } => {
+                if self.chrome(server) {
+                    1250
+                } else {
+                    1280
+                }
+            }
+            Profile::Masque { .. } => 1350,
+        }
+    }
+
+    fn max_udp_payload_size_for(&self, server: bool) -> Option<u16> {
+        match self.profile {
+            Profile::Hysteria => {
+                if self.chrome(server) {
+                    Some(1472)
+                } else {
+                    Some(1452)
+                }
+            }
+            _ => None,
+        }
     }
 
     fn idle(&self, server: bool) -> u32 {
@@ -172,15 +225,22 @@ impl Settings {
 
     fn transport(&self, server: bool, rate: &Arc<Rate>) -> Arc<TransportConfig> {
         let q = &self.params;
+        if matches!(self.profile, Profile::Hysteria) {
+            // Go leaves quic-go's default Reno controller installed until H3
+            // auth succeeds, then swaps to the negotiated controller.
+            rate.set_mode(congestion::Mode::Reno);
+        } else {
+            rate.negotiate(q, server, 0);
+        }
         let mut t = TransportConfig::default();
-        t.stream_receive_window(self.stream_window)
-            .receive_window(self.initial_window)
+        t.stream_receive_window(self.stream_receive_window_for(server))
+            .receive_window(self.initial_receive_window(server))
             .max_idle_timeout(Some(VarInt::from_u32(self.idle(server) * 1000).into()))
             .keep_alive_interval(self.keep_alive(server))
             .enable_segmentation_offload(!q.disable_gso);
         match self.profile {
             Profile::Hysteria => {
-                t.initial_mtu(1252)
+                t.initial_mtu(self.initial_mtu_for(server))
                     .datagram_receive_buffer_size(Some(256 * 1024))
                     .datagram_send_buffer_size(256 * 1024);
                 if server {
@@ -190,6 +250,9 @@ impl Settings {
                         q.max_incoming_streams as u32
                     };
                     t.max_concurrent_bidi_streams(limit.into());
+                } else if self.chrome(server) {
+                    t.max_concurrent_bidi_streams(100u32.into())
+                        .max_concurrent_uni_streams(103u32.into());
                 }
             }
             Profile::Xhttp { .. } => {
@@ -211,7 +274,6 @@ impl Settings {
                     t.initial_mtu(1280)
                         .max_concurrent_bidi_streams(limit.into());
                 }
-                rate.negotiate(q, server, 0);
             }
             Profile::Masque { .. } => {
                 t.initial_mtu(1350)
@@ -224,7 +286,6 @@ impl Settings {
                 };
                 t.max_concurrent_bidi_streams(limit.into())
                     .max_concurrent_uni_streams(limit.into());
-                rate.negotiate(q, server, 0);
             }
         }
         if q.disable_path_mtu_discovery
@@ -289,13 +350,11 @@ impl Connected {
     }
 
     fn expand_window(&self) {
-        let initial = if self.settings.chrome(self.conn.side().is_server()) {
-            (15u32 << 20).into()
-        } else {
-            self.settings.initial_window
-        };
-        if self.settings.window > initial {
-            self.conn.set_receive_window(self.settings.window);
+        let server = self.conn.side().is_server();
+        let initial = self.settings.initial_receive_window(server);
+        let target = self.settings.max_receive_window(server);
+        if target > initial {
+            self.conn.set_receive_window(target);
         }
     }
 
@@ -410,24 +469,34 @@ impl Setup {
             QuicClientConfig::try_from(tls)
                 .map_err(|_| InvalidConfig("invalid QUIC client TLS"))?,
         );
+        let chrome = self.settings.chrome(false);
         let mut config = ClientConfig::new(match self.settings.profile {
-            Profile::Hysteria => Arc::new(parameters::Client(crypto)),
+            Profile::Hysteria => Arc::new(parameters::Client::new(crypto, chrome)),
             Profile::Xhttp { .. } | Profile::Masque { .. } => crypto,
         });
         let rate = Arc::new(Rate::default());
         config.transport_config(self.settings.transport(false, &rate));
         let mut endpoint_config = EndpointConfig::default();
+        if let Some(size) = self.settings.max_udp_payload_size_for(false) {
+            endpoint_config
+                .max_udp_payload_size(size)
+                .map_err(|_| InvalidConfig("invalid QUIC max UDP payload size"))?;
+        }
         if let Profile::Masque {
             connection_id_len: Some(len),
             ..
         } = self.settings.profile
         {
             endpoint_config.cid_generator(move || Box::new(RandomConnectionIdGenerator::new(len)));
-        } else if !matches!(self.settings.profile, Profile::Masque { .. })
-            && !self.settings.params.disable_chrome_parrot
-        {
-            // A dedicated UDP socket per destination allows an empty client CID.
-            endpoint_config.cid_generator(|| Box::new(RandomConnectionIdGenerator::new(0)));
+        } else if !matches!(self.settings.profile, Profile::Masque { .. }) {
+            if !self.settings.params.disable_chrome_parrot {
+                // A dedicated UDP socket per destination allows an empty
+                // client CID, matching Go's ZeroLengthConnectionIDGenerator.
+                endpoint_config.cid_generator(|| Box::new(RandomConnectionIdGenerator::new(0)));
+            } else {
+                // Go's default non-Chrome client connection ID length is 4.
+                endpoint_config.cid_generator(|| Box::new(RandomConnectionIdGenerator::new(4)));
+            }
         }
         let socket = open(self.masks, dest).await?;
         let peer = socket.peer_addr()?;
@@ -460,15 +529,21 @@ impl Setup {
                 .map_err(|_| InvalidConfig("invalid QUIC server TLS"))?,
         );
         let mut config = ServerConfig::with_crypto(match self.settings.profile {
-            Profile::Hysteria => Arc::new(parameters::Server(crypto)),
+            Profile::Hysteria => Arc::new(parameters::Server::new(crypto)),
             Profile::Xhttp { .. } | Profile::Masque { .. } => crypto,
         });
         config.migration(false).max_incoming(64);
+        let mut endpoint_config = EndpointConfig::default();
+        if let Some(size) = self.settings.max_udp_payload_size_for(true) {
+            endpoint_config
+                .max_udp_payload_size(size)
+                .map_err(|_| InvalidConfig("invalid QUIC max UDP payload size"))?;
+        }
         let socket = self.masks.listen(&options, &bind).await?;
         let local = socket.local_addr()?;
         let socket = socket::Socket::new(socket::wrap(socket)?);
         let endpoint = Endpoint::new_with_abstract_socket(
-            Default::default(),
+            endpoint_config,
             Some(config.clone()),
             socket.clone(),
             Arc::new(TokioRuntime),
@@ -616,5 +691,124 @@ mod tests {
         assert_eq!(chrome.keep_alive(false), Some(Duration::from_secs(6)));
         assert_eq!(chrome.idle(true), 8);
         assert_eq!(chrome.keep_alive(true), None);
+    }
+
+    #[test]
+    fn hysteria_quic_params_go_mapping() {
+        use congestion::{BbrProfile, Mode};
+
+        let defaults = Settings::new(QuicParams::default(), Profile::Hysteria).unwrap();
+        assert!(defaults.chrome(false));
+        assert!(!defaults.chrome(true));
+        assert_eq!(defaults.idle(false), 30);
+        assert_eq!(defaults.idle(true), 30);
+        assert_eq!(defaults.keep_alive(false), None);
+        assert_eq!(defaults.keep_alive(true), None);
+        assert_eq!(defaults.initial_mtu_for(false), 1250);
+        assert_eq!(defaults.initial_mtu_for(true), 1280);
+        assert_eq!(defaults.max_udp_payload_size_for(false), Some(1472));
+        assert_eq!(defaults.max_udp_payload_size_for(true), Some(1452));
+        // ChromeParrot client pins 6 MiB stream / 15 MiB initial conn while
+        // the configured maximum stays 20 MiB.
+        assert_eq!(
+            defaults.stream_receive_window_for(false).into_inner(),
+            6 << 20
+        );
+        assert_eq!(
+            defaults.initial_receive_window(false).into_inner(),
+            15 << 20
+        );
+        assert_eq!(defaults.max_receive_window(false).into_inner(), 20 << 20);
+        // Server never parrots Chrome: Go Hysteria defaults 8 MiB / 20 MiB.
+        assert_eq!(
+            defaults.stream_receive_window_for(true).into_inner(),
+            8 << 20
+        );
+        assert_eq!(defaults.initial_receive_window(true).into_inner(), 20 << 20);
+        assert_eq!(defaults.max_receive_window(true).into_inner(), 20 << 20);
+
+        let rate = Arc::new(Rate::default());
+        defaults.transport(false, &rate);
+        assert_eq!(rate.mode(), Mode::Reno);
+        let xhttp =
+            Settings::new(QuicParams::default(), Profile::Xhttp { keep_alive: None }).unwrap();
+        let rate = Arc::new(Rate::default());
+        xhttp.transport(false, &rate);
+        assert_eq!(rate.mode(), Mode::Bbr(BbrProfile::Standard));
+
+        // Without ChromeParrot Hysteria uses the Go non-Chrome values.
+        let plain = Settings::new(
+            QuicParams {
+                disable_chrome_parrot: true,
+                ..Default::default()
+            },
+            Profile::Hysteria,
+        )
+        .unwrap();
+        assert!(!plain.chrome(false));
+        assert_eq!(plain.initial_mtu_for(false), 1280);
+        assert_eq!(plain.max_udp_payload_size_for(false), Some(1452));
+        assert_eq!(plain.stream_receive_window_for(false).into_inner(), 8 << 20);
+        assert_eq!(plain.initial_receive_window(false).into_inner(), 20 << 20);
+
+        // Explicit timeouts, windows, BBR profile and stateless-reset switch
+        // are accepted; keepalive is capped at idle/2.
+        let explicit = Settings::new(
+            QuicParams {
+                congestion: "bbr".into(),
+                bbr_profile: "aggressive".into(),
+                disable_chrome_parrot: true,
+                max_idle_timeout: 8,
+                keep_alive_period: 6,
+                init_conn_receive_window: 16384,
+                max_conn_receive_window: 32768,
+                init_stream_receive_window: 16384,
+                max_stream_receive_window: 16384,
+                max_incoming_streams: 8,
+                disable_stateless_reset: true,
+                ..Default::default()
+            },
+            Profile::Hysteria,
+        )
+        .unwrap();
+        assert_eq!(explicit.idle(false), 8);
+        assert_eq!(explicit.keep_alive(false), Some(Duration::from_secs(4)));
+        assert_eq!(explicit.initial_receive_window(false).into_inner(), 16384);
+        assert_eq!(explicit.max_receive_window(false).into_inner(), 32768);
+        assert_eq!(
+            explicit.stream_receive_window_for(false).into_inner(),
+            16384
+        );
+
+        // ChromeParrot pins the starting windows even when smaller explicit
+        // values were supplied (Go populateConfig behavior).
+        let chrome_explicit = Settings::new(
+            QuicParams {
+                disable_chrome_parrot: false,
+                max_idle_timeout: 8,
+                init_conn_receive_window: 16384,
+                max_conn_receive_window: 16384,
+                init_stream_receive_window: 16384,
+                max_stream_receive_window: 16384,
+                ..Default::default()
+            },
+            Profile::Hysteria,
+        )
+        .unwrap();
+        assert_eq!(chrome_explicit.idle(false), 30);
+        assert_eq!(
+            chrome_explicit.initial_receive_window(false).into_inner(),
+            15 << 20
+        );
+        assert_eq!(
+            chrome_explicit.max_receive_window(false).into_inner(),
+            15 << 20
+        );
+        assert_eq!(
+            chrome_explicit
+                .stream_receive_window_for(false)
+                .into_inner(),
+            6 << 20
+        );
     }
 }

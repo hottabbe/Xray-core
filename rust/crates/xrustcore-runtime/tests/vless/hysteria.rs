@@ -225,11 +225,6 @@ fn hysteria_validates_json_and_typed_settings_before_start() {
             json!({"maxIncomingStreams":65537}),
             "QUIC",
         ),
-        (
-            "/finalmask/quicParams",
-            json!({"disableStatelessReset":true}),
-            "disableStatelessReset",
-        ),
     ] {
         let mut invalid = stream.clone();
         *invalid.pointer_mut(pointer).unwrap() = value;

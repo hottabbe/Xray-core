@@ -16,7 +16,7 @@ use tokio::{io::ReadBuf, sync::mpsc, time::Instant};
 use xrustcore_session::CancellationToken;
 
 use super::stream::Link;
-use crate::{TransportError, http_common::Accepted, quic::HYSTERIA_MAX_FRAME as MAX_FRAME};
+use crate::{TransportError, http_common::Accepted};
 
 const MAX_SESSIONS: usize = 256;
 const QUEUE: usize = 32;
@@ -39,10 +39,7 @@ impl Session {
     pub(super) fn info(&self, conn: &Connection) -> HysteriaDatagram {
         HysteriaDatagram {
             session_id: self.id,
-            max_payload: conn
-                .max_datagram_size()
-                .unwrap_or_default()
-                .min(MAX_FRAME as usize - 3),
+            max_payload: conn.max_datagram_size().unwrap_or_default(),
         }
     }
 
@@ -113,7 +110,10 @@ impl Table {
 pub(super) struct Sessions(Mutex<Table>);
 
 fn session_id(packet: &[u8]) -> Option<u32> {
-    if packet.len() > MAX_FRAME as usize - 3 {
+    // ChromeParrot peers advertise a 65536-byte DATAGRAM frame limit, so Go's
+    // Hysteria server may send datagrams larger than 1200 bytes (bounded by
+    // its packet size). Accept any non-empty session-id-prefixed datagram.
+    if packet.len() < 4 {
         return None;
     }
     Some(u32::from_be_bytes(packet.first_chunk().copied()?))
@@ -206,10 +206,7 @@ mod tests {
     fn datagrams_are_bounded_and_big_endian() {
         let bytes = [0x12, 0x34, 0x56, 0x78].repeat(400);
         for n in 0..=bytes.len() {
-            assert_eq!(
-                session_id(&bytes[..n]),
-                (4..=1197).contains(&n).then_some(0x12345678)
-            );
+            assert_eq!(session_id(&bytes[..n]), (n >= 4).then_some(0x12345678));
         }
     }
 }

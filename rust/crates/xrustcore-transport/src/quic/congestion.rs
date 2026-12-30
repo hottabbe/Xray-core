@@ -1,6 +1,18 @@
-//! Quinn owns packet scheduling. For Brutal use a per-connection controller
-//! for the flight window, plus a shared application-byte pacer: Quinn's
-//! Controller has no hook for setting the packet pacer's rate directly.
+//! Hysteria congestion controllers matching the Go implementations:
+//! - `reno`: port of quic-go's `cubicSender` in Reno mode (default before auth),
+//! - `bbr`: port of `transport/internet/hysteria/congestion/bbr` with profiles,
+//! - `brutal` / `force-brutal`: port of `congestion/brutal` with ACK-rate loss
+//!   compensation and an application-byte pacer for Quinn.
+//!
+//! Quinn builds one controller per connection from a `ControllerFactory`, while
+//! Go swaps the controller after Hysteria HTTP/3 auth. A per-connection
+//! `Switchable` controller delegates to a real controller instance and rebuilds
+//! it whenever the shared negotiated `Mode` changes.
+
+mod bbr;
+mod brutal;
+mod pacer;
+mod reno;
 
 use std::{
     any::Any,
@@ -8,7 +20,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed},
     },
     task::{Context, Poll, ready},
     time::{Duration, Instant},
@@ -16,16 +28,82 @@ use std::{
 
 use quinn::{
     TransportConfig,
-    congestion::{BbrConfig, Controller, ControllerFactory, NewRenoConfig},
+    congestion::{Controller, ControllerFactory, ControllerMetrics},
 };
 use quinn_proto::RttEstimator;
 use tokio::time::Sleep;
 use xrustcore_proto::xray::transport::internet::QuicParams;
 
 use crate::TransportError;
+use bbr::BbrController;
+pub(crate) use bbr::BbrProfile;
+use brutal::BrutalController;
+use reno::RenoController;
+
+pub(crate) type Time = Duration;
+pub(crate) type ByteCount = i64;
+pub(crate) type PacketNumber = i64;
+pub(crate) type Bandwidth = u64;
+pub(crate) const INVALID_PACKET_NUMBER: PacketNumber = -1;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AckedPacketInfo {
+    pub(crate) packet_number: PacketNumber,
+    pub(crate) bytes_acked: ByteCount,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LostPacketInfo {
+    pub(crate) packet_number: PacketNumber,
+    pub(crate) bytes_lost: ByteCount,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RttStats {
+    pub(crate) min_rtt: Duration,
+    pub(crate) smoothed_rtt: Duration,
+    pub(crate) latest_rtt: Duration,
+}
+
+impl RttStats {
+    pub(crate) fn min_rtt(&self) -> Duration {
+        self.min_rtt
+    }
+
+    pub(crate) fn update_from_estimator(
+        &mut self,
+        rtt: &RttEstimator,
+        sent: Instant,
+        now: Instant,
+    ) {
+        self.latest_rtt = now.saturating_duration_since(sent);
+        self.smoothed_rtt = rtt.get();
+        self.min_rtt = if self.min_rtt.is_zero() {
+            rtt.min()
+        } else {
+            self.min_rtt.min(rtt.min())
+        };
+    }
+}
+
+const MODE_RENO: u8 = 0;
+const MODE_BBR_STANDARD: u8 = 1;
+const MODE_BBR_CONSERVATIVE: u8 = 2;
+const MODE_BBR_AGGRESSIVE: u8 = 3;
+const MODE_BRUTAL: u8 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Reno,
+    Bbr(BbrProfile),
+    Brutal {
+        bps: u64,
+        disable_loss_compensation: bool,
+    },
+}
 
 pub(super) fn validate(q: &QuicParams) -> Result<(), TransportError> {
-    use TransportError::{InvalidConfig, UnsupportedSetting};
+    use TransportError::InvalidConfig;
     match q.congestion.as_str() {
         "force-brutal" if q.brutal_up == 0 => {
             return Err(InvalidConfig("force-brutal requires brutalUp"));
@@ -41,44 +119,154 @@ pub(super) fn validate(q: &QuicParams) -> Result<(), TransportError> {
             "Brutal bandwidth must be at least 65536 bytes/s",
         ));
     }
-    match q.bbr_profile.as_str() {
-        "" | "standard" => Ok(()),
-        "aggressive" | "conservative" => Err(UnsupportedSetting("custom QUIC BBR profile")),
-        _ => Err(InvalidConfig("unknown QUIC BBR profile")),
-    }
+    BbrProfile::parse(&q.bbr_profile).map_err(|_| InvalidConfig("unknown QUIC BBR profile"))?;
+    Ok(())
 }
 
-pub(super) fn configure(t: &mut TransportConfig, q: &QuicParams, rate: &Arc<Rate>) {
-    match q.congestion.as_str() {
-        "reno" => t.congestion_controller_factory(Arc::new(NewRenoConfig::default())),
-        "bbr" => t.congestion_controller_factory(Arc::new(BbrConfig::default())),
-        _ => t.congestion_controller_factory(Arc::new(Factory {
-            rate: rate.clone(),
-            compensate: !q.brutal_disable_loss_compensation,
-        })),
-    };
+pub(super) fn configure(t: &mut TransportConfig, _q: &QuicParams, rate: &Arc<Rate>) {
+    t.congestion_controller_factory(Arc::new(Factory { rate: rate.clone() }));
 }
 
-#[derive(Default)]
+/// Negotiated congestion mode and the shared Brutal application pacer.
 pub(crate) struct Rate {
+    mode: AtomicU8,
     bps: AtomicU64,
+    disable_loss_compensation: AtomicBool,
+    ack_rate_bits: AtomicU64,
     compensated: AtomicU64,
     bucket: Mutex<Option<(tokio::time::Instant, f64)>>,
 }
 
+impl Default for Rate {
+    fn default() -> Self {
+        Self {
+            mode: AtomicU8::new(MODE_RENO),
+            bps: AtomicU64::new(0),
+            disable_loss_compensation: AtomicBool::new(false),
+            ack_rate_bits: AtomicU64::new(1.0f64.to_bits()),
+            compensated: AtomicU64::new(0),
+            bucket: Mutex::new(None),
+        }
+    }
+}
+
+impl std::fmt::Debug for Rate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Rate")
+            .field("mode", &format_args!("{:?}", self.mode()))
+            .field("bps", &self.bps.load(Relaxed))
+            .field("ack_rate", &self.ack_rate())
+            .finish()
+    }
+}
+
 impl Rate {
-    pub(super) fn negotiate(&self, q: &QuicParams, server: bool, remote: u64) {
-        let up = q.brutal_up;
-        let bps = match q.congestion.as_str() {
-            "reno" | "bbr" => 0,
-            "force-brutal" => up,
-            _ if server && remote == 0 => 0,
-            _ if server && up == 0 => remote,
-            _ if remote > 0 => up.min(remote),
-            _ => up,
+    pub(super) fn set_mode(&self, mode: Mode) {
+        let (code, bps, disable) = match mode {
+            Mode::Reno => (MODE_RENO, 0, false),
+            Mode::Bbr(BbrProfile::Standard) => (MODE_BBR_STANDARD, 0, false),
+            Mode::Bbr(BbrProfile::Conservative) => (MODE_BBR_CONSERVATIVE, 0, false),
+            Mode::Bbr(BbrProfile::Aggressive) => (MODE_BBR_AGGRESSIVE, 0, false),
+            Mode::Brutal {
+                bps,
+                disable_loss_compensation,
+            } => (MODE_BRUTAL, bps, disable_loss_compensation),
         };
+        self.mode.store(code, Relaxed);
         self.bps.store(bps, Relaxed);
+        self.disable_loss_compensation.store(disable, Relaxed);
+        self.ack_rate_bits.store(1.0f64.to_bits(), Relaxed);
         self.compensated.store(bps, Relaxed);
+        if let Ok(mut bucket) = self.bucket.lock() {
+            *bucket = None;
+        }
+    }
+
+    pub(super) fn mode(&self) -> Mode {
+        match self.mode.load(Relaxed) {
+            MODE_RENO => Mode::Reno,
+            MODE_BBR_STANDARD => Mode::Bbr(BbrProfile::Standard),
+            MODE_BBR_CONSERVATIVE => Mode::Bbr(BbrProfile::Conservative),
+            MODE_BBR_AGGRESSIVE => Mode::Bbr(BbrProfile::Aggressive),
+            MODE_BRUTAL => Mode::Brutal {
+                bps: self.bps.load(Relaxed),
+                disable_loss_compensation: self.disable_loss_compensation.load(Relaxed),
+            },
+            _ => Mode::Reno,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn brutal_params(&self) -> (u64, bool) {
+        (
+            self.bps.load(Relaxed),
+            self.disable_loss_compensation.load(Relaxed),
+        )
+    }
+
+    pub(super) fn set_ack_rate(&self, rate: f64) {
+        let rate = if rate.is_finite() && rate > 0.0 {
+            rate
+        } else {
+            1.0
+        };
+        self.ack_rate_bits.store(rate.to_bits(), Relaxed);
+        let bps = self.bps.load(Relaxed);
+        let compensated = if bps == 0 {
+            0
+        } else {
+            (bps as f64 / rate) as u64
+        };
+        self.compensated.store(compensated, Relaxed);
+    }
+
+    pub(super) fn ack_rate(&self) -> f64 {
+        f64::from_bits(self.ack_rate_bits.load(Relaxed))
+    }
+
+    /// Negotiate the mode exactly like Go's Hysteria client/server auth switch.
+    pub(super) fn negotiate(&self, q: &QuicParams, server: bool, remote_rx: u64) -> Mode {
+        let profile = BbrProfile::from_params(q);
+        let mode = match q.congestion.as_str() {
+            "reno" => Mode::Reno,
+            "bbr" => Mode::Bbr(profile),
+            "" | "brutal" => {
+                if server {
+                    let mut rx = remote_rx;
+                    if rx == 0 {
+                        Mode::Bbr(profile)
+                    } else {
+                        if q.brutal_up > 0 {
+                            rx = rx.min(q.brutal_up);
+                        }
+                        Mode::Brutal {
+                            bps: rx,
+                            disable_loss_compensation: q.brutal_disable_loss_compensation,
+                        }
+                    }
+                } else {
+                    let mut tx = q.brutal_up;
+                    if tx == 0 {
+                        Mode::Bbr(profile)
+                    } else {
+                        if remote_rx > 0 {
+                            tx = tx.min(remote_rx);
+                        }
+                        Mode::Brutal {
+                            bps: tx,
+                            disable_loss_compensation: q.brutal_disable_loss_compensation,
+                        }
+                    }
+                }
+            }
+            "force-brutal" => Mode::Brutal {
+                bps: q.brutal_up,
+                disable_loss_compensation: q.brutal_disable_loss_compensation,
+            },
+            _ => Mode::Reno,
+        };
+        self.set_mode(mode);
+        mode
     }
 
     pub(crate) fn write(
@@ -119,125 +307,171 @@ impl Rate {
     }
 }
 
-struct Factory {
+fn build_controller(
+    mode: Mode,
+    rate: &Arc<Rate>,
+    initial_mtu: u16,
+    now: Instant,
+) -> Box<dyn Controller> {
+    match mode {
+        Mode::Reno => Box::new(RenoController::new(initial_mtu, now)),
+        Mode::Bbr(profile) => Box::new(BbrController::new(profile, initial_mtu, now)),
+        Mode::Brutal {
+            bps,
+            disable_loss_compensation,
+        } => Box::new(BrutalController::new(
+            bps,
+            disable_loss_compensation,
+            rate.clone(),
+            now,
+        )),
+    }
+}
+
+struct SwitchState {
+    mode: Mode,
+    initial_mtu: u16,
+    mtu: u16,
+    last_now: Instant,
+    inner: Box<dyn Controller>,
+}
+
+pub(super) struct Switchable {
     rate: Arc<Rate>,
-    compensate: bool,
+    state: Mutex<SwitchState>,
+}
+
+impl Switchable {
+    fn new(rate: Arc<Rate>, initial_mtu: u16, now: Instant) -> Self {
+        let mode = rate.mode();
+        let inner = build_controller(mode, &rate, initial_mtu, now);
+        Self {
+            rate,
+            state: Mutex::new(SwitchState {
+                mode,
+                initial_mtu,
+                mtu: initial_mtu,
+                last_now: now,
+                inner,
+            }),
+        }
+    }
+}
+
+impl Switchable {
+    fn sync_rate(&self, state: &mut SwitchState, now: Instant) {
+        state.last_now = now;
+        let target = self.rate.mode();
+        if target == state.mode {
+            return;
+        }
+        state.mode = target;
+        state.inner = build_controller(target, &self.rate, state.initial_mtu, now);
+        if state.mtu > state.initial_mtu {
+            state.inner.on_mtu_update(state.mtu);
+        }
+    }
 }
 
 impl ControllerFactory for Factory {
     fn build(self: Arc<Self>, now: Instant, mtu: u16) -> Box<dyn Controller> {
-        Box::new(Adaptive {
-            bbr: Arc::new(BbrConfig::default()).build(now, mtu),
-            factory: self,
-            mtu: mtu.into(),
-            start: now,
-            rtt: Duration::ZERO,
-            slots: [(0, 0, 0); 5],
-        })
+        Box::new(Switchable::new(self.rate.clone(), mtu, now))
     }
 }
 
-struct Adaptive {
-    bbr: Box<dyn Controller>,
-    factory: Arc<Factory>,
-    mtu: u64,
-    start: Instant,
-    rtt: Duration,
-    // One-second slots: timestamp, ACK count, loss count.
-    slots: [(u64, u64, u64); 5],
+struct Factory {
+    rate: Arc<Rate>,
 }
 
-impl Adaptive {
-    fn brutal(&self) -> bool {
-        self.factory.rate.bps.load(Relaxed) != 0
+impl Controller for Switchable {
+    fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.sync_rate(&mut state, now);
+        state.inner.on_sent(now, bytes, last_packet_number);
     }
 
-    fn sample(&mut self, now: Instant, ack: u64, loss: u64) {
-        if !self.factory.compensate {
-            return;
-        }
-        let secs = now.saturating_duration_since(self.start).as_secs();
-        let slot = &mut self.slots[(secs % 5) as usize];
-        if slot.0 != secs {
-            *slot = (secs, 0, 0);
-        }
-        slot.1 += ack;
-        slot.2 += loss;
-        let (acks, lost) = self
-            .slots
-            .iter()
-            .filter(|s| secs.saturating_sub(s.0) < 5)
-            .fold((0, 0), |(a, l), s| (a + s.1, l + s.2));
-        let ratio = if acks + lost < 50 {
-            1.0
-        } else {
-            (acks as f64 / (acks + lost) as f64).max(0.8)
-        };
-        let rate = &self.factory.rate;
-        rate.compensated
-            .store((rate.bps.load(Relaxed) as f64 / ratio) as u64, Relaxed);
-    }
-}
-
-impl Controller for Adaptive {
-    fn on_sent(&mut self, now: Instant, bytes: u64, pn: u64) {
-        if !self.brutal() {
-            self.bbr.on_sent(now, bytes, pn);
-        }
-    }
     fn on_ack(
         &mut self,
         now: Instant,
         sent: Instant,
         bytes: u64,
-        limited: bool,
+        app_limited: bool,
         rtt: &RttEstimator,
     ) {
-        self.rtt = rtt.get();
-        if self.brutal() {
-            self.sample(now, 1, 0);
-        } else {
-            self.bbr.on_ack(now, sent, bytes, limited, rtt);
-        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.sync_rate(&mut state, now);
+        state.inner.on_ack(now, sent, bytes, app_limited, rtt);
     }
-    fn on_end_acks(&mut self, now: Instant, flight: u64, limited: bool, largest: Option<u64>) {
-        if !self.brutal() {
-            self.bbr.on_end_acks(now, flight, limited, largest);
-        }
+
+    fn on_end_acks(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        app_limited: bool,
+        largest_packet_num_acked: Option<u64>,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.sync_rate(&mut state, now);
+        state
+            .inner
+            .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
     }
-    fn on_congestion_event(&mut self, now: Instant, sent: Instant, persistent: bool, lost: u64) {
-        if self.brutal() {
-            // Quinn reports lost bytes per batch, not individual packet IDs.
-            self.sample(now, 0, lost.div_ceil(self.mtu));
-        } else {
-            self.bbr.on_congestion_event(now, sent, persistent, lost);
-        }
+
+    fn on_congestion_event(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        is_persistent_congestion: bool,
+        lost_bytes: u64,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.sync_rate(&mut state, now);
+        state
+            .inner
+            .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
     }
-    fn on_mtu_update(&mut self, mtu: u16) {
-        self.mtu = mtu.into();
-        self.bbr.on_mtu_update(mtu);
+
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = state.last_now;
+        self.sync_rate(&mut state, now);
+        state.mtu = new_mtu;
+        state.inner.on_mtu_update(new_mtu);
     }
+
     fn window(&self) -> u64 {
-        if !self.brutal() {
-            return self.bbr.window();
-        }
-        if self.rtt.is_zero() {
-            return 10240;
-        }
-        let bps = self.factory.rate.compensated.load(Relaxed);
-        // Quinn requires room for a full additional packet to send.
-        ((2.0 * bps as f64 * self.rtt.as_secs_f64()) as u64).clamp(2 * self.mtu, 1 << 30)
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = state.last_now;
+        self.sync_rate(&mut state, now);
+        state.inner.window()
     }
-    fn initial_window(&self) -> u64 {
-        self.bbr.initial_window()
+
+    fn metrics(&self) -> ControllerMetrics {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = state.last_now;
+        self.sync_rate(&mut state, now);
+        state.inner.metrics()
     }
+
     fn clone_box(&self) -> Box<dyn Controller> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Box::new(Self {
-            bbr: self.bbr.clone_box(),
-            factory: self.factory.clone(),
-            ..*self
+            rate: self.rate.clone(),
+            state: Mutex::new(SwitchState {
+                mode: state.mode,
+                initial_mtu: state.initial_mtu,
+                mtu: state.mtu,
+                last_now: state.last_now,
+                inner: state.inner.clone_box(),
+            }),
         })
     }
+
+    fn initial_window(&self) -> u64 {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.inner.initial_window()
+    }
+
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
     }
@@ -250,46 +484,122 @@ mod tests {
     #[test]
     fn asymmetric_brutal_negotiation_and_forced_rate() {
         let rate = Rate::default();
-        for (mode, up, peer, client_bps, server_bps) in [
-            ("", 0, 100000, 0, 100000),
-            ("brutal", 200000, 0, 200000, 0),
-            ("brutal", 200000, 100000, 100000, 100000),
-            ("force-brutal", 200000, 100000, 200000, 200000),
-            ("bbr", 200000, 100000, 0, 0),
-            ("reno", 200000, 100000, 0, 0),
+        let bbr_std = Mode::Bbr(BbrProfile::Standard);
+        for (mode, up, peer, client_mode, server_mode) in [
+            (
+                "",
+                0,
+                100000,
+                bbr_std,
+                Mode::Brutal {
+                    bps: 100000,
+                    disable_loss_compensation: false,
+                },
+            ),
+            (
+                "brutal",
+                200000,
+                0,
+                Mode::Brutal {
+                    bps: 200000,
+                    disable_loss_compensation: false,
+                },
+                bbr_std,
+            ),
+            (
+                "brutal",
+                200000,
+                100000,
+                Mode::Brutal {
+                    bps: 100000,
+                    disable_loss_compensation: false,
+                },
+                Mode::Brutal {
+                    bps: 100000,
+                    disable_loss_compensation: false,
+                },
+            ),
+            (
+                "force-brutal",
+                200000,
+                100000,
+                Mode::Brutal {
+                    bps: 200000,
+                    disable_loss_compensation: true,
+                },
+                Mode::Brutal {
+                    bps: 200000,
+                    disable_loss_compensation: true,
+                },
+            ),
+            ("bbr", 200000, 100000, bbr_std, bbr_std),
+            ("reno", 200000, 100000, Mode::Reno, Mode::Reno),
         ] {
             let q = QuicParams {
                 congestion: mode.into(),
                 brutal_up: up,
+                brutal_disable_loss_compensation: mode == "force-brutal",
                 ..Default::default()
             };
-            rate.negotiate(&q, false, peer);
-            assert_eq!(rate.compensated.load(Relaxed), client_bps);
-            rate.negotiate(&q, true, peer);
-            assert_eq!(rate.compensated.load(Relaxed), server_bps);
+            assert_eq!(rate.negotiate(&q, false, peer), client_mode);
+            assert_eq!(rate.negotiate(&q, true, peer), server_mode);
         }
     }
 
     #[test]
-    fn loss_compensation_is_capped_and_samples_expire() {
-        for compensate in [false, true] {
-            let now = Instant::now();
-            let rate = Arc::new(Rate::default());
-            rate.negotiate(&QuicParams::default(), true, 200000);
-            let mut cc = Arc::new(Factory {
-                rate: rate.clone(),
-                compensate,
-            })
-            .build(now, 1200);
-            cc.on_congestion_event(now, now, false, 49 * 1200);
-            assert_eq!(rate.compensated.load(Relaxed), 200000);
-            cc.on_congestion_event(now, now, false, 1200);
-            assert_eq!(
-                rate.compensated.load(Relaxed),
-                if compensate { 250000 } else { 200000 }
-            );
-            cc.on_congestion_event(now + Duration::from_secs(5), now, false, 1200);
-            assert_eq!(rate.compensated.load(Relaxed), 200000);
+    fn bbr_profiles_and_loss_compensation_rate_updates() {
+        let rate = Rate::default();
+        for (profile, expected) in [
+            ("standard", BbrProfile::Standard),
+            ("conservative", BbrProfile::Conservative),
+            ("aggressive", BbrProfile::Aggressive),
+            ("", BbrProfile::Standard),
+        ] {
+            let q = QuicParams {
+                congestion: "bbr".into(),
+                bbr_profile: profile.into(),
+                ..Default::default()
+            };
+            assert_eq!(rate.negotiate(&q, false, 0), Mode::Bbr(expected));
         }
+        let q = QuicParams {
+            congestion: "brutal".into(),
+            brutal_up: 1_000_000,
+            ..Default::default()
+        };
+        rate.negotiate(&q, false, 0);
+        assert_eq!(rate.brutal_params(), (1_000_000, false));
+        rate.set_ack_rate(0.8);
+        assert_eq!(rate.ack_rate(), 0.8);
+        assert_eq!(rate.compensated.load(Relaxed), 1_250_000);
+        rate.set_mode(Mode::Reno);
+        assert_eq!(rate.compensated.load(Relaxed), 0);
+        assert_eq!(rate.mode(), Mode::Reno);
+    }
+
+    #[test]
+    fn switchable_rebuilds_controller_after_mode_change() {
+        let rate = Arc::new(Rate::default());
+        rate.set_mode(Mode::Reno);
+        let now = Instant::now();
+        let factory = Arc::new(Factory { rate: rate.clone() });
+        let cc = factory.build(now, 1280);
+        assert_eq!(cc.initial_window(), 32 * 1280);
+        assert!(cc.metrics().ssthresh.is_some(), "expected Reno metrics");
+        // BBR doesn't expose ssthresh and keeps 32*mtu initial window.
+        rate.set_mode(Mode::Bbr(BbrProfile::Standard));
+        assert_eq!(cc.window(), 32 * 1280);
+        assert!(cc.metrics().ssthresh.is_none());
+        // Brutal falls back to 8*mtu? No: Go's fixed 10240 while RTT is zero.
+        rate.set_mode(Mode::Brutal {
+            bps: 1_000_000,
+            disable_loss_compensation: false,
+        });
+        assert_eq!(cc.window(), 10240);
+        assert!(cc.metrics().pacing_rate.is_some());
+        // Switch back to Reno.
+        rate.set_mode(Mode::Reno);
+        assert_eq!(cc.window(), 32 * 1280);
+        assert!(cc.metrics().ssthresh.is_some());
     }
 }
