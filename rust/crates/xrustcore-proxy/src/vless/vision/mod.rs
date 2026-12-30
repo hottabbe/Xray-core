@@ -10,10 +10,15 @@
 //! Differences and streaming extensions are documented on the individual
 //! items and in `AGENTS/reports/m3-vless-vision-core.md`.
 
+mod async_io;
 mod filter;
 mod padding;
 mod writer;
 
+pub use async_io::{
+    AsyncVisionStream, VisionStream, VisionStreamConfig, wrap_client, wrap_client_with_rng,
+    wrap_server, wrap_server_with_rng, wrap_with_config, wrap_with_rng,
+};
 pub use filter::{
     MAX_TLS_RECORD_LEN, TLS_APPLICATION_DATA_START, TLS_CLIENT_HANDSHAKE_START,
     TLS_HANDSHAKE_CLIENT_HELLO, TLS_HANDSHAKE_SERVER_HELLO, TLS_SERVER_HANDSHAKE_START,
@@ -334,6 +339,9 @@ pub enum VisionError {
     /// Command byte is not Continue, End or Direct.
     #[error("invalid XTLS Vision padding command {0:#04x}")]
     InvalidPaddingCommand(u8),
+    /// A Vision stream was requested for a non-Vision flow.
+    #[error("VLESS flow does not enable XTLS Vision")]
+    FlowNotVision,
 }
 
 /// Directional padding/read state, matching the fields of Go

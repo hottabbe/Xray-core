@@ -1,28 +1,39 @@
-//! Asynchronous plain VLESS client handshake helpers.
+//! Asynchronous VLESS client handshake helpers.
 //!
-//! [`connect_vless`] handles a TCP stream and [`connect_vless_udp`] wraps a
-//! VLESS UDP session in [`VlessUdpStream`]. Both work on an already connected
-//! stream (plain TCP, or TCP wrapped in TLS/REALITY outside this crate), write
-//! one plain VLESS request header, verify the server response header and keep
-//! any bytes following that header in the underlying stream.
+//! [`connect_vless`] handles a plain TCP stream,
+//! [`connect_vless_with_flow`] additionally supports XTLS Vision and returns a
+//! [`VlessStream`], and [`connect_vless_udp`] wraps a VLESS UDP session in
+//! [`VlessUdpStream`]. All work on an already connected stream (plain TCP, or
+//! TCP wrapped in TLS/REALITY outside this crate), write one VLESS request
+//! header, verify the server response header and keep any bytes following that
+//! header in the underlying stream.
 
-use std::{io, time::Duration};
+use std::{io, pin::Pin, task::Poll, time::Duration};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf, split};
+use tokio::io::{
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf, split,
+};
 use xrustcore_net::{Destination, Network};
+use xrustcore_transport::{
+    AsyncStream, HysteriaDatagram, HysteriaIdentity, StreamAddr, tls::TlsInfo,
+};
 
 use super::{
     Addons, RequestCommand, RequestHeader, VLESS_VERSION, VlessError, decode_response_header,
-    encode_request_header, encode_udp_packet, server::VlessUser, uuid::Uuid,
+    encode_request_header, encode_udp_packet,
+    server::VlessUser,
+    uuid::Uuid,
+    vision::{Flow, TestSeed, TrafficState, VisionStream, wrap_client},
 };
 use crate::{DEFAULT_HANDSHAKE_TIMEOUT, ProxyError, timed};
 
 pub use super::mux::{VlessMuxClient, connect_vless_mux, connect_vless_mux_with_options};
 
-/// Client configuration for a plain VLESS connection.
+/// Client configuration for a VLESS TCP connection.
 #[derive(Clone, Debug)]
 pub struct VlessClientConfig {
-    /// User credentials. Only an empty flow is supported by this helper.
+    /// User credentials, flow (`""`, `xtls-rprx-vision`,
+    /// `xtls-rprx-vision-udp443`), UUID and `testseed`.
     pub user: VlessUser,
     /// Budget for writing the request header and for reading the response
     /// header; each stage receives this budget separately.
@@ -52,6 +63,145 @@ impl VlessClientConfig {
         self.handshake_timeout = timeout;
         self
     }
+
+    /// Sets the user flow (`""` or `xtls-rprx-vision`,
+    /// `xtls-rprx-vision-udp443`).
+    pub fn with_flow(mut self, flow: impl Into<String>) -> Self {
+        self.user.flow = Some(flow.into());
+        self
+    }
+
+    /// Sets the account (`user`) Vision `testseed`.
+    pub fn with_testseed(mut self, values: impl Into<Vec<u32>>) -> Self {
+        self.user.testseed = values.into();
+        self
+    }
+}
+
+/// A VLESS TCP stream returned by [`connect_vless_with_flow`].
+///
+/// Plain connections expose the original stream unchanged; XTLS Vision
+/// connections wrap it in [`VisionStream`].
+pub enum VlessStream<S> {
+    /// Plain VLESS stream (no flow).
+    Plain(S),
+    /// XTLS Vision stream (`xtls-rprx-vision` / `-udp443`).
+    Vision(VisionStream<S>),
+}
+
+impl<S> VlessStream<S> {
+    /// Reports whether the stream uses XTLS Vision.
+    pub const fn is_vision(&self) -> bool {
+        matches!(self, Self::Vision(_))
+    }
+
+    /// Returns a reference to the underlying stream.
+    pub fn get_ref(&self) -> &S {
+        match self {
+            Self::Plain(stream) => stream,
+            Self::Vision(stream) => stream.get_ref(),
+        }
+    }
+
+    /// Returns the shared Vision traffic state for Vision streams.
+    pub fn state(&self) -> Option<&TrafficState> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Vision(stream) => Some(stream.state()),
+        }
+    }
+
+    /// Reports whether a Vision stream's reader switched to direct pass-through.
+    pub fn is_vision_reader_direct(&self) -> bool {
+        match self {
+            Self::Plain(_) => false,
+            Self::Vision(stream) => stream.is_reader_direct(),
+        }
+    }
+
+    /// Reports whether a Vision stream's writer switched to direct pass-through.
+    pub fn is_vision_writer_direct(&self) -> bool {
+        match self {
+            Self::Plain(_) => false,
+            Self::Vision(stream) => stream.is_writer_direct(),
+        }
+    }
+
+    /// Consumes the wrapper and returns the underlying stream.
+    ///
+    /// For Vision streams any queued or unread decoded bytes are discarded;
+    /// call at a clean boundary.
+    pub fn into_inner(self) -> S {
+        match self {
+            Self::Plain(stream) => stream,
+            Self::Vision(stream) => stream.into_inner(),
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VlessStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Vision(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VlessStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Vision(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Vision(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Vision(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}
+
+impl<S: AsyncStream> AsyncStream for VlessStream<S> {
+    fn peer_addr(&self) -> io::Result<Option<StreamAddr>> {
+        self.get_ref().peer_addr()
+    }
+
+    fn local_addr(&self) -> io::Result<Option<StreamAddr>> {
+        self.get_ref().local_addr()
+    }
+
+    fn hysteria_datagram(&self) -> Option<HysteriaDatagram> {
+        self.get_ref().hysteria_datagram()
+    }
+
+    fn hysteria_identity(&self) -> Option<&HysteriaIdentity> {
+        self.get_ref().hysteria_identity()
+    }
+
+    fn tls_info(&self) -> Option<TlsInfo<'_>> {
+        self.get_ref().tls_info()
+    }
 }
 
 /// Performs the plain VLESS handshake over an already connected stream.
@@ -62,9 +212,10 @@ impl VlessClientConfig {
 /// response header remain in `stream` for the caller.
 ///
 /// Only a TCP destination with an empty user flow is supported. Unsupported
-/// targets or flows return an error before any bytes are written.
+/// targets or flows return an error before any bytes are written. Use
+/// [`connect_vless_with_flow`] for XTLS Vision.
 pub async fn connect_vless<S>(
-    mut stream: S,
+    stream: S,
     config: &VlessClientConfig,
     target: Destination,
 ) -> Result<S, ProxyError>
@@ -79,16 +230,56 @@ where
     {
         return Err(ProxyError::Unsupported("VLESS flow"));
     }
+    match connect_vless_with_flow(stream, config, target).await? {
+        VlessStream::Plain(stream) => Ok(stream),
+        VlessStream::Vision(_) => Err(ProxyError::Unsupported("VLESS flow")),
+    }
+}
+
+/// Performs a VLESS TCP handshake with flow support over an already connected
+/// stream.
+///
+/// The request header carries `Addons.Flow = "xtls-rprx-vision"` when the
+/// configured user flow is `xtls-rprx-vision` (or the outbound-only
+/// `xtls-rprx-vision-udp443`, normalized on the wire like Go). After the
+/// server's `00 00` response header, Vision connections are wrapped in a
+/// client [`VisionStream`] with the account UUID and resolved `testseed`.
+///
+/// Plain flows return [`VlessStream::Plain`]. Non-empty flows on non-TCP
+/// destinations are rejected before any bytes are written.
+pub async fn connect_vless_with_flow<S>(
+    mut stream: S,
+    config: &VlessClientConfig,
+    target: Destination,
+) -> Result<VlessStream<S>, ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let flow = Flow::parse_outbound(config.user.flow.as_deref().unwrap_or(""))
+        .map_err(|_| ProxyError::Unsupported("VLESS flow"))?;
     match target.network {
         Network::Tcp => {}
-        Network::Udp => return Err(ProxyError::Unsupported("VLESS UDP")),
+        Network::Udp => {
+            if flow.is_vision() {
+                return Err(ProxyError::Unsupported("VLESS flow"));
+            }
+            return Err(ProxyError::Unsupported("VLESS UDP"));
+        }
         Network::Unix => return Err(ProxyError::Unsupported("VLESS Unix destination")),
     }
 
+    let addons = if flow.is_vision() {
+        Addons {
+            flow: flow.wire().as_str().to_owned(),
+            seed: Vec::new(),
+        }
+    } else {
+        Addons::default()
+    };
     let header = RequestHeader {
         version: VLESS_VERSION,
         uuid: config.user.id,
-        addons: Addons::default(),
+        addons,
         command: RequestCommand::Tcp,
         destination: target,
     };
@@ -108,7 +299,14 @@ where
         read_response_header(&mut stream),
     )
     .await?;
-    Ok(stream)
+
+    if flow.is_vision() {
+        let testseed = TestSeed::resolve(&config.user.testseed, &[]);
+        let vision = wrap_client(stream, config.user.id.into_bytes(), testseed);
+        Ok(VlessStream::Vision(vision))
+    } else {
+        Ok(VlessStream::Plain(stream))
+    }
 }
 
 /// A VLESS UDP session over an already connected stream.

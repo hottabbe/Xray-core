@@ -1,9 +1,12 @@
-//! Asynchronous plain VLESS TCP, UDP, Mux and reverse public handler.
+//! Asynchronous VLESS TCP (with XTLS Vision), UDP, Mux and reverse public
+//! handler.
 //!
-//! This handler implements the non-Vision, non-encrypted VLESS paths over an
-//! already accepted stream. TLS/REALITY transports wrap the stream outside
-//! this module, matching the Go inbound where the stream transport is layered
-//! below the proxy protocol.
+//! This handler implements VLESS over an already accepted stream. TLS/REALITY
+//! transports, VLESS Encryption and the 8 KiB VLESS header layer wrap the
+//! stream outside this module, matching the Go inbound where the stream
+//! transport is layered below the proxy protocol. XTLS Vision is supported for
+//! TCP with `flow = xtls-rprx-vision`; UDP, Mux and Rvs carriers reject a
+//! Vision flow in this module.
 
 use std::{
     collections::HashMap,
@@ -30,6 +33,7 @@ use super::{
     mux::ProxyMuxConnector,
     reverse::{PublicPortal, ReverseError},
     uuid::Uuid,
+    vision::{Flow, TestSeed, wrap_server},
 };
 use crate::{
     Connector, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_RELAY_TIMEOUT, ProxyError, timed,
@@ -47,12 +51,15 @@ pub const MAX_REQUEST_HEADER_LEN: usize = 1 + 16 + 1 + MAX_ADDONS_LEN + 1 + 2 + 
 pub struct VlessUser {
     /// Configured 16-byte user UUID.
     pub id: Uuid,
-    /// Optional flow. Only `None` or an empty string is supported in plain VLESS.
+    /// Optional flow: `None`/empty for plain VLESS or `xtls-rprx-vision`.
     pub flow: Option<String>,
     /// Optional account email label.
     pub email: Option<String>,
     /// User policy level.
     pub level: u32,
+    /// Per-account Vision `testseed` (fewer than four values fall back to the
+    /// inbound-level seed and then to [`TestSeed::DEFAULT`]).
+    pub testseed: Vec<u32>,
     /// Reverse tag from the VLESS account `reverse` proto. Users with a
     /// reverse tag are restricted to the `Rvs` command and routed to the
     /// matching [`VlessServerConfig::reverse_portals`] entry.
@@ -67,6 +74,7 @@ impl VlessUser {
             flow: None,
             email: None,
             level: 0,
+            testseed: Vec::new(),
             reverse_tag: None,
         }
     }
@@ -89,6 +97,18 @@ impl VlessUser {
         self
     }
 
+    /// Sets the per-account Vision `testseed`.
+    pub fn with_testseed(mut self, values: impl Into<Vec<u32>>) -> Self {
+        self.testseed = values.into();
+        self
+    }
+
+    /// Resolves the account seed against the inbound-level seed like Go
+    /// `infra/conf/vless.go` and `NewVisionWriter`.
+    pub fn resolved_testseed(&self, inbound: &[u32]) -> TestSeed {
+        TestSeed::resolve(&self.testseed, inbound)
+    }
+
     /// Marks the user as a reverse-proxy account with the given tag.
     pub fn with_reverse_tag(mut self, tag: impl Into<String>) -> Self {
         self.reverse_tag = Some(tag.into());
@@ -108,8 +128,9 @@ impl VlessUser {
         self.id.processed() == sent.processed()
     }
 
-    fn has_plain_flow(&self) -> bool {
-        self.flow.as_deref().is_none_or(str::is_empty)
+    fn parsed_flow(&self) -> Result<Flow, ProxyError> {
+        Flow::parse_inbound(self.flow.as_deref().unwrap_or(""))
+            .map_err(|_| ProxyError::Unsupported("VLESS flow"))
     }
 }
 
@@ -144,6 +165,9 @@ pub struct VlessServerConfig {
     /// allowed and the incoming carrier is handed to the matching portal via
     /// [`PublicPortal::accept_rvs`].
     pub reverse_portals: HashMap<String, Arc<PublicPortal>>,
+    /// Inbound-level Vision `testseed`, used when an account has fewer than
+    /// four values (matching Go `VLESSInboundConfig.testseed` Build).
+    pub testseed: Vec<u32>,
 }
 
 impl std::fmt::Debug for VlessServerConfig {
@@ -158,6 +182,7 @@ impl std::fmt::Debug for VlessServerConfig {
                 "reverse_portals",
                 &self.reverse_portals.keys().collect::<Vec<_>>(),
             )
+            .field("testseed", &self.testseed)
             .finish()
     }
 }
@@ -171,6 +196,7 @@ impl Default for VlessServerConfig {
             mux: MuxOptions::server_default(),
             udp_connector: None,
             reverse_portals: HashMap::new(),
+            testseed: Vec::new(),
         }
     }
 }
@@ -199,6 +225,12 @@ impl VlessServerConfig {
     /// Registers a public reverse portal under its tag.
     pub fn with_reverse_portal(mut self, portal: Arc<PublicPortal>) -> Self {
         self.reverse_portals.insert(portal.tag().to_owned(), portal);
+        self
+    }
+
+    /// Sets the inbound-level Vision `testseed`.
+    pub fn with_testseed(mut self, values: impl Into<Vec<u32>>) -> Self {
+        self.testseed = values.into();
         self
     }
 }
@@ -410,9 +442,7 @@ where
         }
     };
 
-    if !request.addons.flow.is_empty() || !user.has_plain_flow() {
-        return Err(ProxyError::Unsupported("VLESS flow"));
-    }
+    let flow = validate_request_flow(&request, user)?;
     if let Some(tag) = &user.reverse_tag {
         if request.command != RequestCommand::Rvs {
             return Err(ReverseError::Rejected(
@@ -430,6 +460,20 @@ where
         return portal.accept_rvs(stream).await;
     }
     match request.command {
+        RequestCommand::Tcp if flow.is_vision() => {
+            let uuid = *request.uuid.as_bytes();
+            let testseed = user.resolved_testseed(&config.testseed);
+            relay_vision_tcp(
+                stream,
+                connector,
+                config,
+                request.destination,
+                early_data,
+                uuid,
+                testseed,
+            )
+            .await
+        }
         RequestCommand::Tcp => {
             let early_reply = connector.inspects_payload();
             if early_reply {
@@ -506,6 +550,86 @@ where
             Ok(())
         }
         RequestCommand::Rvs => Err(ProxyError::Unsupported("VLESS reverse")),
+    }
+}
+
+/// Validates the request/account flow pair and returns the negotiated flow.
+///
+/// Matching Go inbound: a Vision request requires the account to configure
+/// `xtls-rprx-vision` and a plain request is rejected for such an account.
+/// Unlike this track's TCP-only Vision support, Go allows Vision over Mux/Rvs
+/// carriers when the outer stream is TLS/REALITY/VLESS Encryption; those
+/// carriers are rejected here.
+fn validate_request_flow(request: &RequestHeader, user: &VlessUser) -> Result<Flow, ProxyError> {
+    let request_flow = Flow::parse_wire(&request.addons.flow)
+        .map_err(|_| ProxyError::Unsupported("VLESS flow"))?;
+    let account_flow = user.parsed_flow()?;
+    if request_flow != account_flow || matches!(request_flow, Flow::VisionUdp443) {
+        return Err(ProxyError::Unsupported("VLESS flow"));
+    }
+    match request_flow {
+        Flow::None => Ok(Flow::None),
+        Flow::Vision => match request.command {
+            RequestCommand::Tcp => Ok(Flow::Vision),
+            RequestCommand::Udp => Err(ProxyError::Unsupported("VLESS flow with UDP")),
+            RequestCommand::Mux => Err(ProxyError::Unsupported("VLESS flow with mux")),
+            RequestCommand::Rvs => Err(ProxyError::Unsupported("VLESS flow with reverse")),
+        },
+        Flow::VisionUdp443 => Err(ProxyError::Unsupported("VLESS flow")),
+    }
+}
+
+async fn relay_vision_tcp<S, C>(
+    mut stream: S,
+    connector: Arc<C>,
+    config: &VlessServerConfig,
+    destination: Destination,
+    early_data: Vec<u8>,
+    uuid: [u8; 16],
+    testseed: TestSeed,
+) -> Result<(), ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    C: Connector + ?Sized + 'static,
+{
+    if connector.inspects_payload() {
+        // Send the response header before dialing so a client that waits for
+        // it before sending its first Vision block can proceed, and expose the
+        // decoded Vision uplink to the sniffing connector.
+        write_response_header(&mut stream, config).await?;
+        let raw = PrefixedStream::new(early_data, stream);
+        let mut vision = wrap_server(raw, uuid, testseed);
+        let mut prefix = Vec::new();
+        let mut target = timed(
+            config.handshake_timeout,
+            "dial",
+            connector.connect_with_payload(destination, &mut vision, &mut prefix),
+        )
+        .await?;
+        let mut stream = PrefixedStream::new(prefix, vision);
+        timed(config.relay_timeout, "relay", async {
+            copy_bidirectional(&mut stream, &mut target).await?;
+            Ok::<(), ProxyError>(())
+        })
+        .await
+    } else {
+        let mut early_data = early_data;
+        let mut target = timed(
+            config.handshake_timeout,
+            "dial",
+            connector.connect_with_payload(destination, &mut stream, &mut early_data),
+        )
+        .await?;
+        write_response_header(&mut stream, config).await?;
+        // `early_data` still contains the raw outer Vision wire bytes read
+        // together with the VLESS header; they belong below the Vision layer.
+        let raw = PrefixedStream::new(early_data, stream);
+        let mut vision = wrap_server(raw, uuid, testseed);
+        timed(config.relay_timeout, "relay", async {
+            copy_bidirectional(&mut vision, &mut target).await?;
+            Ok::<(), ProxyError>(())
+        })
+        .await
     }
 }
 
