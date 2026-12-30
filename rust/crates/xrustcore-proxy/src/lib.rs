@@ -4,9 +4,10 @@
 //! Shadowsocks legacy AEAD, Shadowsocks 2022 (SIP022), SOCKS4/4a/5 and
 //! HTTP/1.x proxy messages, asynchronous SOCKS5/HTTP CONNECT and SOCKS5 UDP
 //! ASSOCIATE outbound client helpers, and asynchronous SOCKS5/HTTP/VLESS/VMess/
-//! Trojan and Shadowsocks (legacy AEAD and SIP022) TCP handlers, legacy/SS2022 UDP
-//! server loops and client helpers, Hysteria v2 TCP/UDP (including VMess with
-//! UDP and Mux), VLESS Reverse Proxy (intranet workers and public portal),
+//! Trojan and Shadowsocks (legacy AEAD and SIP022) TCP handlers, SS2022 relay
+//! TCP/UDP handlers, legacy/SS2022 UDP server loops and client helpers,
+//! Hysteria v2 TCP/UDP (including VMess with UDP and Mux), VLESS Reverse Proxy
+//! (intranet workers and public portal),
 //! VLESS Encryption, pure XTLS Vision primitives and the connector
 //! abstraction.
 
@@ -45,12 +46,16 @@ pub use shadowsocks::{
     encode_shadowsocks_udp_response, handle_shadowsocks, serve_shadowsocks, serve_shadowsocks_udp,
 };
 pub use shadowsocks_2022::{
-    Shadowsocks2022ClientConfig, Shadowsocks2022ConfigError, Shadowsocks2022ServerConfig,
-    Shadowsocks2022Stream, Shadowsocks2022UdpClient, Shadowsocks2022User, connect_shadowsocks_2022,
-    connect_shadowsocks_2022_with_config, connect_shadowsocks_2022_with_config_and_early_data,
-    connect_shadowsocks_2022_with_early_data, connect_shadowsocks_udp_2022,
-    connect_shadowsocks_udp_2022_with_config, connect_shadowsocks_udp_2022_with_socket,
-    handle_shadowsocks_2022, serve_shadowsocks_2022, serve_shadowsocks_2022_udp,
+    MAX_RELAY_UDP_SESSIONS, RewrittenRelayUdpPacket, Shadowsocks2022ClientConfig,
+    Shadowsocks2022ConfigError, Shadowsocks2022RelayConfig, Shadowsocks2022RelayDestination,
+    Shadowsocks2022ServerConfig, Shadowsocks2022Stream, Shadowsocks2022UdpClient,
+    Shadowsocks2022User, connect_shadowsocks_2022, connect_shadowsocks_2022_with_config,
+    connect_shadowsocks_2022_with_config_and_early_data, connect_shadowsocks_2022_with_early_data,
+    connect_shadowsocks_udp_2022, connect_shadowsocks_udp_2022_with_config,
+    connect_shadowsocks_udp_2022_with_socket, handle_shadowsocks_2022,
+    handle_shadowsocks_2022_relay, rewrite_shadowsocks_2022_relay_udp_packet,
+    serve_shadowsocks_2022, serve_shadowsocks_2022_relay, serve_shadowsocks_2022_relay_udp,
+    serve_shadowsocks_2022_udp,
 };
 pub use socks::{
     Socks5ClientConfig, Socks5UdpClient, SocksClientConfigError, SocksError, connect_socks5,

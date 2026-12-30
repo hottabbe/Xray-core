@@ -20,8 +20,11 @@
 //! [`Shadowsocks2022UdpClient`], [`connect_shadowsocks_udp_2022`]) implement
 //! per-session datagram decoding/encoding with sliding-window replay
 //! protection, idle expiry, multi-user EIH lookup and server-session
-//! transitions. Relay inbound forwarding, RST/SO_LINGER signalling and
-//! runtime integration remain deferred to later slices.
+//! transitions. Relay inbound handlers ([`handle_shadowsocks_2022_relay`],
+//! [`serve_shadowsocks_2022_relay`], [`serve_shadowsocks_2022_relay_udp`])
+//! implement AES relay EIH unwrapping/rewriting and raw TCP/UDP forwarding.
+//! RST/SO_LINGER signalling and runtime integration remain deferred to later
+//! slices.
 
 mod aead;
 mod async_io;
@@ -29,6 +32,7 @@ mod client;
 mod config;
 mod kdf;
 mod packet;
+pub mod relay;
 mod replay;
 mod server;
 mod stream;
@@ -42,8 +46,8 @@ pub use client::{
     connect_shadowsocks_2022_with_config_and_early_data, connect_shadowsocks_2022_with_early_data,
 };
 pub use config::{
-    Shadowsocks2022ClientConfig, Shadowsocks2022ConfigError, Shadowsocks2022ServerConfig,
-    Shadowsocks2022User,
+    Shadowsocks2022ClientConfig, Shadowsocks2022ConfigError, Shadowsocks2022RelayConfig,
+    Shadowsocks2022RelayDestination, Shadowsocks2022ServerConfig, Shadowsocks2022User,
 };
 pub use kdf::{
     decrypt_eih, decrypt_udp_eih, derive_identity_subkey, derive_session_subkey,
@@ -52,6 +56,11 @@ pub use kdf::{
 pub use packet::{
     DecodedUdpPacket, decode_client_udp_packet, decode_client_udp_packet_multi,
     decode_server_udp_packet, encode_client_udp_packet, encode_server_udp_packet,
+};
+pub use relay::{
+    MAX_RELAY_UDP_SESSIONS, RewrittenRelayUdpPacket, handle_shadowsocks_2022_relay,
+    rewrite_shadowsocks_2022_relay_udp_packet, serve_shadowsocks_2022_relay,
+    serve_shadowsocks_2022_relay_udp,
 };
 pub use replay::{SaltReplayFilter, SlidingWindow};
 pub use server::{handle_shadowsocks_2022, serve_shadowsocks_2022};

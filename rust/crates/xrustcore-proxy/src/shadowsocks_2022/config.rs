@@ -1,11 +1,12 @@
 //! Shadowsocks 2022 server/client configuration and protobuf conversions.
 //!
 //! Supports single-user (`ServerConfig`), multi-user (`MultiUserServerConfig`,
-//! AES methods only, master identity PSK plus per-user PSKs) and client
-//! configurations with colon-separated multi-key PSK lists (last key is the
-//! final destination/user PSK). Relay inbound (`RelayServerConfig`) is
-//! intentionally rejected with [`Shadowsocks2022ConfigError::RelayUnsupported`]
-//! until the relay forwarding track.
+//! AES methods only, master identity PSK plus per-user PSKs), relay inbound
+//! (`RelayServerConfig`, AES methods only, relay identity PSK plus per-hop
+//! destination keys) and client configurations with colon-separated multi-key
+//! PSK lists (last key is the final destination/user PSK). Converting a
+//! `RelayServerConfig` into a single/multi-user server config remains rejected
+//! with [`Shadowsocks2022ConfigError::RelayUnsupported`].
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -417,6 +418,230 @@ impl std::fmt::Debug for Shadowsocks2022ClientConfig {
     }
 }
 
+/// One next-hop destination of a Shadowsocks 2022 relay inbound.
+///
+/// The destination key is the next hop's identity PSK (for a multi-user next
+/// hop, its master PSK; for another relay, that relay's relay PSK; for the
+/// final server, its PSK). Matching is performed over the 16-byte BLAKE3 PSK
+/// hash decrypted from the client EIH, mirroring Go `RelayInbound`.
+#[derive(Clone)]
+pub struct Shadowsocks2022RelayDestination {
+    psk: Vec<u8>,
+    psk_hash: [u8; AES_BLOCK_SIZE],
+    destination: Destination,
+    /// Optional destination email label (Go defaults to a generated name).
+    pub email: Option<String>,
+    /// Destination policy level.
+    pub level: u32,
+}
+
+impl Shadowsocks2022RelayDestination {
+    /// Creates a relay destination from a base64 or raw next-hop key.
+    pub fn from_key(
+        method: CipherMethod,
+        key: &str,
+        destination: Destination,
+    ) -> Result<Self, Shadowsocks2022Error> {
+        let psk = parse_key(key, method.key_salt_length())?;
+        Self::from_psk(method, psk, destination)
+    }
+
+    /// Creates a relay destination from raw next-hop key bytes.
+    pub fn from_psk(
+        method: CipherMethod,
+        psk: Vec<u8>,
+        destination: Destination,
+    ) -> Result<Self, Shadowsocks2022Error> {
+        if psk.len() != method.key_salt_length() {
+            return Err(Shadowsocks2022Error::InvalidKeyLength {
+                expected: method.key_salt_length(),
+                actual: psk.len(),
+            });
+        }
+        let psk_hash = derive_user_psk_hash(&psk);
+        Ok(Self {
+            psk,
+            psk_hash,
+            destination,
+            email: None,
+            level: 0,
+        })
+    }
+
+    /// Sets the destination email label.
+    pub fn with_email(mut self, email: impl Into<String>) -> Self {
+        self.email = Some(email.into());
+        self
+    }
+
+    /// Sets the destination policy level.
+    pub fn with_level(mut self, level: u32) -> Self {
+        self.level = level;
+        self
+    }
+
+    /// Next-hop address/port (the handler uses the TCP or UDP network as
+    /// appropriate for the incoming transport).
+    pub fn destination(&self) -> &Destination {
+        &self.destination
+    }
+
+    /// Returns the 16-byte PSK hash used for relay EIH lookup.
+    pub fn psk_hash(&self) -> &[u8; AES_BLOCK_SIZE] {
+        &self.psk_hash
+    }
+
+    pub(super) fn psk(&self) -> &[u8] {
+        &self.psk
+    }
+}
+
+impl std::fmt::Debug for Shadowsocks2022RelayDestination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shadowsocks2022RelayDestination")
+            .field("destination", &self.destination)
+            .field("email", &self.email)
+            .field("level", &self.level)
+            .field("psk", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Configuration for [`super::relay::handle_shadowsocks_2022_relay`] and
+/// [`super::relay::serve_shadowsocks_2022_relay`].
+///
+/// Mirrors Go `RelayInbound`: only AES methods are supported because the relay
+/// validates/rewrites TCP/UDP EIH blocks with the method's AES block cipher.
+/// Every destination maps a next-hop PSK hash to its address/port; duplicate
+/// keys resolve to the last configured destination (matching Go map
+/// overwrite).
+#[derive(Clone)]
+pub struct Shadowsocks2022RelayConfig {
+    method: CipherMethod,
+    relay_psk: Vec<u8>,
+    destinations: Vec<Shadowsocks2022RelayDestination>,
+    /// Budget for reading the relay handshake/EIH and dialing the next hop;
+    /// each stage receives this budget separately.
+    pub handshake_timeout: Duration,
+    /// Maximum total relay time, including after a half-close (TCP), and idle
+    /// session/flow timeout (UDP).
+    pub relay_timeout: Duration,
+}
+
+impl Shadowsocks2022RelayConfig {
+    /// Creates a relay configuration from a method, relay identity key
+    /// (base64 or raw), and next-hop destinations.
+    pub fn new(
+        method: CipherMethod,
+        relay_key: &str,
+        destinations: impl IntoIterator<Item = Shadowsocks2022RelayDestination>,
+    ) -> Result<Self, Shadowsocks2022ConfigError> {
+        if method.is_chacha() {
+            return Err(Shadowsocks2022ConfigError::RelayChaCha);
+        }
+        let relay_psk = parse_key(relay_key, method.key_salt_length())?;
+        Self::from_psk(method, relay_psk, destinations)
+    }
+
+    /// Creates a relay configuration from raw relay identity key bytes.
+    pub fn from_psk(
+        method: CipherMethod,
+        relay_psk: Vec<u8>,
+        destinations: impl IntoIterator<Item = Shadowsocks2022RelayDestination>,
+    ) -> Result<Self, Shadowsocks2022ConfigError> {
+        if method.is_chacha() {
+            return Err(Shadowsocks2022ConfigError::RelayChaCha);
+        }
+        if relay_psk.len() != method.key_salt_length() {
+            return Err(Shadowsocks2022Error::InvalidKeyLength {
+                expected: method.key_salt_length(),
+                actual: relay_psk.len(),
+            }
+            .into());
+        }
+        let destinations = destinations.into_iter().collect::<Vec<_>>();
+        for destination in &destinations {
+            if destination.psk.len() != method.key_salt_length() {
+                return Err(Shadowsocks2022Error::InvalidKeyLength {
+                    expected: method.key_salt_length(),
+                    actual: destination.psk.len(),
+                }
+                .into());
+            }
+        }
+        Ok(Self {
+            method,
+            relay_psk,
+            destinations,
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            relay_timeout: DEFAULT_RELAY_TIMEOUT,
+        })
+    }
+
+    /// Sets the handshake/dial stage budget.
+    pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout;
+        self
+    }
+
+    /// Sets the total relay/idle budget.
+    pub fn with_relay_timeout(mut self, timeout: Duration) -> Self {
+        self.relay_timeout = timeout;
+        self
+    }
+
+    /// Returns the configured cipher method.
+    pub fn method(&self) -> CipherMethod {
+        self.method
+    }
+
+    /// Number of configured next-hop destinations.
+    pub fn destination_count(&self) -> usize {
+        self.destinations.len()
+    }
+
+    /// Configured destinations in declaration order.
+    pub fn destinations(&self) -> &[Shadowsocks2022RelayDestination] {
+        &self.destinations
+    }
+
+    pub(super) fn relay_psk(&self) -> &[u8] {
+        &self.relay_psk
+    }
+
+    pub(super) fn find_destination(
+        &self,
+        hash: &[u8; AES_BLOCK_SIZE],
+    ) -> Option<&Shadowsocks2022RelayDestination> {
+        let mut found = Choice::from(0u8);
+        let mut matched_index = 0u32;
+        for (index, destination) in self.destinations.iter().enumerate() {
+            let matches = destination.psk_hash[..].ct_eq(&hash[..]);
+            let candidate = u32::try_from(index).unwrap_or(u32::MAX);
+            matched_index = u32::conditional_select(&matched_index, &candidate, matches);
+            found |= matches;
+        }
+        if bool::from(found) {
+            usize::try_from(matched_index)
+                .ok()
+                .and_then(|index| self.destinations.get(index))
+        } else {
+            None
+        }
+    }
+}
+
+impl std::fmt::Debug for Shadowsocks2022RelayConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shadowsocks2022RelayConfig")
+            .field("method", &self.method.name())
+            .field("destination_count", &self.destinations.len())
+            .field("handshake_timeout", &self.handshake_timeout)
+            .field("relay_timeout", &self.relay_timeout)
+            .finish()
+    }
+}
+
 /// Errors returned when constructing or converting Shadowsocks 2022 config.
 #[derive(Debug, thiserror::Error)]
 pub enum Shadowsocks2022ConfigError {
@@ -426,6 +651,9 @@ pub enum Shadowsocks2022ConfigError {
     /// Multi-user inbound supports AES methods only.
     #[error("Shadowsocks 2022 multi-user requires an AES method")]
     MultiUserChaCha,
+    /// Relay inbound supports AES methods only.
+    #[error("Shadowsocks 2022 relay requires an AES method")]
+    RelayChaCha,
     /// A protobuf user has no `account`.
     #[error("Shadowsocks 2022 user is missing an account")]
     MissingAccount,
@@ -447,8 +675,8 @@ pub enum Shadowsocks2022ConfigError {
     /// The endpoint port was zero or outside the `u16` range.
     #[error("invalid Shadowsocks 2022 server endpoint port {0}")]
     InvalidPort(u32),
-    /// Relay inbound configuration is deferred to a later track.
-    #[error("Shadowsocks 2022 relay inbound is not implemented")]
+    /// A relay configuration cannot be used as a single/multi-user server.
+    #[error("Shadowsocks 2022 relay config is not a single/multi-user server")]
     RelayUnsupported,
 }
 
@@ -519,6 +747,57 @@ impl TryFrom<&proto::RelayServerConfig> for Shadowsocks2022ServerConfig {
 }
 
 impl TryFrom<proto::RelayServerConfig> for Shadowsocks2022ServerConfig {
+    type Error = Shadowsocks2022ConfigError;
+
+    fn try_from(config: proto::RelayServerConfig) -> Result<Self, Self::Error> {
+        Self::try_from(&config)
+    }
+}
+
+impl TryFrom<&proto::RelayServerConfig> for Shadowsocks2022RelayConfig {
+    type Error = Shadowsocks2022ConfigError;
+
+    fn try_from(config: &proto::RelayServerConfig) -> Result<Self, Self::Error> {
+        let method = CipherMethod::parse(&config.method)?;
+        if method.is_chacha() {
+            return Err(Shadowsocks2022ConfigError::RelayChaCha);
+        }
+        let relay_psk = parse_key(&config.key, method.key_salt_length())?;
+        let mut destinations = Vec::with_capacity(config.destinations.len());
+        for destination in &config.destinations {
+            let address = destination
+                .address
+                .as_ref()
+                .ok_or(Shadowsocks2022ConfigError::MissingAddress)?;
+            let address = parse_proto_address(address)?;
+            let port = u16::try_from(destination.port)
+                .map_err(|_| Shadowsocks2022ConfigError::InvalidPort(destination.port))?;
+            if port == 0 {
+                return Err(Shadowsocks2022ConfigError::InvalidPort(0));
+            }
+            let destination_addr = Destination::new(Network::Tcp, address, Port::new(port))?;
+            let mut parsed = Shadowsocks2022RelayDestination::from_key(
+                method,
+                &destination.key,
+                destination_addr,
+            )?;
+            parsed.level = destination.level.max(0) as u32;
+            if !destination.email.is_empty() {
+                parsed.email = Some(destination.email.clone());
+            }
+            destinations.push(parsed);
+        }
+        Ok(Self {
+            method,
+            relay_psk,
+            destinations,
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            relay_timeout: DEFAULT_RELAY_TIMEOUT,
+        })
+    }
+}
+
+impl TryFrom<proto::RelayServerConfig> for Shadowsocks2022RelayConfig {
     type Error = Shadowsocks2022ConfigError;
 
     fn try_from(config: proto::RelayServerConfig) -> Result<Self, Self::Error> {
