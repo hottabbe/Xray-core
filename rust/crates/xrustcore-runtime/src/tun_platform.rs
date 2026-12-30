@@ -443,6 +443,7 @@ mod tests {
                 registry: None,
                 policy: None,
             },
+            crate::vless_udp::xudp_base_key(env).unwrap(),
         )
     }
 
