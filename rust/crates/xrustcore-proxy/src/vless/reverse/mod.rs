@@ -34,7 +34,7 @@ pub use control::{
 };
 pub use intranet::{
     ConnectorDispatcher, IntranetConfig, IntranetDispatcher, IntranetHandle, IntranetWorker,
-    ReverseRequest, serve_intranet, spawn_intranet,
+    ReverseRequest, connect_vless_reverse, serve_intranet, spawn_intranet,
 };
 pub use mux::ReverseSessionStream;
 pub use public::{PublicConfig, PublicPortal, PublicPortalStats};

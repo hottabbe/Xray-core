@@ -1,12 +1,15 @@
 use std::sync::Arc;
 
-use tokio::io::AsyncRead;
+use tokio::{io::AsyncRead, time::timeout};
 use xrustcore_core::{CancellationToken, async_trait};
 use xrustcore_net::Destination;
 use xrustcore_proto::xray::transport::internet::DomainStrategy;
 use xrustcore_proxy::{
     BoxStream, Connector, ProxyError,
-    vless::reverse::{IntranetConfig, IntranetDispatcher, IntranetWorker, ReverseRequest},
+    vless::{
+        encryption::Client,
+        reverse::{IntranetConfig, IntranetDispatcher, IntranetWorker, ReverseRequest},
+    },
 };
 use xrustcore_session::Inbound;
 use xrustcore_transport::MemoryStreamConfig;
@@ -22,6 +25,7 @@ use crate::{
 pub(crate) struct ReverseWorker {
     pub(crate) config: IntranetConfig,
     pub(crate) sniffing: Arc<Sniffing>,
+    pub(crate) encryption: Option<Arc<Client>>,
 }
 
 impl ReverseWorker {
@@ -54,6 +58,8 @@ impl ReverseWorker {
             connector: connector.clone(),
             stream,
             strategy,
+            encryption: self.encryption.clone(),
+            handshake_timeout: self.config.client.handshake_timeout,
         });
         IntranetWorker::new(
             carrier,
@@ -68,6 +74,8 @@ struct CarrierConnector {
     connector: RoutedConnector,
     stream: Arc<MemoryStreamConfig>,
     strategy: DomainStrategy,
+    encryption: Option<Arc<Client>>,
+    handshake_timeout: std::time::Duration,
 }
 
 #[async_trait]
@@ -78,10 +86,18 @@ impl Connector for CarrierConnector {
             server.clone(),
             server.clone(),
         );
-        let stream = self
+        let mut stream = self
             .connector
             .dial_vless_transport(&self.stream, &server, self.strategy)
             .await?;
+        if let Some(encryption) = &self.encryption {
+            stream = Box::new(
+                timeout(self.handshake_timeout, encryption.handshake(stream))
+                    .await
+                    .map_err(|_| ProxyError::Timeout("VLESS encryption handshake"))?
+                    .map_err(std::io::Error::from)?,
+            );
+        }
         // Reverse owns the carrier handshake and multiplexing. Count the
         // carrier stream, including its command/response and control frames.
         Ok(Traffic::disabled().wrap_flow(stream, Some(flow)))

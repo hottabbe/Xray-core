@@ -4,9 +4,8 @@
 //! This handler implements VLESS over an already accepted stream. TLS/REALITY
 //! transports, VLESS Encryption and the 8 KiB VLESS header layer wrap the
 //! stream outside this module, matching the Go inbound where the stream
-//! transport is layered below the proxy protocol. XTLS Vision is supported for
-//! TCP with `flow = xtls-rprx-vision`; UDP, Mux and Rvs carriers reject a
-//! Vision flow in this module.
+//! transport is layered below the proxy protocol. XTLS Vision wraps TCP,
+//! UDP-only forward Mux (including XUDP), and Rvs bodies.
 
 use std::{
     collections::HashMap,
@@ -26,7 +25,8 @@ use xrustcore_transport::PrefixedStream;
 
 use super::{
     Addons, MAX_ADDONS_LEN, MAX_UDP_PAYLOAD, RequestCommand, RequestHeader, ResponseHeader,
-    VLESS_VERSION, VlessError, decode_request_header, encode_response_header, encode_udp_packet,
+    VLESS_VERSION, VlessError, VlessStream, decode_request_header, encode_response_header,
+    encode_udp_packet,
     fallback::{
         DirectFallbackConnector, FallbackConnector, FallbackMetadata, FallbackRequest,
         FallbackTable, http_request_path_incomplete, relay_fallback,
@@ -394,7 +394,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     C: Connector + ?Sized + 'static,
 {
-    let (request, user, early_data) = match fallback {
+    let (request, user, mut early_data) = match fallback {
         Some(fallback) => {
             let outcome = timed(
                 config.handshake_timeout,
@@ -449,6 +449,23 @@ where
     };
 
     let flow = validate_request_flow(&request, user)?;
+    let udp_only = request.command == RequestCommand::Mux && user.parsed_flow()?.is_vision();
+    if udp_only && !flow.is_vision() {
+        // Go allows a flow-less Mux request on a Vision account only when
+        // the first frame is recognizable as standalone XUDP.
+        if early_data.len() < 7 {
+            let start = early_data.len();
+            early_data.resize(7, 0);
+            timed(config.handshake_timeout, "VLESS XUDP preface", async {
+                stream.read_exact(&mut early_data[start..]).await?;
+                Ok(())
+            })
+            .await?;
+        }
+        if early_data[2..4] != [0, 0] || early_data[6] != xrustcore_mux::TARGET_NETWORK_UDP {
+            return Err(ProxyError::Unsupported("VLESS flow"));
+        }
+    }
     if flow.is_vision() && !config.allow_vision {
         return Err(ProxyError::Unsupported(
             "VLESS Vision requires outer TLS 1.3 or VLESS Encryption",
@@ -467,7 +484,7 @@ where
             .cloned()
             .ok_or_else(|| ReverseError::UnknownPortal(tag.clone()))?;
         write_response_header(&mut stream, config).await?;
-        let stream = PrefixedStream::new(early_data, stream);
+        let stream = wrap_carrier(stream, early_data, &request, user, config, flow);
         return portal.accept_rvs(stream).await;
     }
     let id = request.uuid.as_bytes();
@@ -550,20 +567,25 @@ where
         }
         RequestCommand::Mux => {
             write_response_header(&mut stream, config).await?;
-            let stream = PrefixedStream::new(early_data, stream);
-            let mux_connector = Arc::new(ProxyMuxConnector::new(connector));
+            let stream = wrap_carrier(stream, early_data, &request, user, config, flow);
+            let mut options = config.mux.clone();
+            let mut mux_connector = ProxyMuxConnector::new(connector);
+            if udp_only {
+                let cancel = options.cancel.as_ref().map_or_else(
+                    xrustcore_mux::CancellationToken::new,
+                    xrustcore_mux::CancellationToken::child_token,
+                );
+                mux_connector = mux_connector.udp_only(cancel.clone());
+                options.cancel = Some(cancel);
+            }
+            let mux_connector = Arc::new(mux_connector);
             match &config.udp_connector {
                 Some(udp_connector) => {
-                    serve_mux_with_udp(
-                        stream,
-                        mux_connector,
-                        Arc::clone(udp_connector),
-                        config.mux.clone(),
-                    )
-                    .await?;
+                    serve_mux_with_udp(stream, mux_connector, Arc::clone(udp_connector), options)
+                        .await?;
                 }
                 None => {
-                    serve_mux(stream, mux_connector, config.mux.clone()).await?;
+                    serve_mux(stream, mux_connector, options).await?;
                 }
             }
             Ok(())
@@ -574,27 +596,43 @@ where
 
 /// Validates the request/account flow pair and returns the negotiated flow.
 ///
-/// Matching Go inbound: a Vision request requires the account to configure
-/// `xtls-rprx-vision` and a plain request is rejected for such an account.
-/// Unlike this track's TCP-only Vision support, Go allows Vision over Mux/Rvs
-/// carriers when the outer stream is TLS/REALITY/VLESS Encryption; those
-/// carriers are rejected here.
+/// Go permits a plain UDP or Rvs request on a Vision account; plain Mux also
+/// needs the single-XUDP preface checked by the handler.
 fn validate_request_flow(request: &RequestHeader, user: &VlessUser) -> Result<Flow, ProxyError> {
     let request_flow = Flow::parse_wire(&request.addons.flow)
         .map_err(|_| ProxyError::Unsupported("VLESS flow"))?;
     let account_flow = user.parsed_flow()?;
-    if request_flow != account_flow || matches!(request_flow, Flow::VisionUdp443) {
-        return Err(ProxyError::Unsupported("VLESS flow"));
-    }
     match request_flow {
+        Flow::None if account_flow.is_vision() && request.command == RequestCommand::Tcp => {
+            Err(ProxyError::Unsupported("VLESS flow"))
+        }
         Flow::None => Ok(Flow::None),
+        Flow::Vision if request_flow != account_flow => Err(ProxyError::Unsupported("VLESS flow")),
         Flow::Vision => match request.command {
-            RequestCommand::Tcp => Ok(Flow::Vision),
             RequestCommand::Udp => Err(ProxyError::Unsupported("VLESS flow with UDP")),
-            RequestCommand::Mux => Err(ProxyError::Unsupported("VLESS flow with mux")),
-            RequestCommand::Rvs => Err(ProxyError::Unsupported("VLESS flow with reverse")),
+            _ => Ok(Flow::Vision),
         },
         Flow::VisionUdp443 => Err(ProxyError::Unsupported("VLESS flow")),
+    }
+}
+
+fn wrap_carrier<S>(
+    stream: S,
+    early_data: Vec<u8>,
+    request: &RequestHeader,
+    user: &VlessUser,
+    config: &VlessServerConfig,
+    flow: Flow,
+) -> VlessStream<PrefixedStream<S>> {
+    let stream = PrefixedStream::new(early_data, stream);
+    if flow.is_vision() {
+        VlessStream::Vision(wrap_server(
+            stream,
+            *request.uuid.as_bytes(),
+            user.resolved_testseed(&config.testseed),
+        ))
+    } else {
+        VlessStream::Plain(stream)
     }
 }
 

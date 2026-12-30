@@ -84,6 +84,30 @@ async fn local(tunnel: Value) -> (Runtime, SocketAddr) {
     start(json!({"inbounds":[inbound("local","socks")], "outbounds":[tunnel]})).await
 }
 
+#[tokio::test]
+async fn vision_xudp_over_reality() {
+    timeout(LIMIT, async {
+        let target = Target::start().await;
+        let (server, client) = pair("raw", target.addr, false);
+        let mut server = incoming(server);
+        server["inbounds"][0]["settings"]["clients"][0]["flow"] = json!("xtls-rprx-vision");
+        let (remote, proxy) = start(server).await;
+        let mut tunnel = tunnel(proxy, client);
+        tunnel["settings"]["flow"] = json!("xtls-rprx-vision");
+        tunnel["settings"]["multiplex"] = Value::Null;
+        let (local, socks) = start(json!({
+            "inbounds":[super::vision::socks_udp_inbound()], "outbounds":[tunnel]
+        }))
+        .await;
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        super::vision::socks_udp_exchange(socks, &echo, &[echo.local_addr().unwrap().port()]).await;
+        local.shutdown().await.unwrap();
+        remote.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 async fn exchange(mut stream: impl AsyncRead + AsyncWrite + Unpin) {
     let data: Vec<_> = (0..SIZE).map(|i| (i % 251) as u8).collect();
     stream.write_all(&data).await.unwrap();

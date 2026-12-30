@@ -53,6 +53,7 @@ use xrustcore_proxy::{
         mux::connect_vless_mux_optimistic,
         reverse::{INTERNAL_DOMAIN, PublicPortal},
         vision::Flow,
+        xudp::connect_vless_xudp,
     },
     vmess::{
         OptimisticVmessMuxClient, VmessClientConfig, VmessStream, connect_vmess_optimistic,
@@ -645,10 +646,11 @@ pub(crate) struct VlessOutbound {
     pub(crate) client: VlessClientConfig,
     pub(crate) flow: Flow,
     pub(crate) response_start_timeout: Duration,
-    pub(crate) encryption: Option<Client>,
+    pub(crate) encryption: Option<Arc<Client>>,
     pub(crate) mux: Option<Multiplex<MuxBoxStream>>,
     pub(crate) reverse: Option<Box<ReverseWorker>>,
     pub(crate) warm: Option<WarmPool>,
+    pub(crate) xudp_base_key: [u8; 32],
 }
 
 impl VlessOutbound {
@@ -1771,35 +1773,6 @@ impl RoutedConnector {
                     self.log_from(&inbound, &original, outbound, AccessStatus::Accepted, None);
                     Ok(Some(session))
                 }
-                OutboundHandler::Vless(vless) if vless.flow.is_vision() => {
-                    let flow =
-                        FlowLog::new(self.logger.clone(), target.clone(), vless.server.clone());
-                    if target.port.get() == 443 && vless.flow.drops_udp443() {
-                        let _ = self.logger.log(Level::Debug, "hray.udp443.predial");
-                        self.log_from(
-                            &inbound,
-                            &original,
-                            outbound,
-                            AccessStatus::Rejected,
-                            Some(XTLS_UDP443_REJECTED),
-                        );
-                        // Keep the ingress flow draining until idle instead of
-                        // rerouting each retransmission as a new UDP/443 flow.
-                        return Ok(Some(
-                            Box::new(DroppedUdp443::new(flow)) as Box<dyn UdpSession>
-                        ));
-                    }
-                    let error =
-                        ProxyError::Unsupported("VLESS Vision UDP requires a Vision XUDP carrier");
-                    self.log_from(
-                        &inbound,
-                        &original,
-                        outbound,
-                        AccessStatus::Rejected,
-                        Some(&error.to_string()),
-                    );
-                    Err(error)
-                }
                 OutboundHandler::Vless(vless) => {
                     let flow =
                         FlowLog::new(self.logger.clone(), target.clone(), vless.server.clone());
@@ -1816,6 +1789,21 @@ impl RoutedConnector {
                             Some(&error.to_string()),
                         );
                     })?;
+                    // Like Go, multiplex dispatch precedes standalone VLESS
+                    // processing. Its UDP/443 policy governs pooled sessions.
+                    if pool.is_none() && target.port.get() == 443 && vless.flow.drops_udp443() {
+                        let _ = self.logger.log(Level::Debug, "hray.udp443.predial");
+                        self.log_from(
+                            &inbound,
+                            &original,
+                            outbound,
+                            AccessStatus::Rejected,
+                            Some(XTLS_UDP443_REJECTED),
+                        );
+                        return Ok(Some(
+                            Box::new(DroppedUdp443::new(flow)) as Box<dyn UdpSession>
+                        ));
+                    }
                     self.log_from(&inbound, &original, outbound, AccessStatus::Accepted, None);
                     let traffic = outbound.traffic.clone();
                     let session = if let Some(pool) = pool {
@@ -1830,6 +1818,19 @@ impl RoutedConnector {
                             })
                             .await?;
                         TunnelUdp::mux(socket, target, traffic)
+                    } else if vless.flow.is_vision() || !matches!(target.port.get(), 53 | 443) {
+                        let global_id = crate::vless_udp::xudp_global_id(
+                            &inbound.name,
+                            source,
+                            &vless.xudp_base_key,
+                        );
+                        let stream = connect_vless_xudp(
+                            vless.dial(self).await?,
+                            &vless.client,
+                            target.clone(),
+                            global_id,
+                        )?;
+                        TunnelUdp::vless_xudp(stream, target, traffic)
                     } else {
                         let stream = connect_vless_udp_optimistic(
                             vless.dial(self).await?,

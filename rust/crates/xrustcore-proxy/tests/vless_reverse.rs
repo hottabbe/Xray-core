@@ -966,6 +966,8 @@ async fn reverse_config_from_proto_and_validation() {
         client,
     );
     flow.client.user.flow = Some("xtls-rprx-vision".into());
+    assert!(flow.validate().is_ok());
+    flow.client.user.flow = Some("unknown-flow".into());
     assert!(flow.validate().is_err());
 }
 

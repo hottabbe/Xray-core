@@ -954,17 +954,15 @@ pub(crate) fn parse_outbound(
         "xray.proxy.socks.ClientConfig" | "xray.proxy.http.ClientConfig" => {
             parse_proxy_outbound(settings, socket_strategy, stream, policy)?
         }
-        "xray.proxy.vless.outbound.Config" => {
-            let warm = (outbound.tag == crate::hray::WARM_TAG).then_some(env);
-            parse_vless_outbound(
-                settings.unpack()?,
-                socket_strategy,
-                stream,
-                policy,
-                geo,
-                warm,
-            )?
-        }
+        "xray.proxy.vless.outbound.Config" => parse_vless_outbound(
+            settings.unpack()?,
+            socket_strategy,
+            stream,
+            policy,
+            geo,
+            env,
+            outbound.tag == crate::hray::WARM_TAG,
+        )?,
         "xray.proxy.vmess.outbound.Config" => {
             let mut config = settings.unpack::<vmess::outbound::Config>()?;
             let mux = config
@@ -1258,9 +1256,6 @@ fn parse_vless_inbound(
             let (mut user, account) = parse_inbound_vless_user(user)?;
             if let Some(reverse) = &account.reverse {
                 let public = PublicConfig::from_proto(reverse)?;
-                if decryption.is_some() || !fallbacks.is_empty() {
-                    return Err("VLESS reverse does not support decryption or fallbacks".into());
-                }
                 user = user.with_reverse_tag(&reverse.tag);
                 let portal = portals
                     .entry(reverse.tag.clone())
@@ -1303,7 +1298,8 @@ fn parse_vless_outbound(
     mut stream: MemoryStreamConfig,
     policy: Option<&app::policy::Config>,
     geo: &mut GeoAssets<'_>,
-    warm: Option<&PlatformEnv>,
+    env: &PlatformEnv,
+    warm: bool,
 ) -> SettingsResult<OutboundHandler> {
     let mut multiplex = config.multiplex;
     let server = config.vnext.ok_or("missing VLESS server (vnext)")?;
@@ -1342,19 +1338,10 @@ fn parse_vless_outbound(
     let flow = Flow::parse_outbound(&account.flow)
         .map_err(|_| format!("unsupported VLESS outbound flow {:?}", account.flow))?;
     let user = parse_vless_user(user, &account, flow)?;
-    if flow.is_vision()
-        && mux.as_ref().is_some_and(|mux| {
-            mux.tcp.is_some() || mux.xudp.is_some() || mux.options.hray_no_udp_mux
-        })
-    {
-        return Err("VLESS Vision does not support multiplex".into());
-    }
-    if account.reverse.is_some() && !matches!(account.encryption.as_str(), "" | "none") {
-        return Err("VLESS reverse does not support encryption".into());
-    }
     let encryption = EncryptionConfig::from_account(&account)?
         .map(Client::new)
-        .transpose()?;
+        .transpose()?
+        .map(Arc::new);
     if flow.is_vision() {
         validate_vision_transport(&stream, encryption.is_some())?;
         if stream.security_type == SecurityType::Tls
@@ -1400,10 +1387,11 @@ fn parse_vless_outbound(
             Ok(Box::new(ReverseWorker {
                 config,
                 sniffing: Arc::new(sniffing),
+                encryption: encryption.clone(),
             }))
         })
         .transpose()?;
-    let warm = warm
+    let warm = warm.then_some(env)
         .filter(|_| reverse.is_none() && encryption.is_none() && account.testpre == 0)
         // A preconnected carrier cannot carry the future inbound's PROXY
         // protocol source address.
@@ -1427,6 +1415,7 @@ fn parse_vless_outbound(
         mux,
         reverse,
         warm,
+        xudp_base_key: crate::vless_udp::xudp_base_key(env)?,
     })))
 }
 
@@ -1481,9 +1470,6 @@ fn vless_account(user: &User) -> SettingsResult<vless::Account> {
 fn parse_vless_user(user: User, account: &vless::Account, flow: Flow) -> SettingsResult<VlessUser> {
     let mut parsed = VlessUser::new(account.id.parse()?).with_level(user.level);
     if flow.is_vision() {
-        if account.reverse.is_some() {
-            return Err("VLESS reverse does not support flow".into());
-        }
         let seed = TestSeed::from_slice(&account.testseed).values();
         if seed[0] != 0 && seed[1] == 0 {
             return Err(VisionError::InvalidTestSeed(1).into());

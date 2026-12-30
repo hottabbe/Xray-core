@@ -1,7 +1,7 @@
 //! VLESS Mux (`0x03`) integration helpers.
 //!
 //! A VLESS connection carrying the Mux command has no address on the wire:
-//! the client sends a plain VLESS header with command `0x03` and the server
+//! the client sends a VLESS header with command `0x03` and the server
 //! answers with the regular VLESS response header, after which the byte stream
 //! carries `mux.cool` frames. The helpers here connect that stream to the
 //! asynchronous mux layer in `xrustcore-mux`.
@@ -10,7 +10,7 @@ use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt, join, split},
+    io::{AsyncRead, AsyncWrite, join, split},
     net::{UdpSocket, lookup_host},
 };
 use xrustcore_mux::{
@@ -20,19 +20,20 @@ use xrustcore_mux::{
 use xrustcore_net::{Address, Destination, Network, Port};
 
 use super::{
-    Addons, RequestCommand, RequestHeader, VLESS_VERSION,
+    RequestCommand, VlessStream,
     client::{
         VlessClientConfig, read_response_addons, read_response_header, read_response_version,
+        request_wire, wrap_tcp_flow, write_request,
     },
-    encode_request_header,
+    vision::Flow,
 };
 use crate::{Connector, ProxyError, connector::ResponseReader, timed};
 
-/// Client type for a multiplexed plain VLESS session.
+/// Client type for a multiplexed VLESS session.
 ///
 /// Alias of [`xrustcore_mux::MuxClient`]: call
 /// [`MuxClient::open_stream`] to open logical TCP streams over the carrier.
-pub type VlessMuxClient<S> = MuxClient<S>;
+pub type VlessMuxClient<S> = MuxClient<VlessStream<S>>;
 
 /// Adapts an [`xrustcore_proxy::Connector`] to [`MuxConnector`].
 ///
@@ -41,12 +42,33 @@ pub type VlessMuxClient<S> = MuxClient<S>;
 /// destinations are accepted; UDP/XUDP targets are rejected before dialing.
 pub struct ProxyMuxConnector<C: Connector + ?Sized> {
     connector: Arc<C>,
+    udp_only: Option<xrustcore_mux::CancellationToken>,
 }
 
 impl<C: Connector + ?Sized> ProxyMuxConnector<C> {
     /// Wraps an existing outbound connector.
     pub fn new(connector: Arc<C>) -> Self {
-        Self { connector }
+        Self {
+            connector,
+            udp_only: None,
+        }
+    }
+
+    pub(super) fn udp_only(mut self, carrier: xrustcore_mux::CancellationToken) -> Self {
+        self.udp_only = Some(carrier);
+        self
+    }
+
+    fn validate_network(&self, network: Network) -> Result<(), MuxSessionError> {
+        if let Some(carrier) = &self.udp_only {
+            // Go terminates the whole forward carrier on a TCP New frame.
+            carrier.cancel();
+            return Err(MuxSessionError::UnsupportedNetwork(network));
+        }
+        if network != Network::Tcp {
+            return Err(MuxSessionError::UnsupportedNetwork(network));
+        }
+        Ok(())
     }
 
     /// Returns the wrapped connector.
@@ -58,9 +80,7 @@ impl<C: Connector + ?Sized> ProxyMuxConnector<C> {
 #[async_trait]
 impl<C: Connector + ?Sized> MuxConnector for ProxyMuxConnector<C> {
     async fn connect(&self, dest: Destination) -> Result<MuxBoxStream, MuxSessionError> {
-        if dest.network != Network::Tcp {
-            return Err(MuxSessionError::UnsupportedNetwork(dest.network));
-        }
+        self.validate_network(dest.network)?;
         let stream = self
             .connector
             .connect(dest)
@@ -76,9 +96,7 @@ impl<C: Connector + ?Sized> MuxConnector for ProxyMuxConnector<C> {
         uplink: &mut (dyn AsyncRead + Unpin + Send),
         prefix: &mut Vec<u8>,
     ) -> Result<MuxBoxStream, MuxSessionError> {
-        if dest.network != Network::Tcp {
-            return Err(MuxSessionError::UnsupportedNetwork(dest.network));
-        }
+        self.validate_network(dest.network)?;
         let stream = self
             .connector
             .connect_with_payload(dest, uplink, prefix)
@@ -241,7 +259,7 @@ impl UdpSession for DirectUdpSession {
     }
 }
 
-fn mux_destination() -> Destination {
+pub(super) fn mux_destination() -> Destination {
     Destination {
         network: Network::Tcp,
         address: Address::Domain("v1.mux.cool".to_owned()),
@@ -249,7 +267,7 @@ fn mux_destination() -> Destination {
     }
 }
 
-/// Performs the plain VLESS Mux handshake with client-default mux options.
+/// Performs the VLESS Mux handshake with client-default mux options.
 ///
 /// Sends a Mux (`0x03`) request header (no address field, matching Go), reads
 /// and validates the VLESS response header, and wraps the stream in a
@@ -257,19 +275,19 @@ fn mux_destination() -> Destination {
 /// consumed by the mux reader, so early frames are not lost.
 ///
 /// The handshake timeout comes from [`VlessClientConfig::handshake_timeout`].
-/// A non-empty user flow is rejected before writing anything. Use
-/// [`MuxClient::open_stream`] for TCP and [`MuxClient::open_udp_session`] for UDP.
+/// Vision carriers support only UDP (as on Go's inbound). Use the optimistic
+/// variant when the peer waits for the first frame before writing its header.
 pub async fn connect_vless_mux<S>(
     stream: S,
     config: &VlessClientConfig,
-) -> Result<MuxClient<S>, ProxyError>
+) -> Result<VlessMuxClient<S>, ProxyError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     connect_vless_mux_with_options(stream, config, MuxOptions::client_default()).await
 }
 
-/// Performs the plain VLESS Mux handshake with explicit [`MuxOptions`].
+/// Performs the VLESS Mux handshake with explicit [`MuxOptions`].
 ///
 /// `options` configures the resulting [`MuxClient`] carrier (maximum logical
 /// streams, idle timeout, keepalive interval, queue limits and cancellation).
@@ -277,18 +295,18 @@ pub async fn connect_vless_mux_with_options<S>(
     mut stream: S,
     config: &VlessClientConfig,
     options: MuxOptions,
-) -> Result<MuxClient<S>, ProxyError>
+) -> Result<VlessMuxClient<S>, ProxyError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    write_mux_request(&mut stream, config).await?;
+    let flow = write_mux_request(&mut stream, config).await?;
     timed(
         config.handshake_timeout,
         "VLESS response",
         read_response_header(&mut stream),
     )
     .await?;
-    Ok(MuxClient::new(stream, options))
+    Ok(MuxClient::new(wrap_tcp_flow(stream, config, flow), options))
 }
 
 /// An optimistic VLESS Mux carrier with a pending response header.
@@ -310,13 +328,10 @@ pub async fn connect_vless_mux_optimistic<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    write_mux_request(&mut stream, config).await?;
+    let flow = write_mux_request(&mut stream, config).await?;
+    let stream = with_pending_response(stream, config.handshake_timeout, None);
     Ok(MuxClient::new(
-        Box::new(with_pending_response(
-            stream,
-            config.handshake_timeout,
-            None,
-        )),
+        Box::new(wrap_tcp_flow(stream, config, flow)),
         options,
     ))
 }
@@ -350,33 +365,16 @@ where
     join(response, writer)
 }
 
-async fn write_mux_request<S>(stream: &mut S, config: &VlessClientConfig) -> Result<(), ProxyError>
+async fn write_mux_request<S>(
+    stream: &mut S,
+    config: &VlessClientConfig,
+) -> Result<Flow, ProxyError>
 where
     S: AsyncWrite + Unpin,
 {
-    if config
-        .user
-        .flow
-        .as_deref()
-        .is_some_and(|flow| !flow.is_empty())
-    {
-        return Err(ProxyError::Unsupported("VLESS flow"));
-    }
-
-    let header = RequestHeader {
-        version: VLESS_VERSION,
-        uuid: config.user.id,
-        addons: Addons::default(),
-        command: RequestCommand::Mux,
-        destination: mux_destination(),
-    };
-    let mut request_wire = Vec::new();
-    encode_request_header(&header, &mut request_wire)?;
-
-    timed(config.handshake_timeout, "VLESS request", async {
-        stream.write_all(&request_wire).await?;
-        stream.flush().await?;
-        Ok::<(), ProxyError>(())
-    })
-    .await
+    let flow = Flow::parse_outbound(config.user.flow.as_deref().unwrap_or(""))
+        .map_err(|_| ProxyError::Unsupported("VLESS flow"))?;
+    let wire = request_wire(config, flow, RequestCommand::Mux, mux_destination())?;
+    write_request(stream, config.handshake_timeout, &wire).await?;
+    Ok(flow)
 }

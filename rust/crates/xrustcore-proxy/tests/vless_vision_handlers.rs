@@ -755,21 +755,7 @@ async fn vless_vision_flow_mismatch_invalid_flow_and_unsupported_commands() {
     assert!(reply.is_empty());
     assert!(matches!(result, Err(ProxyError::Unsupported("VLESS flow"))));
 
-    // Vision request with Mux, UDP and Rvs commands is rejected before dial.
-    let target: Destination = "tcp:127.0.0.1:9".parse().unwrap();
-    let mux_header = request_header(RequestCommand::Mux, XRV_FLOW, target.clone());
-    let (reply, result) = run_rejected_header(
-        &mux_header,
-        vision_server_config(),
-        Arc::new(ForbiddenConnector),
-    )
-    .await;
-    assert!(reply.is_empty());
-    assert!(matches!(
-        result,
-        Err(ProxyError::Unsupported("VLESS flow with mux"))
-    ));
-
+    // UDP with Vision must use a Mux request carrying XUDP.
     let udp_header = request_header(
         RequestCommand::Udp,
         XRV_FLOW,
@@ -787,7 +773,12 @@ async fn vless_vision_flow_mismatch_invalid_flow_and_unsupported_commands() {
         Err(ProxyError::Unsupported("VLESS flow with UDP"))
     ));
 
-    let rvs_header = request_header(RequestCommand::Rvs, XRV_FLOW, target);
+    // The account must still be authorized for reverse.
+    let rvs_header = request_header(
+        RequestCommand::Rvs,
+        XRV_FLOW,
+        "tcp:127.0.0.1:9".parse().unwrap(),
+    );
     let (reply, result) = run_rejected_header(
         &rvs_header,
         vision_server_config(),
@@ -797,7 +788,7 @@ async fn vless_vision_flow_mismatch_invalid_flow_and_unsupported_commands() {
     assert!(reply.is_empty());
     assert!(matches!(
         result,
-        Err(ProxyError::Unsupported("VLESS flow with reverse"))
+        Err(ProxyError::Unsupported("VLESS reverse"))
     ));
 
     // Vision UDP client helper still rejects a non-empty flow before writing.

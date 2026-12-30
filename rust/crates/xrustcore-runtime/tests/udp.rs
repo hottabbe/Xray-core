@@ -740,7 +740,7 @@ async fn vless_udp443_policy_and_standalone_fallback_preserve_selected_outbound(
                 let (source, response) = decode_udp_packet(&wire).unwrap();
                 assert_eq!(
                     source,
-                    if multiplexed {
+                    if multiplexed || port != 443 {
                         destination(echo_addr)
                     } else {
                         target

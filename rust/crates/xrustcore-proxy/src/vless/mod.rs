@@ -10,6 +10,7 @@ pub mod reverse;
 pub mod server;
 mod uuid;
 pub mod vision;
+pub mod xudp;
 
 pub use client::{
     VlessClientConfig, VlessStream, VlessUdpStream, connect_vless, connect_vless_udp,

@@ -7,6 +7,8 @@
 //! TCP wrapped in TLS/REALITY outside this crate), write one VLESS request
 //! header, verify the server response header and keep any bytes following that
 //! header in the underlying stream.
+//! Use [`super::xudp::connect_vless_xudp`] for standalone XUDP over plain
+//! VLESS or Vision.
 
 use std::{io, pin::Pin, task::Poll, time::Duration};
 
@@ -355,7 +357,18 @@ fn tcp_request(
         }
         Network::Unix => return Err(ProxyError::Unsupported("VLESS Unix destination")),
     }
+    Ok((
+        flow,
+        request_wire(config, flow, RequestCommand::Tcp, target)?,
+    ))
+}
 
+pub(super) fn request_wire(
+    config: &VlessClientConfig,
+    flow: Flow,
+    command: RequestCommand,
+    destination: Destination,
+) -> Result<Vec<u8>, ProxyError> {
     let addons = if flow.is_vision() {
         Addons {
             flow: flow.wire().as_str().to_owned(),
@@ -368,15 +381,15 @@ fn tcp_request(
         version: VLESS_VERSION,
         uuid: config.user.id,
         addons,
-        command: RequestCommand::Tcp,
-        destination: target,
+        command,
+        destination,
     };
     let mut request_wire = Vec::new();
     encode_request_header(&header, &mut request_wire)?;
-    Ok((flow, request_wire))
+    Ok(request_wire)
 }
 
-async fn write_request(
+pub(super) async fn write_request(
     stream: &mut (impl AsyncWrite + Unpin),
     budget: Duration,
     header: &[u8],
@@ -389,7 +402,11 @@ async fn write_request(
     .await
 }
 
-fn wrap_tcp_flow<S>(stream: S, config: &VlessClientConfig, flow: Flow) -> VlessStream<S> {
+pub(super) fn wrap_tcp_flow<S>(
+    stream: S,
+    config: &VlessClientConfig,
+    flow: Flow,
+) -> VlessStream<S> {
     if flow.is_vision() {
         let testseed = TestSeed::resolve(&config.user.testseed, &[]);
         VlessStream::Vision(wrap_client(stream, config.user.id.into_bytes(), testseed))

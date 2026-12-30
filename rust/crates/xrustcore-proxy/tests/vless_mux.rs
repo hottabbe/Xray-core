@@ -974,7 +974,7 @@ async fn vless_mux_rejects_invalid_uuid_truncated_header_and_unknown_command() {
         Err(ProxyError::Vless(VlessError::UnknownCommand(0x09)))
     ));
 
-    // Vision flow on a Mux request is rejected before the response header.
+    // A Vision Mux request to a plain account is rejected before responding.
     let (mut peer, server) = spawn_duplex_server(
         Arc::clone(&connector) as Arc<MockConnector>,
         server_config(),
@@ -1005,10 +1005,10 @@ async fn vless_mux_rejects_invalid_uuid_truncated_header_and_unknown_command() {
 }
 
 #[tokio::test]
-async fn vless_mux_client_rejects_flow_and_udp_before_writing() {
+async fn vless_mux_client_rejects_unknown_flow_and_tcp_api_rejects_udp() {
     let (client_stream, mut peer) = tokio::io::duplex(1024);
     let config = VlessClientConfig {
-        user: VlessUser::new(user_id()).with_flow(XRV_FLOW),
+        user: VlessUser::new(user_id()).with_flow("unknown-flow"),
         handshake_timeout: WAIT,
     };
     let result = connect_vless_mux(client_stream, &config).await;

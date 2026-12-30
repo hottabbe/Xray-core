@@ -169,6 +169,102 @@ async fn go_scenario_concurrent_large_streams_and_end() {
 }
 
 #[tokio::test]
+async fn vision_reverse_carrier_over_tls_and_encryption() {
+    let (target, echo) = spawn_echo().await;
+    let key = identity();
+    for encrypted in [false, true] {
+        let mut public = public_config(target, 0);
+        public["inbounds"][1]["settings"]["clients"][0]["flow"] = json!("xtls-rprx-vision");
+        if encrypted {
+            public["inbounds"][1]["settings"]["decryption"] =
+                json!("mlkem768x25519plus.native.0s.BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc");
+        } else {
+            public["inbounds"][1]["streamSettings"] = super::vision::server_tls(&key, "1.3");
+        }
+        let public = start(public).await;
+        let external = bound(&public, "external");
+        let mut intranet = worker_config(bound(&public, "portal"));
+        let worker = &mut intranet["outbounds"][2];
+        worker["settings"]["flow"] = json!("xtls-rprx-vision");
+        if encrypted {
+            worker["settings"]["encryption"] =
+                json!("mlkem768x25519plus.native.1rtt.E75P6uryBMf9M1j8nAByGIHRdCeBKCJ-xnTzf3_pe20");
+        } else {
+            worker["streamSettings"] = super::vision::client_tls(&key, "1.3", "http/1.1");
+        }
+        let intranet = start(intranet).await;
+        wait_for_worker(external, b"vision reverse").await;
+        timeout(LIMIT, async {
+            let first = vec![0x31; 256 * 1024];
+            let second = vec![0x32; 384 * 1024];
+            let (a, b) =
+                tokio::try_join!(exchange(external, &first), exchange(external, &second)).unwrap();
+            let mut active = a;
+            drop(b);
+            stop(&intranet).await;
+            assert!(active.read_u8().await.is_err());
+        })
+        .await
+        .unwrap();
+        stop(&public).await;
+    }
+    echo.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires XRUSTCORE_GO_XRAY=/path/to/xray"]
+async fn vision_reverse_go_in_both_roles() {
+    let (target, echo) = spawn_echo().await;
+    let key = identity();
+    for go_public in [true, false] {
+        let carrier = listener().await;
+        let entrance = listener().await;
+        let peer = carrier.local_addr().unwrap();
+        let external = entrance.local_addr().unwrap();
+        let mut public = public_config(target, peer.port());
+        public["inbounds"][0]["port"] = json!(external.port());
+        public["inbounds"][1]["settings"]["clients"][0]["flow"] = json!("xtls-rprx-vision");
+        public["inbounds"][1]["streamSettings"] = super::vision::server_tls(&key, "1.3");
+        for inbound in public["inbounds"].as_array_mut().unwrap() {
+            inbound["listen"] = json!("127.0.0.1");
+        }
+        let mut worker = worker_config(peer);
+        worker["outbounds"][2]["settings"]["flow"] = json!("xtls-rprx-vision");
+        let mut tls = super::vision::client_tls(&key, "1.3", "http/1.1");
+        if !go_public {
+            let hash = ring::digest::digest(&ring::digest::SHA256, key.cert.der());
+            tls["tlsSettings"]["pinnedPeerCertSha256"] =
+                json!(data_encoding::HEXLOWER.encode(hash.as_ref()));
+            let mut probe = inbound("probe", "socks");
+            let probe_addr = listener().await.local_addr().unwrap();
+            probe["listen"] = json!("127.0.0.1");
+            probe["port"] = json!(probe_addr.port());
+            worker["inbounds"] = json!([probe]);
+            worker["outbounds"][2]["streamSettings"] = tls;
+            drop((carrier, entrance));
+            let public = start(public).await;
+            let mut go = timeout(LIMIT, super::vision::go_xray(worker, probe_addr))
+                .await
+                .unwrap();
+            wait_for_worker(external, b"go intranet").await;
+            go.kill().await.unwrap();
+            stop(&public).await;
+        } else {
+            worker["outbounds"][2]["streamSettings"] = tls;
+            drop((carrier, entrance));
+            let mut go = timeout(LIMIT, super::vision::go_xray(public, external))
+                .await
+                .unwrap();
+            let intranet = start(worker).await;
+            wait_for_worker(external, b"go public").await;
+            stop(&intranet).await;
+            go.kill().await.unwrap();
+        }
+    }
+    echo.abort();
+}
+
+#[tokio::test]
 async fn reconnects_after_public_and_worker_restart() {
     let (target, echo) = spawn_echo().await;
     let public = start(public_config(target, 0)).await;
@@ -319,7 +415,7 @@ fn rejects_invalid_reverse_config_before_bind() {
         (
             "flow",
             json!("xtls-rprx-vision"),
-            "reverse does not support flow",
+            "VLESS Vision requires outer TLS 1.3 or VLESS Encryption",
         ),
         (
             "reverse",
@@ -350,7 +446,7 @@ fn rejects_invalid_reverse_config_before_bind() {
     config_error(config, "can't have \"sniffing\"");
     let mut config = public.clone();
     config["inbounds"][1]["settings"]["fallbacks"] = json!([{"dest": 8080}]);
-    config_error(config, "reverse does not support decryption or fallbacks");
+    runtime(config);
     let mut config = public.clone();
     config["outbounds"][0]["tag"] = json!("portal");
     config_error(config, "reverse portal conflicts with outbound");
@@ -375,12 +471,7 @@ fn rejects_invalid_reverse_config_before_bind() {
     user.account = Some(TypedMessage::pack(&account));
     *settings = Some(TypedMessage::pack(&outbound));
     let Err(error) = Runtime::from_proto(&config) else {
-        panic!("accepted encryption on a reverse worker");
+        panic!("accepted a malformed encryption key on a reverse worker");
     };
-    assert!(
-        error
-            .to_string()
-            .contains("reverse does not support encryption"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("key"), "{error}");
 }

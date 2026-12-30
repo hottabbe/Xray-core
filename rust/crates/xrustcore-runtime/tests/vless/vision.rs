@@ -1,9 +1,11 @@
 use tokio::net::UdpSocket;
 use xrustcore_proto::xray::proxy::vless as proto;
+use xrustcore_proxy::socks::{Socks5ClientConfig, connect_socks5_udp};
 use xrustcore_proxy::vless::{
     Addons, RequestCommand, RequestHeader, VLESS_VERSION, XRV_FLOW, connect_vless_with_flow,
     encode_request_header,
-    vision::{TestSeed, wrap_server},
+    vision::{TestSeed, wrap_client, wrap_server},
+    xudp::connect_vless_xudp,
 };
 use xrustcore_transport::tls::{SecurityLayer, TlsSecurity};
 
@@ -11,14 +13,14 @@ use super::*;
 
 const UDP443_FLOW: &str = "xtls-rprx-vision-udp443";
 
-fn server_tls(key: &CertifiedKey<KeyPair>, version: &str) -> Value {
+pub(super) fn server_tls(key: &CertifiedKey<KeyPair>, version: &str) -> Value {
     let mut stream = tls_server(key);
     stream["tlsSettings"]["minVersion"] = json!(version);
     stream["tlsSettings"]["maxVersion"] = json!(version);
     stream
 }
 
-fn client_tls(key: &CertifiedKey<KeyPair>, version: &str, alpn: &str) -> Value {
+pub(super) fn client_tls(key: &CertifiedKey<KeyPair>, version: &str, alpn: &str) -> Value {
     json!({
         "security": "tls",
         "tlsSettings": {
@@ -462,7 +464,7 @@ async fn vision_sniffs_decoded_http_with_fallback_on_the_same_listener() {
 }
 
 #[tokio::test]
-async fn vision_rejects_flow_mismatch_udp_mux_reverse_and_tls12_without_fallback() {
+async fn vision_rejects_invalid_flow_udp_reverse_and_tls12_without_fallback() {
     timeout(LIMIT, async {
         let key = identity();
         let cover = listener().await;
@@ -478,7 +480,7 @@ async fn vision_rejects_flow_mismatch_udp_mux_reverse_and_tls12_without_fallback
             (RequestCommand::Tcp, OTHER_ID, XRV_FLOW, "1.3"),
             (RequestCommand::Tcp, ID, XRV_FLOW, "1.2"),
             (RequestCommand::Udp, ID, XRV_FLOW, "1.3"),
-            (RequestCommand::Mux, ID, XRV_FLOW, "1.3"),
+            (RequestCommand::Mux, ID, UDP443_FLOW, "1.3"),
             (RequestCommand::Rvs, ID, XRV_FLOW, "1.3"),
         ] {
             let mut stream = transport_dial(
@@ -510,6 +512,16 @@ async fn vision_rejects_flow_mismatch_udp_mux_reverse_and_tls12_without_fallback
                 &mut request,
             )
             .unwrap();
+            if wire_flow == UDP443_FLOW {
+                // The normal header encoder never emits the outbound alias.
+                let addons = [0x0a, UDP443_FLOW.len() as u8]
+                    .into_iter()
+                    .chain(UDP443_FLOW.bytes());
+                request.splice(
+                    17..18,
+                    [2 + UDP443_FLOW.len() as u8].into_iter().chain(addons),
+                );
+            }
             stream.write_all(&request).await.unwrap();
             stream.flush().await.unwrap();
             assert_ne!(stream.read_u8().await.ok(), Some(VLESS_VERSION));
@@ -549,7 +561,7 @@ async fn vision_rejects_flow_mismatch_udp_mux_reverse_and_tls12_without_fallback
 }
 
 #[tokio::test]
-async fn vision_udp_policy_rejects_before_dial_including_the_alias_without_xudp() {
+async fn vision_udp443_policy_rejects_and_drains_before_dial() {
     timeout(LIMIT, async {
         let key = identity();
         let server = listener().await;
@@ -562,63 +574,330 @@ async fn vision_udp_policy_rejects_before_dial_including_the_alias_without_xudp(
             "outbounds": [],
             "routing": {"rules": []}
         });
-        for (tag, flow, port) in [
-            ("default443", XRV_FLOW, 443),
-            ("alias443", UDP443_FLOW, 443),
-            ("other", XRV_FLOW, 80),
+        for (tag, flow, mux, reason) in [
+            (
+                "default443",
+                XRV_FLOW,
+                Value::Null,
+                "XTLS rejected UDP/443 traffic",
+            ),
+            (
+                "pooled443",
+                UDP443_FLOW,
+                json!({"xudpMaxInnerConns": 2}),
+                "XUDP policy rejected UDP/443 traffic",
+            ),
         ] {
             let mut inbound = inbound(tag, "dokodemo-door");
-            inbound["settings"] = json!({"address": "127.0.0.1", "port": port, "network": "udp"});
+            inbound["settings"] = json!({"address": "127.0.0.1", "port": 443, "network": "udp"});
             let mut outbound = vision_outbound(proxy, client_tls(&key, "1.3", "http/1.1"), flow);
             outbound["tag"] = json!(tag);
-            config["inbounds"].as_array_mut().unwrap().push(inbound);
-            config["outbounds"].as_array_mut().unwrap().push(outbound);
-            config["routing"]["rules"]
-                .as_array_mut()
+            outbound["settings"]["multiplex"] = mux;
+            config["inbounds"] = json!([inbound]);
+            config["outbounds"] = json!([outbound]);
+            let (local, addr) = start(config.clone()).await;
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            for _ in 0..3 {
+                client
+                    .send_to(b"must not open a carrier", addr)
+                    .await
+                    .unwrap();
+            }
+            assert!(
+                timeout(Duration::from_millis(150), server.accept())
+                    .await
+                    .is_err()
+            );
+            local.shutdown().await.unwrap();
+            let access = std::fs::read_to_string(&log).unwrap();
+            let rejected = access
+                .lines()
+                .filter(|line| line.contains(tag) && line.contains(reason))
+                .count();
+            assert!(rejected > 0, "{access}");
+            if tag == "default443" {
+                assert_eq!(rejected, 1, "{access}");
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+pub(super) fn socks_udp_inbound() -> Value {
+    let mut socks = inbound("socks", "socks");
+    socks["listen"] = json!("127.0.0.1");
+    socks["settings"] = json!({"udp": true, "ip": "127.0.0.1"});
+    socks
+}
+
+pub(super) async fn socks_udp_exchange(socks: SocketAddr, echo: &UdpSocket, ports: &[u16]) {
+    let client = connect_socks5_udp(
+        TcpStream::connect(socks).await.unwrap(),
+        &Socks5ClientConfig::new(),
+        socks,
+    )
+    .await
+    .unwrap();
+    for port in ports {
+        let target: Destination = format!("udp:127.0.0.1:{port}").parse().unwrap();
+        let payload = vec![0xe7; 7000];
+        client.send_to(&target, &payload).await.unwrap();
+        echo_udp(echo, &payload).await;
+        assert_eq!(client.recv_from().await.unwrap().1, payload);
+    }
+}
+
+async fn echo_udp(socket: &UdpSocket, payload: &[u8]) {
+    let mut bytes = vec![0; 8192];
+    let (size, from) = socket.recv_from(&mut bytes).await.unwrap();
+    assert_eq!(&bytes[..size], payload);
+    socket.send_to(&bytes[..size], from).await.unwrap();
+}
+
+fn redirect_udp(server: &mut Value, target: SocketAddr) {
+    server["outbounds"][0]["settings"] = json!({
+        "redirect": target.to_string(),
+        "firewall": [{"action": "allow"}]
+    });
+}
+
+#[tokio::test]
+async fn vision_xudp_socks_udp_ports_and_pool() {
+    timeout(LIMIT, async {
+        let key = identity();
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut server = server_config(vision_inbound(server_tls(&key, "1.3")));
+        redirect_udp(&mut server, echo.local_addr().unwrap());
+        let (remote, peer) = start(server).await;
+        for mux in [
+            Value::Null,
+            json!({"xudpMaxInnerConns": 4, "xudpMaxReuseTimes": 2, "xudpProxyUDP443": "allow"}),
+            json!({"maxInnerConns": 4, "xudpProxyUDP443": "skip"}),
+        ] {
+            let mut tunnel =
+                vision_outbound(peer, client_tls(&key, "1.3", "http/1.1"), UDP443_FLOW);
+            tunnel["settings"]["multiplex"] = mux;
+            let (local, socks) =
+                start(json!({"inbounds": [socks_udp_inbound()], "outbounds": [tunnel]})).await;
+            socks_udp_exchange(socks, &echo, &[53, 443, 5555, 5556]).await;
+            local.shutdown().await.unwrap();
+        }
+        remote.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn vision_xudp_multiple_destinations_and_forward_mux_rejects_tcp() {
+    timeout(LIMIT, async {
+        let key = identity();
+        let (remote, peer) = start(server_config(vision_inbound(server_tls(&key, "1.3")))).await;
+        let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let destination = |socket: &UdpSocket| -> Destination {
+            format!("udp:{}", socket.local_addr().unwrap())
+                .parse()
                 .unwrap()
-                .push(json!({
-                    "inboundTag": [tag], "outboundTag": tag,
-                }));
+        };
+        let config = VlessClientConfig::new(ID.parse().unwrap()).with_flow(XRV_FLOW);
+        let (mut reader, mut writer) = connect_vless_xudp(
+            tls_dial(peer, &key).await.unwrap(),
+            &config,
+            destination(&a),
+            *b"visionID",
+        )
+        .unwrap();
+        for socket in [&a, &b, &a] {
+            let target = destination(socket);
+            writer.send_to(&target, b"single carrier").await.unwrap();
+            echo_udp(socket, b"single carrier").await;
+            let mut bytes = [0; 64];
+            let (size, source) = reader.recv_from(&mut bytes).await.unwrap();
+            assert_eq!(source, target);
+            assert_eq!(&bytes[..size], b"single carrier");
         }
-        let (local, _) = start(config).await;
-        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        for address in local.local_addrs() {
-            client
-                .send_to(b"must not open a carrier", address.addr)
-                .await
-                .unwrap();
-        }
-        let canonical = local.local_addrs()[0].addr;
-        for _ in 0..3 {
-            client
-                .send_to(b"must drain this retransmission", canonical)
-                .await
-                .unwrap();
-        }
+
+        let mut malformed = tls_dial(peer, &key).await.unwrap();
+        let mut header = Vec::new();
+        encode_request_header(
+            &RequestHeader {
+                version: VLESS_VERSION,
+                uuid: ID.parse().unwrap(),
+                command: RequestCommand::Mux,
+                destination: "v1.mux.cool:0".parse().unwrap(),
+                addons: Addons {
+                    flow: XRV_FLOW.into(),
+                    seed: Vec::new(),
+                },
+            },
+            &mut header,
+        )
+        .unwrap();
+        malformed.write_all(&header).await.unwrap();
+        malformed.flush().await.unwrap();
+        assert_eq!(malformed.read_u16().await.unwrap(), 0);
+        let mut malformed = wrap_client(
+            malformed,
+            ID.parse::<xrustcore_proxy::vless::Uuid>()
+                .unwrap()
+                .into_bytes(),
+            TestSeed::default(),
+        );
+        malformed.write_all(&[0, 4, 0, 0, 0xff, 1]).await.unwrap();
+        malformed.flush().await.unwrap();
+        assert!(malformed.read_u8().await.is_err());
+
+        let origin = listener().await;
+        let target = origin.local_addr().unwrap().to_string().parse().unwrap();
+        let mux = connect_vless_mux(tls_dial(peer, &key).await.unwrap(), &config)
+            .await
+            .unwrap();
+        let mut stream = mux.open_stream(target).await.unwrap();
+        assert!(stream.read_u8().await.is_err());
         assert!(
-            timeout(Duration::from_millis(150), server.accept())
+            timeout(Duration::from_millis(50), origin.accept())
                 .await
                 .is_err()
         );
-        local.shutdown().await.unwrap();
-        let access = std::fs::read_to_string(log).unwrap();
-        assert!(
-            access
-                .lines()
-                .filter(|line| line.contains("default443")
-                    && line.contains("XTLS rejected UDP/443 traffic"))
-                .count()
-                == 1,
-            "{access}"
-        );
-        for tag in ["alias443", "other"] {
-            assert!(
-                access
-                    .lines()
-                    .any(|line| line.contains(tag) && line.contains("Vision XUDP")),
-                "{access}"
-            );
+        remote.shutdown().await.unwrap();
+        assert!(reader.recv_from(&mut [0; 64]).await.is_err());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn vision_xudp_encrypted_dokodemo_and_vless_udp_ingress() {
+    timeout(LIMIT, async {
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let mut incoming = vision_inbound(json!({}));
+        incoming["settings"]["decryption"] =
+            json!("mlkem768x25519plus.native.0s.BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc");
+        let (remote, peer) = start(server_config(incoming)).await;
+        let mut tunnel = vision_outbound(peer, json!({}), XRV_FLOW);
+        tunnel["settings"]["encryption"] =
+            json!("mlkem768x25519plus.native.1rtt.E75P6uryBMf9M1j8nAByGIHRdCeBKCJ-xnTzf3_pe20");
+        let mut door = inbound("door", "dokodemo-door");
+        door["settings"] =
+            json!({"address": "127.0.0.1", "port": echo_addr.port(), "network": "udp"});
+        let config = runtime(json!({
+            "inbounds": [door, inbound("vless-udp", "vless")],
+            "outbounds": [tunnel]
+        }));
+        config.start().await.unwrap();
+        let addrs = config.local_addrs();
+        let addr = |tag| addrs.iter().find(|entry| entry.tag == tag).unwrap().addr;
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        udp.send_to(b"dokodemo", addr("door")).await.unwrap();
+        echo_udp(&echo, b"dokodemo").await;
+        let mut bytes = [0; 64];
+        let (size, _) = udp.recv_from(&mut bytes).await.unwrap();
+        assert_eq!(&bytes[..size], b"dokodemo");
+        let mut vless = xrustcore_proxy::vless::client::connect_vless_udp_optimistic(
+            TcpStream::connect(addr("vless-udp")).await.unwrap(),
+            &VlessClientConfig::new(ID.parse().unwrap()),
+            format!("udp:{echo_addr}").parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        vless.send_packet(b"vless udp").await.unwrap();
+        echo_udp(&echo, b"vless udp").await;
+        assert_eq!(vless.recv_packet().await.unwrap(), b"vless udp");
+        config.shutdown().await.unwrap();
+        remote.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+pub(super) async fn go_xray(config: Value, endpoint: SocketAddr) -> tokio::process::Child {
+    let exe = std::env::var_os("XRUSTCORE_GO_XRAY").expect("set XRUSTCORE_GO_XRAY");
+    let mut go = tokio::process::Command::new(exe)
+        .args(["run", "-c", "stdin:"])
+        .stdin(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    go.stdin
+        .take()
+        .unwrap()
+        .write_all(config.to_string().as_bytes())
+        .await
+        .unwrap();
+    loop {
+        assert!(go.try_wait().unwrap().is_none(), "Go Xray exited");
+        if TcpStream::connect(endpoint).await.is_ok() {
+            return go;
         }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires XRUSTCORE_GO_XRAY=/path/to/xray"]
+async fn vision_xudp_rust_outbound_to_go_inbound() {
+    timeout(Duration::from_secs(30), async {
+        let key = identity();
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let reservation = listener().await;
+        let peer = reservation.local_addr().unwrap();
+        let mut server = server_config(vision_inbound(server_tls(&key, "1.3")));
+        server["inbounds"][0]["listen"] = json!("127.0.0.1");
+        server["inbounds"][0]["port"] = json!(peer.port());
+        redirect_udp(&mut server, echo.local_addr().unwrap());
+        drop(reservation);
+        let mut go = go_xray(server, peer).await;
+        for mux in [
+            Value::Null,
+            json!({"xudpMaxInnerConns": 3, "xudpProxyUDP443": "allow"}),
+        ] {
+            let mut tunnel =
+                vision_outbound(peer, client_tls(&key, "1.3", "http/1.1"), UDP443_FLOW);
+            tunnel["settings"]["multiplex"] = mux;
+            let (local, socks) =
+                start(json!({"inbounds": [socks_udp_inbound()], "outbounds": [tunnel]})).await;
+            socks_udp_exchange(socks, &echo, &[53, 443, 5555]).await;
+            local.shutdown().await.unwrap();
+        }
+        go.kill().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires XRUSTCORE_GO_XRAY=/path/to/xray"]
+async fn vision_xudp_go_outbound_to_rust_inbound() {
+    timeout(Duration::from_secs(30), async {
+        let key = identity();
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut server = server_config(vision_inbound(server_tls(&key, "1.3")));
+        redirect_udp(&mut server, echo.local_addr().unwrap());
+        let (remote, peer) = start(server).await;
+        for mux in [
+            Value::Null,
+            json!({"xudpMaxInnerConns": 3, "xudpProxyUDP443": "allow"}),
+        ] {
+            let mut tls = client_tls(&key, "1.3", "http/1.1");
+            let hash = ring::digest::digest(&ring::digest::SHA256, key.cert.der());
+            tls["tlsSettings"]["pinnedPeerCertSha256"] =
+                json!(data_encoding::HEXLOWER.encode(hash.as_ref()));
+            let mut tunnel = vision_outbound(peer, tls, UDP443_FLOW);
+            tunnel["settings"]["multiplex"] = mux;
+            let reservation = listener().await;
+            let socks = reservation.local_addr().unwrap();
+            let mut inbound = socks_udp_inbound();
+            inbound["port"] = json!(socks.port());
+            drop(reservation);
+            let mut go =
+                go_xray(json!({"inbounds": [inbound], "outbounds": [tunnel]}), socks).await;
+            socks_udp_exchange(socks, &echo, &[53, 443, 5555]).await;
+            go.kill().await.unwrap();
+        }
+        remote.shutdown().await.unwrap();
     })
     .await
     .unwrap();
@@ -666,18 +945,8 @@ fn vision_validates_json_and_proto_flow_seed_and_multiplex() {
         ),
         (
             "/outbounds/0/settings/multiplex",
-            json!({"maxInnerConns": 1}),
-            "does not support multiplex",
-        ),
-        (
-            "/outbounds/0/settings/multiplex",
-            json!({"xudpMaxInnerConns": 1}),
-            "does not support multiplex",
-        ),
-        (
-            "/outbounds/0/settings/multiplex",
-            json!({"hrayNoUdpMux": true}),
-            "does not support multiplex",
+            json!({"xudpMaxInnerConns": 1, "hrayNoUdpMux": true}),
+            "cannot be combined",
         ),
     ] {
         let mut config = config.clone();
@@ -686,7 +955,8 @@ fn vision_validates_json_and_proto_flow_seed_and_multiplex() {
         let actual = error(config);
         assert!(actual.contains(expected), "{pointer}: {actual}");
     }
-    config["outbounds"][0]["settings"]["multiplex"] = json!({"maxInnerConns": 0});
+    config["outbounds"][0]["settings"]["multiplex"] =
+        json!({"maxInnerConns": 2, "xudpMaxInnerConns": 3});
     let mut built = build_config_with_env(&ConfigValue::Json(config))
         .unwrap()
         .config;

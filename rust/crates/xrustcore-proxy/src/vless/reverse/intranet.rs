@@ -11,7 +11,7 @@ use std::{
 
 use async_trait::async_trait;
 use tokio::{
-    io::{AsyncRead, AsyncWriteExt, copy, split},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, copy, split},
     sync::mpsc,
     task::{JoinHandle, JoinSet},
 };
@@ -20,6 +20,11 @@ use xrustcore_net::{Address, Destination, Network};
 use xrustcore_proto::xray::app::proxyman::SniffingConfig;
 use xrustcore_proto::xray::proxy::vless::Reverse;
 
+use super::super::{
+    RequestCommand, VlessClientConfig, VlessStream,
+    client::{read_response_header, request_wire, wrap_tcp_flow, write_request},
+    vision::Flow,
+};
 use super::{
     INTERNAL_DOMAIN, ReverseError,
     control::{control_is_active, decode_control},
@@ -236,17 +241,8 @@ impl IntranetConfig {
                 "reverse public server must be a TCP destination".into(),
             ));
         }
-        if self
-            .client
-            .user
-            .flow
-            .as_deref()
-            .is_some_and(|flow| !flow.is_empty())
-        {
-            return Err(ReverseError::Config(
-                "VLESS reverse does not support a non-empty flow".into(),
-            ));
-        }
+        Flow::parse_outbound(self.client.user.flow.as_deref().unwrap_or(""))
+            .map_err(|error| ReverseError::Config(error.to_string()))?;
         Ok(())
     }
 
@@ -480,13 +476,56 @@ where
         .await
 }
 
+/// Opens a VLESS Rvs carrier on an already established outer stream.
+///
+/// With Vision, the request and a long empty Continue block are flushed
+/// together before waiting for the public portal's response.
+pub async fn connect_vless_reverse<S>(
+    mut stream: S,
+    config: &VlessClientConfig,
+) -> Result<VlessStream<S>, ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let flow = Flow::parse_outbound(config.user.flow.as_deref().unwrap_or(""))
+        .map_err(|_| ProxyError::Unsupported("VLESS flow"))?;
+    let header = request_wire(config, flow, RequestCommand::Rvs, rvs_destination())?;
+    if !flow.is_vision() {
+        write_request(&mut stream, config.handshake_timeout, &header).await?;
+    }
+    let mut stream = wrap_tcp_flow(stream, config, flow);
+    if let VlessStream::Vision(vision) = &mut stream {
+        vision.buffer_request_header(&header);
+        crate::timed(
+            config.handshake_timeout,
+            "VLESS Vision initial padding",
+            async {
+                vision.write_empty_padding().await?;
+                Ok(())
+            },
+        )
+        .await?;
+    }
+    let raw = match &mut stream {
+        VlessStream::Plain(raw) => raw,
+        VlessStream::Vision(vision) => vision.get_mut(),
+    };
+    crate::timed(
+        config.handshake_timeout,
+        "VLESS response",
+        read_response_header(raw),
+    )
+    .await?;
+    Ok(stream)
+}
+
 async fn open_intranet_carrier(
     connector: Arc<dyn Connector>,
     dispatcher: Arc<dyn IntranetDispatcher>,
     config: &IntranetConfig,
     cancel: &CancellationToken,
 ) -> Result<IntranetCarrier, ProxyError> {
-    let mut stream = tokio::select! {
+    let stream = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(ReverseError::Closed("cancelled".into()).into()),
         result = crate::timed(
@@ -496,39 +535,11 @@ async fn open_intranet_carrier(
         ) => result?,
     };
 
-    let header = super::super::RequestHeader {
-        version: super::super::VLESS_VERSION,
-        uuid: config.client.user.id,
-        addons: super::super::Addons::default(),
-        command: super::super::RequestCommand::Rvs,
-        destination: rvs_destination(),
+    let stream = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(ReverseError::Closed("cancelled".into()).into()),
+        result = connect_vless_reverse(stream, &config.client) => result?,
     };
-    let mut request_wire = Vec::new();
-    super::super::encode_request_header(&header, &mut request_wire)?;
-
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(ReverseError::Closed("cancelled".into()).into()),
-        result = crate::timed(
-            config.client.handshake_timeout,
-            "VLESS request",
-            async {
-                stream.write_all(&request_wire).await?;
-                stream.flush().await?;
-                Ok::<(), ProxyError>(())
-            },
-        ) => result?,
-    }
-
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(ReverseError::Closed("cancelled".into()).into()),
-        result = crate::timed(
-            config.client.handshake_timeout,
-            "VLESS response",
-            super::super::client::read_response_header(&mut stream),
-        ) => result?,
-    }
 
     let carrier_config = config.carrier_config();
     let idle_timeout = carrier_config

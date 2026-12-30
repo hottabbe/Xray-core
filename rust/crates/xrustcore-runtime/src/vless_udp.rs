@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     io,
     net::SocketAddr,
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, OnceLock, atomic::Ordering},
     time::Duration,
 };
 
@@ -19,7 +19,10 @@ use xrustcore_net::{Address, Destination};
 use xrustcore_proxy::{
     ProxyError,
     udp::{UdpConnector, UdpSession},
-    vless::{MAX_UDP_PAYLOAD, VlessUdpStream},
+    vless::{
+        MAX_UDP_PAYLOAD, VlessUdpStream,
+        xudp::{XudpHalves, XudpReader, XudpWriter},
+    },
     vmess::{OptimisticVmessMuxClient, VmessPacketReader, VmessPacketWriter, VmessUdpStream},
 };
 
@@ -31,6 +34,35 @@ const MAX_FLOWS_PER_CARRIER: usize = 1024;
 const PACKET_QUEUE: usize = 8;
 
 pub(crate) const XTLS_UDP443_REJECTED: &str = "XTLS rejected UDP/443 traffic";
+
+pub(crate) fn xudp_base_key(env: &xrustcore_util::PlatformEnv) -> Result<[u8; 32], &'static str> {
+    if let Some(value) = env.get_os("xray.xudp.basekey")
+        && !value.is_empty()
+    {
+        return data_encoding::BASE64URL_NOPAD
+            .decode(value.as_encoded_bytes())
+            .ok()
+            .and_then(|key| key.try_into().ok())
+            .ok_or("xray.xudp.basekey must encode 32 bytes");
+    }
+    static BASE_KEY: OnceLock<Option<[u8; 32]>> = OnceLock::new();
+    BASE_KEY
+        .get_or_init(|| {
+            ring::rand::generate::<[u8; 32]>(&ring::rand::SystemRandom::new())
+                .ok()
+                .map(ring::rand::Random::expose)
+        })
+        .ok_or("failed to generate an XUDP base key")
+}
+
+pub(crate) fn xudp_global_id(name: &str, source: SocketAddr, key: &[u8; 32]) -> [u8; 8] {
+    let mut id = [0; 8];
+    if matches!(name, "dokodemo-door" | "socks" | "shadowsocks" | "tun") {
+        let hash = blake3::keyed_hash(key, format!("udp:{source}").as_bytes());
+        id.copy_from_slice(&hash.as_bytes()[..8]);
+    }
+    id
+}
 
 /// Retain the inbound association while it drains, without a carrier or
 /// replies. Ingresses with a shorter idle policy can release it sooner.
@@ -83,6 +115,10 @@ enum UdpLink {
     Vless {
         reader: Mutex<VlessUdpStream<ReadHalf<BoxStream>>>,
         writer: Mutex<VlessUdpStream<WriteHalf<BoxStream>>>,
+    },
+    Xudp {
+        reader: Mutex<XudpReader<ReadHalf<BoxStream>>>,
+        writer: Mutex<XudpWriter<WriteHalf<BoxStream>>>,
     },
     Vmess {
         reader: Mutex<VmessPacketReader<ReadHalf<BoxStream>>>,
@@ -138,6 +174,22 @@ impl TunnelUdp {
         }
     }
 
+    pub(crate) fn vless_xudp(
+        (reader, writer): XudpHalves,
+        target: Destination,
+        traffic: Traffic,
+    ) -> Self {
+        Self {
+            link: UdpLink::Xudp {
+                reader: Mutex::new(reader),
+                writer: Mutex::new(writer),
+            },
+            target,
+            traffic,
+            flow: None,
+        }
+    }
+
     pub(crate) fn vmess(
         stream: VmessUdpStream<BoxStream>,
         target: Destination,
@@ -167,7 +219,7 @@ impl TunnelUdp {
 impl UdpSession for TunnelUdp {
     async fn send(&self, payload: &[u8]) -> Result<(), ProxyError> {
         let limit = match &self.link {
-            UdpLink::Mux { .. } => xrustcore_mux::MAX_XUDP_PAYLOAD,
+            UdpLink::Mux { .. } | UdpLink::Xudp { .. } => xrustcore_mux::MAX_XUDP_PAYLOAD,
             UdpLink::Vless { .. } => MAX_UDP_PAYLOAD,
             UdpLink::Vmess { max_payload, .. } => *max_payload,
         };
@@ -178,6 +230,9 @@ impl UdpSession for TunnelUdp {
         match &self.link {
             UdpLink::Mux { socket, .. } => socket.send_to(self.target.clone(), payload).await?,
             UdpLink::Vless { writer, .. } => writer.lock().await.send_packet(payload).await?,
+            UdpLink::Xudp { writer, .. } => {
+                writer.lock().await.send_to(&self.target, payload).await?
+            }
             UdpLink::Vmess { writer, .. } => writer.lock().await.send_packet(payload).await?,
         }
         self.traffic.written(payload.len());
@@ -212,6 +267,7 @@ impl UdpSession for TunnelUdp {
                 buf[..size].copy_from_slice(&payload[..size]);
                 (size, self.target.clone())
             }
+            UdpLink::Xudp { reader, .. } => reader.lock().await.recv_from(buf).await?,
             UdpLink::Vmess { reader, .. } => {
                 let payload = reader.lock().await.recv_packet().await?.ok_or_else(|| {
                     io::Error::new(io::ErrorKind::UnexpectedEof, "VMess UDP session closed")
