@@ -1,0 +1,1120 @@
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, UdpSocket},
+    sync::oneshot,
+    task::{JoinHandle, JoinSet},
+    time::{sleep, timeout},
+};
+use xrustcore_config::{ConfigValue, build_config};
+use xrustcore_proto::{TypedMessage, xray::proxy::tun as tun_proto};
+use xrustcore_runtime::{Runtime, TunFlowAdmission};
+use xrustcore_tun::{
+    Config as StackConfig, MemoryTun, Stack,
+    checksum::{internet_checksum, transport_checksum_v6, verify_checksum, verify_transport_v6},
+    icmp::{
+        ICMP_CODE_PORT_UNREACHABLE, ICMP_DESTINATION_UNREACHABLE, parse_icmp_echo, parse_icmp_error,
+    },
+    ip::{PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP, build_ip_packet, parse_ip_packet},
+    tcp::{TCP_ACK, TCP_SYN, TcpFlags, build_tcp_segment, parse_tcp_segment},
+    udp::{build_udp_datagram, parse_udp_datagram},
+};
+
+const LIMIT: Duration = Duration::from_secs(20);
+
+fn settings() -> Value {
+    json!({
+        "name": "xrtun",
+        "mtu": 1400,
+        "gateway": ["10.0.0.1/24", "fd00::1/64"],
+        "dns": ["192.0.2.53"]
+    })
+}
+
+fn freedom(port: u16) -> Value {
+    json!({
+        "tag": "direct",
+        "protocol": "freedom",
+        "settings": {
+            "redirect": format!("127.0.0.1:{port}"),
+            "firewall": [{"action": "allow"}]
+        }
+    })
+}
+
+fn base_config(settings: Value, outbounds: Value) -> Value {
+    json!({
+        "log": {"loglevel": "none"},
+        "inbounds": [{"tag": "tun", "protocol": "tun", "settings": settings}],
+        "outbounds": outbounds
+    })
+}
+
+async fn pump(from: MemoryTun, to: MemoryTun) {
+    while let Ok(packet) = from.recv_outbound().await {
+        if to.inject(packet).await.is_err() {
+            break;
+        }
+    }
+}
+
+struct Harness {
+    runtime: Runtime,
+    client: Option<Stack>,
+    client_tun: Option<MemoryTun>,
+    runtime_tun: MemoryTun,
+    pumps: Vec<JoinHandle<()>>,
+}
+
+impl Harness {
+    async fn start(config: Value, client_addrs: Vec<IpAddr>) -> Self {
+        Self::start_with(config, client_addrs, 1400, |_| {}).await
+    }
+
+    async fn start_with<F: FnOnce(&Runtime)>(
+        config: Value,
+        client_addrs: Vec<IpAddr>,
+        mtu: usize,
+        configure: F,
+    ) -> Self {
+        let runtime = Runtime::from_config_value(&ConfigValue::Json(config)).unwrap();
+        let runtime_tun = MemoryTun::new(4096);
+        runtime
+            .attach_tun_device("tun", runtime_tun.clone())
+            .unwrap();
+        configure(&runtime);
+        let (client, client_tun, pumps) = if client_addrs.is_empty() {
+            (None, None, Vec::new())
+        } else {
+            let client_tun = MemoryTun::new(4096);
+            let mut stack = StackConfig::local()
+                .mtu(mtu)
+                .seed(0x2222_3333)
+                .idle_timeout(None);
+            for address in client_addrs {
+                stack = stack.address(address);
+            }
+            let client = Stack::start(stack, client_tun.clone()).unwrap();
+            let pumps = vec![
+                tokio::spawn(pump(client_tun.clone(), runtime_tun.clone())),
+                tokio::spawn(pump(runtime_tun.clone(), client_tun.clone())),
+            ];
+            (Some(client), Some(client_tun), pumps)
+        };
+        runtime.start().await.unwrap();
+        assert!(runtime.local_addrs().is_empty());
+        Self {
+            runtime,
+            client,
+            client_tun,
+            runtime_tun,
+            pumps,
+        }
+    }
+
+    fn client(&self) -> &Stack {
+        self.client.as_ref().unwrap()
+    }
+
+    async fn stop(self) {
+        timeout(LIMIT, self.runtime.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+        for pump in &self.pumps {
+            pump.abort();
+        }
+        if let Some(client) = &self.client {
+            timeout(LIMIT, client.close()).await.unwrap();
+        }
+        for pump in self.pumps {
+            let _ = pump.await;
+        }
+        if let Some(tun) = &self.client_tun {
+            tun.close();
+        }
+        self.runtime_tun.close();
+    }
+}
+
+fn spawn_echo(listener: TcpListener) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tasks = JoinSet::new();
+        loop {
+            tokio::select! {
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break };
+                    tasks.spawn(async move {
+                        let (mut reader, mut writer) = stream.split();
+                        let _ = tokio::io::copy(&mut reader, &mut writer).await;
+                        let _ = writer.shutdown().await;
+                    });
+                }
+            }
+        }
+    })
+}
+
+fn spawn_immediate_echo(listener: TcpListener) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 4096];
+                loop {
+                    match stream.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(size) => {
+                            if stream.write_all(&buffer[..size]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = stream.shutdown().await;
+            });
+        }
+    })
+}
+
+fn spawn_udp_echo(socket: UdpSocket) -> JoinHandle<()> {
+    let counter = Arc::new(Mutex::new(0usize));
+    spawn_udp_echo_counted(socket, counter)
+}
+
+fn spawn_udp_echo_counted(socket: UdpSocket, counter: Arc<Mutex<usize>>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut buffer = vec![0u8; 65_535];
+        loop {
+            let Ok((size, peer)) = socket.recv_from(&mut buffer).await else {
+                break;
+            };
+            *counter.lock().unwrap() += 1;
+            let _ = socket.send_to(&buffer[..size], peer).await;
+        }
+    })
+}
+
+async fn tcp_echo_roundtrip(client: &Stack, target: SocketAddr, payload: &[u8]) -> Vec<u8> {
+    let mut stream = timeout(LIMIT, client.dial_tcp(target))
+        .await
+        .unwrap()
+        .unwrap();
+    stream.write_all(payload).await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut response = Vec::new();
+    timeout(LIMIT, stream.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    response
+}
+
+fn raw_udp(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Vec<u8> {
+    let datagram = build_udp_datagram(src.ip(), dst.ip(), src.port(), dst.port(), payload).unwrap();
+    build_ip_packet(src.ip(), dst.ip(), PROTO_UDP, &datagram).unwrap()
+}
+
+fn raw_tcp(
+    src: SocketAddr,
+    dst: SocketAddr,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+) -> Vec<u8> {
+    let segment = build_tcp_segment(
+        src.ip(),
+        dst.ip(),
+        src.port(),
+        dst.port(),
+        seq,
+        ack,
+        TcpFlags(flags),
+        65_535,
+        &[],
+        payload,
+    )
+    .unwrap();
+    build_ip_packet(src.ip(), dst.ip(), PROTO_TCP, &segment).unwrap()
+}
+
+fn raw_icmp_echo(src: IpAddr, dst: IpAddr, id: u16, seq: u16, payload: &[u8]) -> Vec<u8> {
+    let (protocol, request) = if src.is_ipv6() {
+        (PROTO_ICMPV6, 128u8)
+    } else {
+        (PROTO_ICMP, 8u8)
+    };
+    let mut message = vec![request, 0, 0, 0];
+    message.extend_from_slice(&id.to_be_bytes());
+    message.extend_from_slice(&seq.to_be_bytes());
+    message.extend_from_slice(payload);
+    let checksum = match (src, dst) {
+        (IpAddr::V4(_), IpAddr::V4(_)) if protocol == PROTO_ICMP => internet_checksum(&message),
+        (IpAddr::V6(src), IpAddr::V6(dst)) => transport_checksum_v6(src, dst, protocol, &message),
+        _ => unreachable!(),
+    };
+    message[2..4].copy_from_slice(&checksum.to_be_bytes());
+    build_ip_packet(src, dst, protocol, &message).unwrap()
+}
+
+#[test]
+fn config_validation_and_protocol_tun_accepted_before_start() {
+    let valid = base_config(settings(), json!([freedom(9)]));
+    Runtime::from_config_value(&ConfigValue::Json(valid.clone())).unwrap();
+
+    // Minimal/empty settings are accepted by Go's Build defaults.
+    Runtime::from_config_value(&ConfigValue::Json(base_config(
+        json!({}),
+        json!([{"protocol": "blackhole"}]),
+    )))
+    .unwrap();
+
+    for bad in [
+        base_config(json!({"mtu": 67}), json!([{"protocol": "blackhole"}])),
+        base_config(
+            json!({"gateway": ["10.0.0.1"]}),
+            json!([{"protocol": "blackhole"}]),
+        ),
+        base_config(
+            json!({"dns": ["not-an-ip"]}),
+            json!([{"protocol": "blackhole"}]),
+        ),
+        base_config(
+            json!({"autoSystemRoutingTable": ["0.0.0.0/33"]}),
+            json!([{"protocol": "blackhole"}]),
+        ),
+        base_config(
+            json!({"name": "this-name-is-too-long"}),
+            json!([{"protocol": "blackhole"}]),
+        ),
+        base_config(
+            json!({"guid": "bad-guid"}),
+            json!([{"protocol": "blackhole"}]),
+        ),
+        base_config(json!("not-an-object"), json!([{"protocol": "blackhole"}])),
+    ] {
+        assert!(Runtime::from_config_value(&ConfigValue::Json(bad)).is_err());
+    }
+
+    // Raw protobuf configs bypass the JSON schema and are validated by runtime.
+    let built = build_config(&ConfigValue::Json(valid)).unwrap();
+    Runtime::from_proto(&built).unwrap();
+    let mut invalid = built.clone();
+    let mut raw = invalid.inbound[0]
+        .proxy_settings
+        .clone()
+        .unwrap()
+        .unpack::<tun_proto::Config>()
+        .unwrap();
+    raw.mtu = 10;
+    invalid.inbound[0].proxy_settings = Some(TypedMessage::pack(&raw));
+    assert!(Runtime::from_proto(&invalid).is_err());
+
+    let mut invalid = built.clone();
+    let mut raw = invalid.inbound[0]
+        .proxy_settings
+        .clone()
+        .unwrap()
+        .unpack::<tun_proto::Config>()
+        .unwrap();
+    raw.gateway = vec!["10.0.0.1".into()];
+    invalid.inbound[0].proxy_settings = Some(TypedMessage::pack(&raw));
+    assert!(Runtime::from_proto(&invalid).is_err());
+
+    let mut invalid = built;
+    let mut raw = invalid.inbound[0]
+        .proxy_settings
+        .clone()
+        .unwrap()
+        .unpack::<tun_proto::Config>()
+        .unwrap();
+    raw.dns = vec!["dns.example".into()];
+    invalid.inbound[0].proxy_settings = Some(TypedMessage::pack(&raw));
+    assert!(Runtime::from_proto(&invalid).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tcp_e2e_large_parallel_half_close_rst_ipv6() {
+    timeout(LIMIT, async {
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let echo_task = spawn_echo(echo);
+
+        let rst_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rst_addr = rst_listener.local_addr().unwrap();
+        let (rst_accepted_tx, rst_accepted_rx) = oneshot::channel();
+        let rst_task = tokio::spawn(async move {
+            let (mut stream, _) = rst_listener.accept().await.unwrap();
+            let _ = rst_accepted_tx.send(());
+            let mut byte = [0u8; 1];
+            let _ = timeout(Duration::from_secs(5), stream.read(&mut byte)).await;
+        });
+
+        let half_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let half_addr = half_listener.local_addr().unwrap();
+        let half_task = tokio::spawn(async move {
+            let (mut stream, _) = half_listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            stream.read_to_end(&mut request).await.unwrap();
+            assert_eq!(request, b"request".as_slice());
+            stream.write_all(b"response").await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+
+        let mut config = base_config(
+            json!({
+                "name": "xrtun",
+                "mtu": 1200,
+                "gateway": ["10.0.0.1/24", "fd00::1/64"]
+            }),
+            json!([
+                freedom(echo_addr.port()),
+                {
+                    "tag": "rst",
+                    "protocol": "freedom",
+                    "settings": {
+                        "redirect": rst_addr.to_string(),
+                        "firewall": [{"action": "allow"}]
+                    }
+                },
+                {
+                    "tag": "half",
+                    "protocol": "freedom",
+                    "settings": {
+                        "redirect": half_addr.to_string(),
+                        "firewall": [{"action": "allow"}]
+                    }
+                }
+            ]),
+        );
+        config["routing"] = json!({"rules": [
+            {"port": "82", "outboundTag": "rst"},
+            {"port": "83", "outboundTag": "half"}
+        ]});
+        let harness = Harness::start(
+            config,
+            vec![
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                "fd00::2".parse().unwrap(),
+            ],
+        )
+        .await;
+        let client = harness.client();
+        let target: SocketAddr = "203.0.113.10:80".parse().unwrap();
+
+        assert_eq!(
+            tcp_echo_roundtrip(client, target, b"hello tun").await,
+            b"hello tun".as_slice()
+        );
+
+        // Large transfer with MTU 1200 on both sides and an echo server that
+        // reads to EOF before replying (half-close in both directions).
+        let large: Vec<u8> = (0..384 * 1024).map(|i| (i % 251) as u8).collect();
+        let response = tcp_echo_roundtrip(client, target, &large).await;
+        assert_eq!(response.len(), large.len());
+        assert!(response == large, "large echo mismatch");
+
+        // Several parallel TCP connections through one TUN handler.
+        let mut tasks = JoinSet::new();
+        for id in 0..4usize {
+            let client = client.clone();
+            tasks.spawn(async move {
+                let payload: Vec<u8> = (0..64 * 1024)
+                    .map(|i| ((i + id * 17) % 251) as u8)
+                    .collect();
+                let response = tcp_echo_roundtrip(&client, target, &payload).await;
+                assert!(response == payload, "parallel echo {id} mismatch");
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+
+        // Server waits for client FIN, then sends its response and closes.
+        let half_target: SocketAddr = "203.0.113.10:83".parse().unwrap();
+        let mut stream = timeout(LIMIT, client.dial_tcp(half_target))
+            .await
+            .unwrap()
+            .unwrap();
+        stream.write_all(b"request").await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut response = Vec::new();
+        timeout(LIMIT, stream.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response, b"response".as_slice());
+        timeout(LIMIT, half_task).await.unwrap().unwrap();
+
+        // IPv6 target through the same TUN inbound.
+        let v6_target: SocketAddr = "[2001:db8::9]:80".parse().unwrap();
+        assert_eq!(
+            tcp_echo_roundtrip(client, v6_target, b"hello ipv6").await,
+            b"hello ipv6".as_slice()
+        );
+
+        // Aborting a TUN TCP stream sends RST and closes the outbound relay.
+        let rst_target: SocketAddr = "203.0.113.10:82".parse().unwrap();
+        let rst_stream = timeout(LIMIT, client.dial_tcp(rst_target))
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(2), rst_accepted_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        rst_stream.abort();
+        drop(rst_stream);
+        timeout(Duration::from_secs(5), rst_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tcp_echo_roundtrip(client, target, b"still alive").await,
+            b"still alive".as_slice()
+        );
+
+        harness.stop().await;
+        echo_task.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn udp_full_cone_multiple_destinations_and_stats() {
+    timeout(LIMIT, async {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_addr = udp.local_addr().unwrap();
+        let udp_task = spawn_udp_echo(udp);
+        let mut config = base_config(settings(), json!([freedom(udp_addr.port())]));
+        config["stats"] = json!({});
+        config["policy"] = json!({
+            "system": {
+                "statsInboundUplink": true,
+                "statsInboundDownlink": true,
+                "statsOutboundUplink": true,
+                "statsOutboundDownlink": true
+            }
+        });
+        let harness = Harness::start_with(
+            config,
+            vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))],
+            1400,
+            |_| {},
+        )
+        .await;
+        let client = harness.client();
+        let socket = client.dial_udp().await.unwrap();
+        let targets = [
+            "203.0.113.10:53".parse::<SocketAddr>().unwrap(),
+            "203.0.113.20:54".parse::<SocketAddr>().unwrap(),
+            "203.0.113.21:55".parse::<SocketAddr>().unwrap(),
+        ];
+        let payloads: [Vec<u8>; 3] = [vec![1u8; 64], vec![2u8; 32], vec![3u8; 48]];
+        let mut total = 0usize;
+        for (target, payload) in targets.iter().zip(&payloads) {
+            assert_eq!(
+                socket.send_to(payload, *target).await.unwrap(),
+                payload.len()
+            );
+            let (reply, from) = timeout(Duration::from_secs(5), socket.recv_from())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(from, *target);
+            assert_eq!(&reply, payload);
+            total += payload.len();
+        }
+        let stats = harness.runtime.stats().unwrap().snapshot();
+        assert_eq!(stats["inbound>>>tun>>>traffic>>>uplink"], total as i64);
+        assert_eq!(stats["inbound>>>tun>>>traffic>>>downlink"], total as i64);
+        assert_eq!(stats["outbound>>>direct>>>traffic>>>uplink"], total as i64);
+        assert_eq!(
+            stats["outbound>>>direct>>>traffic>>>downlink"],
+            total as i64
+        );
+        drop(socket);
+        harness.stop().await;
+        udp_task.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sniffing_routing_user_level_and_flow_admission() {
+    timeout(LIMIT, async {
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let echo_task = spawn_immediate_echo(echo);
+        let mut config = base_config(
+            settings(),
+            json!([freedom(echo_addr.port()), {"tag": "blocked", "protocol": "blackhole"}]),
+        );
+        config["inbounds"][0]["settings"]["userLevel"] = json!(7);
+        config["inbounds"][0]["sniffing"] = json!({
+            "enabled": true,
+            "destOverride": ["http"]
+        });
+        config["routing"] = json!({"rules": [
+            {"domain": ["full:blocked.test"], "outboundTag": "blocked"},
+            {"port": "81", "outboundTag": "blocked"}
+        ]});
+        let harness = Harness::start_with(
+            config,
+            vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))],
+            1400,
+            |_| {},
+        )
+        .await;
+        let client = harness.client();
+        let target: SocketAddr = "203.0.113.20:80".parse().unwrap();
+
+        let blocked = b"GET / HTTP/1.1\r\nHost: blocked.test\r\n\r\n";
+        let mut stream = timeout(LIMIT, client.dial_tcp(target))
+            .await
+            .unwrap()
+            .unwrap();
+        stream.write_all(blocked).await.unwrap();
+        let _ = stream.shutdown().await;
+        let mut response = Vec::new();
+        let _ = timeout(Duration::from_secs(2), stream.read_to_end(&mut response)).await;
+        assert_ne!(response, blocked.as_slice());
+
+        let allowed = b"GET / HTTP/1.1\r\nHost: allowed.test\r\n\r\n";
+        assert_eq!(
+            tcp_echo_roundtrip(client, target, allowed).await,
+            allowed.as_slice()
+        );
+
+        // The port rule matches before/independent of HTTP sniffing.
+        let port81: SocketAddr = "203.0.113.20:81".parse().unwrap();
+        let mut stream = timeout(LIMIT, client.dial_tcp(port81))
+            .await
+            .unwrap()
+            .unwrap();
+        stream.write_all(allowed).await.unwrap();
+        let _ = stream.shutdown().await;
+        let mut response = Vec::new();
+        let _ = timeout(Duration::from_secs(2), stream.read_to_end(&mut response)).await;
+        assert_ne!(response, allowed.as_slice());
+
+        harness.stop().await;
+        echo_task.abort();
+
+        // Flow admission is checked before dispatch, can change at runtime,
+        // and only applies to its own handler.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener_addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<(SocketAddr, SocketAddr)>::new()));
+        let allow = Arc::new(AtomicBool::new(false));
+        let seen_cb = seen.clone();
+        let allow_cb = allow.clone();
+        let admission: TunFlowAdmission = Arc::new(move |source, destination| {
+            seen_cb.lock().unwrap().push((source, destination));
+            allow_cb.load(Ordering::SeqCst)
+        });
+        let config = base_config(settings(), json!([freedom(listener_addr.port())]));
+        let runtime = Runtime::from_config_value(&ConfigValue::Json(config)).unwrap();
+        runtime
+            .set_tun_flow_admission("tun", Some(admission))
+            .unwrap();
+        let runtime_tun = MemoryTun::new(1024);
+        runtime
+            .attach_tun_device("tun", runtime_tun.clone())
+            .unwrap();
+        runtime.start().await.unwrap();
+        let client_tun = MemoryTun::new(4096);
+        let client = Stack::start(
+            StackConfig::local()
+                .address(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)))
+                .seed(7)
+                .idle_timeout(None),
+            client_tun.clone(),
+        )
+        .unwrap();
+        let p1 = tokio::spawn(pump(client_tun.clone(), runtime_tun.clone()));
+        let p2 = tokio::spawn(pump(runtime_tun.clone(), client_tun.clone()));
+        let target: SocketAddr = "203.0.113.10:80".parse().unwrap();
+        let _ = timeout(Duration::from_secs(2), client.dial_tcp(target)).await;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while seen.lock().unwrap().is_empty() && Instant::now() < deadline {
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            timeout(Duration::from_millis(150), listener.accept())
+                .await
+                .is_err(),
+            "denied flow reached outbound"
+        );
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].1, target);
+            assert_eq!(seen[0].0.ip(), IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
+            assert!(seen[0].0.port() >= 1024);
+        }
+        allow.store(true, Ordering::SeqCst);
+        let echo_task = spawn_immediate_echo(listener);
+        assert_eq!(
+            tcp_echo_roundtrip(&client, target, b"admitted").await,
+            b"admitted".as_slice()
+        );
+        runtime.set_tun_flow_admission("tun", None).unwrap();
+        runtime.shutdown().await.unwrap();
+        p1.abort();
+        p2.abort();
+        client.close().await;
+        client_tun.close();
+        runtime_tun.close();
+        echo_task.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn icmp_echo_and_hray_reject_udp443() {
+    timeout(LIMIT, async {
+        // Enabled through the Go flag name.
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_addr = udp.local_addr().unwrap();
+        let udp_count = Arc::new(Mutex::new(0usize));
+        let udp_task = spawn_udp_echo_counted(udp, udp_count.clone());
+        let config = {
+            let mut config = base_config(settings(), json!([freedom(udp_addr.port())]));
+            config["env"] = json!({"hray.icmp.reject443": "true"});
+            config
+        };
+        let harness = Harness::start(config, vec![]).await;
+        let src: SocketAddr = "10.0.0.2:12345".parse().unwrap();
+        let dst: SocketAddr = "203.0.113.10:443".parse().unwrap();
+        harness
+            .runtime_tun
+            .inject(raw_udp(src, dst, b"quic-ish"))
+            .await
+            .unwrap();
+        let out = timeout(Duration::from_secs(2), harness.runtime_tun.recv_outbound())
+            .await
+            .unwrap()
+            .unwrap();
+        let ip = parse_ip_packet(&out).unwrap();
+        assert_eq!(ip.version, 4);
+        assert_eq!(ip.protocol, PROTO_ICMP);
+        assert_eq!(ip.source, dst.ip());
+        assert_eq!(ip.destination, src.ip());
+        assert!(verify_checksum(ip.payload));
+        let error = parse_icmp_error(ip.payload, false).unwrap();
+        assert_eq!(
+            (error.icmp_type, error.code),
+            (ICMP_DESTINATION_UNREACHABLE, ICMP_CODE_PORT_UNREACHABLE)
+        );
+        assert_eq!(&error.quoted[12..16], &[10, 0, 0, 2]);
+        assert_eq!(&error.quoted[16..20], &[203, 0, 113, 10]);
+        assert_eq!(
+            u16::from_be_bytes([error.quoted[20], error.quoted[21]]),
+            12345
+        );
+        assert_eq!(
+            u16::from_be_bytes([error.quoted[22], error.quoted[23]]),
+            443
+        );
+        sleep(Duration::from_millis(80)).await;
+        assert_eq!(*udp_count.lock().unwrap(), 0);
+
+        // ICMPv4 echo reply.
+        let echo_src: IpAddr = "10.0.0.2".parse().unwrap();
+        let echo_dst: IpAddr = "203.0.113.5".parse().unwrap();
+        harness
+            .runtime_tun
+            .inject(raw_icmp_echo(echo_src, echo_dst, 0x1234, 7, b"ping-v4"))
+            .await
+            .unwrap();
+        let out = timeout(Duration::from_secs(2), harness.runtime_tun.recv_outbound())
+            .await
+            .unwrap()
+            .unwrap();
+        let ip = parse_ip_packet(&out).unwrap();
+        assert_eq!(ip.protocol, PROTO_ICMP);
+        assert_eq!(ip.source, echo_dst);
+        assert_eq!(ip.destination, echo_src);
+        assert!(verify_checksum(ip.payload));
+        let echo = parse_icmp_echo(ip.payload, false).unwrap().unwrap();
+        assert!(echo.reply);
+        assert_eq!(echo.identifier, 0x1234);
+        assert_eq!(echo.sequence, 7);
+        assert_eq!(echo.payload, b"ping-v4".as_slice());
+
+        // Hray rejects UDP/443 only: TCP SYN to port 443 is accepted and
+        // answered by the stack.
+        let tcp_src: SocketAddr = "10.0.0.2:23456".parse().unwrap();
+        let tcp_dst: SocketAddr = "203.0.113.10:443".parse().unwrap();
+        harness
+            .runtime_tun
+            .inject(raw_tcp(tcp_src, tcp_dst, 100, 0, TCP_SYN, b""))
+            .await
+            .unwrap();
+        let out = timeout(Duration::from_secs(2), harness.runtime_tun.recv_outbound())
+            .await
+            .unwrap()
+            .unwrap();
+        let ip = parse_ip_packet(&out).unwrap();
+        assert_eq!(ip.protocol, PROTO_TCP);
+        assert_eq!(ip.source, tcp_dst.ip());
+        assert_eq!(ip.destination, tcp_src.ip());
+        let segment = parse_tcp_segment(ip.payload).unwrap();
+        assert_eq!(segment.source_port, 443);
+        assert_eq!(segment.destination_port, 23456);
+        assert_eq!(
+            segment.flags.bits() & (TCP_SYN | TCP_ACK),
+            TCP_SYN | TCP_ACK
+        );
+        harness.stop().await;
+        udp_task.abort();
+
+        // ICMPv6 echo reply.
+        let harness = Harness::start(
+            base_config(settings(), json!([{"protocol": "blackhole"}])),
+            vec![],
+        )
+        .await;
+        let echo_src: IpAddr = "fd00::2".parse().unwrap();
+        let echo_dst: IpAddr = "2001:db8::5".parse().unwrap();
+        harness
+            .runtime_tun
+            .inject(raw_icmp_echo(echo_src, echo_dst, 0xabcd, 9, b"ping-v6"))
+            .await
+            .unwrap();
+        let out = timeout(Duration::from_secs(2), harness.runtime_tun.recv_outbound())
+            .await
+            .unwrap()
+            .unwrap();
+        let ip = parse_ip_packet(&out).unwrap();
+        assert_eq!(ip.protocol, PROTO_ICMPV6);
+        assert_eq!(ip.source, echo_dst);
+        assert_eq!(ip.destination, echo_src);
+        assert!(verify_transport_v6(
+            "2001:db8::5".parse().unwrap(),
+            "fd00::2".parse().unwrap(),
+            PROTO_ICMPV6,
+            ip.payload
+        ));
+        let echo = parse_icmp_echo(ip.payload, true).unwrap().unwrap();
+        assert!(echo.reply);
+        assert_eq!(echo.payload, b"ping-v6".as_slice());
+        harness.stop().await;
+
+        // The xray.hray alias and exact "true" check; a false value lets UDP/443
+        // reach the outbound normally.
+        for (key, value, reject) in [
+            ("xray.hray.icmp.reject443", "true", true),
+            ("hray.icmp.reject443", "false", false),
+        ] {
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let udp_addr = udp.local_addr().unwrap();
+            let udp_count = Arc::new(Mutex::new(0usize));
+            let udp_task = spawn_udp_echo_counted(udp, udp_count.clone());
+            let mut config = base_config(settings(), json!([freedom(udp_addr.port())]));
+            config["env"] = json!({key: value});
+            let harness = Harness::start(config, vec![]).await;
+            harness
+                .runtime_tun
+                .inject(raw_udp(src, dst, b"quic-ish"))
+                .await
+                .unwrap();
+            let out = timeout(Duration::from_secs(2), harness.runtime_tun.recv_outbound())
+                .await
+                .unwrap()
+                .unwrap();
+            let ip = parse_ip_packet(&out).unwrap();
+            if reject {
+                assert_eq!(ip.protocol, PROTO_ICMP);
+                let error = parse_icmp_error(ip.payload, false).unwrap();
+                assert_eq!((error.icmp_type, error.code), (3, 3));
+                sleep(Duration::from_millis(80)).await;
+                assert_eq!(*udp_count.lock().unwrap(), 0);
+            } else {
+                assert_eq!(ip.protocol, PROTO_UDP);
+                let datagram = parse_udp_datagram(ip.payload).unwrap();
+                assert_eq!(datagram.source_port, 443);
+                assert_eq!(datagram.destination_port, 12345);
+                assert_eq!(datagram.payload, b"quic-ish".as_slice());
+                assert_eq!(*udp_count.lock().unwrap(), 1);
+            }
+            harness.stop().await;
+            udp_task.abort();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hray_uplink_pacing_is_wired_through_tun_env() {
+    timeout(LIMIT, async {
+        for key in ["hray.uplink.kibps", "xray.hray.uplink.kibps"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let payload: Vec<u8> = (0..16 * 1024).map(|i| (i % 251) as u8).collect();
+            let expected = payload.clone();
+            let (ready_tx, ready_rx) = oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = ready_tx.send(());
+                let started = Instant::now();
+                let mut received = vec![0u8; expected.len()];
+                stream.read_exact(&mut received).await.unwrap();
+                let elapsed = started.elapsed();
+                assert!(received == expected);
+                stream.write_all(&received).await.unwrap();
+                stream.shutdown().await.unwrap();
+                elapsed
+            });
+            let mut config = base_config(settings(), json!([freedom(addr.port())]));
+            config["env"] = json!({key: "64"});
+            let harness = Harness::start_with(
+                config,
+                vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))],
+                1400,
+                |_| {},
+            )
+            .await;
+            let client = harness.client();
+            let target: SocketAddr = "203.0.113.10:80".parse().unwrap();
+            let mut stream = timeout(LIMIT, client.dial_tcp(target))
+                .await
+                .unwrap()
+                .unwrap();
+            timeout(Duration::from_secs(5), ready_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            stream.write_all(&payload).await.unwrap();
+            stream.shutdown().await.unwrap();
+            let elapsed = timeout(LIMIT, server).await.unwrap().unwrap();
+            let mut reply = Vec::new();
+            timeout(LIMIT, stream.read_to_end(&mut reply))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply, payload);
+            // 16 KiB at 64 KiB/s with an 8 KiB burst needs ~125 ms.
+            assert!(
+                elapsed >= Duration::from_millis(100),
+                "{key}: 16 KiB passed pacing in {elapsed:?}"
+            );
+            harness.stop().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn policy_idle_shutdown_rollback_and_tun_fd_error() {
+    timeout(LIMIT, async {
+        // Policy connectionIdle for the TUN user level closes an idle flow.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = accepted_tx.send(());
+            let mut buffer = [0u8; 16];
+            let _ = timeout(Duration::from_secs(5), stream.read(&mut buffer)).await;
+        });
+        let mut config = base_config(
+            json!({
+                "name": "xrtun",
+                "mtu": 1400,
+                "gateway": ["10.0.0.1/24"],
+                "userLevel": 5
+            }),
+            json!([freedom(addr.port())]),
+        );
+        config["policy"] = json!({"levels": {"5": {"connIdle": 1}}});
+        let harness = Harness::start_with(
+            config,
+            vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))],
+            1400,
+            |_| {},
+        )
+        .await;
+        let client = harness.client();
+        let target: SocketAddr = "203.0.113.10:80".parse().unwrap();
+        let mut stream = timeout(LIMIT, client.dial_tcp(target))
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(2), accepted_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let started = Instant::now();
+        let mut byte = [0u8; 1];
+        let result = timeout(Duration::from_secs(4), stream.read(&mut byte))
+            .await
+            .expect("idle TUN connection was not closed");
+        assert!(
+            matches!(result, Ok(0) | Err(_)),
+            "unexpected idle read result: {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "idle timeout took too long"
+        );
+        harness.stop().await;
+        timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Rollback after a later inbound fails to bind closes the TUN stack
+        // and device, and leaves no local addresses.
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let occupied_port = occupied.local_addr().unwrap().port();
+        let mut config = base_config(settings(), json!([{"protocol": "blackhole"}]));
+        config["inbounds"].as_array_mut().unwrap().push(json!({
+            "tag": "socks",
+            "protocol": "socks",
+            "listen": "127.0.0.1",
+            "port": occupied_port,
+            "settings": {}
+        }));
+        let runtime = Runtime::from_config_value(&ConfigValue::Json(config)).unwrap();
+        let tun = MemoryTun::new(64);
+        runtime.attach_tun_device("tun", tun.clone()).unwrap();
+        assert!(runtime.start().await.is_err());
+        assert!(tun.is_closed());
+        assert!(runtime.local_addrs().is_empty());
+        drop(occupied);
+
+        // xray.tun.fd is detected and requires the safe descriptor API.
+        let mut config = base_config(settings(), json!([{"protocol": "blackhole"}]));
+        config["env"] = json!({"xray.tun.fd": "99"});
+        let runtime = Runtime::from_config_value(&ConfigValue::Json(config)).unwrap();
+        let error = runtime.start().await.unwrap_err().to_string();
+        assert!(error.contains("xray.tun.fd"), "{error}");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_packets_are_ignored_without_breaking_runtime() {
+    timeout(LIMIT, async {
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let echo_task = spawn_echo(echo);
+        let config = base_config(settings(), json!([freedom(echo_addr.port())]));
+        let harness = Harness::start_with(
+            config,
+            vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))],
+            1400,
+            |_| {},
+        )
+        .await;
+        let target: SocketAddr = "203.0.113.10:80".parse().unwrap();
+        assert_eq!(
+            tcp_echo_roundtrip(harness.client(), target, b"before").await,
+            b"before".as_slice()
+        );
+        for packet in [
+            Vec::new(),
+            vec![0u8],
+            vec![0x45],
+            vec![0x75; 64],
+            vec![
+                0x45, 0, 0, 100, 0, 0, 0, 0, 64, 6, 0, 0, 10, 0, 0, 2, 203, 0, 113, 10,
+            ],
+            {
+                let mut packet = raw_tcp(
+                    "10.0.0.2:1".parse().unwrap(),
+                    "203.0.113.10:80".parse().unwrap(),
+                    1,
+                    0,
+                    TCP_SYN | TCP_ACK,
+                    b"",
+                );
+                packet.truncate(30);
+                packet
+            },
+            {
+                let mut packet = raw_udp(
+                    "10.0.0.2:1".parse().unwrap(),
+                    "203.0.113.10:53".parse().unwrap(),
+                    b"bad",
+                );
+                packet[24..26].copy_from_slice(&0xffffu16.to_be_bytes());
+                packet
+            },
+            vec![0xff; 1500],
+        ] {
+            harness.runtime_tun.inject(packet).await.unwrap();
+        }
+        sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            tcp_echo_roundtrip(harness.client(), target, b"still works").await,
+            b"still works".as_slice()
+        );
+        harness.stop().await;
+        echo_task.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attach_tun_fd_handles_packet_queue_descriptor() {
+    timeout(LIMIT, async {
+        let (peer, sock) = tokio::net::UnixDatagram::pair().unwrap();
+        let sock = sock.into_std().unwrap();
+        let fd: std::os::fd::OwnedFd = sock.into();
+        let config = base_config(settings(), json!([{"protocol": "blackhole"}]));
+        let runtime = Runtime::from_config_value(&ConfigValue::Json(config)).unwrap();
+        runtime.attach_tun_fd("tun", fd).unwrap();
+        runtime.start().await.unwrap();
+        let src: IpAddr = "10.0.0.2".parse().unwrap();
+        let dst: IpAddr = "203.0.113.5".parse().unwrap();
+        peer.send(&raw_icmp_echo(src, dst, 1, 2, b"fd"))
+            .await
+            .unwrap();
+        let mut buffer = vec![0u8; 65_536];
+        let size = timeout(Duration::from_secs(2), peer.recv(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        let ip = parse_ip_packet(&buffer[..size]).unwrap();
+        assert_eq!(ip.protocol, PROTO_ICMP);
+        let echo = parse_icmp_echo(ip.payload, false).unwrap().unwrap();
+        assert!(echo.reply);
+        assert_eq!(echo.payload, b"fd".as_slice());
+        runtime.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires Linux /dev/net/tun and CAP_NET_ADMIN"]
+async fn linux_native_tun_opens_and_closes() {
+    let config = base_config(settings(), json!([{"protocol": "blackhole"}]));
+    let runtime = Runtime::from_config_value(&ConfigValue::Json(config)).unwrap();
+    runtime.start().await.unwrap();
+    assert!(runtime.local_addrs().is_empty());
+    runtime.shutdown().await.unwrap();
+}

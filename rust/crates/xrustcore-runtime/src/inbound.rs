@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     io,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
@@ -80,6 +81,7 @@ pub(crate) enum Protocol {
     Dokodemo(Dokodemo),
     WireGuard(Arc<crate::wireguard::Server>),
     Masque(Arc<MasqueProxyConfig>),
+    Tun(Arc<crate::tun::TunInboundConfig>),
 }
 
 #[derive(Clone)]
@@ -103,7 +105,7 @@ impl Protocol {
             Self::Shadowsocks2022(config) => (config.tcp, config.udp),
             Self::Shadowsocks2022Relay(config) => (config.tcp, config.udp),
             Self::WireGuard(_) => (false, true),
-            Self::Masque(_) => (false, false),
+            Self::Masque(_) | Self::Tun(_) => (false, false),
             _ => (true, false),
         }
     }
@@ -122,6 +124,7 @@ impl Protocol {
             Self::Dokodemo(config) => config.dial_timeout,
             Self::WireGuard(_) => Duration::ZERO,
             Self::Masque(config) => config.handshake_timeout(),
+            Self::Tun(_) => Duration::ZERO,
         }
     }
 }
@@ -167,6 +170,7 @@ impl InboundConfig {
                     Protocol::Dokodemo(_) => "dokodemo-door",
                     Protocol::WireGuard(_) => "wireguard",
                     Protocol::Masque(_) => "masque",
+                    Protocol::Tun(_) => "tun",
                 }
                 .into(),
                 ..Inbound::default()
@@ -183,6 +187,7 @@ enum BoundListener {
     Stream(Box<dyn Listener>),
     Datagram(PacketIo),
     Masque(MasqueServer),
+    Tun(crate::tun::TunBinding),
 }
 
 pub(crate) struct Listeners {
@@ -196,6 +201,7 @@ pub(crate) struct Listeners {
     cancel: CancellationToken,
     addresses: Mutex<Vec<BoundInbound>>,
     tasks: AsyncMutex<JoinSet<ComponentResult>>,
+    tun_attachments: Mutex<HashMap<String, crate::tun::TunAttachment>>,
 }
 
 impl Listeners {
@@ -211,7 +217,53 @@ impl Listeners {
             cancel,
             addresses: Mutex::default(),
             tasks: AsyncMutex::default(),
+            tun_attachments: Mutex::default(),
         }
+    }
+
+    pub(crate) fn attach_tun(
+        &self,
+        tag: &str,
+        attachment: crate::tun::TunAttachment,
+    ) -> SettingsResult<()> {
+        let inbound = self
+            .inbounds
+            .iter()
+            .find(|inbound| inbound.tag == tag)
+            .ok_or_else(|| format!("unknown inbound tag {tag:?}"))?;
+        if !matches!(inbound.protocol.snapshot().as_ref(), Protocol::Tun(_)) {
+            return Err(format!("inbound {tag:?} is not a TUN inbound").into());
+        }
+        let mut attachments = self
+            .tun_attachments
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if attachments.contains_key(tag) {
+            return Err(format!("TUN inbound {tag:?} already has an attached device").into());
+        }
+        attachments.insert(tag.to_owned(), attachment);
+        Ok(())
+    }
+
+    pub(crate) fn set_tun_admission(
+        &self,
+        tag: &str,
+        admission: Option<crate::tun::TunFlowAdmission>,
+    ) -> SettingsResult<()> {
+        let inbound = self
+            .inbounds
+            .iter()
+            .find(|inbound| inbound.tag == tag)
+            .ok_or_else(|| format!("unknown inbound tag {tag:?}"))?;
+        let protocol = inbound.protocol.snapshot();
+        let Protocol::Tun(config) = protocol.as_ref() else {
+            return Err(format!("inbound {tag:?} is not a TUN inbound").into());
+        };
+        *config
+            .admission
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = admission;
+        Ok(())
     }
 
     pub(crate) fn local_addrs(&self) -> Vec<BoundInbound> {
@@ -240,6 +292,16 @@ impl Listeners {
         let mut addresses = Vec::new();
         for inbound in &self.inbounds {
             let protocol = inbound.protocol.snapshot();
+            if let Protocol::Tun(config) = protocol.as_ref() {
+                let attachment = self
+                    .tun_attachments
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .remove(&inbound.tag);
+                let binding = crate::tun::open(&inbound.tag, config, attachment).await?;
+                listeners.push((BoundListener::Tun(binding), inbound.clone()));
+                continue;
+            }
             if matches!(protocol.as_ref(), Protocol::Masque(_)) {
                 let auth: Arc<dyn MasqueAuthenticator> =
                     Arc::new(InboundMasqueAuth::new(inbound.clone()));
@@ -413,6 +475,7 @@ impl Component for Listeners {
                         BoundListener::Stream(listener) => listener.close().await,
                         BoundListener::Masque(listener) => listener.close().await,
                         BoundListener::Datagram(_) => {}
+                        BoundListener::Tun(binding) => binding.close().await,
                     }
                 }
                 return Err(error);
@@ -443,6 +506,15 @@ impl Component for Listeners {
                     }
                     BoundListener::Masque(listener) => {
                         serve_masque(listener, inbound, dispatcher, logger, cancel).await
+                    }
+                    BoundListener::Tun(binding) => {
+                        let protocol = inbound.protocol.snapshot();
+                        let Protocol::Tun(config) = protocol.as_ref() else {
+                            return Err("TUN listener requires a TUN inbound".into());
+                        };
+                        let config = config.clone();
+                        crate::tun::serve(binding, config, inbound, dispatcher, logger, cancel)
+                            .await
                     }
                 }
             });
@@ -770,6 +842,7 @@ async fn serve(
                 Protocol::Masque(_) => Err(ProxyError::Unsupported(
                     "MASQUE inbound listener",
                 )),
+                Protocol::Tun(_) => Err(ProxyError::Unsupported("TUN stream listener")),
             }
         } => result,
     };

@@ -209,12 +209,67 @@ pub(super) fn wireguard(s: Settings, is_client: bool) -> Result<TypedMessage> {
     Ok(TypedMessage::pack(&config))
 }
 
+fn tun_prefix(value: &str, field: &str, local: bool) -> Result<IpAddr> {
+    let bad = || {
+        invalid(format!(
+            "TUN: invalid {field} {value:?}: expected IPv4 or IPv6 CIDR"
+        ))
+    };
+    let (host, bits) = value.split_once('/').ok_or_else(bad)?;
+    if host.is_empty() || bits.is_empty() || !bits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    let ip: IpAddr = host.parse().map_err(|_| bad())?;
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    let bits: u32 = bits.parse().map_err(|_| bad())?;
+    if bits > max {
+        return Err(invalid(format!(
+            "TUN: invalid {field} CIDR {value:?}: prefix length {bits} exceeds {max}"
+        )));
+    }
+    if local && (bits == 0 || ip.is_unspecified() || ip.is_loopback() || ip.is_multicast()) {
+        return Err(invalid(format!(
+            "TUN: invalid {field} address {value:?}: expected a unicast interface address"
+        )));
+    }
+    Ok(ip)
+}
+
+fn tun_interface_name(value: &str, field: &str) -> Result<()> {
+    if value.contains('\0') || value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(invalid(format!(
+            "TUN: invalid {field} {value:?}: control or whitespace characters are not allowed"
+        )));
+    }
+    if cfg!(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd"
+    )) && value.len() > 15
+    {
+        return Err(invalid(format!(
+            "TUN: invalid {field} {value:?}: name is longer than 15 bytes"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn tun(s: Settings) -> Result<TypedMessage> {
     let guid = s.text("guid")?.to_ascii_lowercase();
     if !guid.is_empty() && (guid.len() != 36 || guid.parse::<Uuid>().is_err()) {
         return Err(invalid("invalid TUN GUID"));
     }
+    let mtu = match s.read::<u32>("mtu")? {
+        0 => 1500,
+        n if (68..=65535).contains(&n) => n,
+        _ => return Err(invalid("TUN: mtu must be between 68 and 65535")),
+    };
     let auto_system_routing_table: Vec<String> = s.read("autoSystemRoutingTable")?;
+    for route in &auto_system_routing_table {
+        tun_prefix(route, "autoSystemRoutingTable", false)?;
+    }
     let auto_outbounds_interface = s
         .read::<Option<String>>("autoOutboundsInterface")?
         .unwrap_or_else(|| {
@@ -224,7 +279,21 @@ pub(super) fn tun(s: Settings) -> Result<TypedMessage> {
                 "auto".into()
             }
         });
+    if !auto_outbounds_interface.is_empty()
+        && !auto_outbounds_interface.eq_ignore_ascii_case("auto")
+    {
+        tun_interface_name(&auto_outbounds_interface, "autoOutboundsInterface")?;
+    }
     let gateway: Vec<String> = s.read("gateway")?;
+    let mut gateway_ips = HashSet::new();
+    for address in &gateway {
+        let ip = tun_prefix(address, "gateway", true)?;
+        if !gateway_ips.insert(ip) {
+            return Err(invalid(format!(
+                "TUN: duplicate gateway address {address:?}"
+            )));
+        }
+    }
     let auto_system_dns_to_gateway: bool = s.read("autoSystemDnsToGateway")?;
     if cfg!(any(target_os = "linux", target_os = "freebsd"))
         && auto_system_dns_to_gateway
@@ -236,7 +305,15 @@ pub(super) fn tun(s: Settings) -> Result<TypedMessage> {
     if name.is_empty() {
         name = tun_name()?;
     }
+    tun_interface_name(&name, "name")?;
     let dns: Vec<String> = s.read("dns")?;
+    for server in &dns {
+        if server.parse::<IpAddr>().is_err() {
+            return Err(invalid(format!(
+                "TUN: invalid dns address {server:?}: expected an IP literal"
+            )));
+        }
+    }
     let (auto_system_wfp_block_leak, blocks_dns) = expand_leaks(s.read("autoSystemWfpBlockLeak")?)?;
     if cfg!(windows) {
         if !auto_system_wfp_block_leak.is_empty() && auto_system_routing_table.is_empty() {
@@ -251,10 +328,7 @@ pub(super) fn tun(s: Settings) -> Result<TypedMessage> {
     Ok(TypedMessage::pack(&tun::Config {
         name,
         desc: with_default(s.text("desc")?, "Wintun"),
-        mtu: match s.read("mtu")? {
-            0 => 1500,
-            n => n,
-        },
+        mtu,
         guid,
         dns,
         user_level: s.read("userLevel")?,

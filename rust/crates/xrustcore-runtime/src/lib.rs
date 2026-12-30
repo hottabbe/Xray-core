@@ -19,6 +19,7 @@ mod routing;
 pub mod sniff;
 mod stats;
 mod tagged;
+mod tun;
 mod users;
 mod vless_udp;
 mod wireguard;
@@ -34,9 +35,11 @@ use xrustcore_config::{BuiltConfig, ConfigError, ConfigValue, build_config_with_
 use xrustcore_core::{CoreError, Instance};
 use xrustcore_net::Network;
 use xrustcore_proto::xray;
+pub use xrustcore_tun::IpDevice;
 use xrustcore_util::PlatformEnv;
 
 use inbound::Listeners;
+pub use tun::TunFlowAdmission;
 
 /// Failure to build or run a proxy instance.
 #[derive(Debug, thiserror::Error)]
@@ -141,6 +144,50 @@ impl Runtime {
         } else {
             Vec::new()
         }
+    }
+
+    /// Attach a pre-built packet device to a configured `protocol: tun`
+    /// inbound, replacing native device creation. Must be called before
+    /// [`Self::start`]. The runtime takes ownership of `device`.
+    pub fn attach_tun_device<D: IpDevice + 'static>(
+        &self,
+        tag: &str,
+        device: D,
+    ) -> Result<(), RuntimeError> {
+        if self.instance.is_running() {
+            return Err(RuntimeError::Config(
+                "cannot attach a TUN device while the runtime is running".into(),
+            ));
+        }
+        self.listeners
+            .attach_tun(tag, tun::TunAttachment::Device(Arc::new(device)))
+            .map_err(|error| RuntimeError::Config(error.to_string()))
+    }
+
+    /// Attach an already-open TUN queue descriptor to a configured
+    /// `protocol: tun` inbound. Must be called before [`Self::start`].
+    #[cfg(unix)]
+    pub fn attach_tun_fd(&self, tag: &str, fd: std::os::fd::OwnedFd) -> Result<(), RuntimeError> {
+        if self.instance.is_running() {
+            return Err(RuntimeError::Config(
+                "cannot attach a TUN descriptor while the runtime is running".into(),
+            ));
+        }
+        self.listeners
+            .attach_tun(tag, tun::TunAttachment::Fd(fd))
+            .map_err(|error| RuntimeError::Config(error.to_string()))
+    }
+
+    /// Install or clear the flow admission callback of a `protocol: tun`
+    /// inbound. The callback runs before routing for every new flow.
+    pub fn set_tun_flow_admission(
+        &self,
+        tag: &str,
+        admission: Option<TunFlowAdmission>,
+    ) -> Result<(), RuntimeError> {
+        self.listeners
+            .set_tun_admission(tag, admission)
+            .map_err(|error| RuntimeError::Config(error.to_string()))
     }
 
     /// Bound TCP management addresses. Unix and tagged listeners have no TCP address.

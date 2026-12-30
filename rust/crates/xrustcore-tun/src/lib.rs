@@ -35,6 +35,7 @@ pub mod udp;
 
 mod async_stack;
 mod config;
+mod device;
 mod egress;
 mod engine;
 mod error;
@@ -51,6 +52,7 @@ pub use config::{
     DEFAULT_UDP_IDLE_TIMEOUT, DEFAULT_UDP_QUEUE_BYTES, DEFAULT_UDP_QUEUE_DATAGRAMS, IpPrefix,
     LARGE_RECEIVE_WINDOW, LARGE_SEND_BUFFER, Mode, Route, WINDOW_SHIFT,
 };
+pub use device::NativeTun;
 pub use engine::Engine;
 pub use error::{Error, PacketError, Result};
 pub use ip::{DEFAULT_FRAGMENT_TIMEOUT, DEFAULT_MAX_FRAGMENTS, DEFAULT_MTU};

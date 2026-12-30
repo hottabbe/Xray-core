@@ -11,6 +11,8 @@ fn dotted_flag_wins_even_when_empty_and_numbers_are_signed_i32() {
         ("XRAY_RAY_BUFFER_SIZE", "-2147483648"),
         ("xray.tun.fd", "2147483648"),
         ("xray.hray.uplink.kibps", " 32"),
+        ("hray.uplink.kibps", "64"),
+        ("HRAY_ICMP_REJECT443", "true"),
         ("UNRELATED", "ignored"),
     ]);
     assert_eq!(
@@ -23,6 +25,8 @@ fn dotted_flag_wins_even_when_empty_and_numbers_are_signed_i32() {
     assert_eq!(flags.get_i32("xray.ray.buffer.size", 10), i32::MIN);
     assert_eq!(flags.get_i32("xray.tun.fd", 10), 10);
     assert_eq!(flags.get_i32("xray.hray.uplink.kibps", 10), 10);
+    assert_eq!(flags.get("hray.uplink.kibps"), Some("64"));
+    assert_eq!(flags.get("hray.icmp.reject443"), Some("true"));
     assert_eq!(flags.get_i32("xray.unknown", 10), 10);
     assert_eq!(flags.get("UNRELATED"), None);
     assert!(PlatformEnv::from_iter([("XRAY_JSON_STRICT", "true")]).strict_json());

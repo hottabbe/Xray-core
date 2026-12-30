@@ -55,13 +55,8 @@ impl<K: Into<OsString>, V: Into<OsString>> FromIterator<(K, V)> for PlatformEnv 
                 let key = key.into().into_string().ok()?;
                 let keep = key.starts_with("xray.")
                     || key.starts_with("XRAY_")
-                    || matches!(
-                        key.as_str(),
-                        "hray.dial.fast"
-                            | "HRAY_DIAL_FAST"
-                            | "hray.warm.refill"
-                            | "HRAY_WARM_REFILL"
-                    );
+                    || key.starts_with("hray.")
+                    || key.starts_with("HRAY_");
                 keep.then(|| (key, value.into()))
             })
             .collect();

@@ -128,6 +128,7 @@ impl RuntimeConfig {
                     &system,
                     &mut geo,
                     &mut portals,
+                    env,
                 )
             })?;
             inbounds.push(Arc::new(config));
@@ -482,6 +483,7 @@ fn parse_inbound(
     system: &Stats,
     geo: &mut GeoAssets<'_>,
     portals: &mut HashMap<String, Arc<PublicPortal>>,
+    env: &PlatformEnv,
 ) -> SettingsResult<InboundConfig> {
     let settings = inbound
         .proxy_settings
@@ -571,6 +573,11 @@ fn parse_inbound(
         "xray.proxy.wireguard.DeviceConfig" => Protocol::WireGuard(Arc::new(
             wireguard::Server::new(settings.unpack()?, policy)?,
         )),
+        "xray.proxy.tun.Config" => Protocol::Tun(Arc::new(crate::tun::config(
+            settings.unpack()?,
+            policy,
+            env,
+        )?)),
         "xray.proxy.shadowsocks.ServerConfig" => {
             let config = settings.unpack::<shadowsocks::ServerConfig>()?;
             let (tcp, udp) = shadowsocks_networks(&config.network, false)?;
@@ -659,6 +666,7 @@ fn parse_inbound(
     };
     let stream = parse_stream(receiver.stream_settings, true, hysteria)?;
     let wireguard = matches!(protocol, Protocol::WireGuard(_));
+    let tun_protocol = matches!(protocol, Protocol::Tun(_));
     if wireguard {
         validate_wireguard_stream(&stream)?;
     }
@@ -751,32 +759,34 @@ fn parse_inbound(
     } else {
         Network::Tcp
     };
-    let mut ports = if xdrive_unix_name || wireguard {
-        receiver.port_list.unwrap_or_default()
-    } else {
-        receiver.port_list.ok_or("missing listen ports")?
-    };
-    if ports.range.is_empty() {
-        // The text schema encodes numeric port 0 as a present, empty list.
-        ports.range.push(PortRange::default());
-    }
     let mut endpoints = Vec::new();
-    let mut seen = HashSet::new();
-    // WireGuard binds the inbound Source port (the first range's From in Go).
-    let ranges = ports
-        .range
-        .into_iter()
-        .take(if wireguard { 1 } else { usize::MAX });
-    for range in ranges {
-        let from = Port::try_from(range.from)?.get();
-        let to = Port::try_from(range.to)?.get();
-        if from > to {
-            return Err(format!("invalid listen port range {from}-{to}").into());
+    if !tun_protocol {
+        let mut ports = if xdrive_unix_name || wireguard {
+            receiver.port_list.unwrap_or_default()
+        } else {
+            receiver.port_list.ok_or("missing listen ports")?
+        };
+        if ports.range.is_empty() {
+            // The text schema encodes numeric port 0 as a present, empty list.
+            ports.range.push(PortRange::default());
         }
-        let last = if wireguard { from } else { to };
-        for port in from..=last {
-            if seen.insert(port) {
-                endpoints.push(Destination::new(network, address.clone(), Port::new(port))?);
+        let mut seen = HashSet::new();
+        // WireGuard binds the inbound Source port (the first range's From in Go).
+        let ranges = ports
+            .range
+            .into_iter()
+            .take(if wireguard { 1 } else { usize::MAX });
+        for range in ranges {
+            let from = Port::try_from(range.from)?.get();
+            let to = Port::try_from(range.to)?.get();
+            if from > to {
+                return Err(format!("invalid listen port range {from}-{to}").into());
+            }
+            let last = if wireguard { from } else { to };
+            for port in from..=last {
+                if seen.insert(port) {
+                    endpoints.push(Destination::new(network, address.clone(), Port::new(port))?);
+                }
             }
         }
     }

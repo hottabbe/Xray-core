@@ -187,6 +187,21 @@ impl IpDevice for MemoryTun {
     }
 }
 
+#[async_trait]
+impl<T: IpDevice + ?Sized> IpDevice for Arc<T> {
+    async fn read_packet(&self) -> std::result::Result<Vec<u8>, DeviceError> {
+        (**self).read_packet().await
+    }
+
+    async fn write_packet(&self, packet: &[u8]) -> std::result::Result<(), DeviceError> {
+        (**self).write_packet(packet).await
+    }
+
+    async fn close(&self) {
+        (**self).close().await;
+    }
+}
+
 enum Command {
     DialTcp {
         target: SocketAddr,
