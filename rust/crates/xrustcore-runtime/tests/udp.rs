@@ -1,4 +1,5 @@
 use std::{
+    io::ErrorKind,
     net::{Ipv4Addr, SocketAddr},
     time::Duration,
 };
@@ -499,11 +500,22 @@ async fn dokodemo_udp_blackhole_and_bind_rollback() {
     expect_no_packet(&client).await;
     proxy.shutdown().await.unwrap();
 
-    let occupied = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    // Reserve one numeric port for both TCP and UDP so the runtime can bind
+    // TCP successfully and then deterministically fail on the occupied UDP
+    // socket, regardless of what other tests/processes hold in ephemeral space.
+    let (reserved_tcp, occupied) = loop {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        match UdpSocket::bind(tcp.local_addr().unwrap()).await {
+            Ok(udp) => break (tcp, udp),
+            Err(error) if error.kind() == ErrorKind::AddrInUse => continue,
+            Err(error) => panic!("test UDP bind failed: {error}"),
+        }
+    };
     let addr = occupied.local_addr().unwrap();
     config["inbounds"][0]["port"] = json!(addr.port());
     config["inbounds"][0]["settings"]["network"] = json!("tcp,udp");
     let runtime = runtime(config);
+    drop(reserved_tcp);
     let error = runtime.start().await.unwrap_err().to_string();
     assert!(error.contains("could not bind udp:"), "{error}");
     assert!(runtime.local_addrs().is_empty());
