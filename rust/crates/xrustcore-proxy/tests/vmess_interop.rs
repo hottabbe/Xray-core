@@ -122,12 +122,23 @@ async fn spawn_go_client(
     security: &str,
     multiplex: bool,
 ) -> ChildGuard {
-    let config_path = dir.join(format!("go-client-{socks_port}.json"));
     let multiplex_json = if multiplex {
         r#","multiplex": {"maxInnerConns": 4, "xudpMaxInnerConns": 4, "maxReuseTimes": 16, "xudpMaxReuseTimes": 16}"#
     } else {
         ""
     };
+    spawn_go_client_with_extra(xray, dir, socks_port, proxy_port, security, multiplex_json).await
+}
+
+async fn spawn_go_client_with_extra(
+    xray: &str,
+    dir: &std::path::Path,
+    socks_port: u16,
+    proxy_port: u16,
+    security: &str,
+    multiplex_json: &str,
+) -> ChildGuard {
+    let config_path = dir.join(format!("go-client-{socks_port}.json"));
     let config = format!(
         r#"{{
   "log": {{"loglevel": "warning"}},
@@ -616,5 +627,223 @@ async fn vmess_rust_client_go_server_interop_smoke() {
     drop(_child);
     stop_task(tcp_echo).await;
     stop_task(udp_echo).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+#[ignore = "requires XRUSTCORE_GO_XRAY=/path/to/xray binary"]
+async fn vmess_rust_client_go_server_xudp_globalid_mailbox_single_interop_smoke() {
+    let Ok(xray) = std::env::var("XRUSTCORE_GO_XRAY") else {
+        eprintln!("skipping: XRUSTCORE_GO_XRAY is not set");
+        return;
+    };
+    let dir = temp_dir("xrustcore-vmess-go-mailbox");
+
+    let echo_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let echo_address = echo_socket.local_addr().unwrap();
+    let (seen_tx, mut seen_rx) = tokio::sync::mpsc::channel::<SocketAddr>(4);
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let echo_task = tokio::spawn(async move {
+        let mut buffer = vec![0u8; 65535];
+        let (read, first_source) = echo_socket.recv_from(&mut buffer).await.unwrap();
+        assert_eq!(&buffer[..read], b"pending");
+        seen_tx.send(first_source).await.unwrap();
+        release_rx.await.unwrap();
+        // Reply while the Go XUDP carrier is detached: the server mailbox must
+        // retain this datagram until the client rebinds the association.
+        echo_socket
+            .send_to(b"buffered-reply", first_source)
+            .await
+            .unwrap();
+        let (read, second_source) = echo_socket.recv_from(&mut buffer).await.unwrap();
+        assert_eq!(&buffer[..read], b"probe");
+        seen_tx.send(second_source).await.unwrap();
+        echo_socket
+            .send_to(&buffer[..read], second_source)
+            .await
+            .unwrap();
+    });
+
+    let go_port = reserve_port();
+    let _child = spawn_go_server(&xray, &dir, go_port).await;
+    let go_address = SocketAddr::from(([127, 0, 0, 1], go_port));
+    let config = VmessClientConfig::new(uuid1())
+        .with_security(SecurityType::Aes128Gcm)
+        .with_timeout(WAIT);
+    let target = udp_destination(echo_address);
+    let global_id = [0x5a; 8];
+    let options = MuxOptions {
+        max_streams: 1,
+        idle_timeout: Some(Duration::from_secs(30)),
+        ..MuxOptions::client_default()
+    };
+
+    let first_carrier = timeout(
+        WAIT,
+        connect_vmess_mux_optimistic(
+            TcpStream::connect(go_address).await.unwrap(),
+            &config,
+            options.clone(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let first = timeout(
+        WAIT,
+        first_carrier.open_single_udp_session_with_global_id(target.clone(), global_id),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(first.session_id(), 0, "Go singleXUDP encodes mux ID 0");
+    timeout(WAIT, first.send_to(target.clone(), b"pending"))
+        .await
+        .unwrap()
+        .unwrap();
+    let first_source = timeout(WAIT, seen_rx.recv()).await.unwrap().unwrap();
+    timeout(WAIT, first_carrier.shutdown()).await.unwrap();
+    drop(first);
+    drop(first_carrier);
+
+    // Let the Go server observe carrier EOF, then reply while unbound.
+    sleep(Duration::from_millis(150)).await;
+    release_tx.send(()).unwrap();
+    sleep(Duration::from_millis(250)).await;
+
+    let second_carrier = timeout(
+        WAIT,
+        connect_vmess_mux_optimistic(
+            TcpStream::connect(go_address).await.unwrap(),
+            &config,
+            options,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let second = timeout(
+        WAIT,
+        second_carrier.open_single_udp_session_with_global_id(target.clone(), global_id),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(second.session_id(), 0);
+    timeout(WAIT, second.send_to(target.clone(), b"probe"))
+        .await
+        .unwrap()
+        .unwrap();
+    let second_source = timeout(WAIT, seen_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(
+        first_source, second_source,
+        "Go XUDPManager must preserve the UDP socket across carriers with the same GlobalID"
+    );
+    let (source, payload) = timeout(WAIT, second.recv_packet())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(source, target);
+    assert_eq!(payload, b"buffered-reply");
+    let (source, payload) = timeout(WAIT, second.recv_packet())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(source, target);
+    assert_eq!(payload, b"probe");
+
+    timeout(WAIT, second.shutdown()).await.unwrap().unwrap();
+    drop(second);
+    timeout(WAIT, second_carrier.shutdown()).await.unwrap();
+    drop(second_carrier);
+    timeout(WAIT, echo_task).await.unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+#[ignore = "requires XRUSTCORE_GO_XRAY=/path/to/xray binary"]
+async fn vmess_go_client_single_xudp_hray_no_udp_mux_interop_smoke() {
+    let Ok(xray) = std::env::var("XRUSTCORE_GO_XRAY") else {
+        eprintln!("skipping: XRUSTCORE_GO_XRAY is not set");
+        return;
+    };
+    let dir = temp_dir("xrustcore-vmess-go-single-xudp");
+    let (tcp_target, tcp_echo) = start_tcp_echo().await;
+    let (udp_a, echo_a) = start_udp_echo().await;
+    let (udp_b, echo_b) = start_udp_echo().await;
+
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_address = proxy.local_addr().unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let proxy_accepts = Arc::clone(&accepts);
+    let manager = Arc::new(xrustcore_mux::XudpManager::from_options(
+        &MuxOptions::server_default(),
+    ));
+    let server_config = VmessServerConfig::new(vec![VmessUser::new(uuid1())])
+        .with_handshake_timeout(WAIT)
+        .with_relay_timeout(Duration::from_secs(30))
+        .with_mux_options(MuxOptions {
+            idle_timeout: Some(Duration::from_secs(10)),
+            ..MuxOptions::server_default()
+        })
+        .with_xudp_manager(Arc::clone(&manager))
+        .with_udp_connector(Arc::new(DirectUdpConnector::new()) as Arc<dyn UdpConnector>);
+    let proxy_task = tokio::spawn(async move {
+        let mut tasks = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = tasks.join_next(), if !tasks.is_empty() => {}
+                accepted = proxy.accept() => {
+                    let Ok((stream, _)) = accepted else { break; };
+                    proxy_accepts.fetch_add(1, Ordering::SeqCst);
+                    let config = server_config.clone();
+                    tasks.spawn(async move {
+                        let _ = handle_vmess(
+                            stream,
+                            Arc::new(DirectConnector::default()),
+                            &config,
+                        )
+                        .await;
+                    });
+                }
+            }
+        }
+    });
+
+    let socks_port = reserve_port();
+    let socks = SocketAddr::from(([127, 0, 0, 1], socks_port));
+    // Hray skips the mux pool for UDP, so VMess uses standalone 0x02 on ports
+    // 53/443 and singleXUDP (mux ID 0 + source GlobalID) everywhere else.
+    let _child = spawn_go_client_with_extra(
+        &xray,
+        &dir,
+        socks_port,
+        proxy_address.port(),
+        "chacha20-poly1305",
+        r#","multiplex": {"maxInnerConns": 4, "hrayNoUdpMux": true}"#,
+    )
+    .await;
+    let association = open_socks_udp_association(socks).await;
+    for (target, payload) in [
+        (udp_a, b"single-a".as_slice()),
+        (udp_b, &vec![0x77; 1400]),
+        (udp_a, &vec![0x88; 6000]),
+    ] {
+        timeout(WAIT, socks_udp_echo(&association, target, payload))
+            .await
+            .unwrap();
+    }
+    drop(association);
+    socks5_tcp_echo(socks, tcp_target, b"tcp-after-single-xudp").await;
+    assert!(accepts.load(Ordering::SeqCst) >= 2);
+    manager.close();
+    drop(_child);
+    proxy_task.abort();
+    let _ = proxy_task.await;
+    stop_task(tcp_echo).await;
+    stop_task(echo_a).await;
+    stop_task(echo_b).await;
     let _ = std::fs::remove_dir_all(&dir);
 }

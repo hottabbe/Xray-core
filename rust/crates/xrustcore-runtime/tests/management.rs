@@ -596,7 +596,15 @@ async fn live_user_mutations_and_online_stats_use_authenticated_sessions() {
             assert_eq!(api.handler.alter_inbound(operation).await.unwrap_err().code(), Code::NotFound);
             assert_eq!(api.handler.get_inbound_users_count(count).await.unwrap().into_inner().count, 1);
             echo_roundtrip(active.as_mut()).await.unwrap();
-            if let Ok(mut rejected) = authenticated_tcp(protocol, proxy, target.clone()).await {
+            // Go's raw-TCP VMess drainer keeps an unknown-user connection
+            // open while waiting for its deterministic remainder; treat that
+            // pending rejection like an immediate protocol rejection.
+            if let Ok(Ok(mut rejected)) = timeout(
+                Duration::from_millis(150),
+                authenticated_tcp(protocol, proxy, target.clone()),
+            )
+            .await
+            {
                 assert!(echo_roundtrip(rejected.as_mut()).await.is_err(), "{protocol}");
             }
             drop(active);

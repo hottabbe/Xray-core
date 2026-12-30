@@ -1,22 +1,25 @@
 //! XUDP datagram sessions over mux.cool.
 //!
 //! The client side exposes [`MuxUdpSocket`], opened from
-//! [`crate::MuxClient::open_udp_session`]. On the wire a UDP session uses the
-//! same mux.cool frames as Go: the first datagram is a `New` frame with
-//! `OptionData`, a UDP target and the eight-byte GlobalID; later datagrams are
-//! `Keep` frames that carry a target only when the destination changes. Each
-//! datagram payload is the frame payload (already length-prefixed on the
-//! wire). Server replies use `Keep` frames with the source address as target.
+//! [`crate::MuxClient::open_udp_session`] or
+//! [`crate::MuxClient::open_single_udp_session`]. On the wire a UDP session
+//! uses the same mux.cool frames as Go: the first datagram is a `New` frame
+//! with `OptionData`, a UDP target and the eight-byte GlobalID; later datagrams
+//! are `Keep` frames that carry a target only when the destination changes.
 //!
 //! The server side routes datagrams through the abstract [`UdpConnector`] /
 //! [`UdpSession`] traits so this crate stays independent of
 //! `xrustcore-proxy`. Non-zero GlobalIDs are associated with a persistent
-//! [`XudpFlow`] that can be rebound by a new mux session before it expires;
-//! the cleanup timer is armed lazily only while associations exist.
+//! [`XudpFlow`]: it owns the backend UDP session, bounded request/response
+//! mailboxes, a driver task independent from any physical carrier, and a
+//! binding that can be transferred to a new mux session/carrier. Replies that
+//! arrive while detached remain in the bounded mailbox and are drained after a
+//! carrier rebinds (or released when the detached association expires). The
+//! cleanup timer is armed lazily only while associations exist.
 
 use std::{
-    collections::HashMap,
-    io,
+    collections::{HashMap, VecDeque},
+    fmt, io,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
@@ -25,16 +28,19 @@ use std::{
 };
 
 use async_trait::async_trait;
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::{
+    sync::{Mutex as AsyncMutex, Notify, OnceCell, mpsc},
+    task::JoinHandle,
+};
 use tokio_util::sync::CancellationToken;
 use xrustcore_net::{Destination, Network};
 
 use crate::{
     session::{
-        Carrier, InboundChunk, Limits, MuxSessionError, RemoteState, SessionEntry, SessionKind,
-        StreamFailure, XudpProxyUdp443, drop_session_best_effort, encode_end_frame,
-        encode_new_udp_frame, encode_udp_keep_frame, enqueue_datagram, lock, send_end_best_effort,
-        send_end_once,
+        Carrier, DEFAULT_XUDP_BUFFER_BYTES, InboundChunk, Limits, MuxSessionError, RemoteState,
+        SessionEntry, SessionKind, StreamFailure, XudpProxyUdp443, drop_session_best_effort,
+        encode_end_frame, encode_new_udp_frame, encode_udp_keep_frame, enqueue_datagram, lock,
+        send_end_best_effort, send_end_once,
     },
     xudp::MAX_XUDP_PAYLOAD,
 };
@@ -113,10 +119,11 @@ struct RecvState {
 
 /// Client-side XUDP/UDP datagram socket over one mux.cool session.
 ///
-/// The socket allocates a 16-bit mux session ID when opened, but the first
-/// `New` frame is written lazily by the first [`Self::send_to`] (matching Go's
-/// mux session behavior). All methods take `&self`, so sending and receiving
-/// can run concurrently on separate tasks; the receive queue is bounded by
+/// The socket allocates a 16-bit mux session ID when opened (or uses ID zero
+/// for Go's `singleXUDP` helper), but the first `New` frame is written lazily
+/// by the first [`Self::send_to`] (matching Go's mux session behavior). All
+/// methods take `&self`, so sending and receiving can run concurrently on
+/// separate tasks; the receive queue is bounded by
 /// `MuxOptions::stream_queue_capacity` and `global_queue_bytes`.
 pub struct MuxUdpSocket {
     id: u16,
@@ -314,8 +321,46 @@ impl Drop for MuxUdpSocket {
 // Server side: XUDP GlobalID associations and UDP session tasks.
 // ---------------------------------------------------------------------------
 
-pub(crate) struct XudpManager {
+/// Configuration for a shared [`XudpManager`] table.
+#[derive(Clone, Debug)]
+pub struct XudpManagerConfig {
+    /// How long a detached association is retained (Go: one minute).
+    pub expire: Duration,
+    /// Lazy cleanup interval while the table is non-empty.
+    pub sweep_interval: Duration,
+    /// Per-mailbox byte limit (Go policy `PerConnection`). `None` is
+    /// unlimited.
+    pub buffer_bytes: Option<usize>,
+}
+
+impl Default for XudpManagerConfig {
+    fn default() -> Self {
+        Self {
+            expire: Duration::from_secs(60),
+            sweep_interval: Duration::from_secs(60),
+            buffer_bytes: Some(DEFAULT_XUDP_BUFFER_BYTES),
+        }
+    }
+}
+
+/// Shared server-side XUDP association table (`GlobalID -> flow`).
+///
+/// Cloning this handle shares one table, allowing VLESS and VMess handlers and
+/// multiple physical carriers to transfer associations exactly like Go's
+/// package-level `XUDPManager`. Calling [`Self::close`] or dropping the last
+/// handle cancels all driver/pump tasks and releases backend UDP sessions.
+#[derive(Clone)]
+pub struct XudpManager {
     inner: Arc<XudpManagerInner>,
+}
+
+impl fmt::Debug for XudpManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("XudpManager")
+            .field("flows", &self.flow_count())
+            .field("closed", &self.inner.cancel.is_cancelled())
+            .finish()
+    }
 }
 
 struct XudpManagerInner {
@@ -323,6 +368,7 @@ struct XudpManagerInner {
     cancel: CancellationToken,
     expire: Duration,
     sweep_interval: Duration,
+    buffer_bytes: Option<usize>,
 }
 
 struct XudpState {
@@ -333,14 +379,41 @@ struct XudpState {
 
 struct XudpFlow {
     global_id: [u8; 8],
-    udp: BoxUdpSession,
-    state: Mutex<XudpFlowState>,
+    udp: OnceCell<BoxUdpSession>,
+    state: Mutex<FlowState>,
+    notify: Notify,
     cancel: CancellationToken,
+    manager: Weak<XudpManagerInner>,
+    driver_started: AtomicBool,
+    buffer_bytes: Option<usize>,
 }
 
-struct XudpFlowState {
+struct FlowState {
     binding: Option<UdpBinding>,
     expire_at: Option<Instant>,
+    request: VecDeque<RequestPacket>,
+    request_bytes: usize,
+    response: VecDeque<ReplyPacket>,
+    response_bytes: usize,
+    closed: bool,
+}
+
+impl FlowState {
+    fn binding_matches(&self, entry: &Arc<SessionEntry>, session_id: u16) -> bool {
+        self.binding.as_ref().is_some_and(|binding| {
+            binding.session_id == session_id && Arc::ptr_eq(&binding.entry, entry)
+        })
+    }
+}
+
+struct RequestPacket {
+    target: Destination,
+    payload: Vec<u8>,
+}
+
+struct ReplyPacket {
+    source: Destination,
+    payload: Vec<u8>,
 }
 
 struct UdpBinding {
@@ -352,18 +425,250 @@ struct UdpBinding {
 impl Drop for XudpManagerInner {
     fn drop(&mut self) {
         self.cancel.cancel();
-        let state = lock(&self.state);
-        for flow in state.flows.values() {
-            flow.cancel.cancel();
-        }
-        if let Some(token) = &state.sweep_cancel {
-            token.cancel();
+        let flows: Vec<_> = {
+            let mut state = lock(&self.state);
+            if let Some(token) = state.sweep_cancel.take() {
+                token.cancel();
+            }
+            state.sweep_armed = false;
+            let flows = state.flows.drain().map(|(_, flow)| flow).collect();
+            state.flows = HashMap::new();
+            flows
+        };
+        for flow in flows {
+            flow.close();
         }
     }
 }
 
+impl XudpFlow {
+    fn new(global_id: [u8; 8], manager: &Arc<XudpManagerInner>) -> Self {
+        Self {
+            global_id,
+            udp: OnceCell::new(),
+            state: Mutex::new(FlowState {
+                binding: None,
+                // A flow becomes eligible for the detached sweep only after a
+                // binding detaches; freshly created flows have no expiry.
+                expire_at: None,
+                request: VecDeque::new(),
+                request_bytes: 0,
+                response: VecDeque::new(),
+                response_bytes: 0,
+                closed: false,
+            }),
+            notify: Notify::new(),
+            cancel: manager.cancel.child_token(),
+            manager: Arc::downgrade(manager),
+            driver_started: AtomicBool::new(false),
+            buffer_bytes: manager.buffer_bytes,
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.cancel.is_cancelled() || lock(&self.state).closed
+    }
+
+    fn close(&self) {
+        self.cancel.cancel();
+        let mut state = lock(&self.state);
+        state.closed = true;
+        state.binding = None;
+        state.expire_at = None;
+        state.request.clear();
+        state.request_bytes = 0;
+        state.response.clear();
+        state.response_bytes = 0;
+        drop(state);
+        self.notify.notify_waiters();
+    }
+
+    fn expire_at(&self) -> Option<Instant> {
+        let state = lock(&self.state);
+        if state.binding.is_none() {
+            state.expire_at
+        } else {
+            None
+        }
+    }
+
+    async fn connect_udp(
+        &self,
+        connector: &Arc<dyn UdpConnector>,
+        initial_target: Destination,
+        timeout: Option<Duration>,
+    ) -> Result<(), MuxSessionError> {
+        self.udp
+            .get_or_try_init(|| async {
+                let connect = connector.connect_udp(initial_target);
+                tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => {
+                        Err(MuxSessionError::Closed("XUDP manager closed".into()))
+                    }
+                    result = async {
+                        match timeout {
+                            Some(timeout) => match tokio::time::timeout(timeout, connect).await {
+                                Ok(result) => result,
+                                Err(_) => Err(MuxSessionError::Connect(format!(
+                                    "UDP connect timed out after {timeout:?}"
+                                ))),
+                            },
+                            None => connect.await,
+                        }
+                    } => result,
+                }
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Enqueues one uplink datagram into the bounded request mailbox while
+    /// `entry` still owns the binding. Equivalent to Go `inboundFlow.accept`.
+    async fn push_request_for(
+        &self,
+        entry: &Arc<SessionEntry>,
+        session_id: u16,
+        target: Destination,
+        payload: Vec<u8>,
+    ) -> bool {
+        if payload.is_empty() {
+            return true;
+        }
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = lock(&self.state);
+                if state.closed
+                    || self.cancel.is_cancelled()
+                    || !state.binding_matches(entry, session_id)
+                {
+                    return false;
+                }
+                if self
+                    .buffer_bytes
+                    .is_none_or(|limit| state.request_bytes <= limit)
+                {
+                    state.request_bytes = state.request_bytes.saturating_add(payload.len());
+                    state.request.push_back(RequestPacket { target, payload });
+                    drop(state);
+                    self.notify.notify_waiters();
+                    return true;
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return false,
+                _ = entry.cancel.cancelled() => return false,
+                _ = &mut notified => {}
+            }
+        }
+    }
+
+    async fn next_request(&self) -> Option<RequestPacket> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = lock(&self.state);
+                if state.closed || self.cancel.is_cancelled() {
+                    return None;
+                }
+                if let Some(request) = state.request.pop_front() {
+                    state.request_bytes = state.request_bytes.saturating_sub(request.payload.len());
+                    drop(state);
+                    self.notify.notify_waiters();
+                    return Some(request);
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return None,
+                _ = &mut notified => {}
+            }
+        }
+    }
+
+    /// Enqueues one downlink datagram into the bounded response mailbox.
+    /// Blocks while the mailbox exceeds the configured soft limit, matching
+    /// Go `flowOutput.WriteMultiBuffer`.
+    async fn push_response(&self, source: Destination, payload: Vec<u8>) -> bool {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = lock(&self.state);
+                if state.closed || self.cancel.is_cancelled() {
+                    return false;
+                }
+                if self
+                    .buffer_bytes
+                    .is_none_or(|limit| state.response_bytes <= limit)
+                {
+                    state.response_bytes = state.response_bytes.saturating_add(payload.len());
+                    state.response.push_back(ReplyPacket { source, payload });
+                    drop(state);
+                    self.notify.notify_waiters();
+                    return true;
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return false,
+                _ = &mut notified => {}
+            }
+        }
+    }
+
+    /// Claims the next response only while `entry` still owns the binding.
+    async fn take_response(&self, entry: &Arc<SessionEntry>, session_id: u16) -> ReplyTake {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = lock(&self.state);
+                if state.closed || self.cancel.is_cancelled() {
+                    return ReplyTake::Detached;
+                }
+                if !state.binding_matches(entry, session_id) {
+                    return ReplyTake::Detached;
+                }
+                if let Some(reply) = state.response.pop_front() {
+                    state.response_bytes = state.response_bytes.saturating_sub(reply.payload.len());
+                    drop(state);
+                    self.notify.notify_waiters();
+                    return ReplyTake::Data(reply);
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return ReplyTake::Detached,
+                _ = entry.cancel.cancelled() => return ReplyTake::Detached,
+                _ = &mut notified => {}
+            }
+        }
+    }
+}
+
+enum ReplyTake {
+    Data(ReplyPacket),
+    Detached,
+}
+
 impl XudpManager {
-    pub(crate) fn new(expire: Duration, sweep_interval: Duration) -> Self {
+    /// Creates a manager with explicit config (no background task until the
+    /// first association is inserted).
+    pub fn new(config: XudpManagerConfig) -> Self {
+        let sweep_interval = if config.sweep_interval.is_zero() {
+            Duration::from_millis(1)
+        } else {
+            config.sweep_interval
+        };
         Self {
             inner: Arc::new(XudpManagerInner {
                 state: Mutex::new(XudpState {
@@ -372,16 +677,80 @@ impl XudpManager {
                     sweep_cancel: None,
                 }),
                 cancel: CancellationToken::new(),
-                expire,
-                sweep_interval: if sweep_interval.is_zero() {
-                    Duration::from_millis(1)
-                } else {
-                    sweep_interval
-                },
+                expire: config.expire,
+                sweep_interval,
+                buffer_bytes: config.buffer_bytes,
             }),
         }
     }
 
+    /// Creates a manager using the server-side mux timing/buffer options.
+    pub fn from_options(options: &crate::session::MuxOptions) -> Self {
+        let limits = Limits::from_options(options);
+        Self::new(XudpManagerConfig {
+            expire: limits.xudp_expire,
+            sweep_interval: limits.xudp_sweep_interval,
+            buffer_bytes: limits.xudp_buffer_bytes,
+        })
+    }
+
+    /// Number of live associations (bound or detached).
+    pub fn flow_count(&self) -> usize {
+        lock(&self.inner.state).flows.len()
+    }
+
+    /// Explicitly closes the table and releases every association.
+    pub fn close(&self) {
+        self.inner.cancel.cancel();
+        let flows: Vec<_> = {
+            let mut state = lock(&self.inner.state);
+            if let Some(token) = state.sweep_cancel.take() {
+                token.cancel();
+            }
+            state.sweep_armed = false;
+            let flows = state.flows.drain().map(|(_, flow)| flow).collect();
+            state.flows = HashMap::new();
+            flows
+        };
+        for flow in flows {
+            flow.close();
+        }
+    }
+
+    fn get_or_create_flow(
+        &self,
+        global_id: [u8; 8],
+    ) -> Result<(Arc<XudpFlow>, bool), MuxSessionError> {
+        if self.inner.cancel.is_cancelled() {
+            return Err(MuxSessionError::Closed("XUDP manager closed".into()));
+        }
+        let mut state = lock(&self.inner.state);
+        if let Some(flow) = state.flows.get(&global_id) {
+            return Ok((Arc::clone(flow), false));
+        }
+        let flow = Arc::new(XudpFlow::new(global_id, &self.inner));
+        state.flows.insert(global_id, Arc::clone(&flow));
+        XudpManagerInner::ensure_sweep(&self.inner, &mut state);
+        Ok((flow, true))
+    }
+
+    fn start_driver(
+        &self,
+        flow: &Arc<XudpFlow>,
+        connector: Arc<dyn UdpConnector>,
+        initial_target: Destination,
+        timeout: Option<Duration>,
+    ) {
+        if flow.driver_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let flow = Arc::clone(flow);
+        tokio::spawn(async move {
+            drive_xudp_flow(flow, connector, initial_target, timeout).await;
+        });
+    }
+
+    #[cfg(test)]
     async fn connect_flow(
         &self,
         connector: &Arc<dyn UdpConnector>,
@@ -389,62 +758,10 @@ impl XudpManager {
         initial_target: Destination,
         timeout: Option<Duration>,
     ) -> Result<Arc<XudpFlow>, MuxSessionError> {
-        if let Some(flow) = lock(&self.inner.state).flows.get(&global_id).cloned() {
-            return Ok(flow);
+        let (flow, fresh) = self.get_or_create_flow(global_id)?;
+        if fresh {
+            self.start_driver(&flow, Arc::clone(connector), initial_target, timeout);
         }
-
-        let connect = connector.connect_udp(initial_target);
-        let udp = if let Some(timeout) = timeout {
-            tokio::select! {
-                biased;
-                _ = self.inner.cancel.cancelled() => {
-                    return Err(MuxSessionError::Closed("XUDP manager closed".into()));
-                }
-                result = tokio::time::timeout(timeout, connect) => match result {
-                    Ok(result) => result?,
-                    Err(_) => {
-                        return Err(MuxSessionError::Connect(format!(
-                            "UDP connect timed out after {timeout:?}"
-                        )));
-                    }
-                },
-            }
-        } else {
-            tokio::select! {
-                biased;
-                _ = self.inner.cancel.cancelled() => {
-                    return Err(MuxSessionError::Closed("XUDP manager closed".into()));
-                }
-                result = connect => result?,
-            }
-        };
-
-        let flow = Arc::new(XudpFlow {
-            global_id,
-            udp,
-            state: Mutex::new(XudpFlowState {
-                binding: None,
-                // A newly created flow that is never bound is still swept.
-                expire_at: Some(Instant::now() + self.inner.expire),
-            }),
-            cancel: self.inner.cancel.child_token(),
-        });
-
-        let mut state = lock(&self.inner.state);
-        if let Some(existing) = state.flows.get(&global_id).cloned() {
-            drop(state);
-            flow.cancel.cancel();
-            return Ok(existing);
-        }
-        state.flows.insert(global_id, Arc::clone(&flow));
-        XudpManagerInner::ensure_sweep(&self.inner, &mut state);
-        drop(state);
-
-        let manager = Arc::downgrade(&self.inner);
-        let pump_flow = Arc::clone(&flow);
-        tokio::spawn(async move {
-            udp_reply_pump(manager, pump_flow).await;
-        });
         Ok(flow)
     }
 
@@ -454,9 +771,15 @@ impl XudpManager {
         session_id: u16,
         carrier: &Arc<Carrier>,
         entry: &Arc<SessionEntry>,
-    ) -> UdpBindingGuard {
+    ) -> Option<UdpBindingGuard> {
+        if flow.is_closed() {
+            return None;
+        }
         let previous = {
             let mut state = lock(&flow.state);
+            if state.closed || flow.cancel.is_cancelled() {
+                return None;
+            }
             let previous = state.binding.replace(UdpBinding {
                 session_id,
                 carrier: Arc::downgrade(carrier),
@@ -465,6 +788,7 @@ impl XudpManager {
             state.expire_at = None;
             previous
         };
+        flow.notify.notify_waiters();
         if let Some(previous) = previous
             && (previous.session_id != session_id || !Arc::ptr_eq(&previous.entry, entry))
         {
@@ -483,13 +807,13 @@ impl XudpManager {
             previous.entry.abort_task();
             previous.entry.cancel.cancel();
         }
-        UdpBindingGuard {
+        Some(UdpBindingGuard {
             manager: Arc::downgrade(&self.inner),
             flow: Arc::downgrade(flow),
             global_id: flow.global_id,
             session_id,
             entry: Arc::clone(entry),
-        }
+        })
     }
 
     fn remove_flow(&self, flow: &Arc<XudpFlow>) {
@@ -508,23 +832,18 @@ impl XudpManager {
             }
         }
         drop(state);
-        flow.cancel.cancel();
+        flow.close();
     }
 
     #[cfg(test)]
     fn sweep_armed(&self) -> bool {
         lock(&self.inner.state).sweep_armed
     }
-
-    #[cfg(test)]
-    fn flow_count(&self) -> usize {
-        lock(&self.inner.state).flows.len()
-    }
 }
 
 impl XudpManagerInner {
     fn ensure_sweep(self: &Arc<Self>, state: &mut XudpState) {
-        if state.flows.is_empty() || state.sweep_armed {
+        if state.flows.is_empty() || state.sweep_armed || self.cancel.is_cancelled() {
             return;
         }
         state.sweep_armed = true;
@@ -553,18 +872,18 @@ impl XudpManagerInner {
     }
 
     fn sweep_once(&self, now: Instant) -> bool {
-        let mut state = lock(&self.state);
         let mut expired = Vec::new();
-        state.flows.retain(|_, flow| {
-            let remove = {
-                let flow_state = lock(&flow.state);
-                flow_state.binding.is_none() && flow_state.expire_at.is_some_and(|at| at <= now)
-            };
-            if remove {
-                expired.push(Arc::clone(flow));
+        let mut state = lock(&self.state);
+        let keys: Vec<_> = state
+            .flows
+            .iter()
+            .filter_map(|(id, flow)| flow.expire_at().filter(|at| *at <= now).map(|_| *id))
+            .collect();
+        for id in keys {
+            if let Some(flow) = state.flows.remove(&id) {
+                expired.push(flow);
             }
-            !remove
-        });
+        }
         let empty = state.flows.is_empty();
         if empty {
             state.sweep_armed = false;
@@ -574,7 +893,7 @@ impl XudpManagerInner {
         }
         drop(state);
         for flow in expired {
-            flow.cancel.cancel();
+            flow.close();
         }
         !empty
     }
@@ -610,80 +929,124 @@ impl Drop for UdpBindingGuard {
             }
             matched
         };
-        if matched && let Some(manager) = self.manager.upgrade() {
-            let mut state = lock(&manager.state);
-            let still_present = state
-                .flows
-                .get(&self.global_id)
-                .is_some_and(|current| Arc::ptr_eq(current, &flow));
-            if still_present {
-                XudpManagerInner::ensure_sweep(&manager, &mut state);
+        if matched {
+            flow.notify.notify_waiters();
+            if let Some(manager) = self.manager.upgrade() {
+                let mut state = lock(&manager.state);
+                let still_present = state
+                    .flows
+                    .get(&self.global_id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &flow));
+                if still_present {
+                    XudpManagerInner::ensure_sweep(&manager, &mut state);
+                }
             }
         }
     }
 }
 
-impl XudpFlow {
-    fn binding_snapshot(&self) -> Option<(Weak<Carrier>, u16, Arc<SessionEntry>)> {
-        let state = lock(&self.state);
-        state.binding.as_ref().map(|binding| {
-            (
-                binding.carrier.clone(),
-                binding.session_id,
-                Arc::clone(&binding.entry),
-            )
-        })
+async fn drive_xudp_flow(
+    flow: Arc<XudpFlow>,
+    connector: Arc<dyn UdpConnector>,
+    initial_target: Destination,
+    timeout: Option<Duration>,
+) {
+    if let Err(error) = flow.connect_udp(&connector, initial_target, timeout).await {
+        fail_xudp_flow(&flow, format!("UDP connect failed: {error}")).await;
+        return;
     }
+    let request = xudp_request_pump(Arc::clone(&flow));
+    let reply = udp_reply_pump(Arc::clone(&flow));
+    tokio::join!(request, reply);
 }
 
-async fn udp_reply_pump(manager: Weak<XudpManagerInner>, flow: Arc<XudpFlow>) {
-    let mut buf = vec![0u8; MAX_XUDP_PAYLOAD + 1];
-    loop {
+async fn xudp_request_pump(flow: Arc<XudpFlow>) {
+    while let Some(request) = flow.next_request().await {
+        let Some(udp) = flow.udp.get() else {
+            break;
+        };
         let result = tokio::select! {
             biased;
             _ = flow.cancel.cancelled() => break,
-            result = flow.udp.recv_from(&mut buf) => result,
+            result = udp.send_to(&request.target, &request.payload) => result,
+        };
+        if let Err(error) = result {
+            fail_xudp_flow(&flow, format!("UDP send failed: {error}")).await;
+            break;
+        }
+    }
+}
+
+async fn udp_reply_pump(flow: Arc<XudpFlow>) {
+    let mut buf = vec![0u8; MAX_XUDP_PAYLOAD + 1];
+    while let Some(udp) = flow.udp.get() {
+        let result = tokio::select! {
+            biased;
+            _ = flow.cancel.cancelled() => break,
+            result = udp.recv_from(&mut buf) => result,
         };
         match result {
             Ok((len, source)) => {
                 if len == 0 || len > MAX_XUDP_PAYLOAD || source.network != Network::Udp {
                     continue;
                 }
-                let Some((carrier, session_id, _entry)) = flow.binding_snapshot() else {
-                    // While unbound, replies are dropped; Go retains a bounded
-                    // mailbox until expiry. The association itself stays alive
-                    // for rebinding until the lazy sweep expires it.
-                    continue;
-                };
-                let Some(carrier) = carrier.upgrade() else {
-                    continue;
-                };
-                let Ok(bytes) = encode_udp_keep_frame(session_id, Some(&source), &buf[..len])
-                else {
-                    continue;
-                };
-                let _ = carrier.send_frame_bytes(bytes).await;
+                if !flow.push_response(source, buf[..len].to_vec()).await {
+                    break;
+                }
             }
             Err(error) => {
-                let binding = flow.binding_snapshot();
-                if let Some((weak_carrier, session_id, entry)) = binding
-                    && let Some(carrier) = weak_carrier.upgrade()
-                {
-                    entry.set_remote_error(StreamFailure::new(
-                        io::ErrorKind::ConnectionReset,
-                        format!("UDP session failed: {error}"),
-                    ));
-                    if !carrier.is_closed() {
-                        let _ = send_end_best_effort(&carrier, &entry, true).await;
-                    }
-                    carrier.remove_session(session_id, &entry);
-                    entry.cancel.cancel();
-                }
-                if let Some(manager) = manager.upgrade() {
-                    XudpManager::remove_flow(&XudpManager { inner: manager }, &flow);
-                } else {
-                    flow.cancel.cancel();
-                }
+                fail_xudp_flow(&flow, format!("UDP receive failed: {error}")).await;
+                break;
+            }
+        }
+    }
+}
+
+async fn fail_xudp_flow(flow: &Arc<XudpFlow>, message: String) {
+    let binding = {
+        let mut state = lock(&flow.state);
+        state.binding.take()
+    };
+    if let Some(binding) = binding {
+        binding
+            .entry
+            .set_remote_error(StreamFailure::new(io::ErrorKind::ConnectionReset, message));
+        if let Some(carrier) = binding.carrier.upgrade() {
+            if !carrier.is_closed() {
+                let _ = send_end_best_effort(&carrier, &binding.entry, true).await;
+            }
+            carrier.remove_session(binding.session_id, &binding.entry);
+        }
+        binding.entry.cancel.cancel();
+    }
+    if let Some(manager) = flow.manager.upgrade() {
+        XudpManager { inner: manager }.remove_flow(flow);
+    } else {
+        flow.close();
+    }
+}
+
+async fn run_xudp_response_task(
+    carrier: Weak<Carrier>,
+    entry: Arc<SessionEntry>,
+    flow: Arc<XudpFlow>,
+) {
+    loop {
+        let ReplyTake::Data(reply) = flow.take_response(&entry, entry.id).await else {
+            break;
+        };
+        let Some(carrier) = carrier.upgrade() else {
+            break;
+        };
+        let Ok(bytes) = encode_udp_keep_frame(entry.id, Some(&reply.source), &reply.payload) else {
+            continue;
+        };
+        let send = carrier.send_frame_bytes(bytes);
+        tokio::select! {
+            biased;
+            _ = entry.cancel.cancelled() => break,
+            _ = flow.cancel.cancelled() => break,
+            result = send => if result.is_err() {
                 break;
             }
         }
@@ -865,48 +1228,55 @@ async fn run_udp_server_session(
     carrier.remove_session(id, &entry);
 }
 
-async fn run_xudp_server_session(
+async fn run_xudp_session_bound(
     carrier: Arc<Carrier>,
-    connector: Arc<dyn UdpConnector>,
-    manager: Arc<XudpManager>,
     entry: Arc<SessionEntry>,
-    global_id: [u8; 8],
+    flow: Arc<XudpFlow>,
+    guard: UdpBindingGuard,
     initial_target: Destination,
-    rx: mpsc::Receiver<InboundChunk>,
+    mut rx: mpsc::Receiver<InboundChunk>,
+    response_task: JoinHandle<()>,
 ) {
     let id = entry.id;
-    let connecting = manager.connect_flow(
-        &connector,
-        global_id,
-        initial_target.clone(),
-        carrier.limits.connect_timeout,
-    );
-    let cancel = carrier.cancel_token();
-    let flow = tokio::select! {
-        biased;
-        _ = entry.cancel.cancelled() => {
-            carrier.remove_session(id, &entry);
-            entry.cancel.cancel();
-            return;
+    let carrier_cancel = carrier.cancel_token();
+    let mut current_target = initial_target;
+    let mut failure = None;
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = entry.cancel.cancelled() => break,
+            _ = carrier_cancel.cancelled() => break,
+            _ = flow.cancel.cancelled() => break,
+            chunk = rx.recv() => chunk,
+        };
+        let Some(chunk) = chunk else {
+            break;
+        };
+        if chunk.data.is_empty() {
+            continue;
         }
-        _ = cancel.cancelled() => {
-            carrier.remove_session(id, &entry);
-            entry.cancel.cancel();
-            return;
+        if chunk.data.len() > MAX_XUDP_PAYLOAD {
+            failure = Some(format!(
+                "UDP datagram length {} exceeds XUDP limit {MAX_XUDP_PAYLOAD}",
+                chunk.data.len()
+            ));
+            break;
         }
-        result = connecting => match result {
-            Ok(flow) => flow,
-            Err(_) => {
-                send_end_best_effort(&carrier, &entry, true).await;
-                carrier.remove_session(id, &entry);
-                entry.cancel.cancel();
-                return;
+        if let Some(target) = chunk.target {
+            if target.network != Network::Udp {
+                failure = Some("mux UDP frame target is not a UDP destination".into());
+                break;
             }
-        },
-    };
-    let guard = manager.bind(&flow, id, &carrier, &entry);
-    let outcome = udp_uplink_loop(&carrier, &entry, initial_target, rx, flow.udp.as_ref()).await;
-    if let UplinkOutcome::Failure(message) = outcome {
+            current_target = target;
+        }
+        if !flow
+            .push_request_for(&entry, id, current_target.clone(), chunk.data)
+            .await
+        {
+            break;
+        }
+    }
+    if let Some(message) = failure {
         entry.set_remote_error(StreamFailure::new(io::ErrorKind::ConnectionReset, message));
         if !carrier.is_closed() {
             let _ = send_end_once(&carrier, id, &entry, true).await;
@@ -914,6 +1284,8 @@ async fn run_xudp_server_session(
     }
     carrier.remove_session(id, &entry);
     entry.cancel.cancel();
+    response_task.abort();
+    let _ = response_task.await;
     drop(guard);
 }
 
@@ -954,30 +1326,68 @@ pub(crate) async fn start_udp_server_session(
         }
         Err(error) => return Err(error),
     };
+    let nonzero_global_id = global_id.filter(|id| *id != [0; 8]);
+    if let Some(global_id) = nonzero_global_id {
+        let (flow, _fresh) = match manager.get_or_create_flow(global_id) {
+            Ok(value) => value,
+            Err(_) => {
+                let _ = reject_udp_new(carrier, session_id).await;
+                entry.cancel.cancel();
+                return Ok(());
+            }
+        };
+        let Some(guard) = manager.bind(&flow, session_id, carrier, &entry) else {
+            let _ = reject_udp_new(carrier, session_id).await;
+            entry.cancel.cancel();
+            return Ok(());
+        };
+        if let Some(data) = payload
+            && !data.is_empty()
+            && !flow
+                .push_request_for(&entry, session_id, target.clone(), data)
+                .await
+        {
+            // Binding was lost to a concurrent carrier transfer or the carrier
+            // closed. The guard detaches only if this entry still owns the
+            // association; never remove a flow another carrier may have bound.
+            drop(guard);
+            let _ = reject_udp_new(carrier, session_id).await;
+            entry.cancel.cancel();
+            return Ok(());
+        }
+        let response_task = tokio::spawn(run_xudp_response_task(
+            Arc::downgrade(carrier),
+            Arc::clone(&entry),
+            Arc::clone(&flow),
+        ));
+        let handle = tokio::spawn(run_xudp_session_bound(
+            Arc::clone(carrier),
+            Arc::clone(&entry),
+            Arc::clone(&flow),
+            guard,
+            target.clone(),
+            rx,
+            response_task,
+        ));
+        entry.set_task(handle);
+        // `start_driver` is idempotent; always calling it covers the race
+        // where the creating carrier failed before starting the driver and a
+        // concurrently arriving carrier bound the same association.
+        manager.start_driver(
+            &flow,
+            Arc::clone(connector),
+            target.clone(),
+            carrier.limits.connect_timeout,
+        );
+        return Ok(());
+    }
     let task_carrier = Arc::clone(carrier);
     let task_entry = Arc::clone(&entry);
     let task_target = target.clone();
     let task_connector = Arc::clone(connector);
-    let nonzero_global_id = global_id.filter(|id| *id != [0; 8]);
-    let handle = if let Some(global_id) = nonzero_global_id {
-        let task_manager = Arc::clone(manager);
-        tokio::spawn(async move {
-            run_xudp_server_session(
-                task_carrier,
-                task_connector,
-                task_manager,
-                task_entry,
-                global_id,
-                task_target,
-                rx,
-            )
-            .await;
-        })
-    } else {
-        tokio::spawn(async move {
-            run_udp_server_session(task_carrier, task_connector, task_entry, task_target, rx).await;
-        })
-    };
+    let handle = tokio::spawn(async move {
+        run_udp_server_session(task_carrier, task_connector, task_entry, task_target, rx).await;
+    });
     entry.set_task(handle);
     if let Some(data) = payload
         && !data.is_empty()
@@ -988,12 +1398,7 @@ pub(crate) async fn start_udp_server_session(
 }
 
 pub(crate) fn new_udp_manager(options: &crate::session::MuxOptions) -> Arc<XudpManager> {
-    // Use the same clamped values as `Limits::from_options`.
-    let limits = Limits::from_options(options);
-    Arc::new(XudpManager::new(
-        limits.xudp_expire,
-        limits.xudp_sweep_interval,
-    ))
+    Arc::new(XudpManager::from_options(options))
 }
 
 #[cfg(test)]
@@ -1041,7 +1446,11 @@ mod tests {
 
     #[tokio::test]
     async fn xudp_sweep_timer_is_lazy_and_stops_when_empty() {
-        let manager = XudpManager::new(Duration::from_millis(50), Duration::from_millis(20));
+        let manager = XudpManager::new(XudpManagerConfig {
+            expire: Duration::from_millis(50),
+            sweep_interval: Duration::from_millis(20),
+            buffer_bytes: Some(DEFAULT_XUDP_BUFFER_BYTES),
+        });
         assert!(
             !manager.sweep_armed(),
             "an empty manager must not arm a timer"

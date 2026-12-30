@@ -775,6 +775,10 @@ async fn serve(
                 Protocol::Vmess(server) => {
                     let mut server = server.clone();
                     server.mux.cancel = Some(cancel.clone());
+                    server.xudp = Some(connector.dispatcher.xudp.clone());
+                    server.drain_headers = inbound.stream.protocol_name == "raw"
+                        && inbound.stream.security_type == xrustcore_transport::SecurityType::None
+                        && inbound.stream.finalmask.tcp.is_empty();
                     let udp = RoutedMuxUdp::new(connector.clone(), peer, server.relay_timeout)
                         .with_max_payload(xrustcore_proxy::vmess::MAX_CHUNK_SIZE);
                     server.udp_connector = Some(Arc::new(udp));
@@ -811,6 +815,7 @@ async fn serve(
                     server.allow_vision = decryption.is_some()
                         || stream.tls_info().is_some_and(|tls| tls.version == TlsVersion::Tls13);
                     server.mux.cancel = Some(cancel.clone());
+                    server.xudp = Some(connector.dispatcher.xudp.clone());
                     server.udp_connector = Some(Arc::new(RoutedMuxUdp::new(
                         connector.clone(), peer, *udp_idle,
                     )));

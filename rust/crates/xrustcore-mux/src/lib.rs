@@ -29,9 +29,11 @@ pub use frame::{
 };
 pub use server::{MuxServer, serve_mux, serve_mux_with_udp};
 pub use session::{
-    AsyncStream, BoxStream, MuxCloseReason, MuxConnector, MuxOptions, MuxSessionError, MuxStream,
-    XudpProxyUdp443,
+    AsyncStream, BoxStream, DEFAULT_XUDP_BUFFER_BYTES, MuxCloseReason, MuxConnector, MuxOptions,
+    MuxSessionError, MuxStream, XudpProxyUdp443,
 };
 pub use tokio_util::sync::CancellationToken;
-pub use udp::{BoxUdpSession, MuxUdpSocket, UdpConnector, UdpSession};
+pub use udp::{
+    BoxUdpSession, MuxUdpSocket, UdpConnector, UdpSession, XudpManager, XudpManagerConfig,
+};
 pub use xudp::{MAX_XUDP_PAYLOAD, XUDP_GLOBAL_ID_LEN, validate_xudp_payload};

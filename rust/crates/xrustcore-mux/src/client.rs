@@ -109,6 +109,37 @@ impl<S> MuxClient<S> {
         ))
     }
 
+    /// Opens Go's `singleXUDP` datagram session with mux session ID zero.
+    ///
+    /// Go's VMess/VLESS standalone UDP path (`Port != 53 && Port != 443`)
+    /// writes raw XUDP frames with session ID zero on a dedicated carrier.
+    /// Ordinary mux sessions allocate IDs starting at one.
+    pub async fn open_single_udp_session(
+        &self,
+        target: Destination,
+    ) -> Result<MuxUdpSocket, MuxSessionError> {
+        self.open_single_udp_session_with_global_id(target, [0; 8])
+            .await
+    }
+
+    /// Opens Go's `singleXUDP` session (ID zero) with an explicit GlobalID.
+    pub async fn open_single_udp_session_with_global_id(
+        &self,
+        target: Destination,
+        global_id: [u8; 8],
+    ) -> Result<MuxUdpSocket, MuxSessionError> {
+        validate_udp_target(&self.carrier.limits, &target)?;
+        let (id, entry, rx) = self.carrier.insert_fixed_udp_stream(0)?;
+        Ok(MuxUdpSocket::new(
+            id,
+            global_id,
+            Arc::clone(&self.carrier),
+            entry,
+            rx,
+            target,
+        ))
+    }
+
     /// Immediately closes the carrier, all streams and background tasks.
     ///
     /// `End` frames are queued on a best-effort basis before cancellation.

@@ -27,6 +27,7 @@ pub mod trojan;
 pub mod udp;
 pub mod vless;
 pub mod vmess;
+pub mod xudp;
 
 pub use connector::{AsyncStream, BoxStream, Connector, DirectConnector, ProxyError};
 pub use http::{
@@ -94,6 +95,10 @@ pub use vmess::{
     connect_vmess_udp_with_early_data, connect_vmess_udp_with_early_packets,
     connect_vmess_with_early_data, connect_vmess_with_inputs,
     connect_vmess_with_inputs_and_early_data, default_client_option, handle_vmess, serve_vmess,
+};
+pub use xudp::{
+    GlobalId, XUDP_BASE_KEY_ENV, XUDP_GLOBAL_ID_LEN, XUDP_SOURCE_INBOUND_NAMES, XudpConfigError,
+    XudpGlobalIdGenerator, decode_base_key, inbound_uses_xudp_global_id,
 };
 
 use std::{future::Future, time::Duration};

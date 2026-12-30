@@ -59,6 +59,10 @@ pub trait MuxConnector: Send + Sync {
     }
 }
 
+/// Default per-flow request/response mailbox byte budget matching Go policy
+/// (`PerConnection = 512 KiB` on x86-64).
+pub const DEFAULT_XUDP_BUFFER_BYTES: usize = 512 * 1024;
+
 /// Policy for UDP/443 when routed through mux/XUDP (`xudpProxyUDP443` in Go).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum XudpProxyUdp443 {
@@ -117,6 +121,10 @@ pub struct MuxOptions {
     /// Sweep interval for detached server-side XUDP associations. The sweep
     /// task is only armed while the association table is non-empty.
     pub xudp_sweep_interval: Duration,
+    /// Per-flow request/response mailbox byte limit for server-side XUDP
+    /// associations. `Some(n)` mirrors Go's `PerConnection` buffer policy;
+    /// `None` means unlimited. Defaults to 512 KiB.
+    pub xudp_buffer_bytes: Option<usize>,
 }
 
 impl Default for MuxOptions {
@@ -134,6 +142,7 @@ impl Default for MuxOptions {
             xudp_proxy_udp_443: XudpProxyUdp443::Reject,
             xudp_expire: Duration::from_secs(60),
             xudp_sweep_interval: Duration::from_secs(60),
+            xudp_buffer_bytes: Some(DEFAULT_XUDP_BUFFER_BYTES),
         }
     }
 }
@@ -307,6 +316,7 @@ pub(crate) struct Limits {
     pub(crate) xudp_proxy_udp_443: XudpProxyUdp443,
     pub(crate) xudp_expire: Duration,
     pub(crate) xudp_sweep_interval: Duration,
+    pub(crate) xudp_buffer_bytes: Option<usize>,
 }
 
 impl Limits {
@@ -327,6 +337,7 @@ impl Limits {
             } else {
                 options.xudp_sweep_interval
             },
+            xudp_buffer_bytes: options.xudp_buffer_bytes,
         }
     }
 }
@@ -592,6 +603,43 @@ impl Carrier {
         &self,
     ) -> Result<(u16, Arc<SessionEntry>, mpsc::Receiver<InboundChunk>), MuxSessionError> {
         self.insert_stream_with_kind(SessionKind::Udp)
+    }
+
+    /// Registers a UDP logical stream with a fixed session ID (used for Go's
+    /// `singleXUDP` session ID zero).
+    pub(crate) fn insert_fixed_udp_stream(
+        &self,
+        id: u16,
+    ) -> Result<(u16, Arc<SessionEntry>, mpsc::Receiver<InboundChunk>), MuxSessionError> {
+        let mut state = lock(&self.state);
+        if let Some(reason) = &state.close_reason {
+            return Err(MuxSessionError::from_close(reason));
+        }
+        if state.closing {
+            return Err(MuxSessionError::Closed(
+                "mux connection is shutting down".into(),
+            ));
+        }
+        if state.sessions.len() >= self.limits.max_streams {
+            return Err(MuxSessionError::StreamLimit(self.limits.max_streams));
+        }
+        if state.sessions.contains_key(&id) {
+            return Err(MuxSessionError::Protocol(format!(
+                "duplicate mux session id {id}"
+            )));
+        }
+        let (tx, rx) = mpsc::channel(self.limits.stream_queue_capacity);
+        let entry = Arc::new(SessionEntry::new(
+            id,
+            self.cancel.child_token(),
+            tx,
+            SessionKind::Udp,
+        ));
+        state.sessions.insert(id, Arc::clone(&entry));
+        self.active.fetch_add(1, Ordering::AcqRel);
+        drop(state);
+        self.touch_activity();
+        Ok((id, entry, rx))
     }
 
     fn insert_stream_with_kind(

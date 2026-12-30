@@ -221,6 +221,8 @@ impl RuntimeConfig {
             env,
         )?);
         let observations = observatories.first().map(|app| app.observations.clone());
+        let xudp_base_key = crate::vless_udp::xudp_base_key(env)
+            .map_err(|error| RuntimeError::Config(error.to_string()))?;
         let dispatcher = Arc::new(Dispatcher::new(
             router,
             dns,
@@ -231,6 +233,7 @@ impl RuntimeConfig {
                 registry: stats.clone(),
                 policy: apps.policy.clone(),
             },
+            xudp_base_key,
         ));
         dns_dispatch.bind(&dispatcher, log.clone());
         let commander = commander
@@ -1461,7 +1464,6 @@ fn parse_vless_outbound(
         mux,
         reverse,
         warm,
-        xudp_base_key: crate::vless_udp::xudp_base_key(env)?,
     })))
 }
 

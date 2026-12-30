@@ -410,6 +410,7 @@ impl VmessOutbound {
         &self,
         connector: &RoutedConnector,
         target: Destination,
+        global_id: [u8; 8],
         traffic: Traffic,
     ) -> Result<TunnelUdp, ProxyError> {
         if let Some(pool) = self
@@ -420,7 +421,7 @@ impl VmessOutbound {
             .flatten()
         {
             let socket = pool
-                .open_udp(target.clone(), &connector.cancel, |options| {
+                .open_udp(target.clone(), global_id, &connector.cancel, |options| {
                     self.dial_mux(connector, options)
                 })
                 .await?;
@@ -445,7 +446,9 @@ impl VmessOutbound {
             ..MuxOptions::client_default().with_cancel(connector.cancel.clone())
         };
         let carrier = self.dial_mux(connector, options).await?;
-        let socket = carrier.open_udp_session(target.clone()).await?;
+        let socket = carrier
+            .open_single_udp_session_with_global_id(target.clone(), global_id)
+            .await?;
         Ok(TunnelUdp::single_xudp(socket, carrier, target, traffic))
     }
 }
@@ -652,7 +655,6 @@ pub(crate) struct VlessOutbound {
     pub(crate) mux: Option<Multiplex<MuxBoxStream>>,
     pub(crate) reverse: Option<Box<ReverseWorker>>,
     pub(crate) warm: Option<WarmPool>,
-    pub(crate) xudp_base_key: [u8; 32],
 }
 
 impl VlessOutbound {
@@ -854,6 +856,8 @@ pub(crate) struct Dispatcher {
     observations: Option<Arc<ObservationStore>>,
     pub(crate) transports: TransportRegistry,
     pub(crate) cancel: CancellationToken,
+    pub(crate) xudp: Arc<xrustcore_mux::XudpManager>,
+    pub(crate) xudp_base_key: [u8; 32],
 }
 
 impl Dispatcher {
@@ -864,8 +868,12 @@ impl Dispatcher {
         env: &xrustcore_util::PlatformEnv,
         observations: Option<Arc<ObservationStore>>,
         user_stats: UserStats,
+        xudp_base_key: [u8; 32],
     ) -> Self {
         let cancel = CancellationToken::new();
+        let xudp = Arc::new(xrustcore_mux::XudpManager::from_options(
+            &xrustcore_mux::MuxOptions::server_default(),
+        ));
         Self {
             routing,
             events: broadcast::channel(128).0,
@@ -877,6 +885,8 @@ impl Dispatcher {
             observations,
             transports: TransportRegistry::with_owner(cancel.clone()),
             cancel,
+            xudp,
+            xudp_base_key,
         }
     }
 
@@ -1016,6 +1026,7 @@ impl Dispatcher {
 
     pub(crate) async fn shutdown(&self) {
         self.cancel.cancel();
+        self.xudp.close();
         for outbound in &self.routing.snapshot().outbounds {
             match &outbound.handler {
                 OutboundHandler::Vless(vless) => {
@@ -1727,6 +1738,8 @@ impl RoutedConnector {
         if !is_upstream_query() {
             inbound.source = Some(crate::inbound::endpoint(Network::Udp, source));
         }
+        let global_id =
+            crate::vless_udp::xudp_global_id(&inbound.name, source, &self.dispatcher.xudp_base_key);
         let operation = async {
             let (mut target, session, content) = self.route_targets(&original, sniffed, "");
             let context = RouteContext {
@@ -1845,7 +1858,7 @@ impl RoutedConnector {
                     let traffic = outbound.traffic.clone();
                     let session = if let Some(pool) = pool {
                         let socket = pool
-                            .open_udp(target.clone(), &self.cancel, |options| async {
+                            .open_udp(target.clone(), global_id, &self.cancel, |options| async {
                                 connect_vless_mux_optimistic(
                                     vless.dial(self).await?,
                                     &vless.client,
@@ -1856,11 +1869,6 @@ impl RoutedConnector {
                             .await?;
                         TunnelUdp::mux(socket, target, traffic)
                     } else if vless.flow.is_vision() || !matches!(target.port.get(), 53 | 443) {
-                        let global_id = crate::vless_udp::xudp_global_id(
-                            &inbound.name,
-                            source,
-                            &vless.xudp_base_key,
-                        );
                         let stream = connect_vless_xudp(
                             vless.dial(self).await?,
                             &vless.client,
@@ -1924,7 +1932,7 @@ impl RoutedConnector {
                 }
                 OutboundHandler::Vmess(vmess) => {
                     let session = vmess
-                        .connect_udp(self, target, outbound.traffic.clone())
+                        .connect_udp(self, target, global_id, outbound.traffic.clone())
                         .await;
                     match session {
                         Ok(session) => {

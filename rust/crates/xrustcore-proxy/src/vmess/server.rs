@@ -33,7 +33,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional, join, split},
     net::{TcpListener, UdpSocket, lookup_host},
 };
-use xrustcore_mux::{BoxUdpSession, serve_mux, serve_mux_with_udp};
+use xrustcore_mux::{BoxUdpSession, MuxServer, serve_mux};
 use xrustcore_net::{Address, Destination, Network, SocketError};
 use xrustcore_transport::PrefixedStream;
 
@@ -43,6 +43,7 @@ use super::aead::{
 };
 use super::body::{VmessBodyKeys, VmessBodyReader, VmessBodyWriter};
 use super::config::{VmessServerConfig, VmessUser};
+use super::drain::BehaviorSeedLimitedDrainer;
 use super::header::decode_request_header_plain;
 use super::replay::VmessSessionId;
 use super::stream::{VmessReadHalf, VmessStream, VmessWriteHalf};
@@ -204,17 +205,27 @@ where
                 VmessWriteHalf::new(write_inner, writer, true),
             );
             let mux_connector = Arc::new(ProxyMuxConnector::new(Arc::clone(&connector)));
-            match &config.udp_connector {
-                Some(udp_connector) => {
-                    serve_mux_with_udp(
-                        vmess,
+            match (&config.udp_connector, &config.xudp) {
+                (Some(udp_connector), Some(xudp)) => {
+                    MuxServer::new_with_udp_and_manager(
+                        mux_connector,
+                        Arc::clone(udp_connector),
+                        config.mux.clone(),
+                        Arc::clone(xudp),
+                    )
+                    .serve(vmess)
+                    .await?;
+                }
+                (Some(udp_connector), None) => {
+                    MuxServer::new_with_udp(
                         mux_connector,
                         Arc::clone(udp_connector),
                         config.mux.clone(),
                     )
+                    .serve(vmess)
                     .await?;
                 }
-                None => {
+                (None, _) => {
                     serve_mux(vmess, mux_connector, config.mux.clone()).await?;
                 }
             }
@@ -431,8 +442,15 @@ where
 
     let mut auth_id = [0u8; AUTH_ID_LEN];
     read_exact_header(stream, &mut auth_id).await?;
-    let user_index = find_auth_user(&config.users, &auth_id, now)?;
+    let user_index = match find_auth_user(&config.users, &auth_id, now) {
+        Ok(index) => index,
+        Err(error) => {
+            drain_header_failure(stream, config, AUTH_ID_LEN).await;
+            return Err(error);
+        }
+    };
     if !config.accept_auth_id(auth_id, now) {
+        drain_header_failure(stream, config, AUTH_ID_LEN).await;
         return Err(VmessError::AuthIdReplay.into());
     }
 
@@ -442,19 +460,65 @@ where
         .ok_or(ProxyError::Authentication)?
         .cmd_key();
     let mut length_cipher = [0u8; AEAD_LENGTH_CIPHERTEXT_LEN];
-    read_exact_header(stream, &mut length_cipher).await?;
+    if let Err(error) = read_exact_header(stream, &mut length_cipher).await {
+        // Truncation inside OpenVMessAEADHeader returns shouldDrain=false in
+        // Go, so only the buffered AuthID is acknowledged.
+        drain_header_failure(stream, config, AUTH_ID_LEN).await;
+        return Err(error);
+    }
     let mut connection_nonce = [0u8; CONNECTION_NONCE_LEN];
-    read_exact_header(stream, &mut connection_nonce).await?;
+    if let Err(error) = read_exact_header(stream, &mut connection_nonce).await {
+        drain_header_failure(stream, config, AUTH_ID_LEN).await;
+        return Err(error);
+    }
 
-    let length =
-        open_aead_request_header_length(&cmd_key, &auth_id, &connection_nonce, &length_cipher)?;
+    let length = match open_aead_request_header_length(
+        &cmd_key,
+        &auth_id,
+        &connection_nonce,
+        &length_cipher,
+    ) {
+        Ok(length) => length,
+        Err(error) => {
+            // Go's OpenVMessAEADHeader acknowledges the length block and
+            // nonce before draining on an AEAD decryption failure.
+            drain_header_failure(
+                stream,
+                config,
+                AUTH_ID_LEN + AEAD_LENGTH_CIPHERTEXT_LEN + CONNECTION_NONCE_LEN,
+            )
+            .await;
+            return Err(error.into());
+        }
+    };
     if length > MAX_REQUEST_PLAINTEXT_HEADER_LEN {
         return Err(VmessError::HeaderTooLarge(length).into());
     }
     let mut payload_cipher = vec![0u8; length + super::AEAD_TAG_LEN];
-    read_exact_header(stream, &mut payload_cipher).await?;
-    let plaintext =
-        open_aead_request_header_payload(&cmd_key, &auth_id, &connection_nonce, &payload_cipher)?;
+    if let Err(error) = read_exact_header(stream, &mut payload_cipher).await {
+        drain_header_failure(stream, config, AUTH_ID_LEN).await;
+        return Err(error);
+    }
+    let plaintext = match open_aead_request_header_payload(
+        &cmd_key,
+        &auth_id,
+        &connection_nonce,
+        &payload_cipher,
+    ) {
+        Ok(plaintext) => plaintext,
+        Err(error) => {
+            drain_header_failure(
+                stream,
+                config,
+                AUTH_ID_LEN
+                    + AEAD_LENGTH_CIPHERTEXT_LEN
+                    + CONNECTION_NONCE_LEN
+                    + payload_cipher.len(),
+            )
+            .await;
+            return Err(error.into());
+        }
+    };
     let (header, _) = decode_request_header_plain(&plaintext)?;
 
     let session = VmessSessionId {
@@ -494,6 +558,18 @@ fn find_auth_user(
     };
     validate_auth_id_time(data.time, now)?;
     Ok(index)
+}
+
+async fn drain_header_failure<S>(stream: &mut S, config: &VmessServerConfig, acknowledged: usize)
+where
+    S: AsyncRead + Unpin,
+{
+    if !config.drain_headers {
+        return;
+    }
+    let mut drainer = BehaviorSeedLimitedDrainer::server(config.behavior_seed() as i64);
+    drainer.acknowledge_receive(acknowledged);
+    let _ = drainer.drain(stream).await;
 }
 
 async fn read_exact_header<S>(stream: &mut S, buffer: &mut [u8]) -> Result<(), ProxyError>

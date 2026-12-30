@@ -2083,3 +2083,412 @@ async fn udp_real_loopback_socket_echo() {
     echo.abort();
     let _ = echo.await;
 }
+
+// ---------------------------------------------------------------------------
+// Go mailbox / carrier-transfer tests.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+enum MailboxReply {
+    Data(Destination, Vec<u8>),
+}
+
+struct MailboxChannel {
+    queue: Mutex<std::collections::VecDeque<MailboxReply>>,
+    notify: tokio::sync::Notify,
+}
+
+impl MailboxChannel {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            queue: Mutex::new(std::collections::VecDeque::new()),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn push(&self, source: Destination, payload: &[u8]) {
+        self.queue
+            .lock()
+            .unwrap()
+            .push_back(MailboxReply::Data(source, payload.to_vec()));
+        self.notify.notify_waiters();
+    }
+}
+
+struct MailboxShared {
+    connects: AtomicUsize,
+    dropped: AtomicUsize,
+    requests: Mutex<Vec<(usize, Destination, Vec<u8>)>>,
+    channel: Arc<MailboxChannel>,
+}
+
+struct MailboxConnector {
+    shared: Arc<MailboxShared>,
+}
+
+impl MailboxConnector {
+    fn new() -> (Arc<Self>, Arc<MailboxShared>) {
+        let shared = Arc::new(MailboxShared {
+            connects: AtomicUsize::new(0),
+            dropped: AtomicUsize::new(0),
+            requests: Mutex::new(Vec::new()),
+            channel: MailboxChannel::new(),
+        });
+        (
+            Arc::new(Self {
+                shared: Arc::clone(&shared),
+            }),
+            shared,
+        )
+    }
+}
+
+struct MailboxSession {
+    index: usize,
+    shared: Arc<MailboxShared>,
+}
+
+impl Drop for MailboxSession {
+    fn drop(&mut self) {
+        self.shared.dropped.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl UdpConnector for MailboxConnector {
+    async fn connect_udp(
+        &self,
+        _initial_target: Destination,
+    ) -> Result<BoxUdpSession, MuxSessionError> {
+        let index = self.shared.connects.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(MailboxSession {
+            index,
+            shared: Arc::clone(&self.shared),
+        }))
+    }
+}
+
+#[async_trait]
+impl UdpSession for MailboxSession {
+    async fn send_to(&self, target: &Destination, payload: &[u8]) -> Result<(), MuxSessionError> {
+        self.shared
+            .requests
+            .lock()
+            .unwrap()
+            .push((self.index, target.clone(), payload.to_vec()));
+        Ok(())
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, Destination), MuxSessionError> {
+        loop {
+            let notified = self.shared.channel.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut queue = self.shared.channel.queue.lock().unwrap();
+                if let Some(MailboxReply::Data(source, payload)) = queue.pop_front() {
+                    let count = payload.len().min(buf.len());
+                    buf[..count].copy_from_slice(&payload[..count]);
+                    return Ok((count, source));
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+async fn wait_requests(shared: &MailboxShared, expected: usize) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        if shared.requests.lock().unwrap().len() >= expected {
+            return;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "requests timed out");
+        sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn udp_xudp_mailbox_buffers_replies_while_detached_in_order() {
+    let (connector, shared) = MailboxConnector::new();
+    let manager = Arc::new(xrustcore_mux::XudpManager::new(
+        xrustcore_mux::XudpManagerConfig {
+            expire: Duration::from_secs(2),
+            sweep_interval: Duration::from_millis(20),
+            buffer_bytes: Some(8),
+        },
+    ));
+    let options = MuxOptions {
+        xudp_expire: Duration::from_secs(2),
+        xudp_sweep_interval: Duration::from_millis(20),
+        xudp_buffer_bytes: Some(8),
+        ..no_idle()
+    };
+    let mux_server = Arc::new(MuxServer::new_with_udp_and_manager(
+        Arc::new(EchoTcpConnector),
+        Arc::clone(&connector) as Arc<dyn UdpConnector>,
+        options,
+        Arc::clone(&manager),
+    ));
+    let target = udp_dest("192.0.2.200", 5353);
+    let global_id = [0x61; 8];
+
+    // First carrier establishes the association and detaches gracefully.
+    let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+    let server_task = {
+        let mux_server = Arc::clone(&mux_server);
+        tokio::spawn(async move { mux_server.serve(server_stream).await })
+    };
+    let client = MuxClient::new(client_stream, no_idle());
+    let first = timeout(
+        WAIT,
+        client.open_udp_session_with_global_id(target.clone(), global_id),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    timeout(WAIT, first.send_to(target.clone(), b"detach"))
+        .await
+        .unwrap()
+        .unwrap();
+    wait_requests(&shared, 1).await;
+    timeout(WAIT, first.shutdown()).await.unwrap().unwrap();
+    drop(first);
+    timeout(WAIT, client.shutdown()).await.unwrap();
+    drop(client);
+    join_server(server_task).await;
+    assert_eq!(shared.connects.load(Ordering::SeqCst), 1);
+
+    // Replies arriving while unbound are retained by the mailbox. The two
+    // 8-byte replies fill the soft limit (bytes <= 8 before each append); the
+    // third blocks the reply pump until a binding drains the queue.
+    let reply_target = udp_dest("192.0.2.201", 5353);
+    shared.channel.push(reply_target.clone(), b"reply-01");
+    shared.channel.push(reply_target.clone(), b"reply-02");
+    shared.channel.push(reply_target.clone(), b"reply-03");
+    sleep(Duration::from_millis(60)).await;
+    assert_eq!(manager.flow_count(), 1);
+
+    // A new carrier with the same GlobalID rebinds the association and drains
+    // the mailbox in FIFO order without redialing the backend UDP session.
+    let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+    let server_task = {
+        let mux_server = Arc::clone(&mux_server);
+        tokio::spawn(async move { mux_server.serve(server_stream).await })
+    };
+    let client = MuxClient::new(client_stream, no_idle());
+    let second = timeout(
+        WAIT,
+        client.open_udp_session_with_global_id(target.clone(), global_id),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    timeout(WAIT, second.send_to(target.clone(), b"resume"))
+        .await
+        .unwrap()
+        .unwrap();
+    for expected in [b"reply-01".as_slice(), b"reply-02", b"reply-03"] {
+        let (source, payload) = timeout(WAIT, second.recv_packet())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(source, reply_target);
+        assert_eq!(payload, expected);
+    }
+    assert_eq!(shared.connects.load(Ordering::SeqCst), 1);
+    timeout(WAIT, second.shutdown()).await.unwrap().unwrap();
+    drop(second);
+    timeout(WAIT, client.shutdown()).await.unwrap();
+    drop(client);
+    join_server(server_task).await;
+    manager.close();
+    assert_eq!(manager.flow_count(), 0);
+}
+
+#[tokio::test]
+async fn udp_xudp_carrier_transfer_aborts_old_session_and_preserves_flow() {
+    let (connector, shared) = MailboxConnector::new();
+    let manager = Arc::new(xrustcore_mux::XudpManager::new(
+        xrustcore_mux::XudpManagerConfig {
+            expire: Duration::from_secs(5),
+            sweep_interval: Duration::from_millis(20),
+            buffer_bytes: Some(4096),
+        },
+    ));
+    let options = MuxOptions {
+        xudp_expire: Duration::from_secs(5),
+        xudp_sweep_interval: Duration::from_millis(20),
+        xudp_buffer_bytes: Some(4096),
+        ..no_idle()
+    };
+    let mux_server = Arc::new(MuxServer::new_with_udp_and_manager(
+        Arc::new(EchoTcpConnector),
+        Arc::clone(&connector) as Arc<dyn UdpConnector>,
+        options,
+        Arc::clone(&manager),
+    ));
+    let target = udp_dest("192.0.2.202", 5353);
+    let global_id = [0x62; 8];
+
+    let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+    let server_task = {
+        let mux_server = Arc::clone(&mux_server);
+        tokio::spawn(async move { mux_server.serve(server_stream).await })
+    };
+    let first_client = MuxClient::new(client_stream, no_idle());
+    let first = timeout(
+        WAIT,
+        first_client.open_udp_session_with_global_id(target.clone(), global_id),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    timeout(WAIT, first.send_to(target.clone(), b"one"))
+        .await
+        .unwrap()
+        .unwrap();
+    wait_requests(&shared, 1).await;
+
+    // The response is queued after the second carrier has claimed the flow:
+    // the old session must receive End(Error), while new responses go to the
+    // new binding on the same backend UDP session.
+    let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+    let second_server_task = {
+        let mux_server = Arc::clone(&mux_server);
+        tokio::spawn(async move { mux_server.serve(server_stream).await })
+    };
+    let second_client = MuxClient::new(client_stream, no_idle());
+    let second = timeout(
+        WAIT,
+        second_client.open_udp_session_with_global_id(target.clone(), global_id),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    timeout(WAIT, second.send_to(target.clone(), b"two"))
+        .await
+        .unwrap()
+        .unwrap();
+    wait_requests(&shared, 2).await;
+    let old_result = timeout(WAIT, first.recv_packet()).await.unwrap();
+    assert!(
+        matches!(old_result, Err(MuxSessionError::Io(_))),
+        "old binding must receive End(Error): {old_result:?}"
+    );
+    shared.channel.push(target.clone(), b"reply");
+    let (source, reply) = timeout(WAIT, second.recv_packet())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(source, target);
+    assert_eq!(reply, b"reply");
+    assert_eq!(shared.connects.load(Ordering::SeqCst), 1);
+
+    timeout(WAIT, second.shutdown()).await.unwrap().unwrap();
+    drop(second);
+    timeout(WAIT, second_client.shutdown()).await.unwrap();
+    drop(second_client);
+    drop(first);
+    timeout(WAIT, first_client.shutdown()).await.unwrap();
+    drop(first_client);
+    join_server(server_task).await;
+    join_server(second_server_task).await;
+    manager.close();
+}
+
+#[tokio::test]
+async fn udp_xudp_mailbox_expiry_releases_blocked_reply_and_backend() {
+    let (connector, shared) = MailboxConnector::new();
+    let manager = Arc::new(xrustcore_mux::XudpManager::new(
+        xrustcore_mux::XudpManagerConfig {
+            expire: Duration::from_millis(80),
+            sweep_interval: Duration::from_millis(20),
+            buffer_bytes: Some(16),
+        },
+    ));
+    let options = MuxOptions {
+        xudp_expire: Duration::from_millis(80),
+        xudp_sweep_interval: Duration::from_millis(20),
+        xudp_buffer_bytes: Some(16),
+        ..no_idle()
+    };
+    let mux_server = Arc::new(MuxServer::new_with_udp_and_manager(
+        Arc::new(EchoTcpConnector),
+        Arc::clone(&connector) as Arc<dyn UdpConnector>,
+        options,
+        Arc::clone(&manager),
+    ));
+    let target = udp_dest("192.0.2.203", 5353);
+    let global_id = [0x63; 8];
+
+    let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+    let server_task = {
+        let mux_server = Arc::clone(&mux_server);
+        tokio::spawn(async move { mux_server.serve(server_stream).await })
+    };
+    let client = MuxClient::new(client_stream, no_idle());
+    let first = timeout(
+        WAIT,
+        client.open_udp_session_with_global_id(target.clone(), global_id),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    timeout(WAIT, first.send_to(target.clone(), b"expire"))
+        .await
+        .unwrap()
+        .unwrap();
+    wait_requests(&shared, 1).await;
+    timeout(WAIT, first.shutdown()).await.unwrap().unwrap();
+    drop(first);
+    timeout(WAIT, client.shutdown()).await.unwrap();
+    drop(client);
+    join_server(server_task).await;
+
+    // Fill the bounded mailbox and let the detached flow expire while the
+    // reply pump is blocked on capacity.
+    shared.channel.push(target.clone(), &[1u8; 10]);
+    shared.channel.push(target.clone(), &[2u8; 10]);
+    shared.channel.push(target.clone(), &[3u8; 10]);
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while (manager.flow_count() != 0 || shared.dropped.load(Ordering::SeqCst) == 0)
+        && tokio::time::Instant::now() < deadline
+    {
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(manager.flow_count(), 0, "detached XUDP flow must expire");
+    assert_eq!(
+        shared.dropped.load(Ordering::SeqCst),
+        1,
+        "expired flow must release its backend UDP session and pumps"
+    );
+    // A later association with the same GlobalID dials a fresh backend flow.
+    let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+    let server_task = {
+        let mux_server = Arc::clone(&mux_server);
+        tokio::spawn(async move { mux_server.serve(server_stream).await })
+    };
+    let client = MuxClient::new(client_stream, no_idle());
+    let second = timeout(
+        WAIT,
+        client.open_udp_session_with_global_id(target.clone(), global_id),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    timeout(WAIT, second.send_to(target.clone(), b"fresh"))
+        .await
+        .unwrap()
+        .unwrap();
+    wait_requests(&shared, 2).await;
+    assert_eq!(shared.connects.load(Ordering::SeqCst), 2);
+    timeout(WAIT, second.shutdown()).await.unwrap().unwrap();
+    drop(second);
+    timeout(WAIT, client.shutdown()).await.unwrap();
+    drop(client);
+    join_server(server_task).await;
+    manager.close();
+}

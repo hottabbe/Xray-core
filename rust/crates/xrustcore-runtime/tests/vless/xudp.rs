@@ -8,7 +8,7 @@ use super::{
 };
 
 #[tokio::test]
-async fn tls_inbound_xudp_routes_target_changes_and_isolates_clients() {
+async fn tls_inbound_xudp_routes_target_changes_and_transfers_associations() {
     timeout(LIMIT, async {
         let key = identity();
         let mut vless = inbound("secure", "vless");
@@ -32,8 +32,10 @@ async fn tls_inbound_xudp_routes_target_changes_and_isolates_clients() {
         let client = VlessClientConfig::new(ID.parse().unwrap());
         let first = connect_vless_mux(tls_dial(proxy, &key).await.unwrap(), &client).await.unwrap();
         let second = connect_vless_mux(tls_dial(proxy, &key).await.unwrap(), &client).await.unwrap();
-        // A nonzero GlobalID creates an association even if it is new to
-        // the manager. The same ID on a different carrier cannot steal it.
+        // A nonzero GlobalID creates a shared association in the runtime
+        // manager. A second carrier with the same GlobalID transfers the
+        // association (Go XUDPManager rebind): the old session gets End(Error)
+        // and the UDP socket/source address is preserved across carriers.
         let id = *b"unknown!";
         let a = first.open_udp_session_with_global_id(domain.clone(), id).await.unwrap();
         let b = second.open_udp_session_with_global_id(domain.clone(), id).await.unwrap();
@@ -49,14 +51,31 @@ async fn tls_inbound_xudp_routes_target_changes_and_isolates_clients() {
             from
         };
         let first_source = exchange(&a, &v4, domain.clone(), b"first").await;
-        assert_ne!(first_source, exchange(&b, &v4, domain.clone(), b"second client").await);
-        let switched = exchange(&a, &v4, literal, b"changed target").await;
+        assert_eq!(
+            first_source,
+            exchange(&b, &v4, domain.clone(), b"second client").await,
+            "same GlobalID must preserve the association UDP source across carriers"
+        );
+        let old_result = timeout(LIMIT, a.recv_packet()).await.unwrap();
+        assert!(matches!(old_result, Err(xrustcore_mux::MuxSessionError::Io(_))));
+        let switched = exchange(&b, &v4, literal, b"changed target").await;
         assert_ne!(first_source, switched);
         if let Some(v6) = &v6 {
-            exchange(&a, v6, format!("udp:{}", v6.local_addr().unwrap()).parse().unwrap(), b"IPv6").await;
+            exchange(&b, v6, format!("udp:{}", v6.local_addr().unwrap()).parse().unwrap(), b"IPv6").await;
         }
-        assert_eq!(exchange(&a, &v4, domain.clone(), b"back to hostname").await, first_source);
-        a.shutdown().await.unwrap();
+        assert_eq!(exchange(&b, &v4, domain.clone(), b"back to hostname").await, first_source);
+        // A different GlobalID on another carrier stays isolated.
+        let other = first
+            .open_udp_session_with_global_id(domain.clone(), *b"isolated")
+            .await
+            .unwrap();
+        let other_source = exchange(&other, &v4, domain.clone(), b"other association").await;
+        assert_ne!(other_source, first_source);
+        assert_eq!(exchange(&b, &v4, domain.clone(), b"still mine").await, first_source);
+        other.shutdown().await.unwrap();
+        // Gracefully detach, then rebind the same association on the first
+        // carrier: the underlying UDP source port is preserved.
+        b.shutdown().await.unwrap();
         let rebound = first.open_udp_session_with_global_id(domain.clone(), id).await.unwrap();
         assert_eq!(exchange(&rebound, &v4, domain, b"rebound").await, first_source);
         config.shutdown().await.unwrap();

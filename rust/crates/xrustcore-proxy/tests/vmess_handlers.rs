@@ -1821,3 +1821,56 @@ async fn serve_vmess_accepts_multiple_clients_and_aborts() {
     let error = serve.await.unwrap_err();
     assert!(error.is_cancelled());
 }
+
+#[tokio::test]
+async fn raw_tcp_request_header_drainer_matches_go_behavior() {
+    // An invalid user after the 16-byte AuthID triggers Go's behavior-seed
+    // drainer on raw TCP: the server keeps reading its deterministic remainder
+    // before closing, and preserves the original authentication error.
+    let proxy = listener().await;
+    let address = proxy.local_addr().unwrap();
+    let connector = Arc::new(CountingConnector::new());
+    let server = spawn_server(
+        proxy,
+        Arc::clone(&connector),
+        server_config(vec![VmessUser::new(uuid1())]),
+        1,
+    );
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client.write_all(&[0x42; 16]).await.unwrap();
+    let mut byte = [0u8; 1];
+    assert!(
+        timeout(Duration::from_millis(40), client.read(&mut byte))
+            .await
+            .is_err(),
+        "server closed before draining the deterministic remainder"
+    );
+    let _ = client.write_all(&vec![0u8; 4096]).await;
+    // Excess bytes beyond the drained remainder may make the kernel close
+    // with RST; both EOF and reset mean the server finished draining.
+    match timeout(WAIT, client.read(&mut byte)).await.unwrap() {
+        Ok(0) => {}
+        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+        other => panic!("unexpected read after drain: {other:?}"),
+    }
+    let mut results = join(server).await;
+    assert!(matches!(results.remove(0), Err(ProxyError::Authentication)));
+    assert_eq!(connector.calls(), 0);
+
+    // Disabling the drainer (used by runtime TLS/transport-wrapped streams)
+    // closes immediately after the header failure.
+    let proxy = listener().await;
+    let address = proxy.local_addr().unwrap();
+    let connector = Arc::new(CountingConnector::new());
+    let config = server_config(vec![VmessUser::new(uuid1())]).with_drain_headers(false);
+    let server = spawn_server(proxy, Arc::clone(&connector), config, 1);
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client.write_all(&[0x42; 16]).await.unwrap();
+    match timeout(WAIT, client.read(&mut byte)).await.unwrap() {
+        Ok(0) => {}
+        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+        other => panic!("unexpected immediate close: {other:?}"),
+    }
+    let mut results = join(server).await;
+    assert!(matches!(results.remove(0), Err(ProxyError::Authentication)));
+}

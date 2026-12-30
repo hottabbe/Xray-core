@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     io,
     net::SocketAddr,
-    sync::{Arc, OnceLock, atomic::Ordering},
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
@@ -35,33 +35,14 @@ const PACKET_QUEUE: usize = 8;
 
 pub(crate) const XTLS_UDP443_REJECTED: &str = "XTLS rejected UDP/443 traffic";
 
-pub(crate) fn xudp_base_key(env: &xrustcore_util::PlatformEnv) -> Result<[u8; 32], &'static str> {
-    if let Some(value) = env.get_os("xray.xudp.basekey")
-        && !value.is_empty()
-    {
-        return data_encoding::BASE64URL_NOPAD
-            .decode(value.as_encoded_bytes())
-            .ok()
-            .and_then(|key| key.try_into().ok())
-            .ok_or("xray.xudp.basekey must encode 32 bytes");
-    }
-    static BASE_KEY: OnceLock<Option<[u8; 32]>> = OnceLock::new();
-    BASE_KEY
-        .get_or_init(|| {
-            ring::rand::generate::<[u8; 32]>(&ring::rand::SystemRandom::new())
-                .ok()
-                .map(ring::rand::Random::expose)
-        })
-        .ok_or("failed to generate an XUDP base key")
+pub(crate) fn xudp_base_key(
+    env: &xrustcore_util::PlatformEnv,
+) -> Result<[u8; 32], xrustcore_proxy::XudpConfigError> {
+    Ok(*xrustcore_proxy::XudpGlobalIdGenerator::from_env(env)?.base_key())
 }
 
 pub(crate) fn xudp_global_id(name: &str, source: SocketAddr, key: &[u8; 32]) -> [u8; 8] {
-    let mut id = [0; 8];
-    if matches!(name, "dokodemo-door" | "socks" | "shadowsocks" | "tun") {
-        let hash = blake3::keyed_hash(key, format!("udp:{source}").as_bytes());
-        id.copy_from_slice(&hash.as_bytes()[..8]);
-    }
-    id
+    xrustcore_proxy::XudpGlobalIdGenerator::new(*key).global_id_for_udp_source(name, source)
 }
 
 /// Retain the inbound association while it drains, without a carrier or

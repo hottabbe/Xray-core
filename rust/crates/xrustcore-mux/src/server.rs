@@ -67,9 +67,34 @@ impl<C: MuxConnector + ?Sized + 'static> MuxServer<C> {
         }
     }
 
+    /// Creates a server handler with both connectors and a shared XUDP table.
+    ///
+    /// Multiple `MuxServer` instances or protocol handlers can clone one
+    /// [`XudpManager`] to reproduce Go's package-level `XUDPManager` table
+    /// across VLESS, VMess and physical carriers.
+    pub fn new_with_udp_and_manager(
+        connector: Arc<C>,
+        udp_connector: Arc<dyn UdpConnector>,
+        options: MuxOptions,
+        xudp: Arc<XudpManager>,
+    ) -> Self {
+        Self {
+            connector,
+            udp_connector: Some(udp_connector),
+            xudp,
+            options,
+        }
+    }
+
     /// Installs or replaces the UDP/XUDP connector.
     pub fn with_udp_connector(mut self, udp_connector: Arc<dyn UdpConnector>) -> Self {
         self.udp_connector = Some(udp_connector);
+        self
+    }
+
+    /// Replaces the per-handler XUDP table with a shared manager.
+    pub fn with_xudp_manager(mut self, xudp: Arc<XudpManager>) -> Self {
+        self.xudp = xudp;
         self
     }
 

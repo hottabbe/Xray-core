@@ -380,6 +380,7 @@ where
             &mut stream,
             &prepared.response_keys,
             prepared.response_header,
+            prepared.behavior_seed,
         ),
     )
     .await?;
@@ -502,6 +503,7 @@ where
         prepared.response_header,
         config.handshake_timeout,
         response_start_timeout,
+        prepared.behavior_seed,
     );
     let boxed: MuxBoxStream = Box::new(pending);
     let decoder = VmessBodyReader::new(prepared.security, config.option, &prepared.response_keys)?;

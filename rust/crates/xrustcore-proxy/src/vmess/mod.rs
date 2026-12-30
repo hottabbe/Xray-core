@@ -24,6 +24,7 @@ pub mod body;
 mod chunk;
 pub mod client;
 pub mod config;
+pub mod drain;
 mod header;
 mod kdf;
 pub mod mux;
@@ -55,6 +56,10 @@ pub use client::{
 pub use config::{
     VmessClientConfig, VmessConfigError, VmessReplay, VmessServerConfig, VmessUser,
     default_client_option,
+};
+pub use drain::{
+    BehaviorSeedLimitedDrainer, CLIENT_DRAIN_FOUNDATION, DrainError, MAX_BASE_DRAIN_SIZE,
+    MAX_RAND_DRAIN, SERVER_DRAIN_FOUNDATION, client_behavior_seed, server_behavior_seed,
 };
 pub use header::{
     BODY_IV_LEN, BODY_KEY_LEN, MUX_DOMAIN, RequestHeader, ResponseHeader, authenticate,

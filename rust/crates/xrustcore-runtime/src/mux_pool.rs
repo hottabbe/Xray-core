@@ -69,6 +69,7 @@ impl<S> MuxPool<S> {
     pub(crate) async fn open_udp<F>(
         &self,
         target: Destination,
+        global_id: [u8; 8],
         cancel: &CancellationToken,
         dial: impl FnOnce(MuxOptions) -> F,
     ) -> Result<MuxUdpSocket, ProxyError>
@@ -76,7 +77,7 @@ impl<S> MuxPool<S> {
         F: Future<Output = Result<MuxClient<S>, ProxyError>>,
     {
         self.open(target, cancel, dial, |client, target| {
-            Box::pin(client.open_udp_session(target))
+            Box::pin(client.open_udp_session_with_global_id(target, global_id))
         })
         .await
     }

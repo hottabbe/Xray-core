@@ -884,6 +884,9 @@ async fn vmess_replays_auth_failures_and_bad_headers_close_only_the_session() {
         ] {
             let mut socket = TcpStream::connect(addr).await.unwrap();
             socket.write_all(&rejected).await.unwrap();
+            // Go's raw-TCP drainer reads its deterministic remainder before
+            // closing; closing the write half lets the drain observe EOF.
+            socket.shutdown().await.unwrap();
             closed(socket).await;
         }
         assert!(

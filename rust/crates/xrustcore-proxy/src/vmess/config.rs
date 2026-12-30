@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use xrustcore_mux::{MuxOptions, UdpConnector as MuxUdpConnector};
+use xrustcore_mux::{MuxOptions, UdpConnector as MuxUdpConnector, XudpManager};
 use xrustcore_net::{Address, AddressError, Destination, Network, Port};
 use xrustcore_proto::{
     TypedMessageError,
@@ -29,7 +29,7 @@ use super::replay::{
     AUTH_ID_REPLAY_TTL_SECS, DEFAULT_REPLAY_CAPACITY, ReplayCache, SESSION_HISTORY_TTL_SECS,
     VmessSessionId,
 };
-use super::{RequestOption, SecurityType, VmessError, cmd_key_from_bytes};
+use super::{RequestOption, SecurityType, VmessError, cmd_key_from_bytes, server_behavior_seed};
 use crate::{DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_RELAY_TIMEOUT};
 
 /// A configured VMess user.
@@ -177,6 +177,17 @@ pub struct VmessServerConfig {
     /// `End(Error)` while TCP mux streams continue, and standalone VMess
     /// UDP (`0x02`) opens a direct UDP socket to the request destination.
     pub udp_connector: Option<Arc<dyn MuxUdpConnector>>,
+    /// Optional shared server-side XUDP association table.
+    ///
+    /// When `None`, XUDP GlobalID associations are scoped to one mux carrier.
+    /// Set the same table on VLESS/VMess handlers to reproduce Go's shared
+    /// `XUDPManager` across physical carriers and protocols.
+    pub xudp: Option<Arc<XudpManager>>,
+    /// Attempt Go's behavior-seed drainer on raw request-header failures.
+    ///
+    /// Go drains TCP/Unix connections only; runtime handlers clear this flag
+    /// for TLS/transport-wrapped streams.
+    pub drain_headers: bool,
 }
 
 impl std::fmt::Debug for VmessServerConfig {
@@ -188,6 +199,8 @@ impl std::fmt::Debug for VmessServerConfig {
             .field("replay", &self.replay)
             .field("mux", &self.mux)
             .field("udp_connector", &self.udp_connector.is_some())
+            .field("xudp", &self.xudp.is_some())
+            .field("drain_headers", &self.drain_headers)
             .finish()
     }
 }
@@ -201,6 +214,8 @@ impl Default for VmessServerConfig {
             replay: VmessReplay::default(),
             mux: MuxOptions::server_default(),
             udp_connector: None,
+            xudp: None,
+            drain_headers: true,
         }
     }
 }
@@ -238,6 +253,18 @@ impl VmessServerConfig {
         self
     }
 
+    /// Configures a shared server-side XUDP association table.
+    pub fn with_xudp_manager(mut self, xudp: Arc<XudpManager>) -> Self {
+        self.xudp = Some(xudp);
+        self
+    }
+
+    /// Enables or disables the deterministic request-header drainer.
+    pub fn with_drain_headers(mut self, enabled: bool) -> Self {
+        self.drain_headers = enabled;
+        self
+    }
+
     /// Replaces the replay caches with fresh caches of `capacity` entries per
     /// map (AuthID and session). Zero capacity rejects every authenticated
     /// connection (fail closed).
@@ -259,6 +286,18 @@ impl VmessServerConfig {
     /// Records a `(user, key, iv)` session and returns `true` if it was new.
     pub(crate) fn accept_session(&self, session: VmessSessionId, now: i64) -> bool {
         self.replay.accept_session(session, now)
+    }
+
+    /// Deterministic Go `TimedUserValidator.GetBehaviorSeed` value for the
+    /// configured users. Falls back to a stable process-wide non-zero random
+    /// seed in Go's rare zero-seed case.
+    pub fn behavior_seed(&self) -> u64 {
+        let seed = server_behavior_seed(self.users.iter());
+        if seed != 0 {
+            return seed;
+        }
+        static FALLBACK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *FALLBACK.get_or_init(|| fastrand::u64(..) | 1)
     }
 }
 

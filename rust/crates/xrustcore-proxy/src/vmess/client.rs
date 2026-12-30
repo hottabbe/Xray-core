@@ -24,6 +24,7 @@ use xrustcore_net::{Destination, Network};
 use super::aead::CONNECTION_NONCE_LEN;
 use super::body::{VmessBodyKeys, VmessBodyReader, VmessBodyWriter};
 pub use super::config::VmessClientConfig;
+use super::drain::{BehaviorSeedLimitedDrainer, client_behavior_seed};
 use super::header::{
     decode_response_header_plain, encode_request_header, open_response_header_length,
     open_response_header_payload,
@@ -161,6 +162,7 @@ where
             &mut stream,
             &prepared.response_keys,
             prepared.response_header,
+            prepared.behavior_seed,
         ),
     )
     .await?;
@@ -198,6 +200,7 @@ where
     write_request_wire(&mut stream, config.handshake_timeout, &prepared.wire).await?;
     let keys = prepared.response_keys;
     let expected = prepared.response_header;
+    let behavior_seed = prepared.behavior_seed;
     let decoder = VmessBodyReader::new(prepared.security, config.option, &keys)?;
     let (mut reader, writer) = split(stream);
     let handshake_timeout = config.handshake_timeout;
@@ -210,23 +213,18 @@ where
         )
         .await
         .map_err(response_error)?;
-        timed(handshake_timeout, "VMess response", async {
-            read_exact_response(&mut reader, &mut length_cipher[1..]).await?;
-            let length =
-                open_response_header_length(keys.payload_key(), keys.payload_iv(), &length_cipher)?;
-            if length > MAX_RESPONSE_PLAINTEXT_HEADER_LEN {
-                return Err(VmessError::HeaderTooLarge(length).into());
-            }
-            let mut payload_cipher = vec![0u8; length + super::AEAD_TAG_LEN];
-            read_exact_response(&mut reader, &mut payload_cipher).await?;
-            let payload = open_response_header_payload(
-                keys.payload_key(),
-                keys.payload_iv(),
-                &payload_cipher,
-            )?;
-            decode_response_header_plain(&payload, expected)?;
-            Ok::<(), ProxyError>(())
-        })
+        timed(
+            handshake_timeout,
+            "VMess response",
+            read_response_header_remaining(
+                &mut reader,
+                &keys,
+                expected,
+                length_cipher,
+                1,
+                behavior_seed,
+            ),
+        )
         .await
         .map_err(response_error)?;
         Ok(VmessReadHalf::new(reader, decoder))
@@ -257,6 +255,7 @@ pub(super) struct PreparedRequest {
     pub(super) response_keys: VmessBodyKeys,
     pub(super) writer: VmessBodyWriter,
     pub(super) wire: Vec<u8>,
+    pub(super) behavior_seed: i64,
 }
 
 /// Builds the sealed VMess request header and any optional initial body chunks.
@@ -333,6 +332,7 @@ where
     encode_body(&mut writer, &mut wire)?;
 
     let response_keys = VmessBodyKeys::response(body_key, body_iv);
+    let behavior_seed = client_behavior_seed(&config.user.id);
     Ok(PreparedRequest {
         security,
         body_key,
@@ -341,6 +341,7 @@ where
         response_keys,
         writer,
         wire,
+        behavior_seed,
     })
 }
 
@@ -365,6 +366,7 @@ pub(super) async fn read_response_header<S>(
     stream: &mut S,
     keys: &VmessBodyKeys,
     expected_response_header: u8,
+    behavior_seed: i64,
 ) -> Result<ResponseHeader, ProxyError>
 where
     S: AsyncRead + Unpin,
@@ -375,6 +377,7 @@ where
         expected_response_header,
         [0; AEAD_LENGTH_CIPHERTEXT_LEN],
         0,
+        behavior_seed,
     )
     .await
 }
@@ -385,22 +388,87 @@ async fn read_response_header_remaining<S>(
     expected_response_header: u8,
     mut length_cipher: [u8; AEAD_LENGTH_CIPHERTEXT_LEN],
     already_read: usize,
+    behavior_seed: i64,
 ) -> Result<ResponseHeader, ProxyError>
 where
     S: AsyncRead + Unpin,
 {
-    read_exact_response(stream, &mut length_cipher[already_read..]).await?;
+    let mut drainer = BehaviorSeedLimitedDrainer::client(behavior_seed);
+    let mut acknowledged = already_read;
+    if let Err(error) = read_response_exact_accounted(
+        stream,
+        &mut length_cipher[already_read..],
+        &mut acknowledged,
+    )
+    .await
+    {
+        drain_response_error(stream, &mut drainer, acknowledged).await;
+        return Err(error);
+    }
     let length =
-        open_response_header_length(keys.payload_key(), keys.payload_iv(), &length_cipher)?;
+        match open_response_header_length(keys.payload_key(), keys.payload_iv(), &length_cipher) {
+            Ok(length) => length,
+            Err(error) => {
+                drain_response_error(stream, &mut drainer, acknowledged).await;
+                return Err(error.into());
+            }
+        };
     if length > MAX_RESPONSE_PLAINTEXT_HEADER_LEN {
         return Err(VmessError::HeaderTooLarge(length).into());
     }
     let mut payload_cipher = vec![0u8; length + super::AEAD_TAG_LEN];
-    read_exact_response(stream, &mut payload_cipher).await?;
-    let payload =
-        open_response_header_payload(keys.payload_key(), keys.payload_iv(), &payload_cipher)?;
+    if let Err(error) =
+        read_response_exact_accounted(stream, &mut payload_cipher, &mut acknowledged).await
+    {
+        drain_response_error(stream, &mut drainer, acknowledged).await;
+        return Err(error);
+    }
+    let payload = match open_response_header_payload(
+        keys.payload_key(),
+        keys.payload_iv(),
+        &payload_cipher,
+    ) {
+        Ok(payload) => payload,
+        Err(error) => {
+            drain_response_error(stream, &mut drainer, acknowledged).await;
+            return Err(error.into());
+        }
+    };
     let (header, _) = decode_response_header_plain(&payload, expected_response_header)?;
     Ok(header)
+}
+
+async fn read_response_exact_accounted<S>(
+    stream: &mut S,
+    buffer: &mut [u8],
+    acknowledged: &mut usize,
+) -> Result<(), ProxyError>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut filled = 0usize;
+    while filled < buffer.len() {
+        match stream.read(&mut buffer[filled..]).await {
+            Ok(0) => return Err(VmessError::Truncated.into()),
+            Ok(read) => {
+                filled = filled.saturating_add(read);
+                *acknowledged = acknowledged.saturating_add(read);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+async fn drain_response_error<S>(
+    stream: &mut S,
+    drainer: &mut BehaviorSeedLimitedDrainer,
+    acknowledged: usize,
+) where
+    S: AsyncRead + Unpin,
+{
+    drainer.acknowledge_receive(acknowledged);
+    let _ = drainer.drain(stream).await;
 }
 
 /// Wraps `stream` so the response header is validated lazily on the first read.
@@ -417,6 +485,7 @@ pub(super) fn with_pending_response<S>(
     expected_response_header: u8,
     budget: Duration,
     response_start_timeout: Option<Duration>,
+    behavior_seed: i64,
 ) -> impl AsyncRead + AsyncWrite + Unpin + Send
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -445,6 +514,7 @@ where
                 expected_response_header,
                 length_cipher,
                 already_read,
+                behavior_seed,
             ),
         )
         .await

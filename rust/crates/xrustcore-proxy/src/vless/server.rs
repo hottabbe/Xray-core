@@ -19,7 +19,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional, split},
     net::{UdpSocket, lookup_host},
 };
-use xrustcore_mux::{MuxOptions, UdpConnector, serve_mux, serve_mux_with_udp};
+use xrustcore_mux::{MuxOptions, MuxServer, UdpConnector, XudpManager, serve_mux};
 use xrustcore_net::{Address, AddressError, Destination, Network, SocketError};
 use xrustcore_transport::PrefixedStream;
 
@@ -160,6 +160,13 @@ pub struct VlessServerConfig {
     /// [`super::mux::DirectUdpConnector`] or a runtime UDP connector to enable
     /// datagram proxying through mux.
     pub udp_connector: Option<Arc<dyn UdpConnector>>,
+    /// Optional shared XUDP association table.
+    ///
+    /// When set, non-zero GlobalID XUDP associations survive carrier closure
+    /// and can be rebound by another carrier/handler sharing the same table,
+    /// matching Go's `XUDPManager`. When `None`, associations are scoped to
+    /// one mux carrier.
+    pub xudp: Option<Arc<XudpManager>>,
     /// Public reverse portals keyed by reverse tag.
     ///
     /// When a user has [`VlessUser::reverse_tag`], only the `Rvs` command is
@@ -182,6 +189,7 @@ impl std::fmt::Debug for VlessServerConfig {
             .field("relay_timeout", &self.relay_timeout)
             .field("mux", &self.mux)
             .field("udp_connector", &self.udp_connector.is_some())
+            .field("xudp", &self.xudp.is_some())
             .field(
                 "reverse_portals",
                 &self.reverse_portals.keys().collect::<Vec<_>>(),
@@ -200,6 +208,7 @@ impl Default for VlessServerConfig {
             relay_timeout: DEFAULT_RELAY_TIMEOUT,
             mux: MuxOptions::server_default(),
             udp_connector: None,
+            xudp: None,
             reverse_portals: HashMap::new(),
             testseed: Vec::new(),
             allow_vision: true,
@@ -225,6 +234,12 @@ impl VlessServerConfig {
     /// Configures the UDP connector used for XUDP/UDP mux sessions.
     pub fn with_udp_connector(mut self, connector: Arc<dyn UdpConnector>) -> Self {
         self.udp_connector = Some(connector);
+        self
+    }
+
+    /// Configures a shared server-side XUDP association table.
+    pub fn with_xudp_manager(mut self, xudp: Arc<XudpManager>) -> Self {
+        self.xudp = Some(xudp);
         self
     }
 
@@ -579,12 +594,23 @@ where
                 options.cancel = Some(cancel);
             }
             let mux_connector = Arc::new(mux_connector);
-            match &config.udp_connector {
-                Some(udp_connector) => {
-                    serve_mux_with_udp(stream, mux_connector, Arc::clone(udp_connector), options)
+            match (&config.udp_connector, &config.xudp) {
+                (Some(udp_connector), Some(xudp)) => {
+                    MuxServer::new_with_udp_and_manager(
+                        mux_connector,
+                        Arc::clone(udp_connector),
+                        options,
+                        Arc::clone(xudp),
+                    )
+                    .serve(stream)
+                    .await?;
+                }
+                (Some(udp_connector), None) => {
+                    MuxServer::new_with_udp(mux_connector, Arc::clone(udp_connector), options)
+                        .serve(stream)
                         .await?;
                 }
-                None => {
+                (None, _) => {
                     serve_mux(stream, mux_connector, options).await?;
                 }
             }
