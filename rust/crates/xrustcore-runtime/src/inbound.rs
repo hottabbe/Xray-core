@@ -178,6 +178,8 @@ pub(crate) struct Listeners {
     log: Arc<crate::log::RuntimeLogger>,
     commander: Mutex<Option<crate::management::Commander>>,
     api_addr: Mutex<Option<SocketAddr>>,
+    metrics: Mutex<Option<crate::metrics::Metrics>>,
+    metrics_addr: Mutex<Option<SocketAddr>>,
     cancel: CancellationToken,
     addresses: Mutex<Vec<BoundInbound>>,
     tasks: AsyncMutex<JoinSet<ComponentResult>>,
@@ -191,6 +193,8 @@ impl Listeners {
             log: config.log,
             commander: Mutex::new(config.commander),
             api_addr: Mutex::default(),
+            metrics: Mutex::new(config.metrics),
+            metrics_addr: Mutex::default(),
             cancel,
             addresses: Mutex::default(),
             tasks: AsyncMutex::default(),
@@ -209,6 +213,10 @@ impl Listeners {
             .api_addr
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub(crate) fn metrics_addr(&self) -> Option<SocketAddr> {
+        *self.metrics_addr.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     async fn bind(
@@ -302,6 +310,15 @@ impl Component for Listeners {
             Some(commander) => Some(commander.bind(self.cancel.clone()).await?),
             None => None,
         };
+        let metrics = self
+            .metrics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let metrics = match metrics {
+            Some(metrics) => Some(metrics.bind().await?),
+            None => None,
+        };
         let mut listeners = Vec::new();
         let bound: SettingsResult<_> = async {
             let addresses = self.bind(&dispatcher, &mut listeners).await?;
@@ -324,6 +341,10 @@ impl Component for Listeners {
         if let Some(api) = api {
             *self.api_addr.lock().unwrap_or_else(|e| e.into_inner()) = api.addr;
             tasks.spawn(api.serve());
+        }
+        if let Some(metrics) = metrics {
+            *self.metrics_addr.lock().unwrap_or_else(|e| e.into_inner()) = metrics.addr;
+            tasks.spawn(metrics.serve(self.cancel.clone()));
         }
         for (listener, inbound) in listeners {
             let (dispatcher, logger, cancel) =
@@ -349,6 +370,10 @@ impl Component for Listeners {
     async fn shutdown(&self) -> ComponentResult {
         self.cancel.cancel();
         self.api_addr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        self.metrics_addr
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();

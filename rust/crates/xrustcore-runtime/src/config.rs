@@ -69,6 +69,7 @@ use crate::{
     inbound::{HysteriaInbound, InboundConfig, Protocol, ShadowsocksInbound, SocksUdpSettings},
     log::RuntimeLogger,
     management::{Commander, CommanderConfig},
+    metrics::{Metrics, MetricsConfig},
     mux_pool::{Multiplex, MuxPool},
     observatory::{DEFAULT_TIMEOUT, ProbeConfig, ProbeTarget},
     routing,
@@ -80,6 +81,7 @@ pub(crate) struct RuntimeConfig {
     pub(crate) dispatcher: Arc<Dispatcher>,
     pub(crate) log: Arc<RuntimeLogger>,
     pub(crate) commander: Option<Commander>,
+    pub(crate) metrics: Option<Metrics>,
     pub(crate) stats: Option<Arc<StatsRegistry>>,
     pub(crate) observatories: Vec<Arc<ProbeConfig>>,
 }
@@ -159,6 +161,20 @@ impl RuntimeConfig {
             ordered_tags.push(outbound.tag.clone());
             outbounds.push(outbound);
         }
+        let mut metrics = apps.metrics;
+        if let Some(metrics) = &mut metrics
+            && let Some(outbound) = metrics.tagged_outbound()
+        {
+            if outbound_tags.contains_key(&outbound.tag) {
+                return Err(RuntimeError::Config(format!(
+                    "tagged metrics outbound conflicts with outbound {:?}",
+                    outbound.tag
+                )));
+            }
+            outbound_tags.insert(outbound.tag.clone(), outbounds.len());
+            ordered_tags.push(outbound.tag.clone());
+            outbounds.push(outbound);
+        }
         if !inbounds.is_empty() && outbounds.is_empty() {
             return Err(RuntimeError::Config(
                 "proxy inbounds require at least one outbound".into(),
@@ -192,15 +208,17 @@ impl RuntimeConfig {
                     stats.clone(),
                     log.clone(),
                     dispatcher.clone(),
-                    observations,
+                    observations.clone(),
                 )
             })
             .transpose()?;
+        let metrics = metrics.map(|metrics| metrics.build(stats.clone(), observations));
         Ok(Self {
             dispatcher,
             inbounds,
             log,
             commander,
+            metrics,
             stats,
             observatories,
         })
@@ -211,6 +229,7 @@ impl RuntimeConfig {
 struct Apps {
     log: Option<app::log::Config>,
     commander: Option<CommanderConfig>,
+    metrics: Option<MetricsConfig>,
     stats: bool,
     policy: Option<app::policy::Config>,
     router: Option<app::router::Config>,
@@ -234,6 +253,9 @@ impl Apps {
                     "xray.app.log.Config" => result.log = Some(message.unpack()?),
                     "xray.app.commander.Config" => {
                         result.commander = Some(CommanderConfig::parse(message.unpack()?)?);
+                    }
+                    "xray.app.metrics.Config" => {
+                        result.metrics = Some(MetricsConfig::parse(message.unpack()?)?);
                     }
                     "xray.app.router.Config" => result.router = Some(message.unpack()?),
                     "xray.app.dns.Config" => result.dns = Some(message.unpack()?),

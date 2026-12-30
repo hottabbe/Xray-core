@@ -2,10 +2,7 @@ use std::{
     collections::HashSet,
     io,
     net::{Ipv6Addr, SocketAddr},
-    pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
-    time::{Duration, SystemTime},
 };
 
 #[cfg(unix)]
@@ -16,11 +13,7 @@ use std::{
 };
 
 use futures_util::StreamExt;
-use tokio::{
-    io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf},
-    net::TcpListener,
-    sync::mpsc,
-};
+use tokio::{net::TcpListener, sync::mpsc};
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use xrustcore_api::{
     ApiResult, ApiServer, HandlerBackend, RoutingBackend,
@@ -37,23 +30,20 @@ use xrustcore_net::{Address, Destination, Network, Port};
 use xrustcore_proto::xray::{
     app::{self, commander, router::routing_rule::TargetTag},
     common::{net::Network as ProtoNetwork, protocol::User},
-    core::{
-        Config, InboundHandlerConfig, OutboundHandlerConfig,
-        app::observatory::{HealthPingMeasurementResult, ObservationResult, OutboundStatus},
-    },
+    core::{Config, InboundHandlerConfig, OutboundHandlerConfig},
     proxy::{hysteria, shadowsocks, shadowsocks_2022, trojan, vless, vmess},
 };
-use xrustcore_proxy::AsyncStream;
 use xrustcore_router::RouteContext;
 use xrustcore_session::{Content, Inbound};
-use xrustcore_transport::StreamAddr;
 
 use crate::{
     RuntimeError, SettingsResult,
     config::parse_ip,
     dispatch::{Dispatcher, Outbound, OutboundHandler},
     log::RuntimeLogger,
+    observatory::observation_result,
     stats::Traffic,
+    tagged::TaggedIo,
 };
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -113,7 +103,7 @@ pub(crate) struct CommanderConfig {
     tag: String,
     listen: Listen,
     services: HashSet<Service>,
-    tagged: Option<mpsc::Receiver<ApiIo>>,
+    tagged: Option<mpsc::Receiver<TaggedIo>>,
 }
 
 impl CommanderConfig {
@@ -233,14 +223,14 @@ impl CommanderConfig {
 pub(crate) struct Commander {
     listen: Listen,
     server: ApiServer,
-    tagged: Option<mpsc::Receiver<ApiIo>>,
+    tagged: Option<mpsc::Receiver<TaggedIo>>,
 }
 
 enum Incoming {
     Tcp(TcpListener),
     #[cfg(unix)]
     Unix(tokio::net::UnixListener, Option<SocketPath>),
-    Tagged(mpsc::Receiver<ApiIo>),
+    Tagged(mpsc::Receiver<TaggedIo>),
 }
 
 #[cfg(unix)]
@@ -349,66 +339,10 @@ impl BoundApi {
     }
 }
 
-/// One end of the in-memory TCP-like stream connecting the routed outbound
-/// to tonic's incoming queue.
-pub(crate) struct ApiIo(DuplexStream);
-
-impl ApiIo {
-    pub(crate) fn connect(send: &mpsc::Sender<Self>) -> io::Result<Self> {
-        let permit = send.try_reserve().map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::ConnectionRefused,
-                "tagged API not accepting connections",
-            )
-        })?;
-        let (client, server) = tokio::io::duplex(16 * 1024);
-        permit.send(Self(server));
-        Ok(Self(client))
-    }
-}
-
-impl Connected for ApiIo {
+impl Connected for TaggedIo {
     type ConnectInfo = ();
 
     fn connect_info(&self) {}
-}
-
-impl AsyncStream for ApiIo {
-    fn peer_addr(&self) -> io::Result<Option<StreamAddr>> {
-        Ok(None)
-    }
-
-    fn local_addr(&self) -> io::Result<Option<StreamAddr>> {
-        Ok(None)
-    }
-}
-
-impl AsyncRead for ApiIo {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for ApiIo {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
-    }
 }
 
 struct Handlers {
@@ -629,44 +563,5 @@ impl RoutingBackend for Routing {
         }
         context.outbound_tag = route.outbound_tag.to_owned();
         Ok(context)
-    }
-}
-
-fn observation_result(store: &ObservationStore) -> ObservationResult {
-    fn unix_seconds(time: SystemTime) -> i64 {
-        time.duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |time| signed(time.as_secs().into()))
-    }
-    fn nanos(time: Duration) -> i64 {
-        signed(time.as_nanos())
-    }
-    fn signed(value: u128) -> i64 {
-        i64::try_from(value).unwrap_or(i64::MAX)
-    }
-    let snapshot = store.snapshot(tokio::time::Instant::now().into_std());
-    ObservationResult {
-        status: snapshot
-            .statuses
-            .into_iter()
-            .map(|status| OutboundStatus {
-                alive: status.alive,
-                delay: status.delay.map_or_else(
-                    || if status.burst.is_some() { 0 } else { 99999999 },
-                    |delay| signed(delay.as_millis()),
-                ),
-                last_error_reason: status.last_error.unwrap_or_default(),
-                outbound_tag: status.outbound_tag,
-                last_seen_time: status.last_seen.map_or(0, unix_seconds),
-                last_try_time: unix_seconds(status.last_try),
-                health_ping: status.burst.map(|stats| HealthPingMeasurementResult {
-                    all: signed(stats.all.into()),
-                    fail: signed(stats.fail.into()),
-                    deviation: nanos(stats.deviation),
-                    average: nanos(stats.average),
-                    max: nanos(stats.max),
-                    min: nanos(stats.min),
-                }),
-            })
-            .collect(),
     }
 }

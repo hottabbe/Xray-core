@@ -9,11 +9,13 @@ mod geo;
 mod inbound;
 mod log;
 mod management;
+mod metrics;
 mod mux_pool;
 mod observatory;
 mod routing;
 pub mod sniff;
 mod stats;
+mod tagged;
 mod vless_udp;
 
 use std::{net::SocketAddr, sync::Arc};
@@ -140,6 +142,16 @@ impl Runtime {
     pub fn api_addrs(&self) -> Vec<SocketAddr> {
         if self.instance.is_running() {
             self.listeners.api_addr().into_iter().collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Bound TCP metrics addresses. Empty before startup, after shutdown, and
+    /// when metrics are absent or reachable only via an outbound tag.
+    pub fn metrics_addrs(&self) -> Vec<SocketAddr> {
+        if self.instance.is_running() {
+            self.listeners.metrics_addr().into_iter().collect()
         } else {
             Vec::new()
         }

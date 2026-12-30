@@ -18,6 +18,13 @@ pub(crate) struct Traffic {
 }
 
 impl Traffic {
+    pub(crate) const fn disabled() -> Self {
+        Self {
+            read: None,
+            written: None,
+        }
+    }
+
     pub(crate) fn inbound(stats: Option<&StatsRegistry>, tag: &str, policy: &Stats) -> Self {
         Self {
             read: counter(stats, tag, policy.inbound_uplink, || {

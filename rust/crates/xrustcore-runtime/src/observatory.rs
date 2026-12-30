@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use futures_util::{StreamExt, stream};
 use http::{Method, Request, Uri, header};
@@ -13,7 +16,13 @@ use tokio::{
 use xrustcore_apps::observatory::ObservationStore;
 use xrustcore_core::{CancellationToken, Component, ComponentResult, async_trait};
 use xrustcore_net::{Address, Destination, Network, Port};
-use xrustcore_proto::{TypedMessage, xray::transport::internet::tls};
+use xrustcore_proto::{
+    TypedMessage,
+    xray::{
+        core::app::observatory::{HealthPingMeasurementResult, ObservationResult, OutboundStatus},
+        transport::internet::tls,
+    },
+};
 use xrustcore_proxy::{BoxStream, Connector, DirectConnector};
 use xrustcore_session::Inbound;
 use xrustcore_transport::{
@@ -29,6 +38,45 @@ use crate::{
 
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_IN_FLIGHT: usize = 16;
+
+pub(crate) fn observation_result(store: &ObservationStore) -> ObservationResult {
+    fn unix_seconds(time: SystemTime) -> i64 {
+        time.duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |time| signed(time.as_secs().into()))
+    }
+    fn nanos(time: Duration) -> i64 {
+        signed(time.as_nanos())
+    }
+    fn signed(value: u128) -> i64 {
+        i64::try_from(value).unwrap_or(i64::MAX)
+    }
+    let snapshot = store.snapshot(Instant::now().into_std());
+    ObservationResult {
+        status: snapshot
+            .statuses
+            .into_iter()
+            .map(|status| OutboundStatus {
+                alive: status.alive,
+                delay: status.delay.map_or_else(
+                    || if status.burst.is_some() { 0 } else { 99999999 },
+                    |delay| signed(delay.as_millis()),
+                ),
+                last_error_reason: status.last_error.unwrap_or_default(),
+                outbound_tag: status.outbound_tag,
+                last_seen_time: status.last_seen.map_or(0, unix_seconds),
+                last_try_time: unix_seconds(status.last_try),
+                health_ping: status.burst.map(|stats| HealthPingMeasurementResult {
+                    all: signed(stats.all.into()),
+                    fail: signed(stats.fail.into()),
+                    deviation: nanos(stats.deviation),
+                    average: nanos(stats.average),
+                    max: nanos(stats.max),
+                    min: nanos(stats.min),
+                }),
+            })
+            .collect(),
+    }
+}
 
 pub(crate) struct ProbeTarget {
     destination: Destination,

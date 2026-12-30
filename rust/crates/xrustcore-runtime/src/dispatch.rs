@@ -64,11 +64,11 @@ use xrustcore_transport::{
 use crate::{
     dns_outbound::DnsOutbound,
     log::RuntimeLogger,
-    management::ApiIo,
     mux_pool::Multiplex,
     routing::RoutingState,
     sniff::{Sniffed, Sniffing, inspect_tcp, sniff_udp},
     stats::Traffic,
+    tagged::TaggedIo,
     vless_udp::TunnelUdp,
 };
 
@@ -87,7 +87,8 @@ pub(crate) enum OutboundHandler {
     Proxy(Box<ProxyOutbound>),
     Dns(Arc<DnsOutbound>),
     Blackhole,
-    Management(tokio::sync::mpsc::Sender<ApiIo>),
+    Management(tokio::sync::mpsc::Sender<TaggedIo>),
+    Metrics(tokio::sync::mpsc::Sender<TaggedIo>),
 }
 
 pub(crate) enum ProxyClient {
@@ -792,8 +793,8 @@ impl RoutedConnector {
         outbound: &Outbound,
     ) -> Result<BoxStream, ProxyError> {
         let result = match &outbound.handler {
-            OutboundHandler::Management(send) => {
-                let stream = ApiIo::connect(send)?;
+            OutboundHandler::Management(send) | OutboundHandler::Metrics(send) => {
+                let stream = TaggedIo::connect(send, &outbound.tag)?;
                 self.log(original, outbound, AccessStatus::Accepted, None);
                 Box::new(stream)
             }
@@ -1025,6 +1026,7 @@ impl RoutedConnector {
                 OutboundHandler::Management(_) => {
                     Err(ProxyError::Unsupported("management API UDP"))
                 }
+                OutboundHandler::Metrics(_) => Err(ProxyError::Unsupported("metrics UDP")),
                 OutboundHandler::Blackhole => {
                     self.log_from(
                         &inbound,
