@@ -14,6 +14,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use data_encoding::HEXLOWER;
 use http::{Request, Response};
 use rcgen::generate_simple_self_signed;
 use rustls::{
@@ -36,7 +37,9 @@ use super::{CancellationToken, Config, client, config, memory, route, tunnel};
 use crate::{
     BoxStream, ListenContext, Listener, StreamAddr, TransportError, TransportRegistry,
     chimera::{
-        ClientPlan, Handshake, HttpClient, Purpose, VerifiedDial, companion, traffic::Control,
+        ClientPlan, Handshake, HttpClient, Purpose, VerifiedDial, companion,
+        h2::{PREFACE, tests::packet},
+        traffic::Control,
     },
     tls::TlsVersion,
 };
@@ -139,6 +142,93 @@ async fn static_site_cache_range_head_and_containment() {
             .starts_with("http/1.1 405")
     );
     listener.close().await;
+}
+
+async fn raw_peer(dir: &Path) -> UnixStream {
+    let mut io = UnixStream::connect(dir.join("relay.sock")).await.unwrap();
+    io.write_all(PREFACE).await.unwrap();
+    let settings = HEXLOWER.decode(b"00001804000000000000010001000000020000000000040060000000060004000000000408000000000000ef0001").unwrap();
+    io.write_all(&settings).await.unwrap();
+    let (kind, flags, id, fields) = packet(&mut io).await;
+    assert_eq!((kind, flags, id), (4, 0, 0));
+    assert_eq!(
+        HEXLOWER.encode(&fields),
+        "0005001000000003000000fa000600002140000100001000000400100000000900000001"
+    );
+    assert_eq!(packet(&mut io).await, (8, 0, 0, vec![0, 31, 0, 1]));
+    assert_eq!(packet(&mut io).await, (4, 1, 0, vec![]));
+    io.write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0]).await.unwrap();
+    io
+}
+
+#[tokio::test]
+async fn unpadded_data_releases_pending_credit_and_overrun_resets_only_the_post() {
+    async fn post(io: &mut UnixStream, id: u8) {
+        let fields = b"\x83\x01\x0aentry.test\x87\x04\x0c/api/stream/\x1f\x08\x0cBearer token";
+        io.write_all(&[0, 0, fields.len() as u8, 1, 4, 0, 0, 0, id])
+            .await
+            .unwrap();
+        io.write_all(fields).await.unwrap();
+        let (kind, flags, stream, _) = packet(io).await;
+        assert_eq!((kind, flags, stream), (1, 4, u32::from(id)));
+    }
+
+    timeout(LIMIT, async {
+        let tmp = tempdir().unwrap();
+        let mut listener = listen(tmp.path(), config(), None).await;
+        let mut io = raw_peer(tmp.path()).await;
+        post(&mut io, 1).await;
+        let mut app = listener.accept().await.unwrap();
+        // Leave 2 KiB in the advertised 1 MiB window. The application
+        // reads just 1 KiB, below both the available credit and 4 KiB.
+        io.write_all(&[15, 248, 0, 0, 0, 0, 0, 0, 1]).await.unwrap();
+        io.write_all(&vec![1; (1 << 20) - 2048]).await.unwrap();
+        app.read_exact(&mut [0; 1024]).await.unwrap();
+        // A further 1 KiB makes the pending update double the window.
+        // No padding, no second application read.
+        io.write_all(&[0, 4, 0, 0, 0, 0, 0, 0, 1]).await.unwrap();
+        io.write_all(&[2; 1024]).await.unwrap();
+        assert_eq!(packet(&mut io).await, (8, 0, 1, vec![0, 0, 4, 0]));
+        // One byte over the remaining 2 KiB. Only previously debited
+        // DATA is returned to the connection; the next POST still works.
+        io.write_all(&[0, 8, 1, 0, 0, 0, 0, 0, 1]).await.unwrap();
+        io.write_all(&[3; 2049]).await.unwrap();
+        assert_eq!(packet(&mut io).await, (3, 0, 1, vec![0, 0, 0, 3]));
+        assert_eq!(packet(&mut io).await, (8, 0, 0, vec![0, 15, 252, 0]));
+        post(&mut io, 3).await;
+        let mut neighbor = listener.accept().await.unwrap();
+        io.write_all(&[0, 0, 1, 0, 1, 0, 0, 0, 3, 42])
+            .await
+            .unwrap();
+        assert_eq!(neighbor.read_u8().await.unwrap(), 42);
+        listener.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn go_net_http_probe_frames_on_cleartext_listener() {
+    timeout(LIMIT, async {
+        let tmp = tempdir().unwrap();
+        let listener = listen(tmp.path(), config(), None).await;
+        let mut io = raw_peer(tmp.path()).await;
+        // GET /api/stream/probe/64k, never-indexed bearer, empty table.
+        let request = HEXLOWER.decode(b"82010a656e7472792e746573748704152f6170692f73747265616d2f70726f62652f36346b1f080c42656172657220746f6b656e").unwrap();
+        io.write_all(&[0, 0, request.len() as u8, 1, 5, 0, 0, 0, 1]).await.unwrap();
+        io.write_all(&request).await.unwrap();
+        let (kind, flags, id, fields) = packet(&mut io).await;
+        assert_eq!((kind, flags, id), (1, 4, 1));
+        // Go capture up to and including the name index for Date.
+        assert!(HEXLOWER.encode(&fields).starts_with("3fe11f885886a8eb2127b0bf5f901d75d0620d263d4c1c892a56426c28e95c8471b6d97361"));
+        for i in 0..4 {
+            let (kind, flags, id, data) = packet(&mut io).await;
+            assert_eq!((kind, flags, id, data.len()), (0, 0, 1, 16384));
+            assert!(data.iter().enumerate().all(|(j, &v)| v == (((i * 16384 + j) * 31 + 17) % 251) as u8));
+        }
+        assert_eq!(packet(&mut io).await, (0, 1, 1, vec![]));
+        listener.close().await;
+    }).await.unwrap();
 }
 
 #[tokio::test]
@@ -298,6 +388,124 @@ impl VerifiedDial for Dial {
             .export_keying_material([0; 26], label, Some(context))
             .map_err(io::Error::other)
     }
+}
+
+#[tokio::test]
+async fn saturation_opens_a_standard_socket_but_queues_on_max_chat() {
+    for strict in [false, true] {
+        let tmp = tempdir().unwrap();
+        let (peer, dial) = Peer::new(tmp.path());
+        let mut cfg = config();
+        if strict {
+            cfg.traffic_profile = "max-chat".into();
+        }
+        let client = HttpClient::new(client(cfg, super::tls()).unwrap(), dial.clone());
+        let run = async {
+            let cancel = CancellationToken::new();
+            let (mut first, _lease) = client.open(&cancel, LIMIT).await.unwrap();
+            let second = client.open(&cancel, LIMIT);
+            tokio::pin!(second);
+            if strict {
+                assert!(
+                    timeout(Duration::from_millis(40), &mut second)
+                        .await
+                        .is_err()
+                );
+                assert_eq!(dial.calls.load(SeqCst), 1);
+                first.shutdown().await.unwrap();
+                drop(first);
+            }
+            let (mut second, _) = second.await.unwrap();
+            assert_eq!(second.read_u8().await.unwrap(), 42);
+            assert_eq!(dial.calls.load(SeqCst), if strict { 1 } else { 2 });
+        };
+        let serve = async {
+            let (socket, _) = peer.listener.accept().await.unwrap();
+            let io = peer.acceptor.accept(socket).await.unwrap();
+            let mut first = h2::server::Builder::new()
+                .max_concurrent_streams(1)
+                .handshake::<_, Bytes>(io)
+                .await
+                .unwrap();
+            let (_req, mut respond) = first.accept().await.unwrap().unwrap();
+            let _reply = respond.send_response(Response::new(()), false).unwrap();
+            let mut next;
+            let server = if strict {
+                &mut first
+            } else {
+                next = tokio::select! {
+                    _ = first.accept() => panic!("saturated connection reused"),
+                    fresh = peer.accept() => fresh,
+                };
+                &mut next
+            };
+            let (_req, mut respond) = server.accept().await.unwrap().unwrap();
+            let mut reply = respond.send_response(Response::new(()), false).unwrap();
+            reply.send_data(Bytes::from_static(&[42]), true).unwrap();
+            let _ = server.accept().await;
+        };
+        tokio::select! {
+            result = timeout(LIMIT,run) => result.unwrap(),
+            () = serve => panic!("early close"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn flow_control_large_duplex_and_slow_neighbor() {
+    timeout(Duration::from_secs(40), async {
+        let tmp = tempdir().unwrap();
+        let (mut listener, dial) = secured(tmp.path(), config()).await;
+        let client = HttpClient::new(client(config(), super::tls()).unwrap(), dial.clone());
+        let cancel = CancellationToken::new();
+        let (mut a, _) = client.open(&cancel, LIMIT).await.unwrap();
+        let mut b = listener.accept().await.unwrap();
+        let (mut slow, _) = client.open(&cancel, LIMIT).await.unwrap();
+        let mut other = listener.accept().await.unwrap();
+        assert_eq!(dial.calls.load(SeqCst), 1);
+        // Fill a neighboring receive window. Neither direction of the
+        // active stream may stall, even across a whole connection window.
+        let delayed = tokio::spawn(async move {
+            other.write_all(&vec![19; 7 << 20]).await.unwrap();
+            other.shutdown().await.unwrap();
+        });
+        async fn transfer(
+            mut tx: impl tokio::io::AsyncWrite + Unpin,
+            mut rx: impl tokio::io::AsyncRead + Unpin,
+            value: u8,
+        ) {
+            let n = (16 << 20) + 77;
+            let send = async {
+                tx.write_all(&vec![value; n]).await.unwrap();
+                tx.shutdown().await.unwrap();
+            };
+            let receive = async {
+                let mut buf = [0; 1379];
+                let mut count = 0;
+                loop {
+                    let got = rx.read(&mut buf).await.unwrap();
+                    if got == 0 {
+                        break;
+                    }
+                    assert!(buf[..got].iter().all(|&b| b == value));
+                    count += got;
+                }
+                assert_eq!(count, n);
+            };
+            tokio::join!(send, receive);
+        }
+        let (ar, aw) = tokio::io::split(&mut a);
+        let (br, bw) = tokio::io::split(&mut b);
+        tokio::join!(transfer(aw, br, 1), transfer(bw, ar, 2));
+        let mut read = Vec::new();
+        slow.read_to_end(&mut read).await.unwrap();
+        assert_eq!(read.len(), 7 << 20);
+        assert!(read.iter().all(|&v| v == 19));
+        delayed.await.unwrap();
+        listener.close().await;
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

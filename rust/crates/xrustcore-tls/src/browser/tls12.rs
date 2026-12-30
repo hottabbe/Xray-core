@@ -180,7 +180,7 @@ impl Transcript {
         master: &Master,
         mut out: Vec<u8>,
     ) -> Result<()> {
-        out.extend_from_slice(DUMMY_CCS);
+        out.extend_from_slice(record::DUMMY_CCS);
         let fin = self.finished(master, b"client finished")?;
         self.hash.update(&fin);
         record::seal(tx, HANDSHAKE, &fin, &mut out)?;
@@ -337,6 +337,9 @@ impl Client {
             alpn: Some(b"h2".to_vec()),
             resumed: server.resumed,
             extended_master_secret: server.ems,
+            hello_retry: false,
+            application_settings: None,
+            certificate_compression: None,
             chain,
             exporter: None,
         };

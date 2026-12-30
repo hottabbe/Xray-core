@@ -1,7 +1,7 @@
 //! A bounded view of an initial ClientHello. Borrow the original handshake
 //! for the transcript and REALITY AD; never decode and re-encode it for auth.
 
-use crate::{Error, MAX_HELLO_LEN, P256, Result, X25519, X25519_MLKEM768, keys::EK_LEN};
+use crate::{Error, MAX_HELLO_LEN, P256, P384, Result, X25519, X25519_MLKEM768, keys::EK_LEN};
 
 const TRUNCATED: Error = Error::Hello("truncated field");
 
@@ -132,6 +132,7 @@ fn key_shares(data: &[u8]) -> Result<Vec<KeyShare<'_>>> {
             || (group == X25519 && data.len() != 32)
             || (group == X25519_MLKEM768 && data.len() != EK_LEN + 32)
             || (group == P256 && (data.len() != 65 || data[0] != 4))
+            || (group == P384 && (data.len() != 97 || data[0] != 4))
         {
             return Err(Error::KeyShare);
         }

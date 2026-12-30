@@ -11,6 +11,7 @@ use crate::{ClientHelloSpec, Error, Result, random};
 pub const X25519: u16 = 29;
 pub const X25519_MLKEM768: u16 = 4588;
 pub const P256: u16 = 23;
+pub const P384: u16 = 24;
 pub(crate) const EK_LEN: usize = 1184;
 const CT_LEN: usize = 1088;
 
@@ -23,13 +24,25 @@ pub(crate) fn dh(key: &StaticSecret, peer: &[u8]) -> Result<Zeroizing<[u8; 32]>>
     Ok(Zeroizing::new(secret.to_bytes()))
 }
 
-fn generate_p256() -> Result<agreement::EphemeralPrivateKey> {
-    agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, &SystemRandom::new())
+fn curve(group: u16) -> Result<&'static agreement::Algorithm> {
+    match group {
+        P256 => Ok(&agreement::ECDH_P256),
+        P384 => Ok(&agreement::ECDH_P384),
+        _ => Err(Error::KeyShare),
+    }
+}
+
+fn generate_ec(group: u16) -> Result<agreement::EphemeralPrivateKey> {
+    agreement::EphemeralPrivateKey::generate(curve(group)?, &SystemRandom::new())
         .map_err(|_| Error::Entropy)
 }
 
-fn p256_dh(key: agreement::EphemeralPrivateKey, peer: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    let peer = agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, peer);
+fn ec_dh(
+    key: agreement::EphemeralPrivateKey,
+    group: u16,
+    peer: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
+    let peer = agreement::UnparsedPublicKey::new(curve(group)?, peer);
     agreement::agree_ephemeral(key, &peer, |secret| Zeroizing::new(secret.to_vec()))
         .map_err(|_| Error::KeyShare)
 }
@@ -44,7 +57,7 @@ pub struct ClientKeys {
     pub(crate) spec: Option<ClientHelloSpec>,
     classical: Option<StaticSecret>,
     hybrid: Option<Box<Hybrid>>,
-    p256: Option<agreement::EphemeralPrivateKey>,
+    ec: Option<agreement::EphemeralPrivateKey>,
     p256_public: Option<[u8; 65]>,
 }
 
@@ -58,7 +71,7 @@ impl ClientKeys {
                 spec: None,
                 classical: Some(key),
                 hybrid: None,
-                p256: None,
+                ec: None,
                 p256_public: None,
             },
             public,
@@ -67,6 +80,26 @@ impl ClientKeys {
 
     pub fn generate(spec: ClientHelloSpec) -> Result<Self> {
         Self::from_seeds(spec, random()?, random()?, random()?, None)
+    }
+
+    /// Generate just the group selected by a validated HelloRetryRequest.
+    pub fn retry(group: u16) -> Result<(Self, Vec<u8>)> {
+        if group == X25519 {
+            let (keys, public) = Self::x25519()?;
+            return Ok((keys, public.to_vec()));
+        }
+        let key = generate_ec(group)?;
+        let public = key.compute_public_key().map_err(|_| Error::Crypto)?;
+        Ok((
+            Self {
+                spec: None,
+                classical: None,
+                hybrid: None,
+                ec: Some(key),
+                p256_public: None,
+            },
+            public.as_ref().to_vec(),
+        ))
     }
 
     /// Deterministic X25519 and ML-KEM inputs for interop tests. Firefox
@@ -88,7 +121,7 @@ impl ClientKeys {
         };
         let (p256, p256_public) = match (spec, p256_public) {
             (ClientHelloSpec::Firefox148, None) => {
-                let key = generate_p256()?;
+                let key = generate_ec(P256)?;
                 let public = key.compute_public_key().map_err(|_| Error::Crypto)?;
                 (
                     Some(key),
@@ -108,7 +141,7 @@ impl ClientKeys {
                     kem: DecapsulationKey768::from_seed((*kem).into()),
                 })
             }),
-            p256,
+            ec: p256,
             p256_public,
         })
     }
@@ -162,7 +195,7 @@ impl ClientKeys {
                 let pq = Zeroizing::new(h.kem.decapsulate_slice(ct).map_err(|_| Error::KeyShare)?);
                 Ok(combine(&pq, &x))
             }
-            P256 => p256_dh(self.p256.ok_or(Error::KeyShare)?, server_share),
+            P256 | P384 => ec_dh(self.ec.ok_or(Error::KeyShare)?, group, server_share),
             _ => Err(Error::KeyShare),
         }
     }
@@ -182,8 +215,8 @@ pub struct ServerShare {
 }
 
 pub fn server_key_share(group: u16, client_share: &[u8]) -> Result<ServerShare> {
-    if group == P256 {
-        let key = generate_p256()?;
+    if matches!(group, P256 | P384) {
+        let key = generate_ec(group)?;
         let data = key
             .compute_public_key()
             .map_err(|_| Error::Crypto)?
@@ -191,7 +224,7 @@ pub fn server_key_share(group: u16, client_share: &[u8]) -> Result<ServerShare> 
             .to_vec();
         return Ok(ServerShare {
             data,
-            secret: p256_dh(key, client_share)?,
+            secret: ec_dh(key, group, client_share)?,
         });
     }
     let (kem, x) = match group {

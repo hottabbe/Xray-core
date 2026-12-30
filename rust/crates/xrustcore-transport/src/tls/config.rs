@@ -242,13 +242,20 @@ pub(crate) fn server(
     server_with_provider(config, require_client_certificate, provider())
 }
 
+pub(crate) fn chimera_server(
+    config: Config,
+    require_client_certificate: bool,
+) -> Result<ServerConfig, TransportError> {
+    let mut server = x25519_server(config, require_client_certificate)?;
+    server.cert_compressors = vec![&xrustcore_tls::Brotli];
+    Ok(server)
+}
+
 pub(crate) fn x25519_server(
     config: Config,
     require_client_certificate: bool,
 ) -> Result<ServerConfig, TransportError> {
-    // Both quic-go and Chimera offer X25519 but cannot complete an HRR
-    // for P-384 (preferred by rustls 0.23.49). For tls13-full the signed
-    // ClientHello must be the only ClientHello on the connection.
+    // Prefer a first-flight share for quic-go and Go's custom tls13-full.
     let mut crypto = provider();
     Arc::make_mut(&mut crypto).kx_groups = vec![ring::kx_group::X25519, ring::kx_group::SECP256R1];
     server_with_provider(config, require_client_certificate, crypto)

@@ -26,7 +26,7 @@ use crate::{
 };
 
 pub(crate) use config::{
-    ClientIdentity, browser_client, x25519_server as h3_server, x25519_server as server_config,
+    ClientIdentity, browser_client, chimera_server as server_config, x25519_server as h3_server,
 };
 pub use reality::RealitySecurity;
 pub use verify::PeerVerification;
@@ -410,7 +410,7 @@ impl Server {
         let settings = settings(&ctx.stream_config)?.clone();
         let require = ctx.stream_config.tls.require_client_certificate;
         let build = if ctx.stream_config.protocol_name == "chimera" {
-            config::x25519_server
+            config::chimera_server
         } else {
             config::server
         };

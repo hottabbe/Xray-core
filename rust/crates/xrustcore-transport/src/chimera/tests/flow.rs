@@ -368,7 +368,7 @@ async fn reuse_requires_silence_on_all_streams_and_ignores_ping() {
         ] {
             sleep(Duration::from_millis(420)).await;
             for byte in wire.chunks(1) {
-                frames.inspect(byte, |h| progress.received(h));
+                frames.inspect(byte, |h| progress.received(h[3]));
             }
         }
     };

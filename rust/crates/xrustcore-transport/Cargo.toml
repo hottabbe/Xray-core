@@ -22,6 +22,7 @@ h3-quinn.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 httpdate.workspace = true
+httlib-huffman = "0.3.4"
 httparse.workspace = true
 hyper = { workspace = true, features = ["client", "server", "http1", "http2"] }
 hyper-util = { workspace = true, features = ["tokio", "server-auto"] }

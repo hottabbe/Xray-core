@@ -1,32 +1,24 @@
 //! HTTP/2 integration over an injected, already authenticated TLS backend.
-//! Hyper implements standard H2. This adapter does not promise a browser's
-//! SETTINGS order, PRIORITY behavior or Route12 WINDOW_UPDATE thresholds.
 
-use std::{error::Error, future::poll_fn, io, pin::Pin, sync::Arc, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
-use hyper::{
-    body::{Body, Incoming},
-    client::conn::http2,
-};
-use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::{
     sync::Mutex,
     time::{Instant, sleep, timeout},
 };
-use tokio_util::io::InspectReader;
 use xrustcore_core::async_trait;
 use xrustcore_session::CancellationToken;
 
 use super::{
     ClientPlan,
-    activity::{Frames, Progress},
     breaker::{BreakerClient, Exchange, MAX_CHUNK},
     companion::{exchange_on, expect_greeting},
     connection::{self, Outgoing},
+    h2::{Client as H2, Slot},
     probe::{self, BodyRead, Observation, SIZE, TIMEOUT},
-    traffic::{Companion, Control, EXTRA_IDLE, PRIMARY_IDLE, StreamPool},
+    traffic::{Companion, Control, EXTRA_IDLE, LANE_LIMIT, PRIMARY_IDLE, StreamPool},
 };
 use crate::{AsyncStream, BoxStream, TransportError, http_common::Metadata, stream::with_budget};
 
@@ -69,9 +61,8 @@ pub trait VerifiedDial: Send + Sync {
 }
 
 struct Channel {
-    sender: http2::SendRequest<Outgoing>,
+    sender: H2,
     meta: Arc<Metadata>,
-    progress: Arc<Progress>,
     closed: CancellationToken,
 }
 
@@ -83,14 +74,10 @@ impl Drop for Channel {
 
 enum ControlSocket<S: AsyncStream> {
     Exporter(S),
-    Ping {
-        _sender: h2::client::SendRequest<Bytes>,
-        driver: Box<h2::client::Connection<S, Bytes>>,
-        ping: h2::PingPong,
-    },
+    Ping { _sender: H2, ping: h2::PingPong },
 }
 
-type Lane = Arc<Mutex<Option<Arc<Channel>>>>;
+type Lane = Arc<Mutex<Vec<Arc<Channel>>>>;
 
 pub struct HttpClient<D> {
     pub(super) plan: ClientPlan,
@@ -155,56 +142,64 @@ impl<D: VerifiedDial> HttpClient<D> {
         Ok(socket)
     }
 
+    async fn h2(&self, socket: D::Socket) -> io::Result<(H2, h2::PingPong)> {
+        H2::connect(
+            socket,
+            self.plan.config.route12.is_some(),
+            self.plan.config.client_header_limit,
+        )
+        .await
+    }
+
     async fn channel(&self, socket: D::Socket) -> io::Result<Arc<Channel>> {
         let meta = Arc::new(Metadata::from_socket(&socket));
-        let progress = Arc::new(Progress::default());
-        let observer = self.plan.config.reuse_timeout.map(|_| progress.clone());
-        let mut frames = Frames::default();
-        let socket = InspectReader::new(socket, move |bytes: &[u8]| {
-            if let Some(epoch) = &observer {
-                frames.inspect(bytes, |h| epoch.received(h));
-            }
-        });
-        let mut builder = http2::Builder::new(TokioExecutor::new());
-        builder
-            .header_table_size(65536)
-            .initial_stream_window_size(6 << 20)
-            .initial_connection_window_size(15 << 20)
-            .max_header_list_size(self.plan.config.client_header_limit)
-            .max_send_buf_size(16384);
-        let (sender, driver) = builder
-            .handshake(TokioIo::new(socket))
-            .await
-            .map_err(io::Error::other)?;
-        tokio::spawn(async move {
-            let _ = driver.await;
-        });
+        let (sender, _) = self.h2(socket).await?;
         Ok(Arc::new(Channel {
             sender,
             meta,
-            progress,
             closed: CancellationToken::new(),
         }))
     }
 
-    async fn pooled(
-        &self,
-        index: usize,
-        pool: &Arc<StreamPool>,
-    ) -> io::Result<(Arc<Channel>, bool)> {
+    async fn pooled(&self, index: usize) -> io::Result<(Arc<Channel>, bool, Slot)> {
         let lane = &self.lanes[index];
-        let mut slot = lane.lock().await;
-        if let Some(channel) = slot.as_ref().filter(|c| !c.sender.is_closed()) {
-            return Ok((channel.clone(), true));
+        loop {
+            let mut channels = lane.lock().await;
+            channels.retain(|c| !c.sender.shared.draining());
+            for channel in channels.iter() {
+                if let Some(slot) = channel.sender.shared.reserve() {
+                    return Ok((channel.clone(), true, slot));
+                }
+            }
+            // MAX lanes wait for an actual stream slot. Standard continues
+            // looking through the lane and grows it only when saturated.
+            // A peer can advertise zero slots or withhold reset ACKs
+            // after an open is cancelled. Also bound idle sockets.
+            if (self.plan.config.traffic.strict_max_concurrent_streams()
+                || channels.len() >= LANE_LIMIT)
+                && let Some(channel) = channels.first().cloned()
+            {
+                drop(channels);
+                if let Some(slot) = channel.sender.shared.wait().await {
+                    return Ok((channel, true, slot));
+                }
+                continue;
+            }
+            let channel = self.channel(self.socket(Purpose::Data).await?).await?;
+            channels.push(channel.clone());
+            self.expire(index, &channel);
+            drop(channels);
+            if let Some(slot) = channel.sender.shared.wait().await {
+                return Ok((channel, false, slot));
+            }
+            return Err(io::ErrorKind::ConnectionAborted.into());
         }
-        let channel = self.channel(self.socket(Purpose::Data).await?).await?;
-        *slot = Some(channel.clone());
+    }
+
+    fn expire(&self, index: usize, channel: &Arc<Channel>) {
         let closed = channel.closed.clone();
-        let (lane, pool, entry) = (
-            Arc::downgrade(lane),
-            Arc::downgrade(pool),
-            Arc::downgrade(&channel),
-        );
+        let lane = Arc::downgrade(&self.lanes[index]);
+        let entry = Arc::downgrade(channel);
         tokio::spawn(async move {
             let idle = if index == 0 { PRIMARY_IDLE } else { EXTRA_IDLE };
             let mut delay = idle;
@@ -213,26 +208,21 @@ impl<D: VerifiedDial> HttpClient<D> {
                     () = sleep(delay) => (),
                     () = closed.cancelled() => break,
                 }
-                let (Some(lane), Some(pool)) = (lane.upgrade(), pool.upgrade()) else {
+                let (Some(lane), Some(channel)) = (lane.upgrade(), entry.upgrade()) else {
                     break;
                 };
-                let mut slot = lane.lock().await;
-                if !slot
-                    .as_ref()
-                    .is_some_and(|c| Arc::downgrade(c).ptr_eq(&entry))
-                {
-                    break;
-                }
-                delay = pool
-                    .idle_since(index)
+                let mut channels = lane.lock().await;
+                delay = channel
+                    .sender
+                    .shared
+                    .idle_since()
                     .map_or(idle, |t| idle.saturating_sub(t.elapsed()));
-                if delay.is_zero() {
-                    *slot = None;
+                if delay.is_zero() || channel.sender.shared.draining() {
+                    channels.retain(|c| !Arc::ptr_eq(c, &channel));
                     break;
                 }
             }
         });
-        Ok((channel, false))
     }
 
     /// Only the first successful MAX POST yields a companion lease. The
@@ -256,14 +246,14 @@ impl<D: VerifiedDial> HttpClient<D> {
             let index = reservation.lane();
             let request = self.plan.stream_request()?;
             loop {
-                let (channel, reused) = self.pooled(index, pool).await?;
+                let (channel, reused, slot) = self.pooled(index).await?;
                 let end = CancellationToken::new();
                 let abort = end.clone().drop_guard();
                 let (writer, frames) = connection::pipe(true, end.clone());
                 let post = request.clone().map(|_| Outgoing::Stream(frames));
-                let send = channel.sender.clone().send_request(post);
+                let send = channel.sender.send(post, Some(slot));
                 let reply = if let Some(delay) = self.plan.config.reuse_timeout.filter(|_| reused) {
-                    channel.progress.wait(delay, send).await
+                    channel.sender.shared.progress.wait(delay, send).await
                 } else {
                     Some(send.await)
                 };
@@ -274,17 +264,18 @@ impl<D: VerifiedDial> HttpClient<D> {
                             None => Retry::Fresh, // no inbound progress on a reused socket
                             Some(error) => match retry(&error) {
                                 Some(retry) => retry,
-                                None if reused && (error.is_canceled() || error.is_closed()) => {
+                                None if reused && error.kind() == io::ErrorKind::NotConnected => {
                                     Retry::Fresh
                                 }
-                                None => return Err(TransportError::Io(io::Error::other(error))),
+                                None => return Err(TransportError::Io(error)),
                             },
                         };
                         if matches!(retry, Retry::Fresh) {
-                            let mut slot = self.lanes[index].lock().await;
-                            if slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, &channel)) {
-                                *slot = None;
-                            }
+                            channel.sender.shared.drain();
+                            self.lanes[index]
+                                .lock()
+                                .await
+                                .retain(|c| !Arc::ptr_eq(c, &channel));
                         }
                         if !reservation.retry_unsent() {
                             return Err(TransportError::Chimera("unsent POST retry exhausted"));
@@ -318,8 +309,10 @@ impl<D: VerifiedDial> HttpClient<D> {
             pool.retire();
         }
         for lane in &self.lanes {
-            if let Ok(mut slot) = lane.try_lock() {
-                *slot = None;
+            if let Ok(mut channels) = lane.try_lock() {
+                for channel in channels.drain(..) {
+                    channel.sender.shared.drain();
+                }
             }
         }
     }
@@ -329,19 +322,9 @@ impl<D: VerifiedDial> HttpClient<D> {
         if mode == Control::Exporter {
             return Ok(ControlSocket::Exporter(socket));
         }
-        let (sender, mut driver) = h2::client::Builder::new()
-            .enable_push(false)
-            .header_table_size(65536)
-            .initial_window_size(6 << 20)
-            .initial_connection_window_size(15 << 20)
-            .max_header_list_size(self.plan.config.client_header_limit)
-            .handshake(socket)
-            .await
-            .map_err(io::Error::other)?;
-        let ping = driver.ping_pong().ok_or(io::ErrorKind::Unsupported)?;
+        let (sender, ping) = self.h2(socket).await?;
         Ok(ControlSocket::Ping {
             _sender: sender,
-            driver: Box::new(driver),
             ping,
         })
     }
@@ -353,19 +336,24 @@ impl<D: VerifiedDial> HttpClient<D> {
             return;
         }
         let client = self.clone();
-        lease.run(|mode| client.control_socket(mode), async move |socket, round| {
-            match socket {
-                ControlSocket::Exporter(io) => {
-                    exchange_on(io, &self.plan.config.token, round, |io, label, context| {
-                        self.dial.export(io, label, context)
-                    }).await
-                }
-                ControlSocket::Ping { driver, ping, .. } => tokio::select! {
-                    _ = driver => Err(io::ErrorKind::ConnectionAborted.into()),
-                    reply = ping.ping(h2::Ping::opaque()) => reply.map(|_| ()).map_err(io::Error::other),
+        lease
+            .run(
+                |mode| client.control_socket(mode),
+                async move |socket, round| match socket {
+                    ControlSocket::Exporter(io) => {
+                        exchange_on(io, &self.plan.config.token, round, |io, label, context| {
+                            self.dial.export(io, label, context)
+                        })
+                        .await
+                    }
+                    ControlSocket::Ping { ping, .. } => ping
+                        .ping(h2::Ping::opaque())
+                        .await
+                        .map(|_| ())
+                        .map_err(io::Error::other),
                 },
-            }
-        }).await;
+            )
+            .await;
     }
 
     pub async fn probe_route12(&self, cancel: &CancellationToken) -> bool {
@@ -380,9 +368,7 @@ impl<D: VerifiedDial> HttpClient<D> {
             };
             let req = req.map(|_| Outgoing::Fixed(Bytes::new()));
             let mut response =
-                match tokio::time::timeout_at(deadline, channel.sender.clone().send_request(req))
-                    .await
-                {
+                match tokio::time::timeout_at(deadline, channel.sender.send(req, None)).await {
                     Err(_) => return Observation::HeaderDeadline,
                     Ok(Err(_)) => return Observation::Failed,
                     Ok(Ok(r)) => r,
@@ -394,7 +380,7 @@ impl<D: VerifiedDial> HttpClient<D> {
                 && probe::valid_payload(&response)
                 && tokio::time::timeout_at(deadline, async {
                     while bytes < SIZE {
-                        let Some(Ok(data)) = next(response.body_mut()).await else {
+                        let Ok(Some(data)) = response.body_mut().next().await else {
                             break;
                         };
                         bytes += data.len();
@@ -415,33 +401,15 @@ enum Retry {
 
 /// Only a refused stream can be reopened on the same connection. h2
 /// reports a remote GOAWAY to streams above the last accepted stream ID.
-fn retry(error: &hyper::Error) -> Option<Retry> {
-    let mut cause = error.source();
-    while let Some(e) = cause {
-        if let Some(e) = e.downcast_ref::<h2::Error>() {
-            return match e.reason() {
-                Some(h2::Reason::REFUSED_STREAM) if e.is_reset() => Some(Retry::Same),
-                Some(h2::Reason::NO_ERROR | h2::Reason::REFUSED_STREAM)
-                    if e.is_go_away() && e.is_remote() =>
-                {
-                    Some(Retry::Fresh)
-                }
-                _ => None,
-            };
+fn retry(error: &io::Error) -> Option<Retry> {
+    let e = error.get_ref()?.downcast_ref::<h2::Error>()?;
+    match e.reason() {
+        Some(h2::Reason::REFUSED_STREAM) if e.is_reset() => Some(Retry::Same),
+        _ if e.is_go_away() && e.is_remote() && error.kind() == io::ErrorKind::NotConnected => {
+            Some(Retry::Fresh)
         }
-        cause = e.source();
+        _ => None,
     }
-    None
-}
-
-async fn next(body: &mut Incoming) -> Option<io::Result<Bytes>> {
-    poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx))
-        .await
-        .map(|frame| {
-            frame
-                .map(|f| f.into_data().unwrap_or_default())
-                .map_err(io::Error::other)
-        })
 }
 
 #[async_trait]
@@ -459,15 +427,12 @@ impl<D: VerifiedDial> Exchange for HttpClient<D> {
         let channel = self.channel(socket).await?;
         let response = channel
             .sender
-            .clone()
-            .send_request(request.map(Outgoing::Fixed))
-            .await
-            .map_err(io::Error::other)?;
+            .send(request.map(Outgoing::Fixed), None)
+            .await?;
         let (parts, mut body) = response.into_parts();
         let mut data = Vec::new();
         if matches!(parts.status, StatusCode::OK | StatusCode::NO_CONTENT) {
-            while let Some(frame) = next(&mut body).await {
-                let bytes = frame?;
+            while let Some(bytes) = body.next().await? {
                 data.extend_from_slice(&bytes[..bytes.len().min(MAX_CHUNK + 1 - data.len())]);
                 if data.len() > MAX_CHUNK {
                     break;

@@ -1,32 +1,29 @@
-use std::{convert::Infallible, future::poll_fn, pin::Pin, sync::Arc};
+use std::{convert::Infallible, sync::Arc};
 
 use bytes::Bytes;
 use http::{HeaderValue, Method, Request, Response, StatusCode as Status, Version, header};
-use hyper::{
-    body::{Body, Incoming},
-    service::service_fn,
-};
+use hyper::{body::Body, service::service_fn};
 use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
     server::conn::auto,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
     sync::{Notify, Semaphore, mpsc},
+    task::JoinSet,
     time::timeout,
 };
 use tokio_rustls::LazyConfigAcceptor;
-use tokio_util::io::InspectWriter;
 use xrustcore_core::async_trait;
 use xrustcore_proto::TypedMessage;
 use xrustcore_session::CancellationToken;
 
 use super::{
     Chimera, ChimeraConfig,
-    activity::Frames,
     breaker::{MAX_CHUNK, Operation, Sessions},
     companion::{self, HEADER, HEADER_TIMEOUT},
     connection::{self, Outgoing},
+    h2::{self as wire, Incoming, Profile, Shared, Wire},
     probe::Probe,
     route12::{Bootstrap, Direct, Gate, Route12Config},
     site::{self, Reply, Site},
@@ -35,7 +32,9 @@ use super::{
 use crate::{
     BoxStream, ListenContext, Listener, SecurityType, StreamListener, TransportError,
     http_common::{Accepted, Metadata, forwarded, multiplex, take_xff},
-    raw, tls,
+    raw,
+    stream::PrefixedStream,
+    tls,
 };
 
 struct Server {
@@ -194,71 +193,54 @@ impl raw::Acceptor for Endpoint {
 impl Server {
     async fn http(
         self: &Arc<Self>,
-        io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        mut io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         meta: Metadata,
         permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<(), TransportError> {
-        let mut builder = auto::Builder::new(TokioExecutor::new());
-        builder
-            .http1()
-            .timer(TokioTimer::new())
-            .header_read_timeout(HEADER_TIMEOUT)
-            .max_buf_size(self.cfg.server_header_limit.max(8192) as usize)
-            .max_headers(256);
-        builder
-            .http2()
-            .max_concurrent_streams(128)
-            .max_header_list_size(self.cfg.server_header_limit)
-            .initial_stream_window_size(1 << 20)
-            .initial_connection_window_size(2 << 20);
-        if self.private_tls.is_some() {
-            builder = builder.http2_only();
+        let mut prefix = Vec::new();
+        let h2 = if self.private_tls.is_some() {
+            true
         } else if let Some(tls) = meta.tls_info() {
-            builder = match tls.alpn {
-                Some(b"h2") => builder.http2_only(),
-                Some(b"http/1.1") | None => builder.http1_only(),
+            match tls.alpn {
+                Some(b"h2") => true,
+                Some(b"http/1.1") | None => false,
                 _ => return Err(TransportError::Chimera("unexpected ALPN")),
-            };
-        }
+            }
+        } else {
+            // Unencrypted prior knowledge and HTTP/1 share the relay port.
+            while prefix.len() < wire::PREFACE.len() && wire::PREFACE.starts_with(&prefix) {
+                prefix.push(io.read_u8().await?);
+            }
+            prefix == wire::PREFACE
+        };
+        let io = PrefixedStream::new(prefix, io);
         let meta = Arc::new(meta);
         let started = Arc::new(Notify::new());
-        // A legacy control socket has no request headers. Let it out of
-        // RAW's handshake queue when the H2 driver replies to its first PING.
-        let ping = started.clone();
-        let mut frames = Frames::default();
-        let mut watching =
-            self.private_tls.is_some() || meta.tls_info().is_some_and(|t| t.alpn == Some(b"h2"));
-        let io = InspectWriter::new(io, move |bytes: &[u8]| {
-            if watching {
-                frames.inspect(bytes, |h| {
-                    if *h == [0, 0, 8, 6, 1, 0, 0, 0, 0] {
-                        ping.notify_one();
-                    }
-                    if matches!(h[3], 1 | 6) {
-                        watching = false;
-                    }
-                });
-            }
-        });
         let signal = started.clone();
         let server = self.clone();
-        let service = service_fn(move |request| {
-            signal.notify_one();
-            let server = server.clone();
-            let meta = meta.clone();
-            async move {
-                let mut reply = server.handle(request, meta).await;
-                if let Some(value) = &server.cfg.server_header {
-                    reply.headers_mut().insert(header::SERVER, value.clone());
-                }
-                Ok::<_, Infallible>(reply)
+        let mut driver = Box::pin(async move {
+            if h2 {
+                server.serve_h2(io, meta, signal).await;
+            } else {
+                let mut builder = auto::Builder::new(TokioExecutor::new()).http1_only();
+                builder
+                    .http1()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(HEADER_TIMEOUT)
+                    .max_buf_size(server.cfg.server_header_limit.max(8192) as usize)
+                    .max_headers(256);
+                let service = service_fn(move |request: Request<hyper::body::Incoming>| {
+                    signal.notify_one();
+                    let server = server.clone();
+                    let meta = meta.clone();
+                    async move {
+                        let reply = server.respond(request.map(|_| None), meta).await;
+                        Ok::<_, Infallible>(reply)
+                    }
+                });
+                let _ = builder.serve_connection(TokioIo::new(io), service).await;
             }
         });
-        let mut driver = Box::pin(
-            builder
-                .serve_connection(TokioIo::new(io), service)
-                .into_owned(),
-        );
         // RAW limits concurrent first headers, not established streams.
         tokio::select! {
             _ = &mut driver => return Ok(()),
@@ -272,7 +254,75 @@ impl Server {
         Ok(())
     }
 
-    async fn handle(&self, req: Request<Incoming>, meta: Arc<Metadata>) -> Reply {
+    async fn serve_h2(
+        self: Arc<Self>,
+        io: impl AsyncRead + AsyncWrite + Unpin,
+        meta: Arc<Metadata>,
+        started: Arc<Notify>,
+    ) {
+        let limit = self.cfg.server_header_limit + 320;
+        let profile = Profile::Server;
+        let shared = Shared::new(profile);
+        let io = Wire::new(io, profile, limit, shared.clone(), Some(started.clone()));
+        let Ok(mut conn) = h2::server::Builder::new()
+            .max_frame_size(wire::MAX_FRAME)
+            .max_concurrent_streams(wire::MAX_STREAMS)
+            .max_header_list_size(limit + 1)
+            .initial_window_size(2 * profile.stream() as u32)
+            .initial_connection_window_size(2 * profile.connection() as u32)
+            .max_send_buffer_size(16384)
+            .handshake::<_, Bytes>(io)
+            .await
+        else {
+            return;
+        };
+        let mut streams = JoinSet::new();
+        loop {
+            let (request, mut respond) = tokio::select! {
+                next = conn.accept() => match next {
+                    Some(Ok(pair)) => pair,
+                    _ => return,
+                },
+                _ = streams.join_next(), if !streams.is_empty() => continue,
+            };
+            started.notify_one();
+            let server = self.clone();
+            let shared = shared.clone();
+            let meta = meta.clone();
+            let req = request.map(|body| Some(Incoming::request(body, shared.clone())));
+            streams.spawn(async move {
+                let id = respond.stream_id().as_u32();
+                let res = tokio::select! {
+                    _ = std::future::poll_fn(|cx| respond.poll_reset(cx)) => return,
+                    res = server.respond(req, meta) => res,
+                };
+                let end = res.body().is_end_stream();
+                if shared
+                    .response(id, &res, res.body().size_hint().exact())
+                    .is_err()
+                {
+                    respond.send_reset(h2::Reason::INTERNAL_ERROR);
+                    return;
+                }
+                let (parts, body) = res.into_parts();
+                if let Ok(tx) = respond.send_response(Response::from_parts(parts, ()), end)
+                    && !end
+                {
+                    let _ = wire::send_body(body, tx, true).await;
+                }
+            });
+        }
+    }
+
+    async fn respond(&self, req: Request<Option<Incoming>>, meta: Arc<Metadata>) -> Reply {
+        let mut reply = self.handle(req, meta).await;
+        if let Some(value) = &self.cfg.server_header {
+            reply.headers_mut().insert(header::SERVER, value.clone());
+        }
+        reply
+    }
+
+    async fn handle(&self, req: Request<Option<Incoming>>, meta: Arc<Metadata>) -> Reply {
         let head = req.method() == Method::HEAD;
         if req.method() == Method::TRACE {
             return site::nginx(Status::METHOD_NOT_ALLOWED, head);
@@ -304,8 +354,7 @@ impl Server {
                 let Ok((id, op)) = parsed else {
                     return site::not_found(head);
                 };
-                let Ok(Ok(body)) = timeout(HEADER_TIMEOUT, breaker_body(req.into_body(), op)).await
-                else {
+                let Ok(Ok(body)) = timeout(HEADER_TIMEOUT, breaker_body(req, op)).await else {
                     return site::not_found(head);
                 };
                 return self
@@ -325,8 +374,10 @@ impl Server {
                 let companion =
                     self.cfg.tls13_tunnel && req.headers().get(HEADER).is_some_and(|v| v == "1");
                 let peer = forwarded(req.headers(), &self.trusted);
-                let (stream, body) =
-                    connection::post(req.into_body(), meta, peer, self.cancel.child_token());
+                let Some(input) = req.into_body() else {
+                    return site::not_found(head);
+                };
+                let (stream, body) = connection::post(input, meta, peer, self.cancel.child_token());
                 let mut r = Response::new(body);
                 let h = r.headers_mut();
                 h.insert(
@@ -349,17 +400,22 @@ impl Server {
     }
 }
 
-async fn breaker_body(mut body: Incoming, op: Operation) -> Result<Bytes, ()> {
+async fn breaker_body(req: Request<Option<Incoming>>, op: Operation) -> Result<Bytes, ()> {
     if matches!(op, Operation::Down { .. }) {
         return Ok(Bytes::new());
     }
-    let length = body.size_hint().exact().ok_or(())?;
+    let length = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or(())?;
+    let mut body = req.into_body().ok_or(())?;
     if length > MAX_CHUNK as u64 || (length != 0) != matches!(op, Operation::Up(_)) {
         return Err(());
     }
     let mut data = Vec::with_capacity(length as usize);
-    while let Some(frame) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
-        let bytes = frame.map_err(|_| ())?.into_data().map_err(|_| ())?;
+    while let Some(bytes) = body.next().await.map_err(|_| ())? {
         if bytes.len() > length as usize - data.len() {
             return Err(());
         }

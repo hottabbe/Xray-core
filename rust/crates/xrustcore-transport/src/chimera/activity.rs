@@ -1,5 +1,4 @@
-//! Observe complete HTTP/2 frames for the two timers that cannot be driven
-//! by HTTP request/response events. Hyper still owns parsing and validation.
+//! Only peer progress on complete HTTP/2 frames renews the reuse timeout.
 
 use std::{
     sync::atomic::{AtomicUsize, Ordering},
@@ -9,6 +8,7 @@ use tokio::time::timeout;
 
 /// One direction, starting at the first server SETTINGS. Neither payloads
 /// nor the client preface pass into the header buffer.
+#[cfg(test)]
 #[derive(Default)]
 pub(super) struct Frames {
     header: [u8; 9],
@@ -16,6 +16,7 @@ pub(super) struct Frames {
     remaining: usize,
 }
 
+#[cfg(test)]
 impl Frames {
     pub(super) fn inspect(&mut self, mut bytes: &[u8], mut complete: impl FnMut(&[u8; 9])) {
         while !bytes.is_empty() {
@@ -45,10 +46,10 @@ impl Frames {
 pub(super) struct Progress(AtomicUsize);
 
 impl Progress {
-    pub(super) fn received(&self, header: &[u8; 9]) {
+    pub(super) fn received(&self, kind: u8) {
         // DATA, HEADERS, RST_STREAM and WINDOW_UPDATE, including connection
         // credit. SETTINGS and keepalive PINGs do not renew this deadline.
-        if matches!(header[3], 0 | 1 | 3 | 8) {
+        if matches!(kind, 0 | 1 | 3 | 8) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
     }

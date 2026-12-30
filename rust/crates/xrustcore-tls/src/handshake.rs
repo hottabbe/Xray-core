@@ -31,27 +31,30 @@ fn now() -> Result<Duration> {
 /// Assemble across records and retain coalesced messages for the next step.
 /// A change of keys must coincide with the end of a record (RFC 8446 §5.1).
 #[derive(Default)]
-struct Flight {
+pub(crate) struct Flight {
     record: Incoming,
     buffered: Vec<u8>,
     ccs: usize,
 }
 
 impl Flight {
-    async fn read<S: AsyncRead + Unpin>(
+    pub(crate) async fn read<S: AsyncRead + Unpin>(
         &mut self,
         io: &mut S,
         mut rx: Option<&mut Traffic>,
         expected: u8,
     ) -> Result<Vec<u8>> {
         loop {
-            if self.buffered.first().is_some_and(|&kind| kind != expected) {
+            if self.buffered.first().is_some_and(|&kind| {
+                kind != expected
+                    && !(expected == CERTIFICATE && kind == messages::COMPRESSED_CERTIFICATE)
+            }) {
                 return Err(Error::Protocol("unexpected TLS handshake message"));
             }
             if self.buffered.len() >= 4 {
                 let n = messages::size(&self.buffered)?;
                 if self.buffered.len() >= n {
-                    if matches!(expected, SERVER_HELLO | FINISHED) && self.buffered.len() != n {
+                    if matches!(expected, 1 | SERVER_HELLO | FINISHED) && self.buffered.len() != n {
                         return Err(Error::Protocol("handshake data across key boundary"));
                     }
                     return Ok(self.buffered.drain(..n).collect());
@@ -78,6 +81,28 @@ pub(crate) fn verify_finished(traffic: &Traffic, hs: &Handshake, raw: &[u8]) -> 
         .map_err(|_| Error::Protocol("invalid Finished"))
 }
 
+/// uTLS responds to negotiated ALPS with a client EncryptedExtensions
+/// before Finished. Chimera does not configure local h2 application data.
+pub(crate) fn client_reply(
+    hs: &mut Handshake,
+    retried: bool,
+    alps: Option<u16>,
+) -> Result<Vec<u8>> {
+    let mut reply = if retried {
+        Vec::new()
+    } else {
+        DUMMY_CCS.to_vec()
+    };
+    if let Some(id) = alps {
+        let ee = messages::encrypted_extensions(false, None, Some((id, &[])))?;
+        hs.update(&ee);
+        record::seal(&mut hs.client, HANDSHAKE, &ee, &mut reply)?;
+    }
+    let client_fin = finished(&hs.client, hs)?;
+    record::seal(&mut hs.client, HANDSHAKE, &client_fin, &mut reply)?;
+    Ok(reply)
+}
+
 pub(crate) async fn client<S: AsyncRead + AsyncWrite + Unpin>(
     mut io: S,
     config: &RealityClientConfig,
@@ -92,15 +117,17 @@ pub(crate) async fn client<S: AsyncRead + AsyncWrite + Unpin>(
 
     let mut flight = Flight::default();
     let sh = flight.read(&mut io, None, SERVER_HELLO).await?;
-    let (suite, group, response) = messages::parse_server_hello(&sh[4..], &hello)?;
-    let mut hs = {
-        let shared = sealed.keys.complete(group, response)?;
-        Handshake::new(suite, &shared, hello.raw, &sh)?
-    };
+    let crate::retry::Established {
+        mut hs,
+        suite,
+        group,
+        sh,
+        retried,
+    } = crate::retry::client(&mut io, &hello, sealed.keys, sh).await?;
     let ee = flight
         .read(&mut io, Some(&mut hs.server), ENCRYPTED_EXTENSIONS)
         .await?;
-    let alpn = messages::parse_encrypted_extensions(&ee[4..], &hello)?;
+    let extensions = messages::parse_encrypted_extensions(&ee[4..], &hello)?;
     hs.update(&ee);
 
     let cert = flight
@@ -110,7 +137,7 @@ pub(crate) async fn client<S: AsyncRead + AsyncWrite + Unpin>(
         &sealed.auth_key,
         hello.raw,
         &sh,
-        messages::leaf(&cert[4..])?,
+        messages::leaf(&crate::compression::body(&hello, &cert)?)?,
     )?;
     hs.update(&cert);
     let cv = flight
@@ -122,16 +149,14 @@ pub(crate) async fn client<S: AsyncRead + AsyncWrite + Unpin>(
     verify_finished(&hs.server, &hs, &fin)?;
     hs.update(&fin);
 
-    let mut reply = DUMMY_CCS.to_vec();
-    let client_fin = finished(&hs.client, &hs)?;
-    record::seal(&mut hs.client, HANDSHAKE, &client_fin, &mut reply)?;
+    let (tx, rx) = hs.application()?;
+    let reply = client_reply(&mut hs, retried, extensions.alps.map(|(id, _)| id))?;
     io.write_all(&reply).await?;
     io.flush().await?;
-    let (tx, rx) = hs.application()?;
     let negotiated = Negotiated {
         suite,
         group,
-        alpn,
+        alpn: extensions.alpn,
         server_name: hello.server_name.map(str::to_owned),
         peer: Peer::Server {
             ed25519: *leaf.public_key(),
@@ -169,14 +194,43 @@ pub(crate) async fn server<S: AsyncRead + AsyncWrite + Unpin>(
     // From here on TLS errors are terminal: the server has committed to
     // REALITY and must never replay authenticated traffic to Dest.
     drop(wire);
-    let (mut hs, flight, negotiated) = server_flight(server, auth)?;
+    let (suite, group) = messages::select(&auth.hello, &server.options)?;
+    let retry = if auth.hello.key_share(group).is_none() {
+        Some(crate::retry::server(&mut io, &auth.hello, suite, group).await?)
+    } else {
+        None
+    };
+    let alpn = messages::select_alpn(&auth.hello, &server.options)?;
+    let mut alps = None;
+    if let Some(settings) = server.application_settings.as_deref()
+        && alpn.as_deref() == Some(b"h2")
+    {
+        for id in [xrustcore_utls::ALPS_NEW, xrustcore_utls::ALPS] {
+            if let Some(data) = auth.hello.extension(id)
+                && messages::protocols(data)?.contains(&b"h2".as_slice())
+            {
+                alps = Some((id, settings));
+                break;
+            }
+        }
+    }
+    let (mut hs, flight, negotiated) =
+        server_flight(server, auth, suite, group, retry, alpn, alps)?;
     io.write_all(&flight).await?;
     io.flush().await?;
-    let fin = Flight::default()
-        .read(&mut io, Some(&mut hs.client), FINISHED)
-        .await?;
-    verify_finished(&hs.client, &hs, &fin)?;
     let (rx, tx) = hs.application()?;
+    let mut flight = Flight::default();
+    if let Some((id, _)) = alps {
+        let ee = flight
+            .read(&mut io, Some(&mut hs.client), ENCRYPTED_EXTENSIONS)
+            .await?;
+        if ee != messages::encrypted_extensions(false, None, Some((id, &[])))? {
+            return Err(Error::Protocol("invalid client ALPS"));
+        }
+        hs.update(&ee);
+    }
+    let fin = flight.read(&mut io, Some(&mut hs.client), FINISHED).await?;
+    verify_finished(&hs.client, &hs, &fin)?;
     if server.config.show {
         tracing::debug!(suite = ?negotiated.suite, group = negotiated.group, "REALITY client verified");
     }
@@ -188,22 +242,35 @@ pub(crate) async fn server<S: AsyncRead + AsyncWrite + Unpin>(
 fn server_flight(
     server: &RealityServer,
     auth: Authenticated<'_>,
+    suite: crate::CipherSuite,
+    group: u16,
+    retry: Option<(Vec<u8>, Vec<u8>)>,
+    alpn: Option<Vec<u8>>,
+    alps: Option<(u16, &[u8])>,
 ) -> Result<(Handshake, Vec<u8>, Negotiated)> {
     let hello = &auth.hello;
-    let (suite, group, offered) = messages::select(hello, &server.options)?;
-    let alpn = messages::select_alpn(hello, &server.options)?;
+    let (prefix, offered) = match &retry {
+        Some((prefix, key)) => (prefix.as_slice(), key.as_slice()),
+        None => (hello.raw, hello.key_share(group).ok_or(messages::INVALID)?),
+    };
     let share = server_key_share(group, offered)?;
     let sh = messages::server_hello(hello, suite, group, &share.data)?;
-    let mut hs = Handshake::new(suite, &share.secret, hello.raw, &sh)?;
+    let mut hs = Handshake::new(suite, &share.secret, prefix, &sh)?;
     let mut out = record::plain_handshake(&sh)?;
-    out.extend_from_slice(DUMMY_CCS);
+    if retry.is_none() {
+        out.extend_from_slice(DUMMY_CCS);
+    }
 
     let der = server
         .identity
         .certificate(&auth.auth_key, hello.raw, &sh)?;
-    let ee = messages::encrypted_extensions(hello.server_name.is_some(), alpn.as_deref())?;
+    let ee = messages::encrypted_extensions(hello.server_name.is_some(), alpn.as_deref(), alps)?;
     send(&mut hs, &mut out, &ee)?;
-    send(&mut hs, &mut out, &messages::certificate(&der)?)?;
+    let mut cert = messages::certificate(&der)?;
+    if server.compress_certificates {
+        cert = crate::compression::certificate(hello, cert)?;
+    }
+    send(&mut hs, &mut out, &cert)?;
     let sig = server
         .identity
         .sign_certificate_verify(hs.hash().as_ref())?;

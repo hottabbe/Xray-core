@@ -6,8 +6,8 @@ use std::{
     time::Duration,
 };
 
-use bytes::{Buf, Bytes, BytesMut};
-use hyper::body::{Body, Frame, Incoming, SizeHint};
+use bytes::{Bytes, BytesMut};
+use hyper::body::{Body, Frame, SizeHint};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf, Take},
     sync::{mpsc, oneshot},
@@ -16,7 +16,7 @@ use tokio::{
 use tokio_util::sync::WaitForCancellationFutureOwned;
 use xrustcore_session::CancellationToken;
 
-use super::traffic::Reservation;
+use super::{h2::Incoming, traffic::Reservation};
 use crate::{AsyncStream, BoxStream, StreamAddr, http_common::Metadata, tls::TlsInfo};
 
 const DATA: usize = (16 << 10) - 9;
@@ -164,12 +164,12 @@ pub(super) struct Frames {
     bulk: bool,
     cancel: CancellationToken,
     cancelled: Cancel,
-    complete: bool,
+    cancel_on_drop: bool,
 }
 
 impl Drop for Frames {
     fn drop(&mut self) {
-        if !self.complete {
+        if self.cancel_on_drop {
             self.cancel.cancel();
         }
     }
@@ -189,7 +189,7 @@ pub(super) fn pipe(upload: bool, cancel: CancellationToken) -> (Writer, Frames) 
         timer: None,
         upload,
         bulk: false,
-        complete: false,
+        cancel_on_drop: true,
         cancelled: Box::pin(cancel.clone().cancelled_owned()),
         cancel,
     };
@@ -197,8 +197,21 @@ pub(super) fn pipe(upload: bool, cancel: CancellationToken) -> (Writer, Frames) 
 }
 
 impl Frames {
+    /// Once the send half belongs to h2, a peer reset is observed by
+    /// RecvStream as well. In particular NO_ERROR after END_STREAM must
+    /// leave already buffered response DATA readable (RFC 9113 §8.1).
+    pub(super) fn managed_by_h2(&mut self) {
+        self.cancel_on_drop = false;
+    }
+
+    pub(super) fn cancelled(&mut self, cx: &mut Context<'_>) -> bool {
+        self.cancelled.as_mut().poll(cx).is_ready()
+    }
+
     fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<Bytes>>> {
-        check(&mut self.cancelled, cx)?;
+        if self.cancelled(cx) {
+            return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
+        }
         loop {
             if self.pending.len() >= DATA {
                 self.timer = None;
@@ -212,7 +225,7 @@ impl Frames {
                 }
             }
             let Some((bytes, done)) = ready!(self.rx.poll_recv(cx)) else {
-                self.complete = true;
+                self.cancel_on_drop = false;
                 return Poll::Ready(Ok(
                     (!self.pending.is_empty()).then(|| self.pending.split().freeze())
                 ));
@@ -230,38 +243,6 @@ impl Frames {
     }
 }
 
-struct Reader {
-    body: Incoming,
-    pending: Bytes,
-    done: bool,
-}
-
-impl AsyncRead for Reader {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if buf.remaining() == 0 || self.done {
-            return Poll::Ready(Ok(()));
-        }
-        while self.pending.is_empty() {
-            let Some(frame) = ready!(Pin::new(&mut self.body).poll_frame(cx)) else {
-                self.done = true;
-                return Poll::Ready(Ok(()));
-            };
-            self.pending = frame
-                .map_err(io::Error::other)?
-                .into_data()
-                .unwrap_or_default();
-        }
-        let n = self.pending.len().min(buf.remaining());
-        buf.put_slice(&self.pending[..n]);
-        self.pending.advance(n);
-        Poll::Ready(Ok(()))
-    }
-}
-
 pub(super) fn post(
     input: Incoming,
     meta: Arc<Metadata>,
@@ -269,13 +250,8 @@ pub(super) fn post(
     cancel: CancellationToken,
 ) -> (BoxStream, Outgoing) {
     let (writer, frames) = pipe(false, cancel.clone());
-    let reader = Reader {
-        body: input,
-        pending: Bytes::new(),
-        done: false,
-    };
     (
-        connection(tokio::io::join(reader, writer), meta, peer, cancel, None),
+        connection(tokio::io::join(input, writer), meta, peer, cancel, None),
         Outgoing::Stream(frames),
     )
 }
@@ -287,13 +263,8 @@ pub(super) fn client_stream(
     cancel: CancellationToken,
     reservation: Reservation,
 ) -> BoxStream {
-    let reader = Reader {
-        body: input,
-        pending: Bytes::new(),
-        done: false,
-    };
     connection(
-        tokio::io::join(reader, writer),
+        tokio::io::join(input, writer),
         meta,
         None,
         cancel,

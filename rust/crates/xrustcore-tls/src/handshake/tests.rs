@@ -9,6 +9,51 @@ fn keys(suite: CipherSuite) -> Handshake {
 }
 
 #[test]
+fn alps_response_matches_the_offered_codepoint_and_alpn() {
+    let offer = parse_client_hello(CLIENT).unwrap();
+    assert_eq!(offer.extension(17613), Some(b"\x00\x03\x02h2".as_slice()));
+    assert_eq!(offer.extension(27), Some(b"\x02\x00\x02".as_slice()));
+    let data = b"\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+    let ee = messages::encrypted_extensions(false, Some(b"h2"), Some((17613, data))).unwrap();
+    let extensions = messages::parse_encrypted_extensions(&ee[4..], &offer).unwrap();
+    assert_eq!(extensions.alps, Some((17613, data.as_slice())));
+    assert_eq!(
+        messages::encrypted_extensions(false, None, Some((17613, &[]))).unwrap(),
+        [8, 0, 0, 6, 0, 4, 0x44, 0xcd, 0, 0]
+    );
+    for (alpn, code) in [
+        (None, 17613),
+        (Some(b"http/1.1".as_slice()), 17613),
+        (Some(b"h2".as_slice()), 17513),
+    ] {
+        let ee = messages::encrypted_extensions(false, alpn, Some((code, data))).unwrap();
+        assert!(messages::parse_encrypted_extensions(&ee[4..], &offer).is_err());
+    }
+}
+
+#[test]
+fn go_brotli_certificate_rejects_mismatched_sizes_trailing_input_and_wrong_algorithm() {
+    let hello = parse_client_hello(CLIENT).unwrap();
+    // github.com/molecule-man/go-brrr v1.2.0 Compress(Certificate.body, 4)
+    let mut raw =
+        base16ct::lower::decode_vec(b"1900001900020000490000111b480000a40180848a9624ff0452e23400")
+            .unwrap();
+    let der = crate::compression::body(&hello, &raw).unwrap();
+    assert_eq!(messages::leaf(&der).unwrap(), [0x42; 64]);
+    for n in 0..raw.len() {
+        assert!(crate::compression::body(&hello, &raw[..n]).is_err());
+    }
+    for (i, v) in [(5, 1), (6, 1), (8, 72), (8, 74), (11, 0)] {
+        let mut bad = raw.clone();
+        bad[i] = v;
+        assert!(crate::compression::body(&hello, &bad).is_err());
+    }
+    raw.push(0);
+    raw[11] += 1;
+    assert!(crate::compression::body(&hello, &raw).is_err());
+}
+
+#[test]
 fn go_tls13_application_records_before_and_after_update() {
     // github.com/xtls/reality/tls13 4bb46b2afd8b, synthetic shared secret.
     // Transcript: the two Go fixtures, then server Finished. Client app
@@ -62,7 +107,7 @@ async fn coalesced_and_fragmented_encrypted_handshake_with_ccs() {
     let mut rx = keys(CipherSuite::Aes256GcmSha384).server;
     let mut wire = DUMMY_CCS.to_vec();
     let messages = [
-        messages::encrypted_extensions(true, Some(b"h2")).unwrap(),
+        messages::encrypted_extensions(true, Some(b"h2"), None).unwrap(),
         messages::certificate(&[0x42; 4000]).unwrap(),
         messages::certificate_verify(&[3; 64]).unwrap(),
         messages::message(FINISHED, &[0; 48]).unwrap(),
@@ -124,7 +169,7 @@ fn rejects_truncated_or_inconsistent_server_messages() {
     let mut downgrade = raw;
     downgrade[30..38].copy_from_slice(b"DOWNGRD\x01");
     assert!(messages::parse_server_hello(&downgrade[4..], &offer).is_err());
-    let unoffered = messages::encrypted_extensions(true, Some(b"other")).unwrap();
+    let unoffered = messages::encrypted_extensions(true, Some(b"other"), None).unwrap();
     assert!(messages::parse_encrypted_extensions(&unoffered[4..], &offer).is_err());
     assert!(messages::parse_encrypted_extensions(&[0, 8, 0, 0, 0, 0, 0, 0, 0, 0], &offer).is_err());
     let mut cv = messages::certificate_verify(&[1; 64]).unwrap();

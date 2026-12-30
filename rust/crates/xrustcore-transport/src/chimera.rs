@@ -11,6 +11,7 @@ mod client;
 pub mod companion;
 mod config;
 mod connection;
+mod h2;
 mod headers;
 pub mod probe;
 pub mod route12;

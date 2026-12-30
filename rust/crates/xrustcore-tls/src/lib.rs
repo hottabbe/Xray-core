@@ -8,11 +8,13 @@
 //! A successful [`client`] requires a REALITY proof, never just a PKI chain.
 
 pub mod browser;
+mod compression;
 mod crypto;
 mod fallback;
 mod handshake;
 mod messages;
 mod record;
+mod retry;
 mod stream;
 
 use std::{io, net::SocketAddr};
@@ -22,11 +24,12 @@ use tokio::{
 };
 use xrustcore_utls::{Error as UtlsError, reality::RealityIdentity};
 
+pub use compression::Brotli;
 pub use crypto::CipherSuite;
 pub use fallback::Fallback;
 pub use stream::RealityStream;
 pub use xrustcore_utls::{
-    ClientHelloParams, P256, X25519, X25519_MLKEM768,
+    ClientHelloParams, P256, P384, X25519, X25519_MLKEM768,
     reality::{RealityClientConfig, RealityServerConfig},
 };
 
@@ -102,6 +105,8 @@ pub struct RealityServer {
     config: RealityServerConfig,
     identity: RealityIdentity,
     options: ServerOptions,
+    application_settings: Option<Vec<u8>>,
+    compress_certificates: bool,
 }
 
 /// Only `Session` can be delivered to an application. A `Fallback` has
@@ -149,7 +154,7 @@ impl RealityServer {
             || options
                 .groups
                 .iter()
-                .any(|g| !matches!(*g, X25519_MLKEM768 | X25519 | P256))
+                .any(|g| !matches!(*g, X25519_MLKEM768 | X25519 | P256 | P384))
             || options.alpn.iter().any(|p| !(1..=255).contains(&p.len()))
         {
             return Err(UtlsError::Config("invalid TLS 1.3 server preferences").into());
@@ -159,7 +164,24 @@ impl RealityServer {
             config,
             identity,
             options,
+            application_settings: None,
+            compress_certificates: false,
         })
+    }
+
+    /// Negotiate h2 ALPS only when explicitly configured and offered. The
+    /// stock Xray server (like `new`) does not send application settings.
+    pub fn with_application_settings(mut self, data: Vec<u8>) -> Result<Self> {
+        if data.len() > 16_000 || !self.options.alpn.iter().any(|p| p == b"h2") {
+            return Err(Error::Protocol("invalid h2 application settings"));
+        }
+        self.application_settings = Some(data);
+        Ok(self)
+    }
+
+    pub fn with_certificate_compression(mut self) -> Self {
+        self.compress_certificates = true;
+        self
     }
 
     pub fn mldsa65_public_key(&self) -> Option<Vec<u8>> {

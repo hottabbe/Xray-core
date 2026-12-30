@@ -17,6 +17,7 @@ async fn all_suites_modern_fingerprints_and_key_shares() {
         for suite in CipherSuite::ALL {
             for (fp, group) in [
                 ("yandex", X25519_MLKEM768),
+                ("yandex", P256),
                 ("hellochrome_131", X25519),
                 ("hellochrome_133", X25519_MLKEM768),
                 ("firefox", P256),
@@ -35,6 +36,13 @@ async fn all_suites_modern_fingerprints_and_key_shares() {
                     },
                 )
                 .unwrap();
+                let srv = if group == P256 && fp == "yandex" {
+                    srv.with_certificate_compression()
+                        .with_application_settings(vec![0, 0, 0, 4, 0, 0, 0, 0, 0])
+                        .unwrap()
+                } else {
+                    srv
+                };
                 let mut params =
                     ClientHelloParams::new(cfg.spec().unwrap(), "ignored.test").unwrap();
                 if fp == "yandex" {

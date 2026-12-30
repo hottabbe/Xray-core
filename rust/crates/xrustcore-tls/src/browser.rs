@@ -18,13 +18,13 @@ use xrustcore_utls::{ClientHello, ClientKeys, parse_client_hello};
 
 use crate::{
     Error, Result,
-    crypto::{Exporter, Handshake, Traffic},
-    handshake::{finished, verify_finished},
+    crypto::{Exporter, Traffic},
+    handshake::{client_reply, verify_finished},
     messages::{
         self, CERTIFICATE, CERTIFICATE_VERIFY, ENCRYPTED_EXTENSIONS, FINISHED, INVALID, Reader,
         SERVER_HELLO, contains,
     },
-    record::{self, CCS, DUMMY_CCS, HANDSHAKE, Incoming},
+    record::{self, CCS, HANDSHAKE, Incoming},
     stream::Stream,
 };
 
@@ -45,6 +45,11 @@ pub struct Verified {
     pub alpn: Option<Vec<u8>>,
     pub resumed: bool,
     pub extended_master_secret: bool,
+    /// Opaque peer ALPS payload, separate from HTTP/2 SETTINGS. As with
+    /// uTLS, `Some([])` means that the extension was negotiated.
+    pub application_settings: Option<Vec<u8>>,
+    pub hello_retry: bool,
+    pub certificate_compression: Option<u16>,
     chain: Chain,
     exporter: Option<Exporter>,
 }
@@ -110,7 +115,7 @@ impl Client {
             }
             flight.boundary()?;
             let keys = keys.ok_or(Error::Protocol("missing TLS 1.3 key share"))?;
-            Ok((self.tls13(io, hello, keys, &sh, flight).await?, None))
+            Ok((self.tls13(io, hello, keys, sh, flight).await?, None))
         } else {
             if !hello.supported_versions.contains(&0x0303) {
                 return Err(INVALID);
@@ -184,24 +189,25 @@ impl Client {
         mut io: S,
         hello: ClientHello<'_>,
         keys: ClientKeys,
-        sh: &[u8],
+        sh: Vec<u8>,
         mut flight: Flight,
     ) -> Result<ClientStream<S>> {
-        let (suite, group, response) = messages::parse_server_hello(&sh[4..], &hello)?;
-        let mut hs = {
-            let shared = keys.complete(group, response)?;
-            Handshake::new(suite, &shared, hello.raw, sh)?
-        };
+        let crate::retry::Established {
+            mut hs, retried, ..
+        } = crate::retry::client(&mut io, &hello, keys, sh).await?;
         flight.compat_ccs = true;
         let ee = flight
             .read(&mut io, Some(&mut hs.server), ENCRYPTED_EXTENSIONS)
             .await?;
-        let alpn = messages::parse_encrypted_extensions(&ee[4..], &hello)?;
+        let extensions = messages::parse_encrypted_extensions(&ee[4..], &hello)?;
         hs.update(&ee);
         let cert = flight
             .read(&mut io, Some(&mut hs.server), CERTIFICATE)
             .await?;
-        let chain = self.certificates(&cert[4..], &hello, true)?;
+        let body = crate::compression::body(&hello, &cert)?;
+        let chain = self.certificates(&body, &hello, true)?;
+        let certificate_compression = (cert[0] == messages::COMPRESSED_CERTIFICATE)
+            .then(|| u16::from_be_bytes([cert[4], cert[5]]));
         hs.update(&cert);
         let cv = flight
             .read(&mut io, Some(&mut hs.server), CERTIFICATE_VERIFY)
@@ -216,17 +222,18 @@ impl Client {
         verify_finished(&hs.server, &hs, &fin)?;
         hs.update(&fin);
         let exporter = hs.exporter()?;
-        let mut reply = DUMMY_CCS.to_vec();
-        let client_fin = finished(&hs.client, &hs)?;
-        record::seal(&mut hs.client, HANDSHAKE, &client_fin, &mut reply)?;
+        let (tx, rx) = hs.application()?;
+        let reply = client_reply(&mut hs, retried, extensions.alps.map(|(id, _)| id))?;
         io.write_all(&reply).await?;
         io.flush().await?;
-        let (tx, rx) = hs.application()?;
         let mut stream = Stream::new(
             io,
             Verified {
                 server_name: hello.server_name.map(str::to_owned),
-                alpn,
+                alpn: extensions.alpn,
+                application_settings: extensions.alps.map(|(_, data)| data.to_vec()),
+                hello_retry: retried,
+                certificate_compression,
                 resumed: false,
                 extended_master_secret: false,
                 chain,
@@ -280,7 +287,12 @@ impl Flight {
         expected: u8,
     ) -> Result<Vec<u8>> {
         loop {
-            if self.buffered.first().is_some_and(|&kind| kind != expected) {
+            if self.buffered.first().is_some_and(|&kind| {
+                kind != expected
+                    && !(expected == CERTIFICATE
+                        && rx.is_some()
+                        && kind == messages::COMPRESSED_CERTIFICATE)
+            }) {
                 return Err(Error::Protocol("unexpected TLS handshake message"));
             }
             if let [_, hi, mid, lo, ..] = self.buffered.as_slice() {

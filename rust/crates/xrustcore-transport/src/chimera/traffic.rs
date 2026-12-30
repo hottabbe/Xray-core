@@ -17,6 +17,7 @@ use crate::TransportError;
 
 pub const PRIMARY_IDLE: Duration = Duration::from_secs(300);
 pub const EXTRA_IDLE: Duration = Duration::from_secs(5);
+pub(super) const LANE_LIMIT: usize = 256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TrafficProfile {
@@ -46,7 +47,6 @@ pub enum Control {
 #[derive(Default)]
 struct State {
     active: [usize; 4],
-    idle_since: [Option<Instant>; 4],
     retired: bool,
     control: Option<watch::Sender<Option<Instant>>>,
 }
@@ -122,13 +122,12 @@ impl StreamPool {
                 lane = i;
             }
         }
-        // Hyper queues requests while waiting for peer SETTINGS/credit.
-        // Cap that queue together with the live streams on each lane.
-        if state.active[lane] >= 256 {
+        // Bound both waiters and live streams on each lane, including
+        // the additional physical connections of a saturated standard lane.
+        if state.active[lane] >= LANE_LIMIT {
             return Err(TransportError::Chimera("too many stream reservations"));
         }
         state.active[lane] += 1;
-        state.idle_since[lane] = None;
         if let Some(control) = &state.control {
             control.send_replace(None);
         }
@@ -144,13 +143,6 @@ impl StreamPool {
 
     pub fn active(&self) -> [usize; 4] {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).active
-    }
-
-    pub(super) fn idle_since(&self, lane: usize) -> Option<Instant> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .idle_since[lane]
     }
 
     pub fn retire(&self) {
@@ -221,9 +213,6 @@ impl Drop for Reservation {
     fn drop(&mut self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.active[self.lane] -= 1;
-        if state.active[self.lane] == 0 {
-            state.idle_since[self.lane] = Some(Instant::now());
-        }
         if state.active == [0; 4]
             && let Some(control) = &state.control
         {

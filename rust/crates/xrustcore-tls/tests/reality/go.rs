@@ -113,6 +113,41 @@ async fn go_client_rust_server() {
 }
 
 #[tokio::test]
+#[ignore = "requires XRUSTCORE_GO_REALITY (Xray uTLS client, h2 ALPS)"]
+async fn go_utls_application_settings_and_retry() {
+    for (group, pq) in [(X25519, "pq"), (xrustcore_tls::P256, "plain")] {
+        bounded(async {
+            let (_, config) = configs(NAME, pq == "pq");
+            let server = RealityServer::with_options(
+                config,
+                ServerOptions {
+                    suites: vec![CipherSuite::Aes128GcmSha256],
+                    groups: vec![group],
+                    alpn: vec![b"h2".to_vec()],
+                },
+            )
+            .unwrap()
+            .with_certificate_compression()
+            .with_application_settings(vec![0, 0, 0, 4, 0, 0, 0, 0, 0])
+            .unwrap();
+            let listener = TcpListener::bind(LOCAL).await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let mut child = helper()
+                .args(["client", NAME, pq, &addr, "yandex", "h2", "alps"])
+                .spawn()
+                .unwrap();
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut stream = server.accept_tcp(tcp).await.unwrap();
+            assert_eq!(stream.negotiated().group, group);
+            exchange(&mut stream, false).await;
+            assert_eq!(stream.read_u8().await.unwrap(), b'!');
+            assert!(child.wait().await.unwrap().success());
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
 #[ignore = "requires XRUSTCORE_GO_REALITY (Go crypto/tls client)"]
 async fn go_tls_via_fallback() {
     bounded(async {

@@ -1,7 +1,7 @@
 //! Wire formats for the REALITY subset of TLS 1.3. All transcript inputs
 //! include the uint8 type and uint24 length; none include record headers.
 
-use xrustcore_utls::{ClientHello, Error as UtlsError, MAX_HELLO_LEN};
+use xrustcore_utls::{ALPS, ALPS_NEW, ClientHello, Error as UtlsError, MAX_HELLO_LEN};
 
 use crate::{CipherSuite, Error, Result, ServerOptions};
 
@@ -11,6 +11,7 @@ pub(crate) const CERTIFICATE: u8 = 11;
 pub(crate) const CERTIFICATE_VERIFY: u8 = 15;
 pub(crate) const FINISHED: u8 = 20;
 pub(crate) const KEY_UPDATE: u8 = 24;
+pub(crate) const COMPRESSED_CERTIFICATE: u8 = 25;
 pub(crate) const HRR: [u8; 32] = [
     0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
     0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
@@ -31,14 +32,14 @@ fn put24(out: &mut Vec<u8>, data: &[u8]) -> Result<()> {
     put16(out, data)
 }
 
-fn put16(out: &mut Vec<u8>, data: &[u8]) -> Result<()> {
+pub(crate) fn put16(out: &mut Vec<u8>, data: &[u8]) -> Result<()> {
     let n = u16::try_from(data.len()).map_err(|_| INVALID)?;
     out.extend(n.to_be_bytes());
     out.extend_from_slice(data);
     Ok(())
 }
 
-fn extension(out: &mut Vec<u8>, id: u16, data: &[u8]) -> Result<()> {
+pub(crate) fn extension(out: &mut Vec<u8>, id: u16, data: &[u8]) -> Result<()> {
     out.extend(id.to_be_bytes());
     put16(out, data)
 }
@@ -109,7 +110,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn vector(bytes: &[u8]) -> Result<&[u8]> {
+pub(crate) fn vector(bytes: &[u8]) -> Result<&[u8]> {
     let mut r = Reader(bytes);
     let items = r.vec16()?;
     r.end()?;
@@ -123,10 +124,10 @@ pub(crate) fn contains(bytes: &[u8], id: u16) -> bool {
     bytes.as_chunks::<2>().0.contains(&id.to_be_bytes())
 }
 
-pub(crate) fn select<'a>(
-    hello: &ClientHello<'a>,
+pub(crate) fn select(
+    hello: &ClientHello<'_>,
     options: &ServerOptions,
-) -> Result<(CipherSuite, u16, &'a [u8])> {
+) -> Result<(CipherSuite, u16)> {
     if hello.extension(42).is_some() {
         return Err(Error::Protocol("early data is unsupported"));
     }
@@ -141,14 +142,17 @@ pub(crate) fn select<'a>(
         .copied()
         .find(|&suite| contains(hello.cipher_suites, suite as u16))
         .ok_or(Error::Protocol("no shared TLS 1.3 cipher suite"))?;
-    let (group, share) = options
+    let matching = options
         .groups
         .iter()
         .copied()
-        .filter(|&group| contains(groups, group))
-        .find_map(|g| hello.key_share(g).map(|share| (g, share)))
-        .ok_or(Error::Protocol("no usable client key share"))?;
-    Ok((suite, group, share))
+        .filter(|&group| contains(groups, group));
+    let group = matching
+        .clone()
+        .find(|&g| hello.key_share(g).is_some())
+        .or_else(|| matching.into_iter().next())
+        .ok_or(Error::Protocol("no shared TLS 1.3 group"))?;
+    Ok((suite, group))
 }
 
 pub(crate) fn server_hello(
@@ -157,8 +161,10 @@ pub(crate) fn server_hello(
     group: u16,
     share: &[u8],
 ) -> Result<Vec<u8>> {
-    let mut random = [0; 32];
-    getrandom::fill(&mut random).map_err(|_| UtlsError::Entropy)?;
+    let mut random = HRR;
+    if !share.is_empty() {
+        getrandom::fill(&mut random).map_err(|_| UtlsError::Entropy)?;
+    }
     let mut body = vec![3, 3];
     body.extend(random);
     body.push(hello.session_id.len() as u8);
@@ -168,23 +174,26 @@ pub(crate) fn server_hello(
     let mut exts = Vec::new();
     extension(&mut exts, 43, &[3, 4])?;
     let mut key = group.to_be_bytes().to_vec();
-    put16(&mut key, share)?;
+    if !share.is_empty() {
+        put16(&mut key, share)?;
+    }
     extension(&mut exts, 51, &key)?;
     put16(&mut body, &exts)?;
     message(SERVER_HELLO, &body)
 }
 
-pub(crate) fn parse_server_hello<'a>(
+pub(crate) fn server_prefix<'a>(
     body: &'a [u8],
     offer: &ClientHello<'_>,
-) -> Result<(CipherSuite, u16, &'a [u8])> {
+    retry: bool,
+) -> Result<(CipherSuite, Reader<'a>)> {
     let mut r = Reader(body);
     if r.u16()? != 0x0303 {
         return Err(Error::Protocol("invalid ServerHello legacy_version"));
     }
     let random = r.take(32)?;
-    if random == HRR {
-        return Err(Error::Protocol("HelloRetryRequest is unsupported"));
+    if (random == HRR) != retry {
+        return Err(Error::Protocol("unexpected HelloRetryRequest"));
     }
     if random.ends_with(b"DOWNGRD\x01") || random.ends_with(b"DOWNGRD\0") {
         return Err(Error::Protocol("TLS downgrade marker"));
@@ -200,6 +209,14 @@ pub(crate) fn parse_server_hello<'a>(
     if r.take(1)? != [0] {
         return Err(Error::Protocol("invalid server compression"));
     }
+    Ok((suite, r))
+}
+
+pub(crate) fn parse_server_hello<'a>(
+    body: &'a [u8],
+    offer: &ClientHello<'_>,
+) -> Result<(CipherSuite, u16, &'a [u8])> {
+    let (suite, mut r) = server_prefix(body, offer, false)?;
     let mut share = None;
     let mut version = false;
     for (code, data) in r.extensions()? {
@@ -256,7 +273,11 @@ pub(crate) fn select_alpn(
         .ok_or(Error::Protocol("no common ALPN"))
 }
 
-pub(crate) fn encrypted_extensions(sni: bool, alpn: Option<&[u8]>) -> Result<Vec<u8>> {
+pub(crate) fn encrypted_extensions(
+    sni: bool,
+    alpn: Option<&[u8]>,
+    alps: Option<(u16, &[u8])>,
+) -> Result<Vec<u8>> {
     let mut exts = Vec::new();
     if let Some(protocol) = alpn {
         let mut name = vec![u8::try_from(protocol.len()).map_err(|_| INVALID)?];
@@ -268,16 +289,25 @@ pub(crate) fn encrypted_extensions(sni: bool, alpn: Option<&[u8]>) -> Result<Vec
     if sni {
         extension(&mut exts, 0, &[])?;
     }
+    if let Some((id, data)) = alps {
+        extension(&mut exts, id, data)?;
+    }
     let mut body = Vec::new();
     put16(&mut body, &exts)?;
     message(ENCRYPTED_EXTENSIONS, &body)
 }
 
-pub(crate) fn parse_encrypted_extensions(
-    body: &[u8],
+pub(crate) struct Extensions<'a> {
+    pub alpn: Option<Vec<u8>>,
+    pub alps: Option<(u16, &'a [u8])>,
+}
+
+pub(crate) fn parse_encrypted_extensions<'a>(
+    body: &'a [u8],
     hello: &ClientHello<'_>,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Extensions<'a>> {
     let mut alpn = None;
+    let mut alps = None;
     for (id, data) in Reader(body).extensions()? {
         let offered = hello
             .extension(id)
@@ -291,10 +321,20 @@ pub(crate) fn parse_encrypted_extensions(
                 }
                 alpn = Some(selected[0].to_vec());
             }
+            ALPS | ALPS_NEW
+                if alps.is_none() && protocols(offered)?.contains(&b"h2".as_slice()) =>
+            {
+                alps = Some((id, data));
+            }
+            // RFC 8446 §4.2.7: advisory supported_groups from the server.
+            10 if vector(data)?.len().is_multiple_of(2) => {}
             _ => return Err(Error::Protocol("unsupported EncryptedExtensions field")),
         }
     }
-    Ok(alpn)
+    if alps.is_some() && alpn.as_deref() != Some(b"h2") {
+        return Err(Error::Protocol("ALPS without matching ALPN"));
+    }
+    Ok(Extensions { alpn, alps })
 }
 
 pub(crate) fn certificate(der: &[u8]) -> Result<Vec<u8>> {

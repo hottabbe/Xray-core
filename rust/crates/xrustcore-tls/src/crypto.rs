@@ -27,7 +27,7 @@ impl CipherSuite {
         }
     }
 
-    fn hash(self) -> &'static digest::Algorithm {
+    pub(crate) fn hash(self) -> &'static digest::Algorithm {
         self.kdf().hmac_algorithm().digest_algorithm()
     }
 
@@ -158,7 +158,7 @@ impl Handshake {
     }
 
     /// Both application traffic secrets bind through *server* Finished.
-    pub(crate) fn application(self) -> Result<(Traffic, Traffic)> {
+    pub(crate) fn application(&self) -> Result<(Traffic, Traffic)> {
         let hash = self.hash();
         Ok((
             Traffic::new(self.master.derive(b"c ap traffic", hash.as_ref())?)?,
