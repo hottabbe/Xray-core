@@ -21,6 +21,14 @@ use crate::{
 #[error("packet device closed")]
 pub struct DeviceError;
 
+/// Identity of a native TUN interface, used for system route and outbound
+/// interface configuration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InterfaceRef {
+    pub name: String,
+    pub index: u32,
+}
+
 /// Asynchronous raw IP packet device (TUN, WireGuard tunnel, MASQUE tunnel or
 /// in-memory test link). Packets are opaque IPv4/IPv6 bytes.
 #[async_trait]
@@ -31,6 +39,11 @@ pub trait IpDevice: Send + Sync + 'static {
     async fn write_packet(&self, packet: &[u8]) -> std::result::Result<(), DeviceError>;
     /// Releases device resources; pending operations return `DeviceError`.
     async fn close(&self);
+    /// Native interface name and index when the device is attached to one.
+    /// In-memory and externally supplied queue devices return `None`.
+    fn interface_ref(&self) -> Option<InterfaceRef> {
+        None
+    }
 }
 
 struct MemoryTunInner {
@@ -199,6 +212,10 @@ impl<T: IpDevice + ?Sized> IpDevice for Arc<T> {
 
     async fn close(&self) {
         (**self).close().await;
+    }
+
+    fn interface_ref(&self) -> Option<InterfaceRef> {
+        (**self).interface_ref()
     }
 }
 

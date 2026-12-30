@@ -249,6 +249,48 @@ fn closed_udp_port_icmp_error_and_hray_reject443() {
     );
     assert!(engine.accept_udp().is_none());
 
+    // Hray hray.udp443.icmp event fires once per rejected IPv4 packet and
+    // mirrors Go's IPv4-only helper: IPv6 UDP/443 is dropped without ICMP or
+    // an event, and other ports do not emit it.
+    let events = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = events.clone();
+    let mut engine = Engine::new(
+        Config::local()
+            .accept_incoming(true)
+            .reject_udp_443(true)
+            .reject_udp_443_event(xrustcore_tun::Reject443Event::new(move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }))
+            .seed(11),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        engine
+            .input_packet(
+                &udp_packet(addr("10.0.0.2:12345"), addr("149.154.167.35:443"), b"x"),
+                Duration::from_millis(1),
+            )
+            .unwrap();
+        assert_eq!(drain(&mut engine).len(), 1);
+    }
+    assert_eq!(events.load(std::sync::atomic::Ordering::SeqCst), 2);
+    engine
+        .input_packet(
+            &udp_packet(addr("10.0.0.2:12345"), addr("149.154.167.35:8443"), b"x"),
+            Duration::from_millis(2),
+        )
+        .unwrap();
+    assert!(drain(&mut engine).is_empty());
+    assert_eq!(events.load(std::sync::atomic::Ordering::SeqCst), 2);
+    engine
+        .input_packet(
+            &udp_packet(addr("[fd00::2]:12345"), addr("[2001:db8::1]:443"), b"x"),
+            Duration::from_millis(3),
+        )
+        .unwrap();
+    assert!(drain(&mut engine).is_empty());
+    assert_eq!(events.load(std::sync::atomic::Ordering::SeqCst), 2);
+
     // Closed port on a configured local address in dial-only mode.
     for (local, remote, target, v6) in [
         (

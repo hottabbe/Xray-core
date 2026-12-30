@@ -9,7 +9,7 @@ publish.workspace = true
 [dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 serde = { workspace = true, features = ["derive"] }
-socket2 = "0.6"
+socket2 = { workspace = true, features = ["all"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
 xrustcore-util.workspace = true

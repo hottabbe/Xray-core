@@ -1,6 +1,6 @@
 //! Stack configuration, local prefixes and longest-prefix-match routes.
 
-use std::{fmt, net::IpAddr, str::FromStr, time::Duration};
+use std::{fmt, net::IpAddr, str::FromStr, sync::Arc, time::Duration};
 
 use crate::{
     error::Error,
@@ -43,6 +43,27 @@ pub const DEFAULT_SYN_RETRIES: u32 = 5;
 pub const DEFAULT_MAX_RETRANSMITS: u32 = 12;
 /// TCP window scale advertised by this stack (matches Go `tcpWindowShift`).
 pub const WINDOW_SHIFT: u8 = 5;
+
+/// Hray `hray.udp443.icmp` debug event emitted once for every rejected IPv4
+/// UDP/443 packet for which an ICMP port unreachable is attempted.
+#[derive(Clone)]
+pub struct Reject443Event(Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for Reject443Event {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reject443Event").finish_non_exhaustive()
+    }
+}
+
+impl Reject443Event {
+    pub fn new(callback: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Arc::new(callback))
+    }
+
+    pub fn emit(&self) {
+        (self.0)();
+    }
+}
 
 /// Stack mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,6 +219,9 @@ pub struct Config {
     /// Hray `hray.icmp.reject443`: drop accepted UDP/443 and answer ICMPv4
     /// port unreachable.
     pub reject_udp_443: bool,
+    /// Optional debug event hook invoked when `reject_udp_443` rejects an
+    /// IPv4 packet (and attempts to send ICMP).
+    pub reject_udp_443_event: Option<Reject443Event>,
     /// Answer packets to a closed UDP port on a local address with ICMP port
     /// unreachable (enabled by default).
     pub icmp_port_unreachable: bool,
@@ -240,6 +264,7 @@ impl Config {
             probe_interval: DEFAULT_PROBE_INTERVAL,
             keepalive: None,
             reject_udp_443: false,
+            reject_udp_443_event: None,
             icmp_port_unreachable: true,
             random_seed: None,
         }
@@ -370,6 +395,11 @@ impl Config {
 
     pub fn reject_udp_443(mut self, reject: bool) -> Self {
         self.reject_udp_443 = reject;
+        self
+    }
+
+    pub fn reject_udp_443_event(mut self, event: Reject443Event) -> Self {
+        self.reject_udp_443_event = Some(event);
         self
     }
 

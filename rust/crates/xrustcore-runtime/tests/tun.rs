@@ -1109,6 +1109,242 @@ async fn attach_tun_fd_handles_packet_queue_descriptor() {
     .unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hray_udp443_icmp_debug_log_is_one_line_per_rejected_packet() {
+    timeout(LIMIT, async {
+        let directory = tempfile::tempdir().unwrap();
+        let log_path = directory.path().join("tun.log");
+        let mut config = base_config(settings(), json!([freedom(9)]));
+        config["env"] = json!({
+            "hray.icmp.reject443": "true",
+            "hray.uplink.kibps": "64",
+        });
+        config["log"] = json!({
+            "loglevel": "debug",
+            "access": "none",
+            "error": log_path.to_str().unwrap(),
+        });
+        let harness = Harness::start(config, vec![]).await;
+        let src: SocketAddr = "10.0.0.2:12345".parse().unwrap();
+        let dst: SocketAddr = "203.0.113.10:443".parse().unwrap();
+        for _ in 0..2 {
+            harness
+                .runtime_tun
+                .inject(raw_udp(src, dst, b"quic"))
+                .await
+                .unwrap();
+            let out = timeout(Duration::from_secs(2), harness.runtime_tun.recv_outbound())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(parse_ip_packet(&out).unwrap().protocol, PROTO_ICMP);
+        }
+        harness.stop().await;
+        let contents = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(
+            contents
+                .lines()
+                .filter(|line| line.contains("hray.udp443.icmp"))
+                .count(),
+            2,
+            "{contents}"
+        );
+        assert!(contents.contains("[Debug] hray.udp443.icmp"), "{contents}");
+        assert!(contents.contains("hray.icmp.reject443"), "{contents}");
+        assert!(
+            contents.contains("[Debug] hray.uplink.pacing kib_per_sec=64"),
+            "{contents}"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn policy_directional_timeouts_close_half_closed_tun_tcp() {
+    timeout(LIMIT, async {
+        // DownlinkOnly: TUN half-closes, server keeps the reply side open and
+        // sends nothing; the flow must close after ~1s, not connIdle=10s.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (eof_tx, eof_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            stream.read_to_end(&mut received).await.unwrap();
+            let _ = eof_tx.send(received);
+            // Keep the write side open without issuing another read: after
+            // the peer FIN, read() would return 0 immediately and drop the
+            // connection, masking the DownlinkOnly timer.
+            sleep(Duration::from_secs(5)).await;
+            drop(stream);
+        });
+        let mut config = base_config(settings(), json!([freedom(addr.port())]));
+        config["policy"] =
+            json!({"levels": {"0": {"connIdle": 30, "uplinkOnly": 30, "downlinkOnly": 1}}});
+        let harness = Harness::start_with(
+            config,
+            vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))],
+            1400,
+            |_| {},
+        )
+        .await;
+        let target: SocketAddr = "203.0.113.10:80".parse().unwrap();
+        let mut stream = timeout(LIMIT, harness.client().dial_tcp(target))
+            .await
+            .unwrap()
+            .unwrap();
+        stream.write_all(b"bye").await.unwrap();
+        stream.shutdown().await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(3), eof_rx)
+                .await
+                .unwrap()
+                .unwrap(),
+            b"bye"
+        );
+        let started = Instant::now();
+        let mut response = Vec::new();
+        let _ = timeout(Duration::from_secs(8), stream.read_to_end(&mut response))
+            .await
+            .expect("downlinkOnly did not close the flow");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(400),
+            "downlinkOnly closed immediately after {elapsed:?}"
+        );
+        assert!(response.is_empty());
+        harness.stop().await;
+        server.abort();
+
+        // UplinkOnly: server closes the reply side first, client keeps its
+        // write side open; the outbound must close after ~1s of idle uplink.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (elapsed_tx, elapsed_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.write_all(b"ok").await.unwrap();
+            stream.shutdown().await.unwrap();
+            let started = Instant::now();
+            let mut buffer = Vec::new();
+            let _ = stream.read_to_end(&mut buffer).await;
+            let _ = elapsed_tx.send(started.elapsed());
+        });
+        let mut config = base_config(settings(), json!([freedom(addr.port())]));
+        config["policy"] =
+            json!({"levels": {"0": {"connIdle": 30, "uplinkOnly": 1, "downlinkOnly": 30}}});
+        let harness = Harness::start_with(
+            config,
+            vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))],
+            1400,
+            |_| {},
+        )
+        .await;
+        let mut stream = timeout(LIMIT, harness.client().dial_tcp(target))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut responses = Vec::new();
+        timeout(Duration::from_secs(3), stream.read_to_end(&mut responses))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(responses, b"ok");
+        let elapsed = timeout(Duration::from_secs(8), elapsed_rx)
+            .await
+            .expect("uplinkOnly did not close the flow")
+            .unwrap();
+        assert!(
+            elapsed >= Duration::from_millis(400),
+            "uplinkOnly closed immediately after {elapsed:?}"
+        );
+        harness.stop().await;
+        server.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_outbounds_interface_is_installed_and_cleared() {
+    timeout(LIMIT, async {
+        let mut config = base_config(settings(), json!([{"protocol": "blackhole"}]));
+        config["inbounds"][0]["settings"]["autoOutboundsInterface"] = json!("lo");
+        let runtime = Runtime::from_config_value(&ConfigValue::Json(config)).unwrap();
+        let tun = MemoryTun::new(64);
+        runtime.attach_tun_device("tun", tun.clone()).unwrap();
+        runtime.start().await.unwrap();
+        assert_eq!(
+            xrustcore_net::outbound_interface(),
+            Some(Some("lo".to_owned()))
+        );
+        runtime.shutdown().await.unwrap();
+        assert_eq!(xrustcore_net::outbound_interface(), None);
+        assert!(tun.is_closed());
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn platform_options_fail_explicitly_without_native_interface_and_bad_fd_env() {
+    timeout(LIMIT, async {
+        let mut config = base_config(
+            json!({
+                "name": "xrtun",
+                "mtu": 1400,
+                "gateway": ["10.0.0.1/24"],
+                "autoSystemRoutingTable": ["198.51.100.0/24"],
+                "autoOutboundsInterface": "",
+            }),
+            json!([{"protocol": "blackhole"}]),
+        );
+        let runtime = Runtime::from_config_value(&ConfigValue::Json(config)).unwrap();
+        let tun = MemoryTun::new(64);
+        runtime.attach_tun_device("tun", tun.clone()).unwrap();
+        let error = runtime.start().await.unwrap_err().to_string();
+        assert!(error.contains("requires a native TUN interface"), "{error}");
+        assert!(tun.is_closed());
+
+        config = base_config(
+            json!({
+                "name": "xrtun",
+                "mtu": 1400,
+                "gateway": ["10.0.0.1/24"],
+                "autoSystemDnsToGateway": true,
+            }),
+            json!([{"protocol": "blackhole"}]),
+        );
+        let runtime = Runtime::from_config_value(&ConfigValue::Json(config)).unwrap();
+        let tun = MemoryTun::new(64);
+        runtime.attach_tun_device("tun", tun.clone()).unwrap();
+        let error = runtime.start().await.unwrap_err().to_string();
+        assert!(
+            error.contains("unable to set the system DNS")
+                && error.contains("interface not available"),
+            "{error}"
+        );
+        assert!(tun.is_closed());
+
+        for (key, value, expected) in [
+            ("xray.tun.fd", "not-a-number", "invalid xray.tun.fd"),
+            ("XRAY_TUN_FD", "2", ">= 3"),
+            ("XRAY_TUN_FD", "77", "requires an attached descriptor"),
+        ] {
+            let mut config = base_config(settings(), json!([{"protocol": "blackhole"}]));
+            config["env"] = json!({key: value});
+            let runtime = Runtime::from_config_value(&ConfigValue::Json(config)).unwrap();
+            let error = runtime.start().await.unwrap_err().to_string();
+            assert!(error.contains(expected), "{key}={value}: {error}");
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 #[ignore = "requires Linux /dev/net/tun and CAP_NET_ADMIN"]
 async fn linux_native_tun_opens_and_closes() {
@@ -1117,4 +1353,55 @@ async fn linux_native_tun_opens_and_closes() {
     runtime.start().await.unwrap();
     assert!(runtime.local_addrs().is_empty());
     runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires Linux /dev/net/tun, root/CAP_NET_ADMIN and modifies a /32 route"]
+async fn linux_native_tun_applies_and_reverts_system_route() {
+    use xrustcore_tun::platform::{AddressFamily, system_network_control};
+
+    let control = system_network_control().unwrap();
+    let config = base_config(
+        json!({
+            "name": "xrtun9",
+            "mtu": 1400,
+            "gateway": ["192.168.253.1/30"],
+            "autoSystemRoutingTable": ["198.18.253.0/32"],
+        }),
+        json!([{"protocol": "blackhole"}]),
+    );
+    let runtime = Runtime::from_config_value(&ConfigValue::Json(config)).unwrap();
+    runtime.start().await.unwrap();
+    let interface = control.interface_by_name("xrtun9").unwrap();
+    assert!(
+        control
+            .routes(AddressFamily::Ipv4)
+            .unwrap()
+            .iter()
+            .any(|route| route.prefix_len == 32 && route.ifindex == interface.index),
+        "expected the TUN /32 route to be installed"
+    );
+    let expected_interface = xrustcore_tun::platform::select_outbound_interface(
+        control.as_ref(),
+        Some(interface.index),
+        "",
+    )
+    .unwrap()
+    .name;
+    assert_eq!(
+        xrustcore_net::outbound_interface(),
+        Some(Some(expected_interface))
+    );
+    runtime.shutdown().await.unwrap();
+    assert!(control.interface_by_name("xrtun9").is_err());
+    assert!(
+        !control
+            .routes(AddressFamily::Ipv4)
+            .unwrap()
+            .iter()
+            .any(|route| route.prefix_len == 32 && route.ifindex == interface.index),
+        "expected the TUN /32 route to be removed"
+    );
+    assert_eq!(xrustcore_net::outbound_interface(), None);
 }

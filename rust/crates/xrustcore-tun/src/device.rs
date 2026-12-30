@@ -28,7 +28,7 @@ mod native {
     use async_trait::async_trait;
     use tokio::sync::watch;
 
-    use crate::{DeviceError, IpDevice, IpPrefix};
+    use crate::{DeviceError, InterfaceRef, IpDevice, IpPrefix};
 
     /// Receive buffer large enough for the largest IP packet plus an optional
     /// Linux virtio-net/tun_pi prefix on an externally supplied descriptor.
@@ -43,6 +43,7 @@ mod native {
     /// A native TUN device implementing [`IpDevice`].
     pub struct NativeTun {
         inner: Inner,
+        interface: Option<InterfaceRef>,
         closed: watch::Sender<bool>,
         is_closed: AtomicBool,
     }
@@ -83,9 +84,12 @@ mod native {
                 builder = builder.up();
             }
             let tun = builder.build_one()?;
+            let name = tun.name().to_owned();
+            let index = tun.index()?;
             let (closed, _) = watch::channel(false);
             Ok(Self {
                 inner: Inner::Tun(tun),
+                interface: Some(InterfaceRef { name, index }),
                 closed,
                 is_closed: AtomicBool::new(false),
             })
@@ -107,6 +111,7 @@ mod native {
             let (closed, _) = watch::channel(false);
             Ok(Self {
                 inner: Inner::Queue(queue),
+                interface: None,
                 closed,
                 is_closed: AtomicBool::new(false),
             })
@@ -171,6 +176,10 @@ mod native {
             if !self.is_closed.swap(true, Ordering::AcqRel) {
                 self.closed.send_replace(true);
             }
+        }
+
+        fn interface_ref(&self) -> Option<InterfaceRef> {
+            self.interface.clone()
         }
     }
 }

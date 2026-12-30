@@ -30,6 +30,7 @@
 pub mod checksum;
 pub mod icmp;
 pub mod ip;
+pub mod platform;
 pub mod tcp;
 pub mod udp;
 
@@ -43,7 +44,8 @@ mod rng;
 mod stream;
 mod tcp_conn;
 
-pub use async_stack::{DeviceError, IpDevice, MemoryTun, Stack};
+pub use async_stack::{DeviceError, InterfaceRef, IpDevice, MemoryTun, Stack};
+pub use config::Reject443Event;
 pub use config::{
     Config, DEFAULT_DELAYED_ACK, DEFAULT_IDLE_TIMEOUT, DEFAULT_LINGER_TIMEOUT,
     DEFAULT_MAX_ACCEPT_BACKLOG, DEFAULT_MAX_HANDSHAKES, DEFAULT_MAX_RETRANSMITS,

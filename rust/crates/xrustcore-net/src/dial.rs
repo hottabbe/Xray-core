@@ -1,12 +1,18 @@
 use std::{
     future::Future,
     io,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::{
+        OnceLock, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use socket2::SockRef;
+#[cfg(unix)]
+use std::os::fd::AsFd;
 use tokio::{
     net::{TcpSocket, TcpStream, UdpSocket},
     time::{Instant, sleep_until, timeout},
@@ -21,6 +27,129 @@ use crate::{
 const FALLBACK_DELAY: Duration = Duration::from_millis(300);
 const MIN_ATTEMPT_BUDGET: Duration = Duration::from_secs(2);
 const MAX_PARALLEL_ATTEMPTS: usize = 2;
+
+struct OutboundBinding {
+    interface: Option<String>,
+    owner: u64,
+}
+
+fn outbound_binding_slot() -> &'static RwLock<Option<OutboundBinding>> {
+    static SLOT: OnceLock<RwLock<Option<OutboundBinding>>> = OnceLock::new();
+    SLOT.get_or_init(|| RwLock::new(None))
+}
+
+static NEXT_BINDING_OWNER: AtomicU64 = AtomicU64::new(1);
+
+/// RAII activation of the TUN `autoOutboundsInterface` socket binding.
+///
+/// While the guard is alive every non-loopback TCP/UDP dial made through
+/// [`DialOptions`] binds its socket to the selected interface. Passing `None`
+/// marks the binding as unavailable: non-loopback dials then fail instead of
+/// leaking out unbound (Go's `iface == nil` controller path). Dropping the
+/// guard clears the binding unless another guard replaced it.
+pub struct OutboundInterfaceGuard {
+    owner: u64,
+}
+
+impl Drop for OutboundInterfaceGuard {
+    fn drop(&mut self) {
+        let mut slot = outbound_binding_slot()
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if slot
+            .as_ref()
+            .is_some_and(|binding| binding.owner == self.owner)
+        {
+            *slot = None;
+        }
+    }
+}
+
+/// Installs the process-wide outbound interface binding for TUN traffic.
+pub fn install_outbound_interface(interface: Option<&str>) -> OutboundInterfaceGuard {
+    let owner = NEXT_BINDING_OWNER.fetch_add(1, Ordering::Relaxed);
+    let mut slot = outbound_binding_slot()
+        .write()
+        .unwrap_or_else(|poison| poison.into_inner());
+    *slot = Some(OutboundBinding {
+        interface: interface.map(str::to_owned),
+        owner,
+    });
+    OutboundInterfaceGuard { owner }
+}
+
+/// Current outbound interface binding: outer `None` means no TUN binding is
+/// installed, `Some(None)` means installed but unavailable (fail closed),
+/// `Some(Some(name))` is the bound interface.
+pub fn outbound_interface() -> Option<Option<String>> {
+    outbound_binding_slot()
+        .read()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .as_ref()
+        .map(|binding| binding.interface.clone())
+}
+
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_loopback(),
+        IpAddr::V6(ip) => {
+            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|ipv4| ipv4.is_loopback())
+        }
+    }
+}
+
+fn outbound_interface_for(ip: IpAddr) -> io::Result<Option<String>> {
+    let binding = outbound_binding_slot()
+        .read()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let Some(binding) = binding.as_ref() else {
+        return Ok(None);
+    };
+    if is_loopback_ip(ip) {
+        return Ok(None);
+    }
+    match &binding.interface {
+        Some(interface) => Ok(Some(interface.clone())),
+        None => Err(io::Error::other("iface not found")),
+    }
+}
+
+#[cfg(all(
+    unix,
+    any(target_os = "linux", target_os = "android", target_os = "fuchsia")
+))]
+fn bind_device_fd<S: AsFd>(socket: &S, interface: &str) -> io::Result<()> {
+    SockRef::from(socket).bind_device(Some(interface.as_bytes()))
+}
+
+#[cfg(not(all(
+    unix,
+    any(target_os = "linux", target_os = "android", target_os = "fuchsia")
+)))]
+fn bind_device_fd<S>(_socket: &S, interface: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "binding an outbound socket to interface {interface:?} is not supported on this platform"
+        ),
+    ))
+}
+
+#[cfg(unix)]
+fn apply_outbound_interface<S: AsFd>(socket: &S, peer: IpAddr) -> io::Result<()> {
+    if let Some(interface) = outbound_interface_for(peer)? {
+        bind_device_fd(socket, &interface)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn apply_outbound_interface<S>(_socket: &S, peer: IpAddr) -> io::Result<()> {
+    if let Some(interface) = outbound_interface_for(peer)? {
+        bind_device_fd(_socket, &interface)?;
+    }
+    Ok(())
+}
 
 /// Default TCP dial timeout using the process environment.
 pub fn default_dial_timeout() -> Duration {
@@ -154,6 +283,7 @@ impl DialOptions {
                     SocketAddr::V6(_) => SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0),
                 };
                 let socket = UdpSocket::bind(local).await?;
+                apply_outbound_interface(&socket, peer.ip())?;
                 socket.connect(peer).await?;
                 Ok(socket)
             })
@@ -212,6 +342,7 @@ async fn connect_with_keepalive(
         TcpSocket::new_v6()?
     };
     keepalive.apply(&SockRef::from(&socket))?;
+    apply_outbound_interface(&socket, address.ip())?;
     socket.connect(address).await
 }
 
@@ -435,6 +566,56 @@ mod tests {
         assert!(matches!(result, Err(SocketError::TimedOut { .. })));
         assert_eq!(start.elapsed(), deadline);
         assert_eq!(drops.get(), 2);
+    }
+
+    #[test]
+    fn outbound_interface_guard_lifecycle_and_loopback_bypass() {
+        let _guard = install_outbound_interface(Some("lo"));
+        assert_eq!(outbound_interface(), Some(Some("lo".to_owned())));
+        assert_eq!(
+            outbound_interface_for(IpAddr::V4(Ipv4Addr::LOCALHOST)).unwrap(),
+            None
+        );
+        assert_eq!(
+            outbound_interface_for("203.0.113.1".parse().unwrap()).unwrap(),
+            Some("lo".to_owned())
+        );
+
+        // A nested guard replaces the first one; the first drop must not
+        // clear the newer binding.
+        let first = install_outbound_interface(Some("lo"));
+        let second = install_outbound_interface(None);
+        drop(first);
+        assert_eq!(outbound_interface(), Some(None));
+        assert!(
+            outbound_interface_for("203.0.113.1".parse().unwrap())
+                .unwrap_err()
+                .to_string()
+                .contains("iface not found")
+        );
+        drop(second);
+        assert_eq!(outbound_interface(), None);
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_os = "linux", target_os = "android", target_os = "fuchsia")
+    ))]
+    #[test]
+    fn socket_device_binding_uses_so_bindtodevice() {
+        let socket = TcpSocket::new_v4().unwrap();
+        if let Err(error) = bind_device_fd(&socket, "lo") {
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                return;
+            }
+            panic!("bind lo failed: {error}");
+        }
+        assert_eq!(
+            SockRef::from(&socket).device().unwrap(),
+            Some(b"lo".to_vec())
+        );
+        let error = bind_device_fd(&socket, "definitely-missing0").unwrap_err();
+        assert!(error.raw_os_error().is_some(), "expected OS error: {error}");
     }
 
     #[tokio::test(start_paused = true)]

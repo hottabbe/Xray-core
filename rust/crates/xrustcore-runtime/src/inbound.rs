@@ -298,7 +298,9 @@ impl Listeners {
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
                     .remove(&inbound.tag);
-                let binding = crate::tun::open(&inbound.tag, config, attachment).await?;
+                let binding =
+                    crate::tun::open(&inbound.tag, config, attachment, dispatcher, &self.log)
+                        .await?;
                 listeners.push((BoundListener::Tun(binding), inbound.clone()));
                 continue;
             }
@@ -452,8 +454,10 @@ impl Component for Listeners {
         let mut listeners = Vec::new();
         let table = dispatcher.routing.snapshot();
         let bound: SettingsResult<_> = async {
-            let addresses = self.bind(&dispatcher, &mut listeners).await?;
+            // Open the instance logger first so platform setup during bind
+            // (system routes, outbound interface, system DNS) can log like Go.
             self.log.start()?;
+            let addresses = self.bind(&dispatcher, &mut listeners).await?;
             for outbound in &table.outbounds {
                 if let crate::dispatch::OutboundHandler::WireGuard(client) = &outbound.handler {
                     client

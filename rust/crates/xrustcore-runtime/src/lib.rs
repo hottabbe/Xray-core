@@ -21,6 +21,7 @@ pub mod sniff;
 mod stats;
 mod tagged;
 mod tun;
+mod tun_platform;
 mod users;
 mod vless_udp;
 mod wireguard;

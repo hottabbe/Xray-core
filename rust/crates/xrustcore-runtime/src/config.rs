@@ -99,6 +99,8 @@ pub(crate) struct RuntimeConfig {
 impl RuntimeConfig {
     pub(crate) fn parse(config: &Config, env: &PlatformEnv) -> Result<Self, RuntimeError> {
         let apps = Apps::parse(&config.app)?;
+        let dns_may_use_system_resolver =
+            crate::tun_platform::dns_may_use_system_resolver(apps.dns.as_ref());
         let log = Arc::new(scoped("application", "xray.app.log.Config", || {
             RuntimeLogger::new(apps.log)
         })?);
@@ -129,6 +131,7 @@ impl RuntimeConfig {
                     &mut geo,
                     &mut portals,
                     env,
+                    dns_may_use_system_resolver,
                 )
             })?;
             inbounds.push(Arc::new(config));
@@ -479,6 +482,7 @@ pub(crate) fn parse_log(config: &app::log::Config) -> SettingsResult<LogConfig> 
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_inbound(
     inbound: &InboundHandlerConfig,
     policy: Option<&app::policy::Config>,
@@ -487,6 +491,7 @@ fn parse_inbound(
     geo: &mut GeoAssets<'_>,
     portals: &mut HashMap<String, Arc<PublicPortal>>,
     env: &PlatformEnv,
+    dns_may_use_system_resolver: bool,
 ) -> SettingsResult<InboundConfig> {
     let settings = inbound
         .proxy_settings
@@ -580,6 +585,7 @@ fn parse_inbound(
             settings.unpack()?,
             policy,
             env,
+            dns_may_use_system_resolver,
         )?)),
         "xray.proxy.shadowsocks.ServerConfig" => {
             let config = settings.unpack::<shadowsocks::ServerConfig>()?;
@@ -888,6 +894,24 @@ pub(crate) fn connection_idle(policy: Option<&app::policy::Config>, level: u32) 
 pub(crate) fn handshake(policy: Option<&app::policy::Config>, level: u32) -> Option<Duration> {
     let timeout = policy?.level.get(&level)?.timeout.as_ref()?.handshake?;
     Some(Duration::from_secs(timeout.value.into()))
+}
+
+pub(crate) fn uplink_only(policy: Option<&app::policy::Config>, level: u32) -> Duration {
+    let seconds = policy
+        .and_then(|policy| policy.level.get(&level))
+        .and_then(|level| level.timeout.as_ref())
+        .and_then(|timeout| timeout.uplink_only)
+        .map_or(1, |timeout| timeout.value);
+    Duration::from_secs(seconds.into())
+}
+
+pub(crate) fn downlink_only(policy: Option<&app::policy::Config>, level: u32) -> Duration {
+    let seconds = policy
+        .and_then(|policy| policy.level.get(&level))
+        .and_then(|level| level.timeout.as_ref())
+        .and_then(|timeout| timeout.downlink_only)
+        .map_or(1, |timeout| timeout.value);
+    Duration::from_secs(seconds.into())
 }
 
 pub(crate) fn parse_outbound(

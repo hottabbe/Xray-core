@@ -366,10 +366,15 @@ impl Engine {
             && self.config.accept_incoming
             && datagram.destination_port == 443
         {
+            // Go's writeICMPPortUnreachable only handles IPv4; IPv6 UDP/443
+            // is dropped without an ICMPv6 reply and without the event log.
             if let (IpAddr::V4(src), IpAddr::V4(dst)) = (source, destination) {
                 let quote = synthetic_quote(version, source, destination, PROTO_UDP, payload);
                 if let Ok(error) = build_icmpv4_port_unreachable(dst, src, &quote) {
                     self.egress.push_packet(error);
+                }
+                if let Some(event) = &self.config.reject_udp_443_event {
+                    event.emit();
                 }
             }
             return Ok(());

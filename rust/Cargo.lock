@@ -3235,6 +3235,7 @@ name = "xrustcore-tun"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "nix",
  "thiserror",
  "tokio",
  "tokio-tun",
