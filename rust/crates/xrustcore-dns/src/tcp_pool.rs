@@ -8,7 +8,6 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::TcpStream,
     sync::Notify,
     task::AbortHandle,
     time::{Instant, sleep_until},
@@ -16,10 +15,12 @@ use tokio::{
 use tokio_rustls::client::TlsStream;
 use xrustcore_net::Destination;
 
+use crate::DnsStream;
+
 /// A pooled plain TCP or DNS-over-TLS stream.
 pub(crate) enum PooledStream {
-    Plain(TcpStream),
-    Tls(TlsStream<TcpStream>),
+    Plain(Box<dyn DnsStream>),
+    Tls(TlsStream<Box<dyn DnsStream>>),
 }
 
 impl fmt::Debug for PooledStream {
@@ -198,8 +199,8 @@ async fn expire_idle(weak: Weak<Mutex<State>>, changed: Arc<Notify>) {
     }
 }
 
-impl Drop for TcpPool {
-    fn drop(&mut self) {
+impl TcpPool {
+    pub(crate) fn clear(&self) {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         if let Some(timer) = state.timer.take() {
             timer.abort();
@@ -208,9 +209,15 @@ impl Drop for TcpPool {
     }
 }
 
+impl Drop for TcpPool {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
 
@@ -225,34 +232,46 @@ mod tests {
         let first = TcpStream::connect(address_a).await.unwrap();
         let second = TcpStream::connect(address_a).await.unwrap();
         let other = TcpStream::connect(address_b).await.unwrap();
-        let first_local = first.local_addr().unwrap();
-        let second_local = second.local_addr().unwrap();
         let pool = TcpPool::new(TcpPoolConfig::default());
-        pool.release(endpoint_a.clone(), PooledStream::Plain(first));
-        pool.release(endpoint_a.clone(), PooledStream::Plain(second));
-        pool.release(endpoint_b.clone(), PooledStream::Plain(other));
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (listener, marker) in [(&a, 1), (&a, 2), (&b, 3)] {
+            listener
+                .accept()
+                .await
+                .unwrap()
+                .0
+                .write_u8(marker)
+                .await
+                .unwrap();
+        }
+        pool.release(endpoint_a.clone(), PooledStream::Plain(Box::new(first)));
+        pool.release(endpoint_a.clone(), PooledStream::Plain(Box::new(second)));
+        pool.release(endpoint_b.clone(), PooledStream::Plain(Box::new(other)));
         let plain = |stream: PooledStream| match stream {
             PooledStream::Plain(stream) => stream,
             PooledStream::Tls(_) => panic!("expected a plain stream"),
         };
         assert_eq!(
             plain(pool.acquire(&endpoint_a).unwrap())
-                .local_addr()
+                .read_u8()
+                .await
                 .unwrap(),
-            second_local
+            2
         );
         assert_eq!(
             plain(pool.acquire(&endpoint_a).unwrap())
-                .local_addr()
+                .read_u8()
+                .await
                 .unwrap(),
-            first_local
+            1
         );
         assert!(pool.acquire(&endpoint_a).is_none());
         assert_eq!(
             plain(pool.acquire(&endpoint_b).unwrap())
-                .peer_addr()
+                .read_u8()
+                .await
                 .unwrap(),
-            address_b
+            3
         );
     }
 }

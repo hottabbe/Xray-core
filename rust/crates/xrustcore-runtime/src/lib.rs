@@ -5,6 +5,7 @@ mod dispatch;
 mod dns;
 mod dns_outbound;
 mod dokodemo;
+mod fakedns;
 mod geo;
 mod hray;
 mod inbound;

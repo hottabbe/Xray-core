@@ -1,8 +1,13 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    io,
+    sync::{Arc, OnceLock, Weak},
+    time::Duration,
+};
 
+use xrustcore_core::async_trait;
 use xrustcore_dns::{
-    DnsClient, DnsClientConfig, DomainStrategy, FakeDnsHolder, HostMapping, HostValue, NameServer,
-    wire::RCode,
+    DnsClient, DnsClientConfig, DnsDatagram, DnsStream, DomainStrategy, FakeDnsHolder, HostMapping,
+    HostValue, NameServer, UpstreamDispatcher, wire::RCode,
 };
 use xrustcore_geodata::{GeoIpMatcher, GeoSiteMatcher, domain::Type};
 use xrustcore_net::{Address, Destination, Network, Port};
@@ -13,24 +18,124 @@ use xrustcore_proto::xray::{
         net::{self, ip_or_domain},
     },
 };
+use xrustcore_proxy::udp::UdpSession;
+use xrustcore_session::Inbound;
 
-use crate::{SettingsResult, config::parse_ip, geo::GeoAssets};
+use crate::{
+    SettingsResult,
+    config::parse_ip,
+    dispatch::{Dispatcher, RoutedConnector},
+    geo::GeoAssets,
+    log::RuntimeLogger,
+};
+
+tokio::task_local! {
+    // This marker is internal session metadata; matching a configured tag
+    // does not turn real inbound traffic into DNS upstream traffic.
+    pub(crate) static UPSTREAM_QUERY: ();
+}
+
+pub(crate) fn is_upstream_query() -> bool {
+    UPSTREAM_QUERY.try_with(|()| ()).is_ok()
+}
+
+#[derive(Default)]
+pub(crate) struct DnsDispatch {
+    runtime: OnceLock<(Weak<Dispatcher>, Arc<RuntimeLogger>)>,
+}
+
+impl DnsDispatch {
+    pub(crate) fn bind(&self, dispatcher: &Arc<Dispatcher>, logger: Arc<RuntimeLogger>) {
+        let _ = self.runtime.set((Arc::downgrade(dispatcher), logger));
+    }
+
+    fn connector(&self, tag: &str) -> io::Result<RoutedConnector> {
+        let (dispatcher, logger) = self.runtime.get().ok_or(io::ErrorKind::NotConnected)?;
+        let dispatcher = dispatcher.upgrade().ok_or(io::ErrorKind::NotConnected)?;
+        Ok(RoutedConnector {
+            cancel: dispatcher.cancel.clone(),
+            dispatcher,
+            sniffing: Arc::default(),
+            inbound: Inbound {
+                tag: tag.to_owned(),
+                name: "dns".to_owned(),
+                ..Inbound::default()
+            },
+            user: Arc::default(),
+            inbound_traffic: crate::stats::Traffic::disabled(),
+            logger: logger.clone(),
+        })
+    }
+}
+
+#[async_trait]
+impl UpstreamDispatcher for DnsDispatch {
+    async fn tcp(
+        &self,
+        tag: &str,
+        protocol: &str,
+        target: Destination,
+    ) -> io::Result<Box<dyn DnsStream>> {
+        let connector = self.connector(tag)?;
+        let stream = UPSTREAM_QUERY
+            .scope((), connector.connect_routed(target, None, protocol))
+            .await
+            .map_err(io::Error::other)?;
+        Ok(Box::new(stream))
+    }
+
+    async fn udp(&self, tag: &str, target: Destination) -> io::Result<Box<dyn DnsDatagram>> {
+        let connector = self.connector(tag)?;
+        let session = UPSTREAM_QUERY
+            .scope(
+                (),
+                connector.connect_udp_routed(([0, 0, 0, 0], 0).into(), target, None),
+            )
+            .await
+            .map_err(io::Error::other)?
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        Ok(Box::new(RoutedDatagram(session)))
+    }
+}
+
+struct RoutedDatagram(Box<dyn UdpSession>);
+
+#[async_trait]
+impl DnsDatagram for RoutedDatagram {
+    async fn send(&self, request: &[u8]) -> io::Result<()> {
+        self.0.send(request).await.map_err(io::Error::other)
+    }
+
+    async fn recv(&self, response: &mut [u8]) -> io::Result<usize> {
+        self.0
+            .recv_from(response)
+            .await
+            .map(|(len, _)| len)
+            .map_err(io::Error::other)
+    }
+}
 
 pub(crate) fn build(
     config: dns::Config,
     geo: &mut GeoAssets<'_>,
     fake_dns: Option<&Arc<FakeDnsHolder>>,
+    dispatcher: Arc<DnsDispatch>,
 ) -> SettingsResult<DnsClient> {
     if !config.script.is_empty() || !config.client_ip.is_empty() {
         return Err("unsupported DNS script or EDNS client subnet".into());
     }
     let strategy = query_strategy(config.query_strategy)?;
+    let default_tag = if config.tag.is_empty() {
+        format!("xray.system.{}", xrustcore_util::Uuid::new_v4()?)
+    } else {
+        config.tag
+    };
     let mut name_servers = config
         .name_server
         .into_iter()
         .enumerate()
         .map(|(index, server)| {
-            nameserver(server, geo, fake_dns)
+            nameserver(server, geo, fake_dns, &default_tag)
                 .map_err(|error| format!("nameserver #{index}: {error}"))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -58,17 +163,20 @@ pub(crate) fn build(
             Ok(HostMapping { domain, value })
         })
         .collect::<SettingsResult<_>>()?;
-    Ok(DnsClient::new(DnsClientConfig {
-        name_servers,
-        host_mappings,
-        strategy,
-        disable_cache: config.disable_cache,
-        disable_fallback: config.disable_fallback,
-        disable_fallback_if_match: config.disable_fallback_if_match,
-        apply_server_selection: true,
-        parallel_query: config.enable_parallel_query,
-        ..DnsClientConfig::default()
-    })?)
+    Ok(DnsClient::with_upstream_dispatcher(
+        DnsClientConfig {
+            name_servers,
+            host_mappings,
+            strategy,
+            disable_cache: config.disable_cache,
+            disable_fallback: config.disable_fallback,
+            disable_fallback_if_match: config.disable_fallback_if_match,
+            apply_server_selection: true,
+            parallel_query: config.enable_parallel_query,
+            ..DnsClientConfig::default()
+        },
+        dispatcher,
+    )?)
 }
 
 fn query_strategy(value: i32) -> SettingsResult<DomainStrategy> {
@@ -84,6 +192,7 @@ fn nameserver(
     config: dns::NameServer,
     geo: &mut GeoAssets<'_>,
     fake_dns: Option<&Arc<FakeDnsHolder>>,
+    default_tag: &str,
 ) -> SettingsResult<NameServer> {
     if !config.client_ip.is_empty() {
         return Err("unsupported DNS EDNS client subnet".into());
@@ -159,7 +268,11 @@ fn nameserver(
     server.prefer_expected_ips = config.act_prior;
     server.avoid_unexpected_ips = config.act_unprior;
     server.policy_id = config.policy_id;
-    Ok(server)
+    Ok(server.with_tag(if config.tag.is_empty() {
+        default_tag.to_owned()
+    } else {
+        config.tag
+    }))
 }
 
 pub(crate) fn domain(

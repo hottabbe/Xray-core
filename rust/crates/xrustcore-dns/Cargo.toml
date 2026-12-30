@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 bytes.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 http.workspace = true
@@ -20,6 +21,7 @@ rustls-pki-types.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls.workspace = true
+url = "2.5.9"
 webpki-roots.workspace = true
 xrustcore-geodata.workspace = true
 xrustcore-net.workspace = true

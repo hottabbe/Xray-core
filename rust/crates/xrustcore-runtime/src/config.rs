@@ -197,11 +197,13 @@ impl RuntimeConfig {
                 handler: OutboundHandler::ReversePortal(portal),
             });
         }
+        let dns_dispatch = Arc::new(dns::DnsDispatch::default());
         let dns = scoped("application", "xray.app.dns.Config", || {
             dns::build(
                 apps.dns.unwrap_or_default(),
                 &mut geo,
                 apps.fake_dns.as_ref(),
+                dns_dispatch.clone(),
             )
         })?;
         let observatories = apps
@@ -227,6 +229,7 @@ impl RuntimeConfig {
                 policy: apps.policy.clone(),
             },
         ));
+        dns_dispatch.bind(&dispatcher, log.clone());
         let commander = commander
             .map(|api| {
                 api.build(

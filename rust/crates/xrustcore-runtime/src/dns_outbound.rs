@@ -15,6 +15,7 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
+use xrustcore_apps::log::Level;
 use xrustcore_core::async_trait;
 use xrustcore_dns::{
     DnsError, fakedns,
@@ -160,6 +161,9 @@ impl DnsOutbound {
         if packet.len() > FRAME_LIMIT {
             return None;
         }
+        if dns::is_upstream_query() {
+            return self.forward(connector, target, packet).await.ok();
+        }
         let query = Message::parse(packet).ok()?;
         let [question] = query.questions.as_slice() else {
             return None;
@@ -196,7 +200,6 @@ impl DnsOutbound {
                 if question.class == RecordClass::IN
                     && matches!(question.qtype, RecordType::A | RecordType::AAAA) =>
             {
-                // DNS app servers use direct sockets and never re-enter this dispatcher.
                 rcode = RCode::NO_ERROR;
                 let result = connector
                     .dispatcher
@@ -206,6 +209,9 @@ impl DnsOutbound {
                 match result {
                     Ok(result) => result,
                     Err(error) => {
+                        if let DnsError::FakeDns(error) = &error {
+                            let _ = connector.logger.log(Level::Warning, error);
+                        }
                         rcode = match error {
                             DnsError::ResponseCode(code) if code.0 <= 15 => code,
                             DnsError::NoRecords => RCode::NO_ERROR,
@@ -276,6 +282,7 @@ impl DnsOutbound {
     ) -> BoxStream {
         let (stream, worker) = tokio::io::duplex(FRAME_LIMIT + 2);
         let handler = self.clone();
+        let own_link = dns::is_upstream_query();
         let task = tokio::spawn(async move {
             let exchange = async {
                 let (reader, mut writer) = tokio::io::split(worker);
@@ -290,6 +297,13 @@ impl DnsOutbound {
                     timeout(handler.idle, write_frame(&mut writer, &response)).await??;
                 }
                 Ok::<_, io::Error>(())
+            };
+            let exchange = async {
+                if own_link {
+                    dns::UPSTREAM_QUERY.scope((), exchange).await
+                } else {
+                    exchange.await
+                }
             };
             tokio::select! {
                 () = connector.cancel.cancelled() => {}
@@ -309,6 +323,7 @@ impl DnsOutbound {
         let (requests, incoming) = mpsc::channel::<Vec<u8>>(UDP_QUEUE);
         let (outgoing, replies) = mpsc::channel(UDP_QUEUE);
         let handler = self.clone();
+        let own_link = dns::is_upstream_query();
         let task = tokio::spawn(async move {
             let exchange = async {
                 let idle = handler.idle;
@@ -321,6 +336,13 @@ impl DnsOutbound {
                 while let Some(response) = responses.next().await {
                     // Datagram queues are bounded; overflow behaves like a packet drop.
                     let _ = outgoing.try_send(response);
+                }
+            };
+            let exchange = async {
+                if own_link {
+                    dns::UPSTREAM_QUERY.scope((), exchange).await;
+                } else {
+                    exchange.await;
                 }
             };
             tokio::select! {

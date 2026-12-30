@@ -1,10 +1,14 @@
 use std::{
+    convert::Infallible,
     net::{Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use prost::Message as _;
+use http_body_util::{BodyExt, Full};
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use prost::{Message as _, bytes::Bytes};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{
@@ -184,6 +188,110 @@ impl Drop for MockDns {
     }
 }
 
+#[tokio::test]
+async fn dispatched_udp_uses_own_link_and_local_udp_bypasses_routing() {
+    let upstream = MockDns::udp().await;
+    let (port, echo) = echo_server().await;
+    for (address, endpoint_port, name) in [
+        ("127.0.0.1".to_owned(), 1, "dispatched.test"),
+        (
+            format!("udp+local://127.0.0.1:{}", upstream.port),
+            1,
+            "local.test",
+        ),
+    ] {
+        let value = json!({
+            "inbounds":config()["inbounds"],
+            "outbounds":[
+                {"tag":"deny","protocol":"blackhole"},
+                {"tag":"direct","protocol":"freedom","settings":{"domainStrategy":"ForceIPv4"}},
+                {"tag":"intercept","protocol":"dns","settings":{
+                    "address":"127.0.0.1","port":upstream.port,
+                    "rules":[{"qType":1,"action":"return","rCode":5}]
+                }}
+            ],
+            "dns":{"tag":"bootstrap","queryStrategy":"UseIPv4","servers":[
+                {"address":address,"port":endpoint_port,"timeoutMs":400}
+            ]},
+            "routing":{"domainStrategy":"IPOnDemand","rules":[
+                {"inboundTag":["bootstrap"],"port":"1","outboundTag":"intercept"},
+                {"inboundTag":["proxy"],"outboundTag":"direct"}
+            ]}
+        });
+        let runtime = runtime(value);
+        runtime.start().await.unwrap();
+        let proxy = runtime.local_addrs()[0].addr;
+        assert!(request(proxy, name, port).await);
+        assert!(request(proxy, name, port).await);
+        runtime.shutdown().await.unwrap();
+    }
+    assert_eq!(upstream.queries(), ["dispatched.test.", "local.test."]);
+    echo.abort();
+}
+
+#[tokio::test]
+async fn tcp_and_h2c_route_tag_and_domain_without_reentering_dns() {
+    let dns = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_port = dns.local_addr().unwrap().port();
+    let (port, echo) = echo_server().await;
+    let task = tokio::spawn(async move {
+        let (mut tcp, _) = dns.accept().await.unwrap();
+        let mut wire = vec![0; usize::from(tcp.read_u16().await.unwrap())];
+        tcp.read_exact(&mut wire).await.unwrap();
+        let query = Message::parse(&wire).unwrap();
+        assert_eq!(query.questions[0].name.as_str(), "via-tcp.test.");
+        let reply = dns_response(query).unwrap();
+        tcp.write_u16(reply.len() as u16).await.unwrap();
+        tcp.write_all(&reply).await.unwrap();
+
+        let (stream, _) = dns.accept().await.unwrap();
+        let http = service_fn(|request: hyper::Request<hyper::body::Incoming>| async {
+            assert_eq!(request.uri().path(), "/dns-query");
+            let body = request.into_body().collect().await.unwrap().to_bytes();
+            let query = Message::parse(&body).unwrap();
+            assert_eq!(query.questions[0].name.as_str(), "via-h2.test.");
+            Ok::<_, Infallible>(
+                hyper::Response::builder()
+                    .header("content-type", "application/dns-message")
+                    .body(Full::new(Bytes::from(dns_response(query).unwrap())))
+                    .unwrap(),
+            )
+        });
+        hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+            .serve_connection(TokioIo::new(stream), http)
+            .await
+            .unwrap();
+    });
+
+    for (scheme, protocol, name) in [
+        ("tcp", "dns", "via-tcp.test"),
+        ("h2c", "https", "via-h2.test"),
+    ] {
+        let mut value = config();
+        value["outbounds"].as_array_mut().unwrap().swap(0, 1);
+        value["dns"] = json!({
+            "tag":"must-not-match","queryStrategy":"UseIPv4",
+            "hosts":{"localhost":"192.0.2.1"},
+            "servers":[{"address":format!("{scheme}://localhost:{upstream_port}/dns-query"),
+                        "tag":"upstream","timeoutMs":800}]
+        });
+        value["routing"] = json!({"domainStrategy":"IPOnDemand","rules":[
+            {"ip":["192.0.2.0/24"],"outboundTag":"deny"},
+            {"inboundTag":["upstream"],"domain":["full:localhost"],"protocol":[protocol],"outboundTag":"direct"},
+            {"inboundTag":["proxy"],"outboundTag":"direct"}
+        ]});
+        let runtime = runtime(value);
+        runtime.start().await.unwrap();
+        assert!(
+            request(runtime.local_addrs()[0].addr, name, port).await,
+            "{scheme}"
+        );
+        runtime.shutdown().await.unwrap();
+    }
+    timeout(LIMIT, task).await.unwrap().unwrap();
+    echo.abort();
+}
+
 fn assets() -> TempDir {
     let dir = tempfile::tempdir().unwrap();
     let ip = GeoIpList {
@@ -319,8 +427,9 @@ async fn route_resolution_order_and_freedom_cache() {
         let dns = MockDns::udp().await;
         let mut value = config();
         value["env"] = json!({"XRAY_LOCATION_ASSET":dir.path()});
-        value["dns"] =
-            json!({"queryStrategy":"UseIPv4","servers":[{"address":"127.0.0.1","port":dns.port}]});
+        value["dns"] = json!({
+            "queryStrategy":"UseIPv4","servers":[format!("udp+local://127.0.0.1:{}", dns.port)]
+        });
         value["outbounds"][0]["settings"]["redirect"] = json!("127.0.0.1:0");
         value["routing"] = json!({"domainStrategy":strategy,"rules":[
             {"ip":["geoip:cn"],"outboundTag":"deny"},

@@ -197,6 +197,41 @@ async fn defaults_and_nameserver_family_restrictions() {
 }
 
 #[tokio::test]
+async fn fake_dns_holders_are_instance_local_and_rebuilt_on_restart() {
+    let mut value = config();
+    value["fakeDns"] = json!({"ipPool":"198.18.0.9/32","poolSize":1});
+    let first = start(value.clone()).await;
+    let second = start(value.clone()).await;
+    let a = udp(inbound(&first, "queries", Network::Udp)).await;
+    let b = udp(inbound(&second, "queries", Network::Udp)).await;
+    let ip = ipv4(&query(&a, "first.test", RecordType::A).await);
+    let reverse = v4_reverse(ip);
+    assert_eq!(
+        query(&b, &reverse, RecordType::PTR).await.rcode(),
+        RCode::NX_DOMAIN
+    );
+    assert_eq!(ipv4(&query(&b, "second.test", RecordType::A).await), ip);
+    assert_eq!(
+        query(&a, &reverse, RecordType::PTR).await.answers[0].data,
+        RecordData::Ptr("first.test".parse().unwrap())
+    );
+    first.shutdown().await.unwrap();
+    value["fakeDns"]["ipPool"] = json!("198.18.1.9/32");
+    let restarted = start(value).await;
+    let c = udp(inbound(&restarted, "queries", Network::Udp)).await;
+    assert_eq!(
+        query(&c, &reverse, RecordType::PTR).await.rcode(),
+        RCode::NX_DOMAIN
+    );
+    assert_eq!(
+        ipv4(&query(&c, "first.test", RecordType::A).await),
+        Ipv4Addr::new(198, 18, 1, 9)
+    );
+    second.shutdown().await.unwrap();
+    restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn restored_destination_reaches_real_dns_and_tcp_and_udp_origins() {
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let tcp_port = tcp.local_addr().unwrap().port();
@@ -227,7 +262,9 @@ async fn restored_destination_reaches_real_dns_and_tcp_and_udp_origins() {
     let mut value = config();
     value["fakeDns"] = json!({"ipPool":"198.18.0.9/32","poolSize":1});
     value["dns"]["queryStrategy"] = json!("UseIPv4");
-    value["dns"]["servers"] = json!(["fakedns", {"address":"127.0.0.1","port":upstream_port}]);
+    value["dns"]["servers"] = json!(["fakedns", {
+        "address":"127.0.0.1","port":upstream_port,"tag":"bootstrap"
+    }]);
     let sniff =
         json!({"enabled":true,"destOverride":["fakedns"],"metadataOnly":true,"routeOnly":true});
     value["inbounds"].as_array_mut().unwrap().extend([
@@ -242,6 +279,12 @@ async fn restored_destination_reaches_real_dns_and_tcp_and_udp_origins() {
         .unwrap()
         .push(json!({"tag":"real","protocol":"freedom","settings":{"domainStrategy":"ForceIPv4"}}));
     value["routing"]["domainStrategy"] = json!("IPOnDemand");
+    value["routing"]["rules"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "inboundTag":["bootstrap"],"outboundTag":"real"
+        }));
     value["routing"]["rules"].as_array_mut().unwrap().push(json!({
         "domain":["full:restored.test"],"ip":["127.0.0.1"],"protocol":["fakedns"],"outboundTag":"real"
     }));

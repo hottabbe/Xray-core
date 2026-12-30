@@ -183,7 +183,7 @@ async fn udp_hijack_uses_dns_app_cache_and_reports_failures() {
     let upstream = MockUdp::start().await;
     let mut value = config(json!({"rewriteAddress":"127.0.0.2","rewritePort":1}));
     value["dns"] = json!({
-        "servers":[{"address":"127.0.0.1","port":upstream.addr.port(),"timeoutMs":100}],
+        "servers":[{"address":format!("udp+local://{}", upstream.addr),"timeoutMs":100}],
         "hosts":{"static.test":"192.0.2.9"}
     });
     let (runtime, addr) = start(value).await;

@@ -232,6 +232,7 @@ struct DohRequest {
 struct DohReply {
     status: u16,
     content_type: Option<String>,
+    location: Option<String>,
     body: Vec<u8>,
 }
 
@@ -239,7 +240,17 @@ fn ok_reply(body: Vec<u8>) -> DohReply {
     DohReply {
         status: 200,
         content_type: Some("application/dns-message".into()),
+        location: None,
         body,
+    }
+}
+
+fn redirect(status: u16, location: impl Into<String>) -> DohReply {
+    DohReply {
+        status,
+        content_type: None,
+        location: Some(location.into()),
+        body: b"redirecting".to_vec(),
     }
 }
 
@@ -314,6 +325,9 @@ async fn doh_service_request(
     let mut builder = Response::builder().status(status);
     if let Some(content_type) = reply.content_type {
         builder = builder.header(CONTENT_TYPE, content_type);
+    }
+    if let Some(location) = reply.location {
+        builder = builder.header("location", location);
     }
     builder
         .body(Full::new(Bytes::from(reply.body)))
@@ -596,10 +610,10 @@ fn nameserver_url_parsing_and_validation() {
 
 #[tokio::test]
 async fn dot_resolves_a_aaaa_and_reuses_tls_connection() {
-    let cert = test_cert(&["localhost", "127.0.0.1"]);
+    let cert = test_cert(&["localhost"]);
     let (server, queries) = spawn_dot_server(&cert, |query| Action::Reply(reply_for(&query))).await;
     let name = parsed_server(
-        &format!("tls://127.0.0.1:{}", server.addr.port()),
+        &format!("tls://localhost:{}", server.addr.port()),
         Duration::from_secs(2),
     );
     let client = client_for(name, vec![cert.der.clone()]);
@@ -761,6 +775,10 @@ async fn doh_https_prefers_h2_and_reuses_connection() {
         vec![cert.der.clone()],
     );
 
+    assert_eq!(
+        client.resolve_ip("dual.test").await.unwrap(),
+        [IpAddr::V4(IPV4), IpAddr::V6(IPV6)]
+    );
     let v4 = client
         .resolve_ip_with_strategy("one.test", DomainStrategy::UseIPv4)
         .await
@@ -771,10 +789,6 @@ async fn doh_https_prefers_h2_and_reuses_connection() {
         .unwrap();
     assert_eq!(v4, [IpAddr::V4(IPV4)]);
     assert_eq!(v6, [IpAddr::V6(IPV6)]);
-    assert_eq!(
-        client.resolve_ip("dual.test").await.unwrap(),
-        [IpAddr::V4(IPV4), IpAddr::V6(IPV6)]
-    );
 
     assert_eq!(server.connections.load(Ordering::SeqCst), 1);
     assert!(
@@ -845,8 +859,116 @@ async fn doh_https_falls_back_to_http1_and_uses_root_path() {
             .unwrap(),
         [IpAddr::V4(IPV4)]
     );
-    assert_eq!(log.paths.lock().unwrap().as_slice(), ["/"]);
-    assert_eq!(log.versions.lock().unwrap().as_slice(), [Version::HTTP_11]);
+    assert_eq!(
+        client
+            .resolve_ip_with_strategy("two.test", DomainStrategy::UseIPv4)
+            .await
+            .unwrap(),
+        [IpAddr::V4(IPV4)]
+    );
+    assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+    assert_eq!(log.paths.lock().unwrap().as_slice(), ["/"; 2]);
+    assert_eq!(
+        log.versions.lock().unwrap().as_slice(),
+        [Version::HTTP_11; 2]
+    );
+}
+
+#[tokio::test]
+async fn doh_follows_relative_redirects_with_go_method_semantics() {
+    for alpn in [b"h2".as_slice(), b"http/1.1".as_slice()] {
+        for status in [301, 302, 303, 307, 308] {
+            let cert = test_cert(&["localhost"]);
+            let reply = Arc::new(Mutex::new(Vec::new()));
+            let server = spawn_https_doh_server(&cert, &[alpn], move |request| {
+                if request.path == "/dir/start?x=1" {
+                    assert_eq!(request.method, Method::POST);
+                    *reply.lock().unwrap() = reply_for(&Message::parse(&request.body).unwrap());
+                    return redirect(status, "../end?x=2#fragment");
+                }
+                assert_eq!(request.path, "/end?x=2");
+                assert_eq!(request.accept.as_deref(), Some("application/dns-message"));
+                if status < 307 {
+                    assert_eq!(request.method, Method::GET);
+                    assert!(request.body.is_empty());
+                } else {
+                    assert_eq!(request.method, Method::POST);
+                    assert_eq!(
+                        reply_for(&Message::parse(&request.body).unwrap()),
+                        *reply.lock().unwrap()
+                    );
+                }
+                ok_reply(reply.lock().unwrap().clone())
+            })
+            .await;
+            let client = client_for(
+                parsed_server(
+                    &format!(
+                        "https+local://localhost:{}/dir/start?x=1",
+                        server.addr.port()
+                    ),
+                    Duration::from_secs(2),
+                ),
+                vec![cert.der],
+            );
+            assert_eq!(
+                client
+                    .resolve_ip_with_strategy("redirect.test", DomainStrategy::UseIPv4)
+                    .await
+                    .unwrap(),
+                [IpAddr::V4(IPV4)]
+            );
+            assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn doh_redirect_validates_new_authority_and_bounds_the_chain() {
+    let first_cert = test_cert(&["127.0.0.1"]);
+    let second_cert = test_cert(&["localhost"]);
+    let second =
+        spawn_https_doh_server(&second_cert, &[b"h2"], standard_doh_handler(Arc::default())).await;
+    let second_port = second.addr.port();
+    let first = spawn_https_doh_server(&first_cert, &[b"h2"], move |request| {
+        match request.path.as_str() {
+            "/cross" => redirect(307, format!("//localhost:{second_port}/dns-query")),
+            "/cycle" => redirect(307, "/cycle"),
+            "/downgrade" => redirect(307, format!("http://localhost:{second_port}/dns-query")),
+            path => {
+                let hop = path.trim_start_matches('/').parse::<u16>().unwrap();
+                redirect(308, format!("/{}", hop + 1))
+            }
+        }
+    })
+    .await;
+    for (path, roots) in [
+        (
+            "cross",
+            vec![first_cert.der.clone(), second_cert.der.clone()],
+        ),
+        ("cross", vec![first_cert.der.clone()]),
+        ("cycle", vec![first_cert.der.clone()]),
+        ("downgrade", vec![first_cert.der.clone()]),
+        ("0", vec![first_cert.der.clone()]),
+    ] {
+        let trusted = roots.len() == 2;
+        let client = client_for(
+            parsed_server(
+                &format!("https://127.0.0.1:{}/{path}", first.addr.port()),
+                Duration::from_secs(2),
+            ),
+            roots,
+        );
+        let answer = client
+            .resolve_ip_with_strategy("redirect.test", DomainStrategy::UseIPv4)
+            .await;
+        match (path, trusted) {
+            ("cross", true) => assert_eq!(answer.unwrap(), [IpAddr::V4(IPV4)]),
+            ("cross", false) => assert!(matches!(answer, Err(DnsError::Tls(_))), "{answer:?}"),
+            _ => assert!(matches!(answer, Err(DnsError::HttpRedirect)), "{answer:?}"),
+        }
+    }
 }
 
 #[tokio::test]
@@ -910,16 +1032,19 @@ async fn doh_reports_http_status_content_type_and_body_errors() {
         let valid = reply_for(&query);
         match mode_handler.load(Ordering::SeqCst) {
             1 => DohReply {
+                location: None,
                 status: 503,
                 content_type: Some("application/dns-message".into()),
                 body: valid,
             },
             2 => DohReply {
+                location: None,
                 status: 200,
                 content_type: Some("text/plain".into()),
                 body: valid,
             },
             3 => DohReply {
+                location: None,
                 status: 200,
                 content_type: None,
                 body: valid,
@@ -994,6 +1119,7 @@ async fn doh_retries_5xx_times_out_and_caches_answers() {
         let index = counter.fetch_add(1, Ordering::SeqCst);
         if index == 0 {
             DohReply {
+                location: None,
                 status: 503,
                 content_type: Some("application/dns-message".into()),
                 body: reply_for(&query),
@@ -1106,15 +1232,19 @@ async fn doh_rejects_mismatched_and_untrusted_certificates() {
 
 #[tokio::test]
 async fn doq_resolves_and_reuses_connection() {
-    let cert = test_cert(&["localhost", "127.0.0.1"]);
+    let cert = test_cert(&["localhost"]);
     let (server, queries) =
         spawn_doq_server(&cert, b"doq", |query| Action::Reply(reply_for(&query))).await;
     let client = client_for(
         parsed_server(
-            &format!("quic://127.0.0.1:{}", server.addr.port()),
-            Duration::from_secs(2),
+            &format!("quic+local://localhost:{}", server.addr.port()),
+            Duration::from_secs(4),
         ),
         vec![cert.der.clone()],
+    );
+    assert_eq!(
+        client.resolve_ip("dual.test").await.unwrap(),
+        [IpAddr::V4(IPV4), IpAddr::V6(IPV6)]
     );
     let v4 = client
         .resolve_ip_with_strategy("one.test", DomainStrategy::UseIPv4)
@@ -1126,16 +1256,12 @@ async fn doq_resolves_and_reuses_connection() {
         .unwrap();
     assert_eq!(v4, [IpAddr::V4(IPV4)]);
     assert_eq!(v6, [IpAddr::V6(IPV6)]);
-    assert_eq!(
-        client.resolve_ip("dual.test").await.unwrap(),
-        [IpAddr::V4(IPV4), IpAddr::V6(IPV6)]
-    );
     assert_eq!(server.connections.load(Ordering::SeqCst), 1);
     let queries = queries.lock().unwrap();
     assert_eq!(queries.len(), 4);
     assert!(queries.iter().all(|query| query.header.id == 0));
-    assert_eq!(queries[0].questions[0].qtype, RecordType::A);
-    assert_eq!(queries[1].questions[0].qtype, RecordType::AAAA);
+    assert_eq!(queries[2].questions[0].qtype, RecordType::A);
+    assert_eq!(queries[3].questions[0].qtype, RecordType::AAAA);
 }
 
 #[tokio::test]

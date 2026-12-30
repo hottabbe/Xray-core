@@ -300,7 +300,7 @@ async fn socks_domain_rules_and_freedom_dns() {
     let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let port = echo.local_addr().unwrap().port();
     let mut config = socks_config(true);
-    config["dns"] = json!({"queryStrategy":"UseIPv4","servers":[{"address":"127.0.0.1","port":dns.local_addr().unwrap().port()}]});
+    config["dns"] = json!({"queryStrategy":"UseIPv4","servers":[format!("udp+local://{}", dns.local_addr().unwrap())]});
     config["outbounds"] = json!([
         {"tag":"deny","protocol":"blackhole"},
         {"tag":"direct","protocol":"freedom","settings":{"domainStrategy":"ForceIPv4"}},

@@ -13,7 +13,7 @@ use tokio::sync::Mutex;
 use tokio::time::{self, Instant};
 use tokio_rustls::TlsConnector;
 use xrustcore_geodata::{GeoIpMatcher, GeoSiteMatcher};
-use xrustcore_net::{Address, Destination, Network, Port, SocketError, dial_tcp, dial_udp};
+use xrustcore_net::{Address, Destination, Network, Port, dial_udp};
 use xrustcore_util::fill_random;
 
 use crate::doh::{DohClient, DohUrl};
@@ -26,6 +26,7 @@ use crate::{
     DnsError, FakeDnsHolder, TcpPoolConfig,
     fakedns::{FAKE_DNS_TTL_SECS, IpFamilies},
     tcp_pool::{PooledStream, TcpPool},
+    upstream::{DnsDatagram, Upstream, UpstreamDispatcher},
 };
 
 const MAX_CNAME_HOPS: usize = 16;
@@ -66,7 +67,7 @@ enum Transport {
 #[derive(Clone, Debug)]
 pub struct NameServer {
     /// UDP (with TCP fallback), TCP, or the socket endpoint of an encrypted
-    /// transport. Domain endpoints use the OS resolver.
+    /// transport. The OS resolver bootstraps domain endpoints dialed locally.
     pub destination: Destination,
     /// Time budget per attempt, including dialing, TCP fallback and CNAMEs.
     pub timeout: Duration,
@@ -88,6 +89,8 @@ pub struct NameServer {
     system: bool,
     fake_dns: Option<Arc<FakeDnsHolder>>,
     transport: Transport,
+    local: bool,
+    tag: String,
 }
 
 impl NameServer {
@@ -113,7 +116,19 @@ impl NameServer {
             system: false,
             fake_dns: None,
             transport,
+            local: false,
+            tag: String::new(),
         }
+    }
+
+    /// Sets the inbound routing tag for this server's dispatched requests.
+    pub fn with_tag(mut self, tag: String) -> Self {
+        self.tag = tag;
+        self
+    }
+
+    fn is_routed(&self) -> bool {
+        !self.local && !self.system && self.fake_dns.is_none()
     }
 
     /// Parses a nameserver endpoint:
@@ -394,21 +409,12 @@ impl NameServer {
     ) -> Result<Message, DnsError> {
         let mut destination = self.destination.clone();
         if matches!(self.transport, Transport::Udp) {
-            let socket = dial_udp(&self.destination).await?;
-            if socket.send(request).await? != request.len() {
-                return Err(io::Error::from(io::ErrorKind::WriteZero).into());
+            let (response, peer) = self.exchange_udp(query, request, &runtime.upstream).await?;
+            if let Some(response) = response {
+                return Ok(response);
             }
-            let mut bytes = vec![0; MAX_MESSAGE_SIZE];
-            loop {
-                let len = socket.recv(&mut bytes).await?;
-                let bytes = &bytes[..len];
-                if let Some(header) = matching_header(bytes, query)? {
-                    if header.is_truncated() {
-                        destination.address = Address::from(socket.peer_addr()?.ip());
-                        break;
-                    }
-                    return Message::parse(bytes);
-                }
+            if let Some(peer) = peer {
+                destination.address = peer.into();
             }
         }
 
@@ -426,10 +432,11 @@ impl NameServer {
             Transport::Tls => Some(runtime.dot.as_ref().ok_or(DnsError::InvalidNameServer)?),
             _ => None,
         };
+        let tcp = runtime
+            .upstream
+            .tcp("dns", &destination, self.timeout)
+            .await?;
         let mut stream = if let Some(config) = tls {
-            let tcp = dial_tcp(&destination, self.timeout)
-                .await
-                .map_err(map_dial_error)?;
             let name = crate::tls::server_name(&destination.address)?;
             let stream = TlsConnector::from(config.clone())
                 .connect(name, tcp)
@@ -437,9 +444,6 @@ impl NameServer {
                 .map_err(|error| DnsError::Tls(error.to_string()))?;
             PooledStream::Tls(stream)
         } else {
-            let tcp = dial_tcp(&destination, self.timeout)
-                .await
-                .map_err(map_dial_error)?;
             PooledStream::Plain(tcp)
         };
         let bytes = exchange_tcp(&mut stream, request).await?;
@@ -447,12 +451,56 @@ impl NameServer {
         runtime.pool.release(destination, stream);
         Ok(response)
     }
+
+    async fn exchange_udp(
+        &self,
+        query: &Message,
+        request: &[u8],
+        upstream: &Upstream,
+    ) -> Result<(Option<Message>, Option<IpAddr>), DnsError> {
+        if let Some(dispatcher) = &upstream.dispatcher {
+            let socket = dispatcher
+                .udp(&upstream.tag, self.destination.clone())
+                .await?;
+            return Ok((read_udp(socket.as_ref(), query, request).await?, None));
+        }
+        let addresses = upstream.bootstrap.resolve(&self.destination).await?;
+        let budget = self.timeout / u32::try_from(addresses.len()).unwrap_or(u32::MAX).max(1);
+        let mut last = DnsError::NoRecords;
+        for &peer in addresses.iter() {
+            let mut target = self.destination.clone();
+            target.address = peer.ip().into();
+            let exchange = async {
+                let socket = dial_udp(&target).await?;
+                read_udp(&socket, query, request).await
+            };
+            match time::timeout(budget, exchange).await {
+                Ok(Ok(response)) => return Ok((response, Some(peer.ip()))),
+                Ok(Err(error)) => last = error,
+                Err(_) => last = DnsError::Timeout,
+            }
+        }
+        Err(last)
+    }
 }
 
-fn map_dial_error(error: SocketError) -> DnsError {
-    match error {
-        SocketError::TimedOut { .. } => DnsError::Timeout,
-        other => DnsError::Socket(other),
+async fn read_udp(
+    socket: &dyn DnsDatagram,
+    query: &Message,
+    request: &[u8],
+) -> Result<Option<Message>, DnsError> {
+    socket.send(request).await?;
+    let mut buffer = vec![0; MAX_MESSAGE_SIZE];
+    loop {
+        let len = socket.recv(&mut buffer).await?;
+        let bytes = buffer.get(..len).ok_or(DnsError::MessageTooLarge)?;
+        if let Some(header) = matching_header(bytes, query)? {
+            return if header.is_truncated() {
+                Ok(None)
+            } else {
+                Message::parse(bytes).map(Some)
+            };
+        }
     }
 }
 
@@ -469,7 +517,7 @@ fn parse_port(value: &str) -> Result<Port, DnsError> {
     Ok(port)
 }
 
-fn parse_authority(
+pub(crate) fn parse_authority(
     authority: &str,
     default_port: u16,
 ) -> Result<(Address, Port, String), DnsError> {
@@ -580,6 +628,8 @@ fn parse_url(endpoint: &str) -> Result<NameServer, DnsError> {
     let destination = Destination::new(network, address, port)
         .map_err(|_| DnsError::InvalidNameServerUrl("invalid destination"))?;
     let mut server = NameServer::new(destination);
+    server.local =
+        scheme.ends_with("+local") || matches!(transport, Transport::Tls | Transport::Quic);
     server.transport = transport;
     Ok(server)
 }
@@ -751,6 +801,7 @@ fn min_expiry(previous: Option<Instant>, current: Instant) -> Instant {
 }
 
 struct ServerRuntime {
+    upstream: Upstream,
     pool: TcpPool,
     dot: Option<Arc<rustls::ClientConfig>>,
     doh: Option<Arc<DohClient>>,
@@ -797,6 +848,20 @@ pub struct DnsClient {
 type CacheKey = (usize, Name, RecordType);
 
 impl DnsClient {
+    /// Releases the upstream connections after callers have stopped issuing
+    /// queries. This also closes the shared HTTP/2 and QUIC connections.
+    pub async fn close_connections(&self) {
+        for runtime in &self.runtimes {
+            runtime.pool.clear();
+            if let Some(client) = &runtime.doh {
+                client.close_idle().await;
+            }
+            if let Some(client) = &runtime.doq {
+                client.close_connection().await;
+            }
+        }
+    }
+
     /// Validates destinations and host names. An empty nameserver list supports
     /// hosts-only resolution. Equivalent hosts keys are merged.
     pub fn new(config: DnsClientConfig) -> Result<Self, DnsError> {
@@ -807,6 +872,23 @@ impl DnsClient {
     pub fn with_tcp_pool_config(
         config: DnsClientConfig,
         tcp_pool: TcpPoolConfig,
+    ) -> Result<Self, DnsError> {
+        Self::build(config, tcp_pool, None)
+    }
+
+    /// Dispatches Go-compatible remote DNS schemes; `+local`, DoT and DoQ
+    /// still use the system dialer. `new` keeps all upstreams local.
+    pub fn with_upstream_dispatcher(
+        config: DnsClientConfig,
+        dispatcher: Arc<dyn UpstreamDispatcher>,
+    ) -> Result<Self, DnsError> {
+        Self::build(config, TcpPoolConfig::default(), Some(dispatcher))
+    }
+
+    fn build(
+        config: DnsClientConfig,
+        tcp_pool: TcpPoolConfig,
+        dispatcher: Option<Arc<dyn UpstreamDispatcher>>,
     ) -> Result<Self, DnsError> {
         for server in &config.name_servers {
             server.validate()?;
@@ -823,6 +905,11 @@ impl DnsClient {
         };
         let mut runtimes = Vec::with_capacity(config.name_servers.len());
         for server in &config.name_servers {
+            let upstream = Upstream {
+                dispatcher: dispatcher.clone().filter(|_| server.is_routed()),
+                tag: server.tag.clone(),
+                ..Upstream::default()
+            };
             let dot = if matches!(server.transport, Transport::Tls) {
                 Some(
                     tls_context
@@ -850,6 +937,7 @@ impl DnsClient {
                     server.destination.clone(),
                     url.clone(),
                     tls,
+                    upstream.clone(),
                 )?))
             } else {
                 None
@@ -862,11 +950,13 @@ impl DnsClient {
                         .ok_or(DnsError::InvalidNameServer)?
                         .doq
                         .clone(),
+                    upstream.bootstrap.clone(),
                 )?))
             } else {
                 None
             };
             runtimes.push(ServerRuntime {
+                upstream,
                 pool: TcpPool::new(tcp_pool),
                 dot,
                 doh,

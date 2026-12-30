@@ -1,8 +1,13 @@
 use std::time::Duration;
 
 use serde_json::json;
-use tokio::{net::UdpSocket, time::timeout};
+use tokio::{
+    net::{TcpStream, UdpSocket},
+    time::timeout,
+};
 use xrustcore_config::ConfigValue;
+use xrustcore_net::Destination;
+use xrustcore_proxy::vless::{VlessClientConfig, connect_vless_mux, connect_vless_udp};
 use xrustcore_runtime::{
     Runtime,
     sniff::{Detection, Sniffed, sniff_quic, sniff_tcp, sniff_utp},
@@ -193,6 +198,58 @@ async fn dokodemo_udp_routes_quic_and_replays_first_datagram() {
         origin.send_to(&buffer[..size], peer).await.unwrap();
         let (size, _) = client.recv_from(&mut buffer).await.unwrap();
         assert!(buffer[..size] == wire, "downlink QUIC payload differs");
+        runtime.shutdown().await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn vless_datagram_carriers_recover_fake_dns_misses_from_the_first_packet() {
+    const ID: &str = "a10dce6c-44f4-4a85-8db9-47dcb40dd856";
+    timeout(Duration::from_secs(5), async {
+        let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = origin.local_addr().unwrap().port();
+        let wire = quic_vector("TestSniffQUIC");
+        let echo = tokio::spawn(async move {
+            let mut buffer = vec![0; 8192];
+            for _ in 0..4 {
+                let (size, peer) = origin.recv_from(&mut buffer).await.unwrap();
+                assert_eq!(buffer[..size], wire);
+                origin.send_to(&buffer[..size], peer).await.unwrap();
+            }
+        });
+        let runtime = Runtime::from_config_value(&ConfigValue::Json(json!({
+            "inbounds": [{
+                "listen":"127.0.0.1","port":0,"protocol":"vless",
+                "settings":{"clients":[{"id":ID}],"decryption":"none"},
+                "sniffing":{"enabled":true,"routeOnly":true,"destOverride":["fakedns+others"]}
+            }],
+            "fakeDns":[{"ipPool":"198.18.0.0/24","poolSize":2},{"ipPool":"2001:2::/48","poolSize":2}],
+            "dns":{"hosts":{"www.google.com":"127.0.0.1"}},
+            "outbounds":[
+                {"protocol":"blackhole"},
+                {"tag":"direct","protocol":"freedom","settings":{"domainStrategy":"ForceIPv4"}}
+            ],
+            "routing":{"rules":[{
+                "protocol":["fakedns+others"],"domain":["full:www.google.com"],"outboundTag":"direct"
+            }]}
+        }))).unwrap();
+        runtime.start().await.unwrap();
+        let addr = runtime.local_addrs()[0].addr;
+        let client = VlessClientConfig::new(ID.parse().unwrap());
+        let wire = quic_vector("TestSniffQUIC");
+        for (index, endpoint) in ["198.18.0.9", "[2001:2::9]"].into_iter().enumerate() {
+            let target: Destination = format!("udp:{endpoint}:{port}").parse().unwrap();
+            let mut udp = connect_vless_udp(TcpStream::connect(addr).await.unwrap(), &client, target.clone()).await.unwrap();
+            udp.send_packet(&wire).await.unwrap();
+            assert_eq!(udp.recv_packet().await.unwrap(), wire);
+            let mux = connect_vless_mux(TcpStream::connect(addr).await.unwrap(), &client).await.unwrap();
+            let id = (index as u64 + 1).to_be_bytes();
+            let session = mux.open_udp_session_with_global_id(target.clone(), id).await.unwrap();
+            session.send_to(target, &wire).await.unwrap();
+            let (_, packet) = session.recv_packet().await.unwrap().unwrap();
+            assert_eq!(packet.as_ref(), wire);
+        }
+        echo.await.unwrap();
         runtime.shutdown().await.unwrap();
     }).await.unwrap();
 }

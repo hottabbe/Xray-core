@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     fmt, io,
     sync::{
         Arc,
@@ -9,8 +10,8 @@ use std::{
 
 use bytes::Bytes;
 use http::{
-    HeaderValue, Method, Request, Response, Uri,
-    header::{ACCEPT, CACHE_CONTROL, CONTENT_TYPE, HOST, PRAGMA},
+    HeaderValue, Method, Request, Response, StatusCode, Uri,
+    header::{ACCEPT, CACHE_CONTROL, CONTENT_TYPE, HOST, LOCATION, PRAGMA},
 };
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::{
@@ -22,11 +23,15 @@ use rustls::ClientConfig;
 use rustls_pki_types::ServerName;
 use tokio::{sync::Mutex, task::JoinHandle};
 use tokio_rustls::TlsConnector;
-use xrustcore_net::{Destination, SocketError, dial_tcp};
+use url::Url;
+use xrustcore_net::Destination;
 
-use crate::{DnsError, tls, wire::MAX_MESSAGE_SIZE};
+use crate::{
+    DnsError, DnsStream, client::parse_authority, tls, upstream::Upstream, wire::MAX_MESSAGE_SIZE,
+};
 
 type Body = Full<Bytes>;
+const MAX_REQUESTS: usize = 10;
 
 /// Parsed DoH endpoint details not stored in the socket destination.
 #[derive(Clone, Debug)]
@@ -74,15 +79,9 @@ struct H2Conn {
     driver: Driver,
 }
 
-enum Fresh {
-    H2 {
-        sender: http2::SendRequest<Body>,
-        driver: Driver,
-    },
-    H1 {
-        sender: http1::SendRequest<Body>,
-        driver: Driver,
-    },
+enum Connection {
+    H2(http2::SendRequest<Body>, u64),
+    H1(http1::SendRequest<Body>, Driver),
 }
 
 enum Failure {
@@ -90,16 +89,23 @@ enum Failure {
     Terminal(DnsError),
 }
 
-/// Reusable HTTPS/HTTP2 DNS client. HTTP/2 connections are shared; HTTP/1.1
-/// connections are used for a single request when ALPN falls back to it.
+enum Reply {
+    Answer(Vec<u8>),
+    Redirect(StatusCode, HeaderValue),
+}
+
+/// Reusable HTTPS/HTTP2 DNS client. HTTP/2 connections are shared and one
+/// idle HTTP/1.1 connection is retained when ALPN falls back to it.
 pub(crate) struct DohClient {
     destination: Destination,
     url: DohUrl,
-    origin_uri: Uri,
     full_uri: Uri,
     server_name: Option<ServerName<'static>>,
     tls: Option<Arc<ClientConfig>>,
+    upstream: Upstream,
     state: Mutex<Option<H2Conn>>,
+    h1_idle: Mutex<Option<(http1::SendRequest<Body>, Driver)>>,
+    connecting: Mutex<()>,
     next_id: AtomicU64,
 }
 
@@ -114,15 +120,17 @@ impl fmt::Debug for DohClient {
 }
 
 impl DohClient {
+    pub(crate) async fn close_idle(&self) {
+        self.state.lock().await.take();
+        self.h1_idle.lock().await.take();
+    }
+
     pub(crate) fn new(
         destination: Destination,
         url: DohUrl,
         tls: Option<Arc<ClientConfig>>,
+        upstream: Upstream,
     ) -> Result<Self, DnsError> {
-        let origin_uri = url
-            .path_and_query
-            .parse::<Uri>()
-            .map_err(|_| DnsError::InvalidNameServerUrl("invalid DoH path"))?;
         // Match Go's net/http request target: h2c keeps the rewritten https
         // scheme in the HTTP/2 :scheme pseudo-header.
         let full_uri = format!("https://{}{}", url.authority, url.path_and_query)
@@ -138,31 +146,79 @@ impl DohClient {
         Ok(Self {
             destination,
             url,
-            origin_uri,
             full_uri,
             server_name,
             tls,
+            upstream,
             state: Mutex::new(None),
+            h1_idle: Mutex::new(None),
+            connecting: Mutex::new(()),
             next_id: AtomicU64::new(0),
         })
     }
 
     pub(crate) async fn post(&self, body: Vec<u8>, timeout: Duration) -> Result<Vec<u8>, DnsError> {
-        let body = Bytes::from(body);
-        if let Some((mut sender, id)) = self.cached_h2().await {
-            match self.h2_exchange(&mut sender, body.clone()).await {
-                Ok(reply) => return Ok(reply),
-                Err(Failure::Terminal(error)) => return Err(error),
-                Err(Failure::Connection(_)) => self.invalidate_h2(id).await,
+        let mut body = Bytes::from(body);
+        let mut uri = self.full_uri.clone();
+        let mut method = Method::POST;
+        let mut alternate: Option<Self> = None;
+        let mut seen = HashSet::new();
+        for _ in 0..MAX_REQUESTS {
+            if !seen.insert((uri.clone(), method.clone())) {
+                return Err(DnsError::HttpRedirect);
+            }
+            let client = alternate.as_ref().unwrap_or(self);
+            match client.exchange(&uri, &method, &body, timeout).await? {
+                Reply::Answer(reply) => return Ok(reply),
+                Reply::Redirect(status, location) => {
+                    if matches!(status.as_u16(), 301..=303) {
+                        method = Method::GET;
+                        body = Bytes::new();
+                    }
+                    uri = redirect_target(&uri, &location)?;
+                    if uri.authority() == self.full_uri.authority() {
+                        alternate = None;
+                    } else if uri.authority() != client.full_uri.authority() {
+                        alternate = Some(self.for_redirect(&uri)?);
+                    }
+                }
             }
         }
+        Err(DnsError::HttpRedirect)
+    }
+
+    fn for_redirect(&self, uri: &Uri) -> Result<Self, DnsError> {
+        let authority = uri.authority().ok_or(DnsError::HttpRedirect)?.as_str();
+        let (address, port, authority) =
+            parse_authority(authority, 443).map_err(|_| DnsError::HttpRedirect)?;
+        let url = DohUrl::new(authority, uri.path().to_owned(), self.url.h2c)?;
+        Self::new(
+            Destination {
+                address,
+                port,
+                ..self.destination.clone()
+            },
+            url,
+            self.tls.clone(),
+            self.upstream.clone(),
+        )
+    }
+
+    async fn exchange(
+        &self,
+        uri: &Uri,
+        method: &Method,
+        body: &Bytes,
+        timeout: Duration,
+    ) -> Result<Reply, DnsError> {
         let mut last = None;
         for _ in 0..2 {
-            let fresh = self.connect(timeout).await?;
-            match fresh {
-                Fresh::H2 { mut sender, driver } => {
-                    let id = self.store_h2(sender.clone(), driver).await;
-                    match self.h2_exchange(&mut sender, body.clone()).await {
+            match self.acquire(timeout).await? {
+                Connection::H2(mut sender, id) => {
+                    match self
+                        .h2_exchange(&mut sender, self.request(uri, method, body, true)?)
+                        .await
+                    {
                         Ok(reply) => return Ok(reply),
                         Err(Failure::Terminal(error)) => return Err(error),
                         Err(Failure::Connection(message)) => {
@@ -171,11 +227,17 @@ impl DohClient {
                         }
                     }
                 }
-                Fresh::H1 { mut sender, driver } => {
-                    let result = self.h1_exchange(&mut sender, body.clone()).await;
-                    drop(driver);
+                Connection::H1(mut sender, driver) => {
+                    let result = self
+                        .h1_exchange(&mut sender, self.request(uri, method, body, false)?)
+                        .await;
                     match result {
-                        Ok(reply) => return Ok(reply),
+                        Ok(reply) => {
+                            if !sender.is_closed() {
+                                *self.h1_idle.lock().await = Some((sender, driver));
+                            }
+                            return Ok(reply);
+                        }
                         Err(Failure::Terminal(error)) => return Err(error),
                         Err(Failure::Connection(message)) => {
                             last = Some(message);
@@ -189,21 +251,49 @@ impl DohClient {
         }))))
     }
 
-    async fn connect(&self, timeout: Duration) -> Result<Fresh, DnsError> {
-        let tcp = dial_tcp(&self.destination, timeout)
-            .await
-            .map_err(|error| match error {
-                SocketError::TimedOut { .. } => DnsError::Timeout,
-                other => DnsError::Socket(other),
-            })?;
-        if self.url.h2c {
-            let (sender, connection) = http2::handshake(TokioExecutor::new(), TokioIo::new(tcp))
+    async fn acquire(&self, timeout: Duration) -> Result<Connection, DnsError> {
+        if let Some((sender, id)) = self.cached_h2().await {
+            return Ok(Connection::H2(sender, id));
+        }
+        // The second waiter reuses the connection established by the first
+        // even when A and AAAA start concurrently on a cold pool.
+        let _dial = self.connecting.lock().await;
+        if let Some((sender, id)) = self.cached_h2().await {
+            return Ok(Connection::H2(sender, id));
+        }
+        if let Some((sender, driver)) = self.h1_idle.lock().await.take()
+            && !sender.is_closed()
+        {
+            return Ok(Connection::H1(sender, driver));
+        }
+        let (stream, h2) = self.connect(timeout).await?;
+        if h2 {
+            let (sender, connection) = http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
                 .await
-                .map_err(|error| DnsError::Io(io::Error::other(error)))?;
+                .map_err(io::Error::other)?;
             let driver = Driver(tokio::spawn(async move {
                 let _ = connection.await;
             }));
-            return Ok(Fresh::H2 { sender, driver });
+            let id = self.store_h2(sender.clone(), driver).await;
+            Ok(Connection::H2(sender, id))
+        } else {
+            let (sender, connection) = http1::handshake(TokioIo::new(stream))
+                .await
+                .map_err(io::Error::other)?;
+            let driver = Driver(tokio::spawn(async move {
+                let _ = connection.await;
+            }));
+            Ok(Connection::H1(sender, driver))
+        }
+    }
+
+    async fn connect(&self, timeout: Duration) -> Result<(Box<dyn DnsStream>, bool), DnsError> {
+        let tcp = self
+            .upstream
+            .tcp("https", &self.destination, timeout)
+            .await?;
+        if self.url.h2c {
+            return Ok((tcp, true));
         }
         let config = self
             .tls
@@ -218,36 +308,17 @@ impl DohClient {
             .connect(name, tcp)
             .await
             .map_err(|error| DnsError::Tls(error.to_string()))?;
-        let alpn = tls_stream
-            .get_ref()
-            .1
-            .alpn_protocol()
-            .map(ToOwned::to_owned);
-        match alpn.as_deref() {
-            Some(b"h2") => {
-                let (sender, connection) =
-                    http2::handshake(TokioExecutor::new(), TokioIo::new(tls_stream))
-                        .await
-                        .map_err(|error| DnsError::Io(io::Error::other(error)))?;
-                let driver = Driver(tokio::spawn(async move {
-                    let _ = connection.await;
-                }));
-                Ok(Fresh::H2 { sender, driver })
+        let h2 = match tls_stream.get_ref().1.alpn_protocol() {
+            Some(b"h2") => true,
+            Some(b"http/1.1") | None => false,
+            Some(other) => {
+                return Err(DnsError::Tls(format!(
+                    "unexpected DoH ALPN protocol {:?}",
+                    String::from_utf8_lossy(other)
+                )));
             }
-            Some(b"http/1.1") | None => {
-                let (sender, connection) = http1::handshake(TokioIo::new(tls_stream))
-                    .await
-                    .map_err(|error| DnsError::Io(io::Error::other(error)))?;
-                let driver = Driver(tokio::spawn(async move {
-                    let _ = connection.await;
-                }));
-                Ok(Fresh::H1 { sender, driver })
-            }
-            Some(other) => Err(DnsError::Tls(format!(
-                "unexpected DoH ALPN protocol {:?}",
-                String::from_utf8_lossy(other)
-            ))),
-        }
+        };
+        Ok((Box::new(tls_stream), h2))
     }
 
     async fn cached_h2(&self) -> Option<(http2::SendRequest<Body>, u64)> {
@@ -281,9 +352,8 @@ impl DohClient {
     async fn h2_exchange(
         &self,
         sender: &mut http2::SendRequest<Body>,
-        body: Bytes,
-    ) -> Result<Vec<u8>, Failure> {
-        let request = self.request(body, true).map_err(Failure::Terminal)?;
+        request: Request<Body>,
+    ) -> Result<Reply, Failure> {
         sender
             .ready()
             .await
@@ -298,9 +368,8 @@ impl DohClient {
     async fn h1_exchange(
         &self,
         sender: &mut http1::SendRequest<Body>,
-        body: Bytes,
-    ) -> Result<Vec<u8>, Failure> {
-        let request = self.request(body, false).map_err(Failure::Terminal)?;
+        request: Request<Body>,
+    ) -> Result<Reply, Failure> {
         sender
             .ready()
             .await
@@ -312,17 +381,26 @@ impl DohClient {
         self.read_response(response).await
     }
 
-    fn request(&self, body: Bytes, h2: bool) -> Result<Request<Body>, DnsError> {
-        let length = HeaderValue::from_str(&body.len().to_string())
-            .map_err(|error| DnsError::Io(io::Error::other(error)))?;
-        let mut builder = Request::builder().method(Method::POST);
+    fn request(
+        &self,
+        uri: &Uri,
+        method: &Method,
+        body: &Bytes,
+        h2: bool,
+    ) -> Result<Request<Body>, DnsError> {
+        let mut builder = Request::builder().method(method.clone());
         builder = if h2 {
-            builder.uri(self.full_uri.clone())
+            builder.uri(uri.clone())
         } else {
-            let host = HeaderValue::from_str(&self.url.authority)
-                .map_err(|_| DnsError::InvalidNameServerUrl("invalid DoH authority"))?;
-            builder.uri(self.origin_uri.clone()).header(HOST, host)
+            let host = uri.authority().ok_or(DnsError::HttpRedirect)?;
+            let path = uri
+                .path_and_query()
+                .map_or("/", http::uri::PathAndQuery::as_str);
+            builder.uri(path).header(HOST, host.as_str())
         };
+        if *method == Method::POST {
+            builder = builder.header(http::header::CONTENT_LENGTH, body.len());
+        }
         builder
             .header(ACCEPT, "application/dns-message")
             .header(CONTENT_TYPE, "application/dns-message")
@@ -331,14 +409,21 @@ impl DohClient {
             .header("Sec-Fetch-Mode", "cors")
             .header("Sec-Fetch-Dest", "empty")
             .header("Sec-Fetch-Site", "same-origin")
-            .header(http::header::CONTENT_LENGTH, length)
-            .body(Full::new(body))
+            .body(Full::new(body.clone()))
             .map_err(|error| DnsError::Io(io::Error::other(error)))
     }
 
-    async fn read_response(&self, response: Response<Incoming>) -> Result<Vec<u8>, Failure> {
+    async fn read_response(&self, response: Response<Incoming>) -> Result<Reply, Failure> {
         let status = response.status();
-        if status != http::StatusCode::OK {
+        if matches!(status.as_u16(), 301..=303 | 307 | 308)
+            && let Some(location) = response.headers().get(LOCATION).cloned()
+        {
+            // Read small redirect bodies so HTTP/1.1 keep-alive can reuse the
+            // socket; oversized bodies are dropped rather than drained.
+            let _ = Limited::new(response.into_body(), 2048).collect().await;
+            return Ok(Reply::Redirect(status, location));
+        }
+        if status != StatusCode::OK {
             return Err(Failure::Terminal(DnsError::HttpStatus(status.as_u16())));
         }
         let content_type = response
@@ -365,6 +450,17 @@ impl DohClient {
         if bytes.len() > MAX_MESSAGE_SIZE {
             return Err(Failure::Terminal(DnsError::MessageTooLarge));
         }
-        Ok(bytes.to_vec())
+        Ok(Reply::Answer(bytes.to_vec()))
     }
+}
+
+fn redirect_target(current: &Uri, location: &HeaderValue) -> Result<Uri, DnsError> {
+    let base = Url::parse(&current.to_string()).map_err(|_| DnsError::HttpRedirect)?;
+    let location = location.to_str().map_err(|_| DnsError::HttpRedirect)?;
+    let mut next = base.join(location).map_err(|_| DnsError::HttpRedirect)?;
+    if next.scheme() != "https" || !next.username().is_empty() || next.password().is_some() {
+        return Err(DnsError::HttpRedirect);
+    }
+    next.set_fragment(None);
+    next.as_str().parse().map_err(|_| DnsError::HttpRedirect)
 }

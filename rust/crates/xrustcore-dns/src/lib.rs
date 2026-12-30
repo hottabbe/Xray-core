@@ -1,4 +1,4 @@
-//! DNS messages and a direct UDP/TCP/DoT/DoH/DoQ resolver.
+//! DNS messages and a UDP/TCP/DoT/DoH/DoQ resolver.
 
 pub mod client;
 mod doh;
@@ -6,6 +6,7 @@ mod doq;
 pub mod fakedns;
 mod tcp_pool;
 mod tls;
+mod upstream;
 pub mod wire;
 
 use std::io;
@@ -16,6 +17,7 @@ use xrustcore_net::SocketError;
 pub use client::{DnsClient, DnsClientConfig, DomainStrategy, HostMapping, HostValue, NameServer};
 pub use fakedns::{FakeDnsEngine, FakeDnsError, FakeDnsHolder, FakeDnsPool, FakeDnsPoolConfig};
 pub use tcp_pool::TcpPoolConfig;
+pub use upstream::{DnsDatagram, DnsStream, UpstreamDispatcher};
 use wire::RCode;
 
 /// Wire, configuration, or resolution failure.
@@ -41,6 +43,8 @@ pub enum DnsError {
     UnsupportedNameServerScheme,
     #[error("DNS over HTTPS server returned HTTP status {0}")]
     HttpStatus(u16),
+    #[error("invalid or excessive DNS over HTTPS redirect")]
+    HttpRedirect,
     #[error("DNS over HTTPS response has an unexpected content type")]
     InvalidContentType,
     #[error("DNS TLS error: {0}")]

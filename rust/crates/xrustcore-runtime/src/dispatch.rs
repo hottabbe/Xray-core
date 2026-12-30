@@ -69,7 +69,9 @@ use xrustcore_transport::{
 };
 
 use crate::{
+    dns::is_upstream_query,
     dns_outbound::DnsOutbound,
+    fakedns::UnmappedFakeUdp,
     hray::{FlowLog, WARM_TIMEOUT, WarmPool, retry_transport},
     log::RuntimeLogger,
     mux_pool::Multiplex,
@@ -884,6 +886,9 @@ impl Dispatcher {
         context: RouteContext<'_>,
     ) -> RouteResult<'a> {
         let health = || self.health();
+        if is_upstream_query() {
+            return router.match_route_with_health_provider(&context, health);
+        }
         match (strategy, context.domain()) {
             (RoutingStrategy::IpOnDemand, Some(domain)) => {
                 router
@@ -959,6 +964,11 @@ impl Dispatcher {
         target: &Destination,
         strategy: DomainStrategy,
     ) -> io::Result<Option<IpAddr>> {
+        if is_upstream_query() {
+            // Dial the domain via the system resolver, even for ForceIP
+            // strategies. Re-entering the DNS application would deadlock.
+            return Ok(None);
+        }
         use DomainStrategy::*;
         let Address::Domain(name) = &target.address else {
             return Ok(None);
@@ -1024,6 +1034,12 @@ impl Dispatcher {
                 OutboundHandler::WireGuard(client) => client.shutdown().await,
                 OutboundHandler::Masque(masque) => masque.shutdown().await,
                 _ => {}
+            }
+        }
+        self.dns.close_connections().await;
+        if let Some(holder) = &self.fake_dns {
+            for pool in holder.pools() {
+                pool.clear();
             }
         }
     }
@@ -1300,6 +1316,12 @@ impl RoutedConnector {
                 address,
                 ..original.clone()
             };
+            if fake_target {
+                let _ = self.logger.log(
+                    Level::Info,
+                    format_args!("FakeDNS restored {original} to {detected}"),
+                );
+            }
             // A synthetic IP cannot be dialed after the name has been restored.
             if self.sniffing.request.route_only && !fake_target {
                 session.route_target = Some(detected);
@@ -1322,7 +1344,7 @@ impl RoutedConnector {
         (target, session, content)
     }
 
-    async fn connect_routed(
+    pub(crate) async fn connect_routed(
         &self,
         original: Destination,
         sniffed: Option<Sniffed>,
@@ -1658,6 +1680,18 @@ impl UdpConnector for RoutedConnector {
         target: Destination,
     ) -> Result<Option<Box<dyn UdpSession>>, ProxyError> {
         let sniffed = self.sniff_fake_dns(&target);
+        if sniffed.is_none()
+            && self.sniffing.inspects_payload()
+            && self
+                .fake_dns_target(&target)
+                .is_some_and(|(holder, ip)| holder.is_fake_ip(ip))
+        {
+            return Ok(Some(Box::new(UnmappedFakeUdp::new(
+                self.clone(),
+                source,
+                target,
+            ))));
+        }
         self.connect_udp_routed(source, target, sniffed).await
     }
 
@@ -1678,7 +1712,7 @@ impl UdpConnector for RoutedConnector {
 }
 
 impl RoutedConnector {
-    async fn connect_udp_routed(
+    pub(crate) async fn connect_udp_routed(
         &self,
         source: SocketAddr,
         original: Destination,
@@ -1690,7 +1724,9 @@ impl RoutedConnector {
             ));
         }
         let mut inbound = self.routed_inbound();
-        inbound.source = Some(crate::inbound::endpoint(Network::Udp, source));
+        if !is_upstream_query() {
+            inbound.source = Some(crate::inbound::endpoint(Network::Udp, source));
+        }
         let operation = async {
             let (mut target, session, content) = self.route_targets(&original, sniffed, "");
             let context = RouteContext {

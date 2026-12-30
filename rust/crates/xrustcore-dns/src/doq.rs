@@ -9,11 +9,12 @@ use std::{
 };
 
 use tokio::sync::Mutex;
-use xrustcore_net::{Address, Destination};
+use xrustcore_net::Destination;
 
-use crate::{DnsError, tls};
+use crate::{DnsError, tls, upstream::Bootstrap};
 
 const DOQ_ALPN: &[u8] = b"doq";
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 
 struct QuicConn {
     id: u64,
@@ -33,6 +34,7 @@ pub(crate) struct QuicClient {
     destination: Destination,
     server_name: String,
     config: quinn::ClientConfig,
+    bootstrap: Arc<Bootstrap>,
     state: Mutex<Option<QuicConn>>,
     next_id: AtomicU64,
 }
@@ -47,9 +49,14 @@ impl fmt::Debug for QuicClient {
 }
 
 impl QuicClient {
+    pub(crate) async fn close_connection(&self) {
+        self.state.lock().await.take();
+    }
+
     pub(crate) fn new(
         destination: Destination,
         config: quinn::ClientConfig,
+        bootstrap: Arc<Bootstrap>,
     ) -> Result<Self, DnsError> {
         let server_name = tls::server_name_text(&destination.address)?;
         // Validate early so malformed names fail at configuration time.
@@ -58,6 +65,7 @@ impl QuicClient {
             destination,
             server_name,
             config,
+            bootstrap,
             state: Mutex::new(None),
             next_id: AtomicU64::new(0),
         })
@@ -71,18 +79,16 @@ impl QuicClient {
         frame.extend_from_slice(&length.to_be_bytes());
         frame.extend_from_slice(query);
 
-        if let Some((id, conn)) = self.cached().await {
-            match exchange_quic(&conn, &frame).await {
-                Ok(reply) => return Ok(reply),
-                Err(DnsError::Quic(_)) => self.invalidate(id).await,
-                Err(error) => return Err(error),
-            }
-        }
-
         let mut last = None;
         for _ in 0..2 {
-            let (conn, endpoint) = self.connect(timeout).await?;
-            let id = self.store(conn.clone(), endpoint).await;
+            let (id, conn) = match self.acquire(timeout).await {
+                Ok(connection) => connection,
+                Err(error @ DnsError::Quic(_)) => {
+                    last = Some(error);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             match exchange_quic(&conn, &frame).await {
                 Ok(reply) => return Ok(reply),
                 Err(error @ DnsError::Quic(_)) => {
@@ -97,25 +103,22 @@ impl QuicClient {
         ))))
     }
 
-    async fn cached(&self) -> Option<(u64, quinn::Connection)> {
+    async fn acquire(&self, timeout: Duration) -> Result<(u64, quinn::Connection), DnsError> {
         let mut state = self.state.lock().await;
-        let active = state
-            .as_ref()
-            .is_some_and(|connection| connection.conn.close_reason().is_none());
-        if !active {
-            state.take();
-            return None;
+        if let Some(connection) = state.as_ref()
+            && connection.conn.close_reason().is_none()
+        {
+            return Ok((connection.id, connection.conn.clone()));
         }
-        state
-            .as_ref()
-            .map(|connection| (connection.id, connection.conn.clone()))
-    }
-
-    async fn store(&self, conn: quinn::Connection, endpoint: quinn::Endpoint) -> u64 {
+        state.take();
+        let (conn, endpoint) = self.connect(timeout).await?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        let mut state = self.state.lock().await;
-        *state = Some(QuicConn { id, endpoint, conn });
-        id
+        *state = Some(QuicConn {
+            id,
+            endpoint,
+            conn: conn.clone(),
+        });
+        Ok((id, conn))
     }
 
     async fn invalidate(&self, id: u64) {
@@ -129,9 +132,11 @@ impl QuicClient {
         &self,
         timeout: Duration,
     ) -> Result<(quinn::Connection, quinn::Endpoint), DnsError> {
-        let addresses = resolve(&self.destination).await?;
+        let addresses = self.bootstrap.resolve(&self.destination).await?;
+        let budget = (timeout / u32::try_from(addresses.len()).unwrap_or(u32::MAX).max(1))
+            .min(HANDSHAKE_TIMEOUT);
         let mut last = None;
-        for peer in addresses {
+        for &peer in addresses.iter() {
             let local = if peer.is_ipv4() {
                 SocketAddr::from(([0, 0, 0, 0], 0))
             } else {
@@ -164,13 +169,16 @@ impl QuicClient {
                         continue;
                     }
                 };
-            let conn = match tokio::time::timeout(timeout, connecting).await {
+            let conn = match tokio::time::timeout(budget, connecting).await {
                 Ok(Ok(conn)) => conn,
                 Ok(Err(error)) => {
                     last = Some(DnsError::Quic(error.to_string()));
                     continue;
                 }
-                Err(_) => return Err(DnsError::Timeout),
+                Err(_) => {
+                    last = Some(DnsError::Timeout);
+                    continue;
+                }
             };
             let alpn = conn
                 .handshake_data()
@@ -185,19 +193,6 @@ impl QuicClient {
             return Ok((conn, endpoint));
         }
         Err(last.unwrap_or_else(|| DnsError::Quic(String::from("no usable DNS over QUIC address"))))
-    }
-}
-
-async fn resolve(destination: &Destination) -> Result<Vec<SocketAddr>, DnsError> {
-    let port = destination.port.get();
-    match &destination.address {
-        Address::Ipv4(ip) => Ok(vec![SocketAddr::new((*ip).into(), port)]),
-        Address::Ipv6(ip) => Ok(vec![SocketAddr::new((*ip).into(), port)]),
-        Address::Domain(host) => Ok(tokio::net::lookup_host((host.as_str(), port))
-            .await
-            .map_err(DnsError::Io)?
-            .collect()),
-        Address::Unix(_) => Err(DnsError::InvalidNameServer),
     }
 }
 
