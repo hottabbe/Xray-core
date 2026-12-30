@@ -514,7 +514,13 @@ async fn xmc_close_flushes_and_cancel_interrupts_startup() {
             dial.await,
             Err(xrustcore_transport::TransportError::Cancelled)
         ));
-        assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
+        // Cancelling the handshake aborts the TCP connection: the peer may
+        // observe an orderly EOF or a reset if unread handshake bytes remain.
+        match peer.read(&mut [0; 1]).await {
+            Ok(0) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!("unexpected peer result after cancel: {other:?}"),
+        }
     })
     .await
     .unwrap();
