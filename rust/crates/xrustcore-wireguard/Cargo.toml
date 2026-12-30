@@ -1,0 +1,24 @@
+[package]
+name = "xrustcore-wireguard"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base16ct.workspace = true
+base64ct.workspace = true
+blake2 = { workspace = true, features = ["zeroize"] }
+chacha20poly1305 = { workspace = true, features = ["zeroize"] }
+hkdf.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+x25519-dalek.workspace = true
+xrustcore-net.workspace = true
+xrustcore-proto.workspace = true
+xrustcore-util.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true
