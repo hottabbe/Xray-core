@@ -1,0 +1,26 @@
+[package]
+name = "xrustcore-tls"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+getrandom.workspace = true
+ring.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net"] }
+tracing.workspace = true
+xrustcore-utls.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+base16ct = { workspace = true, features = ["alloc"] }
+rcgen.workspace = true
+rustls.workspace = true
+tokio = { workspace = true, features = ["macros", "process", "rt-multi-thread", "time"] }
+tokio-rustls.workspace = true
+
+[lints]
+workspace = true

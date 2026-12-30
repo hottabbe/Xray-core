@@ -1,0 +1,223 @@
+//! RFC 8446 §7.1–7.3. Only the full handshake, without PSK or early data.
+
+use ring::{aead, digest, hkdf, hmac};
+use zeroize::Zeroizing;
+
+use crate::{Error, Result};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u16)]
+pub enum CipherSuite {
+    Aes128GcmSha256 = 0x1301,
+    Aes256GcmSha384 = 0x1302,
+    ChaCha20Poly1305Sha256 = 0x1303,
+}
+
+impl CipherSuite {
+    pub const ALL: [Self; 3] = [
+        Self::Aes128GcmSha256,
+        Self::Aes256GcmSha384,
+        Self::ChaCha20Poly1305Sha256,
+    ];
+
+    fn kdf(self) -> hkdf::Algorithm {
+        match self {
+            Self::Aes256GcmSha384 => hkdf::HKDF_SHA384,
+            _ => hkdf::HKDF_SHA256,
+        }
+    }
+
+    fn hash(self) -> &'static digest::Algorithm {
+        self.kdf().hmac_algorithm().digest_algorithm()
+    }
+
+    fn cipher(self) -> &'static aead::Algorithm {
+        match self {
+            Self::Aes128GcmSha256 => &aead::AES_128_GCM,
+            Self::Aes256GcmSha384 => &aead::AES_256_GCM,
+            Self::ChaCha20Poly1305Sha256 => &aead::CHACHA20_POLY1305,
+        }
+    }
+}
+
+const CRYPTO: Error = Error::Protocol("TLS key derivation failed");
+
+struct Length(usize);
+
+impl hkdf::KeyType for Length {
+    fn len(&self) -> usize {
+        self.0
+    }
+}
+
+struct Secret {
+    suite: CipherSuite,
+    prk: hkdf::Prk,
+}
+
+impl Secret {
+    // All callers use fixed internal labels and at most a SHA-384 digest.
+    fn expand(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<()> {
+        let len = (out.len() as u16).to_be_bytes();
+        let info: &[&[u8]] = &[
+            &len,
+            &[(6 + label.len()) as u8],
+            b"tls13 ",
+            label,
+            &[context.len() as u8],
+            context,
+        ];
+        self.prk
+            .expand(info, Length(out.len()))
+            .and_then(|okm| okm.fill(out))
+            .map_err(|_| CRYPTO)
+    }
+
+    fn derive(&self, label: &[u8], context: &[u8]) -> Result<Self> {
+        let suite = self.suite;
+        let mut bytes = Zeroizing::new([0; 48]);
+        let key = &mut bytes[..suite.hash().output_len()];
+        self.expand(label, context, key)?;
+        Ok(Self {
+            suite,
+            prk: hkdf::Prk::new_less_safe(suite.kdf(), key),
+        })
+    }
+
+    fn extract(&self, ikm: &[u8]) -> Result<Self> {
+        let suite = self.suite;
+        let mut bytes = Zeroizing::new([0; 48]);
+        let key = &mut bytes[..suite.hash().output_len()];
+        self.expand(b"derived", digest::digest(suite.hash(), &[]).as_ref(), key)?;
+        Ok(Self {
+            suite,
+            prk: hkdf::Salt::new(suite.kdf(), key).extract(ikm),
+        })
+    }
+}
+
+pub(crate) struct Handshake {
+    transcript: digest::Context,
+    master: Secret,
+    pub(crate) client: Traffic,
+    pub(crate) server: Traffic,
+}
+
+impl Handshake {
+    pub(crate) fn new(
+        suite: CipherSuite,
+        shared: &[u8],
+        client_hello: &[u8],
+        server_hello: &[u8],
+    ) -> Result<Self> {
+        let mut transcript = digest::Context::new(suite.hash());
+        transcript.update(client_hello);
+        transcript.update(server_hello);
+        let hash = transcript.clone().finish();
+        let zeros = &[0; 48][..suite.hash().output_len()];
+        let early = Secret {
+            suite,
+            prk: hkdf::Salt::new(suite.kdf(), &[]).extract(zeros),
+        };
+        let hs = early.extract(shared)?;
+        Ok(Self {
+            transcript,
+            master: hs.extract(zeros)?,
+            client: Traffic::new(hs.derive(b"c hs traffic", hash.as_ref())?)?,
+            server: Traffic::new(hs.derive(b"s hs traffic", hash.as_ref())?)?,
+        })
+    }
+
+    pub(crate) fn update(&mut self, message: &[u8]) {
+        self.transcript.update(message);
+    }
+
+    pub(crate) fn hash(&self) -> digest::Digest {
+        self.transcript.clone().finish()
+    }
+
+    /// Both application traffic secrets bind through *server* Finished.
+    pub(crate) fn application(self) -> Result<(Traffic, Traffic)> {
+        let hash = self.hash();
+        Ok((
+            Traffic::new(self.master.derive(b"c ap traffic", hash.as_ref())?)?,
+            Traffic::new(self.master.derive(b"s ap traffic", hash.as_ref())?)?,
+        ))
+    }
+}
+
+/// One direction, one epoch. Only the next sequence number can be used.
+pub(crate) struct Traffic {
+    secret: Secret,
+    key: aead::LessSafeKey,
+    iv: [u8; 12],
+    sequence: u64,
+}
+
+impl Traffic {
+    fn new(secret: Secret) -> Result<Self> {
+        let cipher = secret.suite.cipher();
+        let mut bytes = Zeroizing::new([0; 32]);
+        let key = &mut bytes[..cipher.key_len()];
+        secret.expand(b"key", &[], key)?;
+        let key = aead::UnboundKey::new(cipher, key).map_err(|_| CRYPTO)?;
+        let mut iv = [0; 12];
+        secret.expand(b"iv", &[], &mut iv)?;
+        Ok(Self {
+            secret,
+            key: aead::LessSafeKey::new(key),
+            iv,
+            sequence: 0,
+        })
+    }
+
+    pub(crate) fn finished_key(&self) -> Result<hmac::Key> {
+        let suite = self.secret.suite;
+        let mut bytes = Zeroizing::new([0; 48]);
+        let key = &mut bytes[..suite.hash().output_len()];
+        self.secret.expand(b"finished", &[], key)?;
+        Ok(hmac::Key::new(suite.kdf().hmac_algorithm(), key))
+    }
+
+    pub(crate) fn update(&mut self) -> Result<()> {
+        *self = Self::new(self.secret.derive(b"traffic upd", &[])?)?;
+        Ok(())
+    }
+
+    pub(crate) fn needs_update(&self) -> bool {
+        // Stay below the 2^24.5 full-record AES-GCM limit (RFC 8446 §5.5).
+        self.sequence >= 1 << 24
+    }
+
+    pub(crate) fn next(&mut self) -> Result<(&aead::LessSafeKey, aead::Nonce)> {
+        let mut nonce = self.iv;
+        for (byte, seq) in nonce[4..].iter_mut().zip(self.sequence.to_be_bytes()) {
+            *byte ^= seq;
+        }
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or(Error::Protocol("TLS record sequence exhausted"))?;
+        Ok((&self.key, aead::Nonce::assume_unique_for_key(nonce)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sequence_never_wraps_and_update_starts_a_new_epoch() {
+        let mut tx = Handshake::new(CipherSuite::Aes128GcmSha256, &[1; 32], b"c", b"s")
+            .unwrap()
+            .client;
+        let first = tx.iv;
+        tx.sequence = u64::MAX - 1;
+        assert!(tx.needs_update());
+        tx.next().unwrap();
+        assert!(tx.next().is_err());
+        tx.update().unwrap();
+        assert_ne!(tx.iv, first);
+        assert_eq!(tx.sequence, 0);
+    }
+}

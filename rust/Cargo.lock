@@ -3058,6 +3058,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "xrustcore-tls"
+version = "0.1.0"
+dependencies = [
+ "base16ct",
+ "getrandom 0.4.4",
+ "rcgen",
+ "ring",
+ "rustls",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "xrustcore-utls",
+ "zeroize",
+]
+
+[[package]]
 name = "xrustcore-transport"
 version = "0.1.0"
 dependencies = [

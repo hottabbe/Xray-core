@@ -1,0 +1,145 @@
+//! RFC 8446 §5. No read-ahead across records (in particular, key changes).
+
+use ring::aead;
+use std::{
+    io,
+    pin::Pin,
+    task::{Context, Poll, ready},
+};
+use tokio::io::{AsyncRead, ReadBuf};
+
+use crate::{Error, Result, crypto::Traffic};
+
+pub(crate) const CCS: u8 = 20;
+pub(crate) const ALERT: u8 = 21;
+pub(crate) const HANDSHAKE: u8 = 22;
+pub(crate) const APP: u8 = 23;
+pub(crate) const DUMMY_CCS: &[u8] = &[CCS, 3, 3, 0, 1, 1];
+pub(crate) const MAX_PLAIN: usize = 1 << 14;
+const HEADER: usize = 5;
+const TAG: usize = 16;
+const MAX_CIPHER: usize = MAX_PLAIN + 1 + TAG;
+
+pub(crate) fn plain_handshake(data: &[u8]) -> Result<Vec<u8>> {
+    if data.is_empty() || data.len() > MAX_PLAIN {
+        return Err(Error::Protocol("invalid plaintext record length"));
+    }
+    let mut out = vec![HANDSHAKE, 3, 3];
+    out.extend((data.len() as u16).to_be_bytes());
+    out.extend_from_slice(data);
+    Ok(out)
+}
+
+/// Append one record, allowing a flight to be written in one syscall.
+pub(crate) fn seal(tx: &mut Traffic, kind: u8, data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    if data.len() > MAX_PLAIN {
+        return Err(Error::Protocol("TLS record overflow"));
+    }
+    let (key, nonce) = tx.next()?;
+    let [hi, lo] = ((data.len() + 1 + TAG) as u16).to_be_bytes();
+    let header = [APP, 3, 3, hi, lo];
+    out.reserve(HEADER + data.len() + 1 + TAG);
+    out.extend(header);
+    let start = out.len();
+    out.extend_from_slice(data);
+    out.push(kind);
+    let tag = key
+        .seal_in_place_separate_tag(nonce, aead::Aad::from(header), &mut out[start..])
+        .map_err(|_| Error::Protocol("TLS record encryption failed"))?;
+    out.extend_from_slice(tag.as_ref());
+    Ok(())
+}
+
+#[derive(Default)]
+pub(crate) struct Incoming {
+    header: [u8; HEADER],
+    pub(crate) payload: Vec<u8>,
+    header_read: usize,
+    body_read: usize,
+}
+
+fn fill<S: AsyncRead + Unpin>(
+    io: &mut S,
+    cx: &mut Context<'_>,
+    dst: &mut [u8],
+    offset: &mut usize,
+) -> Poll<Result<()>> {
+    while *offset < dst.len() {
+        let mut buf = ReadBuf::new(&mut dst[*offset..]);
+        ready!(Pin::new(&mut *io).poll_read(cx, &mut buf))?;
+        if buf.filled().is_empty() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "TLS connection ended without close_notify",
+            )
+            .into()));
+        }
+        *offset += buf.filled().len();
+    }
+    Poll::Ready(Ok(()))
+}
+
+impl Incoming {
+    pub(crate) fn poll_record<S: AsyncRead + Unpin>(
+        &mut self,
+        io: &mut S,
+        cx: &mut Context<'_>,
+        rx: Option<&mut Traffic>,
+        allow_ccs: bool,
+    ) -> Poll<Result<u8>> {
+        if self.header_read != HEADER {
+            ready!(fill(io, cx, &mut self.header, &mut self.header_read))?;
+            let [kind, major, minor, hi, lo] = self.header;
+            let size = usize::from(u16::from_be_bytes([hi, lo]));
+            let valid = match kind {
+                CCS => allow_ccs && size == 1,
+                APP => rx.is_some() && (TAG + 1..=MAX_CIPHER).contains(&size),
+                HANDSHAKE | ALERT => rx.is_none() && (1..=MAX_PLAIN).contains(&size),
+                _ => false,
+            };
+            if !valid || [major, minor] != [3, 3] {
+                return Poll::Ready(Err(Error::Protocol("invalid TLS record header")));
+            }
+            self.payload.resize(size, 0);
+        }
+        ready!(fill(io, cx, &mut self.payload, &mut self.body_read))?;
+        self.header_read = 0;
+        self.body_read = 0;
+        Poll::Ready(self.decode(rx))
+    }
+
+    fn decode(&mut self, rx: Option<&mut Traffic>) -> Result<u8> {
+        if self.header[0] == CCS {
+            return if self.payload == [1] {
+                Ok(CCS)
+            } else {
+                Err(Error::Protocol("invalid compatibility CCS"))
+            };
+        }
+        let kind = if let Some(keys) = rx {
+            let (key, nonce) = keys.next()?;
+            let inner = key
+                .open_in_place(nonce, aead::Aad::from(self.header), &mut self.payload)
+                .map_err(|_| Error::Protocol("bad TLS record MAC"))?;
+            // REALITY also uses padded, empty application records.
+            let end = inner
+                .iter()
+                .rposition(|&b| b != 0)
+                .ok_or(Error::Protocol("missing inner content type"))?;
+            let kind = inner[end];
+            self.payload.truncate(end);
+            kind
+        } else {
+            self.header[0]
+        };
+        match kind {
+            ALERT => match self.payload.as_slice() {
+                [1 | 2, code] => Err(Error::Alert(*code)),
+                _ => Err(Error::Protocol("invalid TLS alert")),
+            },
+            APP => Ok(APP),
+            HANDSHAKE if !self.payload.is_empty() => Ok(HANDSHAKE),
+            _ => Err(Error::Protocol("unexpected TLS content type")),
+        }
+    }
+}
