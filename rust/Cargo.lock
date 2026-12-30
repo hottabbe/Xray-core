@@ -3062,6 +3062,7 @@ dependencies = [
  "quinn",
  "quinn-proto",
  "rcgen",
+ "regex",
  "ring",
  "rsa",
  "rustix",

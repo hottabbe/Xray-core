@@ -13,6 +13,7 @@ mod registry;
 mod stream;
 pub mod tls;
 mod upgrade;
+pub mod xdrive;
 mod xhttp;
 
 use std::{io, time::Duration};
