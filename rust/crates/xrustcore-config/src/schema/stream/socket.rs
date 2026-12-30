@@ -179,6 +179,9 @@ impl Mask {
             (_, "sudoku") => masks::extra::sudoku(settings),
             (false, "turn") => masks::extra::turn(settings),
             (false, "realm") => masks::extra::realm(settings, platform),
+            (false, "xdns") => masks::tunnels::xdns(settings, platform),
+            (false, "xicmp") => masks::tunnels::xicmp(settings),
+            (true, "xmc") => masks::xmc::build(settings),
             (true, "proxy-protocol") => {
                 #[derive(Deserialize)]
                 struct Proxy {
@@ -290,7 +293,7 @@ impl FinalMask {
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
-struct Quic {
+pub(super) struct Quic {
     congestion: String,
     debug: bool,
     bbr_profile: String,
@@ -339,7 +342,7 @@ fn bandwidth(s: &str) -> Result<u64> {
 }
 
 impl Quic {
-    fn build(self) -> Result<QuicParams> {
+    pub(super) fn build(self) -> Result<QuicParams> {
         let bbr_profile = with_default(&self.bbr_profile, "standard").to_ascii_lowercase();
         if !matches!(
             bbr_profile.as_str(),

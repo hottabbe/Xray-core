@@ -16,6 +16,9 @@ mod stun;
 mod sudoku;
 mod turn;
 mod udp;
+pub mod xdns;
+pub mod xicmp;
+pub mod xmc;
 
 use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 
@@ -30,6 +33,11 @@ use crate::{
 pub use proto::realm::{Config as RealmConfig, PortMapping};
 pub use proto::sudoku::Config as SudokuConfig;
 pub use proto::turn::{Config as TurnConfig, Server as TurnServer};
+pub use proto::xdns::{
+    Config as XdnsConfig, DomainProto as XdnsDomain, ResolverProto as XdnsResolver,
+};
+pub use proto::xicmp::Config as XicmpConfig;
+pub use proto::xmc::{Config as XmcConfig, Padding as XmcPadding, Profile as XmcProfile};
 pub use realm::{PunchMetadata, PunchType};
 pub use sudoku::Sudoku;
 pub use turn::parse_turn_server;
@@ -63,6 +71,7 @@ enum TcpMask {
     Proxy(u32),
     Custom(custom::Handshake),
     Sudoku(Arc<Sudoku>),
+    Xmc(Arc<xmc::Plan>),
 }
 
 impl FinalMask {
@@ -85,6 +94,8 @@ impl FinalMask {
                 TcpMask::Custom(custom::Handshake::new(unpack(m)?)?)
             } else if name == &proto::sudoku::Config::full_name() {
                 TcpMask::Sudoku(Arc::new(Sudoku::new(unpack(m)?)?))
+            } else if name == &proto::xmc::Config::full_name() {
+                TcpMask::Xmc(Arc::new(xmc::Plan::new(unpack(m)?)?))
             } else if name.is_empty() {
                 return Err(UnsupportedSetting("finalmask"));
             } else {
@@ -114,6 +125,7 @@ impl TcpChain {
                 TcpMask::Fragment(plan) => stream = plan.wrap(stream)?,
                 TcpMask::Custom(handshake) => handshake.run(&mut stream, true).await?,
                 TcpMask::Sudoku(plan) => stream = plan.wrap(stream, true)?,
+                TcpMask::Xmc(plan) => stream = plan.client(stream).await?,
             }
         }
         Ok(stream)
@@ -144,6 +156,12 @@ impl TcpChain {
                     TcpMask::Fragment(plan) => stream = plan.wrap(stream)?,
                     TcpMask::Custom(handshake) => handshake.run(&mut stream, false).await?,
                     TcpMask::Sudoku(plan) => stream = plan.wrap(stream, false)?,
+                    TcpMask::Xmc(plan) => {
+                        let Some(next) = plan.server(stream).await? else {
+                            return Ok(None);
+                        };
+                        stream = next;
+                    }
                     TcpMask::Filter(_) | TcpMask::Proxy(_) => {}
                 }
             }
@@ -223,6 +241,9 @@ mod tests {
             proto::sudoku::Config::full_name(),
             proto::turn::Config::full_name(),
             proto::realm::Config::full_name(),
+            proto::xdns::Config::full_name(),
+            proto::xicmp::Config::full_name(),
+            proto::xmc::Config::full_name(),
         ];
         for i in 0..4096 {
             let mut value = vec![0; rng.usize(0..257)];

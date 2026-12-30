@@ -1,6 +1,8 @@
 //! Additional FinalMask settings are decoded only at Build time.
 pub(super) mod custom;
 pub(super) mod extra;
+pub(super) mod tunnels;
+pub(super) mod xmc;
 
 use std::net::IpAddr;
 

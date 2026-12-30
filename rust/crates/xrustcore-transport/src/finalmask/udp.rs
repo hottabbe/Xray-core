@@ -11,7 +11,7 @@ use tokio::{
     sync::{Mutex, mpsc},
     time::Instant,
 };
-use xrustcore_net::{Address, Destination, DialOptions, Network};
+use xrustcore_net::{Address, Destination, DialOptions, ListenOptions, Network};
 use xrustcore_proto::Name;
 
 use super::{
@@ -26,7 +26,7 @@ use super::{
     proto, realm,
     salamander::Gecko,
     sudoku::{MAX_WIRE, Sudoku},
-    turn, unpack,
+    turn, unpack, xdns, xicmp,
 };
 use crate::{DialContext, raw};
 
@@ -46,9 +46,15 @@ pub struct UdpChain {
     hop: Option<Hop>,
     turn: Option<turn::Plan>,
     realm: Option<realm::Plan>,
+    tunnel: Option<TunnelPlan>,
     burst: bool,
     limited: bool,
     wide: bool,
+}
+
+enum TunnelPlan {
+    Dns(xdns::Plan),
+    Icmp(xicmp::Plan),
 }
 
 impl FinalMask {
@@ -62,6 +68,7 @@ impl FinalMask {
         let mut hop = None;
         let mut turn = None;
         let mut realm = None;
+        let mut tunnel = None;
         let mut burst = false;
         let mut gecko = false;
         let mut limited = false;
@@ -120,6 +127,17 @@ impl FinalMask {
                 let noise = Noise::new(unpack(m)?)?;
                 size = size.max(noise.max_size);
                 stages.push(Stage::Noise(noise));
+            } else if name == &proto::xdns::Config::full_name()
+                || name == &proto::xicmp::Config::full_name()
+            {
+                if !rest.is_empty() {
+                    return Err(InvalidMask("XDNS and XICMP require the last UDP position"));
+                }
+                tunnel = Some(if name == &proto::xdns::Config::full_name() {
+                    TunnelPlan::Dns(xdns::Plan::new(unpack(m)?, size)?)
+                } else {
+                    TunnelPlan::Icmp(xicmp::Plan::new(unpack(m)?, size)?)
+                });
             } else if name == &proto::realm::Config::full_name() {
                 if !rest.is_empty() {
                     return Err(UnsupportedSetting(
@@ -151,6 +169,7 @@ impl FinalMask {
             hop,
             turn,
             realm,
+            tunnel,
             burst,
             limited,
             wide,
@@ -182,7 +201,11 @@ impl UdpChain {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.stages.is_empty() && self.hop.is_none() && self.turn.is_none() && self.realm.is_none()
+        self.stages.is_empty()
+            && self.hop.is_none()
+            && self.turn.is_none()
+            && self.realm.is_none()
+            && self.tunnel.is_none()
     }
 
     /// Validate masks that require a client dial before binding a listener.
@@ -347,6 +370,14 @@ impl UdpChain {
             domain_strategy: ctx.resolve_strategy,
             ..DialOptions::default()
         };
+        if let Some(plan) = self.tunnel.take() {
+            let conn = match plan {
+                TunnelPlan::Dns(plan) => plan.dial(&dest, &options).await?,
+                TunnelPlan::Icmp(plan) => plan.dial(&dest)?,
+            };
+            let peer = conn.peer;
+            return Ok(self.attach(Socket::Tunnel(conn), peer));
+        }
         if let Some(plan) = self.realm.take() {
             let (socket, peer, meta) = plan.dial().await?;
             self.stages.push(Stage::Punch(meta));
@@ -371,6 +402,9 @@ impl UdpChain {
     /// Wrap an existing connected socket. Masks which own dial require
     /// [`crate::raw::dial_udp`] instead.
     pub fn wrap_client(self, socket: UdpSocket) -> Result<PacketIo, TransportError> {
+        if self.tunnel.is_some() {
+            return Err(UnsupportedSetting("XDNS and XICMP require dial_udp"));
+        }
         if self.realm.is_some() {
             return Err(UnsupportedSetting("REALM requires dial_udp"));
         }
@@ -384,8 +418,33 @@ impl UdpChain {
         Ok(self.attach(Socket::Fixed(socket), Some(peer)))
     }
 
+    /// XICMP owns its sockets (Go HandleListen); it has no underlying UDP bind.
+    pub async fn listen(
+        mut self,
+        options: &ListenOptions,
+        bind: &Destination,
+    ) -> Result<PacketIo, TransportError> {
+        self.validate_server()?;
+        if bind.network != Network::Udp {
+            return Err(TransportError::UnsupportedNetwork(bind.network));
+        }
+        if let Some(TunnelPlan::Icmp(plan)) =
+            self.tunnel.take_if(|p| matches!(p, TunnelPlan::Icmp(_)))
+        {
+            return Ok(self.attach(Socket::Tunnel(plan.listen()?), None));
+        }
+        self.wrap_server(options.listen_udp(bind).await?)
+    }
+
     pub fn wrap_server(mut self, socket: UdpSocket) -> Result<PacketIo, TransportError> {
         self.validate_server()?;
+        if let Some(plan) = self.tunnel.take() {
+            let conn = match plan {
+                TunnelPlan::Dns(plan) => plan.listen(socket)?,
+                TunnelPlan::Icmp(plan) => plan.listen()?,
+            };
+            return Ok(self.attach(Socket::Tunnel(conn), None));
+        }
         if let Some(plan) = self.realm.take() {
             let listener = plan.listen(socket)?;
             return Ok(self.attach(Socket::Realm(listener), None));
@@ -418,6 +477,80 @@ pub struct PacketIo {
 }
 
 pub(super) type Packet = (Bytes, SocketAddr);
+
+/// DNS resolvers and ICMP echo have no single writable UDP fd. Use a
+/// bounded queue as the readiness boundary for both Tokio and Quinn.
+pub(super) struct Tunnel {
+    pub(super) local: SocketAddr,
+    peer: Option<SocketAddr>,
+    limit: usize,
+    tx: mpsc::Sender<Packet>,
+    pub(super) inbox: Inbox,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Tunnel {
+    pub(super) fn spawn<F, Fut>(
+        local: SocketAddr,
+        peer: Option<SocketAddr>,
+        limit: usize,
+        run: F,
+    ) -> Self
+    where
+        F: FnOnce(mpsc::Receiver<Packet>, mpsc::Sender<Packet>) -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel(256);
+        let (out, inbox) = Inbox::new();
+        let task = tokio::spawn(run(rx, out));
+        Self {
+            local,
+            peer,
+            limit,
+            tx,
+            inbox,
+            task,
+        }
+    }
+
+    fn packet(&self, data: &[u8], peer: Option<SocketAddr>) -> io::Result<Packet> {
+        if data.is_empty() || data.len() > self.limit {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let addr = self.peer.or(peer).ok_or(io::ErrorKind::NotConnected)?;
+        Ok((Bytes::copy_from_slice(data), addr))
+    }
+
+    pub(super) async fn send(&self, data: &[u8], peer: Option<SocketAddr>) -> io::Result<usize> {
+        self.tx
+            .send(self.packet(data, peer)?)
+            .await
+            .map_err(|_| io::ErrorKind::NotConnected)?;
+        Ok(data.len())
+    }
+
+    fn try_send(&self, data: &[u8], peer: SocketAddr) -> io::Result<usize> {
+        self.tx
+            .try_send(self.packet(data, Some(peer))?)
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => io::ErrorKind::WouldBlock,
+                mpsc::error::TrySendError::Closed(_) => io::ErrorKind::NotConnected,
+            })?;
+        Ok(data.len())
+    }
+}
+
+// Both tunnels identify clients by the low half of fd00::/64, port 0.
+pub(super) fn client_addr(id: [u8; 8]) -> SocketAddr {
+    let ip = std::net::Ipv6Addr::from_bits((0xfd_u128 << 120) | u128::from(u64::from_be_bytes(id)));
+    SocketAddr::new(ip.into(), 0)
+}
 
 /// One bounded datagram inbox per consumer of a control/data socket.
 pub(super) struct Inbox(std::sync::Mutex<mpsc::Receiver<Packet>>);
@@ -466,6 +599,14 @@ impl PacketIo {
     }
 
     pub(crate) async fn writable(&self) -> io::Result<()> {
+        if let Socket::Tunnel(c) = &self.socket {
+            return c
+                .tx
+                .reserve()
+                .await
+                .map(drop)
+                .map_err(|_| io::ErrorKind::NotConnected.into());
+        }
         self.socket.physical()?.writable().await
     }
 
@@ -476,6 +617,7 @@ impl PacketIo {
         for bytes in extra.iter().map(|(b, _)| b).chain(std::iter::once(&data)) {
             let sent = match &self.socket {
                 Socket::Turn(c) => c.try_send(bytes)?,
+                Socket::Tunnel(c) => c.try_send(bytes, peer)?,
                 socket if self.peer.is_some() => socket.physical()?.try_send(bytes)?,
                 socket => socket.physical()?.try_send_to(bytes, peer)?,
             };
@@ -496,6 +638,7 @@ impl PacketIo {
             let (n, addr) = match &self.socket {
                 Socket::Turn(c) => ready!(c.inbox.poll_recv(cx, buf))?,
                 Socket::Realm(c) => ready!(c.inbox.poll_recv(cx, buf))?,
+                Socket::Tunnel(c) => ready!(c.inbox.poll_recv(cx, buf))?,
                 socket => {
                     let mut out = ReadBuf::new(buf);
                     let addr = ready!(socket.physical()?.poll_recv_from(cx, &mut out))?;

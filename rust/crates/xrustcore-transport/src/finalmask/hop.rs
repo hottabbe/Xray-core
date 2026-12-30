@@ -170,6 +170,7 @@ pub(super) enum Socket {
     Rotating(watch::Sender<Pair>, DialOptions),
     Turn(super::turn::Conn),
     Realm(super::realm::Listener),
+    Tunnel(super::udp::Tunnel),
 }
 
 impl Socket {
@@ -187,6 +188,7 @@ impl Socket {
             Self::Rotating(pair, _) => pair.borrow().0.local_addr(),
             Self::Turn(c) => Ok(c.local_addr()),
             Self::Realm(c) => c.socket.local_addr(),
+            Self::Tunnel(c) => Ok(c.local),
         }
     }
 
@@ -195,7 +197,7 @@ impl Socket {
             Self::Fixed(s) => Ok(s),
             Self::Turn(c) => Ok(c.socket()),
             Self::Realm(c) => Ok(&c.socket),
-            Self::Rotating(..) => Err(io::ErrorKind::Unsupported.into()),
+            Self::Rotating(..) | Self::Tunnel(_) => Err(io::ErrorKind::Unsupported.into()),
         }
     }
 
@@ -205,6 +207,7 @@ impl Socket {
             (Self::Fixed(s), None) => s.send(data).await,
             (Self::Realm(c), Some(addr)) => c.socket.send_to(data, addr).await,
             (Self::Realm(_), None) => Err(io::ErrorKind::NotConnected.into()),
+            (Self::Tunnel(c), _) => c.send(data, peer).await,
             (Self::Turn(c), _) => loop {
                 c.socket().writable().await?;
                 match c.try_send(data) {
@@ -224,6 +227,7 @@ impl Socket {
             Self::Fixed(s) => return s.recv_from(data).await,
             Self::Turn(c) => return std::future::poll_fn(|cx| c.inbox.poll_recv(cx, data)).await,
             Self::Realm(c) => return std::future::poll_fn(|cx| c.inbox.poll_recv(cx, data)).await,
+            Self::Tunnel(c) => return std::future::poll_fn(|cx| c.inbox.poll_recv(cx, data)).await,
             Self::Rotating(pair, _) => pair.subscribe(),
         };
         loop {

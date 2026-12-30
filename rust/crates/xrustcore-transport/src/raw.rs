@@ -58,7 +58,7 @@ pub async fn listen_udp(ctx: ListenContext) -> Result<PacketIo, TransportError> 
             let masks = ctx.stream_config.finalmask.udp_chain()?;
             masks.validate_server()?;
             let options = socket_options(ctx.stream_config.sockopt.as_ref(),true)?;
-            masks.wrap_server(options.listen_udp(&ctx.bind).await?)
+            masks.listen(&options, &ctx.bind).await
         } => result,
     }
 }

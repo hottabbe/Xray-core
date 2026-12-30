@@ -19,14 +19,14 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 use xrustcore_core::async_trait;
-use xrustcore_net::{Address, Destination, Network};
+use xrustcore_net::{Address, Destination, DialOptions, Network};
 use xrustcore_proto::xray::transport::internet::{QuicParams, tls::Config as TlsConfig};
 use xrustcore_session::CancellationToken;
 
 use crate::{
     DialContext, ListenContext, Listener, MemoryStreamConfig, StreamAddr, TransportError,
     TransportError::{InvalidConfig, UnsupportedSetting},
-    finalmask::UdpChain,
+    finalmask::{PacketIo, UdpChain},
     http_common::Accepted,
     raw, tls,
 };
@@ -302,6 +302,34 @@ impl Setup {
     }
 
     pub(crate) async fn connect(self, ctx: &DialContext) -> Result<Connected, TransportError> {
+        self.connect_with(ctx, |masks, dest| masks.dial(ctx, dest))
+            .await
+    }
+
+    // A resolver uses the base socket dialer. Going through FinalMask::dial
+    // here would let an XDNS resolver recursively start another resolver.
+    pub(crate) async fn connect_resolver(
+        self,
+        ctx: &DialContext,
+        options: &DialOptions,
+    ) -> Result<Connected, TransportError> {
+        self.connect_with(ctx, |masks, dest| async move {
+            if !masks.is_empty() {
+                return Err(InvalidConfig("unexpected resolver masks"));
+            }
+            masks.wrap_client(options.dial_udp(&dest).await?)
+        })
+        .await
+    }
+
+    async fn connect_with<Fut>(
+        self,
+        ctx: &DialContext,
+        open: impl FnOnce(UdpChain, Destination) -> Fut,
+    ) -> Result<Connected, TransportError>
+    where
+        Fut: Future<Output = Result<PacketIo, TransportError>>,
+    {
         let dest = udp(&ctx.destination)?;
         let (tls, name) = tls::Client::h3(ctx, &self.tls).await?;
         let crypto = Arc::new(
@@ -319,7 +347,7 @@ impl Setup {
             // A dedicated UDP socket per destination allows an empty client CID.
             endpoint_config.cid_generator(|| Box::new(RandomConnectionIdGenerator::new(0)));
         }
-        let socket = self.masks.dial(ctx, dest).await?;
+        let socket = open(self.masks, dest).await?;
         let peer = socket.peer_addr()?;
         let local = socket.local_addr()?;
         let endpoint = Endpoint::new_with_abstract_socket(
@@ -354,9 +382,9 @@ impl Setup {
             Profile::Xhttp { .. } => crypto,
         });
         config.migration(false).max_incoming(64);
-        let socket = options.listen_udp(&bind).await?;
+        let socket = self.masks.listen(&options, &bind).await?;
         let local = socket.local_addr()?;
-        let socket = socket::Socket::new(socket::wrap(self.masks.wrap_server(socket)?)?);
+        let socket = socket::Socket::new(socket::wrap(socket)?);
         let endpoint = Endpoint::new_with_abstract_socket(
             Default::default(),
             Some(config.clone()),

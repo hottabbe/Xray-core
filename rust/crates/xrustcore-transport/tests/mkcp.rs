@@ -305,6 +305,43 @@ async fn legacy_header_chain_aes_and_original() {
 }
 
 #[tokio::test]
+async fn mkcp_over_xdns() {
+    use xrustcore_transport::finalmask::{XdnsConfig, XdnsDomain, XdnsResolver};
+    timeout(LIMIT, async {
+        let mut cfg = plain();
+        let mut dns = XdnsConfig {
+            domains: vec![XdnsDomain {
+                name: "loop.test".into(),
+                len_limit: 255,
+                label_limit: 63,
+                edns0: 4096,
+                ..Default::default()
+            }],
+            extra_poll: 1,
+            ..Default::default()
+        };
+        cfg.finalmask.udp = vec![password("test"), TypedMessage::pack(&dns)];
+        let mut listener = listen(cfg.clone()).await;
+        let addr = ip(listener.local_addr());
+        dns.resolvers.push(XdnsResolver {
+            r#type: "udp".into(),
+            addr: addr.to_string(),
+            ..Default::default()
+        });
+        cfg.finalmask.udp[1] = TypedMessage::pack(&dns);
+        let client = TransportRegistry::new()
+            .dial(dial(addr, cfg))
+            .await
+            .unwrap();
+        let server = listener.accept().await.unwrap();
+        echo(client, server, 8193).await;
+        listener.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn mixed_finalmask_chain_around_arq() {
     use xrustcore_proto::xray::transport::internet::finalmask::{noise, salamander, sudoku};
     timeout(LIMIT, async {

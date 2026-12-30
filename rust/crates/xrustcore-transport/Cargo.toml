@@ -7,11 +7,15 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+aes.workspace = true
 blake2.workspace = true
 bytes.workspace = true
 crc32fast.workspace = true
+data-encoding.workspace = true
 fastrand.workspace = true
+flate2.workspace = true
 futures-util = { workspace = true, features = ["std", "sink"] }
+getrandom = { workspace = true, features = ["sys_rng"] }
 h2.workspace = true
 h3.workspace = true
 h3-quinn.workspace = true
@@ -21,12 +25,14 @@ httpdate.workspace = true
 httparse.workspace = true
 hyper = { workspace = true, features = ["client", "server", "http1", "http2"] }
 hyper-util = { workspace = true, features = ["tokio", "server-auto"] }
+idna.workspace = true
 md-5.workspace = true
 percent-encoding.workspace = true
 prost.workspace = true
 quinn.workspace = true
 quinn-proto.workspace = true
 ring.workspace = true
+rsa.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
 rustls-pki-types.workspace = true
@@ -41,6 +47,7 @@ tokio-util = { workspace = true, features = ["io"] }
 webpki-roots.workspace = true
 x509-parser.workspace = true
 xrustcore-core.workspace = true
+xrustcore-dns.workspace = true
 xrustcore-geodata.workspace = true
 xrustcore-net.workspace = true
 xrustcore-proto.workspace = true
@@ -52,9 +59,11 @@ zeroize.workspace = true
 rustix = { workspace = true, features = ["fs"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+nix = { workspace = true, features = ["net", "uio"] }
 socket2 = { workspace = true, features = ["all"] }
 
 [dev-dependencies]
+xrustcore-config.workspace = true
 rcgen.workspace = true
 tempfile = { workspace = true, features = ["getrandom"] }
 tokio = { workspace = true, features = ["test-util"] }

@@ -169,6 +169,41 @@ async fn tls_h3_streams_share_quic_and_allow_half_close() {
 }
 
 #[tokio::test]
+async fn quic_over_xdns() {
+    use xrustcore_transport::finalmask::{XdnsConfig, XdnsDomain, XdnsResolver};
+    timeout(LIMIT, async {
+        let (mut server, mut client) = pair(settings("secret"));
+        let mut dns = XdnsConfig {
+            domains: vec![XdnsDomain {
+                name: "loop.test".into(),
+                len_limit: 255,
+                label_limit: 63,
+                edns0: 4096,
+                ..Default::default()
+            }],
+            extra_poll: 1,
+            ..Default::default()
+        };
+        server.finalmask.udp.push(TypedMessage::pack(&dns));
+        let registry = TransportRegistry::new();
+        let mut listener = registry.listen(bind(server)).await.unwrap();
+        let addr = ip(listener.local_addr());
+        dns.resolvers.push(XdnsResolver {
+            r#type: "udp".into(),
+            addr: addr.to_string(),
+            ..Default::default()
+        });
+        client.finalmask.udp.push(TypedMessage::pack(&dns));
+        let a = registry.dial(dial(addr, client)).await.unwrap();
+        let b = listener.accept().await.unwrap();
+        echo(a, b, 4097).await;
+        listener.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn quic_over_salamander_gecko_and_sudoku() {
     use xrustcore_proto::xray::transport::internet::finalmask::{salamander, sudoku};
     timeout(LIMIT, async {

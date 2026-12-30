@@ -51,8 +51,8 @@ impl StreamListener for Mkcp {
                 } else {
                     None
                 };
-                let socket = options.listen_udp(&bind).await?;
-                Ok::<_, TransportError>((Endpoint::new(masks.wrap_server(socket)?, settings)?, server))
+                let socket = masks.listen(&options, &bind).await?;
+                Ok::<_, TransportError>((Endpoint::new(socket, settings)?, server))
             } => result?,
         };
         let address = StreamAddr::Ip(endpoint.local);

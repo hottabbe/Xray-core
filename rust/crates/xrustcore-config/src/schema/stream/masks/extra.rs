@@ -59,7 +59,7 @@ pub(in super::super) fn sudoku(settings: &Value) -> Result<TypedMessage> {
     }))
 }
 
-fn endpoint(raw: &str, default: u16) -> Result<(&str, u16)> {
+pub(super) fn endpoint(raw: &str, default: u16) -> Result<(&str, u16)> {
     let (host, port) = match split_host_port(raw) {
         Some((host, port)) => (
             host,
