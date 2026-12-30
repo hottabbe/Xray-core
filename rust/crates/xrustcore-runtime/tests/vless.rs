@@ -42,6 +42,8 @@ mod hysteria;
 mod mkcp;
 #[path = "vless/mux.rs"]
 mod mux;
+#[path = "vless/reverse.rs"]
+mod reverse;
 #[path = "vless/sniffing.rs"]
 mod sniffing;
 #[path = "vless/xhttp.rs"]

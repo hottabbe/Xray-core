@@ -181,7 +181,7 @@ impl SessionEntry {
         self.cancel.cancel();
     }
 
-    fn swap_end_queued(&self, value: bool) -> bool {
+    pub(super) fn swap_end_queued(&self, value: bool) -> bool {
         self.end_queued.swap(value, Ordering::AcqRel)
     }
 }
@@ -540,14 +540,6 @@ impl CarrierInner {
         }
     }
 
-    pub(super) async fn send_keep_data(&self, id: u16, payload: &[u8]) -> Result<(), ReverseError> {
-        if payload.is_empty() {
-            return Ok(());
-        }
-        let frame = encode_keep_frame(id, payload)?;
-        self.send_frame_bytes(frame).await
-    }
-
     pub(super) async fn send_end_frame(&self, id: u16, failed: bool) -> Result<(), ReverseError> {
         let frame = encode_end_frame(id, failed)?;
         self.send_frame_bytes(frame).await
@@ -705,11 +697,14 @@ pub(super) async fn run_writer<S: AsyncWrite + Unpin>(
         let Some(bytes) = message else {
             break;
         };
-        let result = async {
-            writer.write_all(&bytes).await?;
-            writer.flush().await
-        }
-        .await;
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            result = async {
+                writer.write_all(&bytes).await?;
+                writer.flush().await
+            } => result,
+        };
         if let Err(error) = result {
             inner.fail(CloseReason::Io(error.to_string()));
             break;
@@ -875,7 +870,7 @@ pub struct ReverseSessionStream {
 }
 
 impl ReverseSessionStream {
-    fn new(
+    pub(super) fn new(
         id: u16,
         carrier: Arc<CarrierInner>,
         entry: Arc<SessionEntry>,

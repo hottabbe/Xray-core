@@ -11,9 +11,9 @@ use std::{
 
 use async_trait::async_trait;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, split},
+    io::{AsyncRead, AsyncWriteExt, copy, split},
     sync::mpsc,
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
 };
 use xrustcore_mux::{CancellationToken, FrameEndpoints, FrameOption, SessionStatus};
 use xrustcore_net::{Address, Destination, Network};
@@ -24,8 +24,8 @@ use super::{
     INTERNAL_DOMAIN, ReverseError,
     control::{control_is_active, decode_control},
     mux::{
-        CarrierConfig, CarrierInner, CarrierRole, CloseReason, InboundChunk, MAX_PAYLOAD,
-        OwnedFrame, SessionEntry, SessionKind, StreamFailure, read_frame_async, run_idle,
+        CarrierConfig, CarrierInner, CarrierRole, CloseReason, InboundChunk, OwnedFrame,
+        ReverseSessionStream, SessionEntry, SessionKind, StreamFailure, read_frame_async, run_idle,
         run_writer,
     },
 };
@@ -63,6 +63,17 @@ pub struct ReverseRequest {
 pub trait IntranetDispatcher: Send + Sync {
     /// Opens a stream to the requested local target.
     async fn dispatch(&self, request: ReverseRequest) -> Result<BoxStream, ProxyError>;
+
+    /// Opens a target stream, optionally inspecting the logical uplink first.
+    /// Implementations append all consumed bytes to `prefix` for replay.
+    async fn dispatch_with_payload(
+        &self,
+        request: ReverseRequest,
+        _uplink: &mut (dyn AsyncRead + Unpin + Send),
+        _prefix: &mut Vec<u8>,
+    ) -> Result<BoxStream, ProxyError> {
+        self.dispatch(request).await
+    }
 }
 
 /// Dispatches intranet sessions through an existing [`Connector`].
@@ -255,6 +266,7 @@ struct IntranetCarrier {
     /// 0 = ACTIVE, 1 = DRAIN (from the public endpoint's Control stream).
     state: Arc<AtomicU8>,
     tasks: Vec<JoinHandle<()>>,
+    reader: JoinHandle<()>,
 }
 
 impl IntranetCarrier {
@@ -282,6 +294,7 @@ impl IntranetCarrier {
         for task in self.tasks {
             let _ = task.await;
         }
+        let _ = self.reader.await;
     }
 }
 
@@ -534,14 +547,14 @@ async fn open_intranet_carrier(
         write_rx,
         Arc::clone(&inner),
     )));
-    tasks.push(tokio::spawn(run_server_reader(
+    let reader = tokio::spawn(run_server_reader(
         read_half,
         Arc::clone(&inner),
         Arc::clone(&state),
         dispatcher,
         config.tag.clone(),
         config.dispatch_timeout,
-    )));
+    ));
     if let Some(timeout) = idle_timeout {
         tasks.push(tokio::spawn(run_idle(Arc::clone(&inner), timeout)));
     }
@@ -549,6 +562,7 @@ async fn open_intranet_carrier(
         inner,
         state,
         tasks,
+        reader,
     })
 }
 
@@ -573,7 +587,10 @@ async fn run_server_reader<S: tokio::io::AsyncRead + Unpin>(
     dispatch_timeout: Option<Duration>,
 ) {
     let cancel = inner.cancel.clone();
+    let mut sessions = JoinSet::new();
     loop {
+        // Reap between frames: cancelling a partial frame read loses its prefix.
+        while sessions.try_join_next().is_some() {}
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
@@ -582,9 +599,16 @@ async fn run_server_reader<S: tokio::io::AsyncRead + Unpin>(
         match result {
             Ok(Some(frame)) => {
                 inner.touch_activity();
-                if let Err(error) =
-                    handle_server_frame(&inner, &state, frame, &dispatcher, &tag, dispatch_timeout)
-                        .await
+                if let Err(error) = handle_server_frame(
+                    &inner,
+                    &state,
+                    frame,
+                    &dispatcher,
+                    &tag,
+                    dispatch_timeout,
+                    &mut sessions,
+                )
+                .await
                 {
                     inner.fail(CloseReason::Protocol(error.to_string()));
                     break;
@@ -604,6 +628,7 @@ async fn run_server_reader<S: tokio::io::AsyncRead + Unpin>(
             }
         }
     }
+    sessions.shutdown().await;
 }
 
 async fn handle_server_frame(
@@ -613,6 +638,7 @@ async fn handle_server_frame(
     dispatcher: &Arc<dyn IntranetDispatcher>,
     tag: &str,
     dispatch_timeout: Option<Duration>,
+    sessions: &mut JoinSet<()>,
 ) -> Result<(), ReverseError> {
     let OwnedFrame { metadata, payload } = frame;
     match metadata.status {
@@ -672,7 +698,7 @@ async fn handle_server_frame(
             let task_inner = Arc::clone(inner);
             let task_entry = Arc::clone(&entry);
             let task_dispatcher = Arc::clone(dispatcher);
-            tokio::spawn(async move {
+            sessions.spawn(async move {
                 run_intranet_session(
                     task_inner,
                     task_entry,
@@ -726,6 +752,7 @@ async fn handle_server_frame(
         }
         SessionStatus::End => {
             if let Some(entry) = inner.take_session(metadata.session_id) {
+                entry.swap_end_queued(true);
                 if metadata.option.contains(FrameOption::ERROR) {
                     entry.set_remote_error(StreamFailure::new(
                         std::io::ErrorKind::ConnectionReset,
@@ -752,13 +779,15 @@ fn apply_control_message(state: &Arc<AtomicU8>, data: &[u8]) -> Result<(), Rever
 async fn run_intranet_session(
     inner: Arc<CarrierInner>,
     entry: Arc<SessionEntry>,
-    mut rx: mpsc::Receiver<InboundChunk>,
+    rx: mpsc::Receiver<InboundChunk>,
     request: ReverseRequest,
     dispatcher: Arc<dyn IntranetDispatcher>,
     dispatch_timeout: Option<Duration>,
 ) {
     let id = entry.id;
-    let dispatch_future = dispatcher.dispatch(request);
+    let mut session = ReverseSessionStream::new(id, inner.clone(), entry.clone(), rx);
+    let mut prefix = Vec::new();
+    let dispatch_future = dispatcher.dispatch_with_payload(request, &mut session, &mut prefix);
     let connected = tokio::select! {
         biased;
         _ = entry.cancel.cancelled() => None,
@@ -774,59 +803,29 @@ async fn run_intranet_session(
         } => Some(result),
     };
     let stream = match connected {
-        None => {
-            inner.remove_session(id, &entry);
-            entry.cancel.cancel();
-            return;
-        }
+        None => return,
         Some(Ok(stream)) => stream,
         Some(Err(_)) => {
-            let _ = inner.send_end_frame(id, true).await;
-            inner.remove_session(id, &entry);
-            entry.cancel.cancel();
+            if !entry.swap_end_queued(true) {
+                let _ = inner.send_end_frame(id, true).await;
+            }
             return;
         }
     };
     let (mut target_read, mut target_write) = split(stream);
-    let mut buffer = vec![0u8; MAX_PAYLOAD];
-    loop {
-        tokio::select! {
-            biased;
-            _ = entry.cancel.cancelled() => break,
-            _ = inner.cancel.cancelled() => break,
-            chunk = rx.recv() => match chunk {
-                Some(chunk) => {
-                    if target_write.write_all(&chunk.data).await.is_err() {
-                        let _ = inner.send_end_frame(id, true).await;
-                        break;
-                    }
-                    if target_write.flush().await.is_err() {
-                        let _ = inner.send_end_frame(id, true).await;
-                        break;
-                    }
-                }
-                None => break,
-            },
-            result = target_read.read(&mut buffer) => match result {
-                Ok(0) => {
-                    let _ = inner.send_end_frame(id, false).await;
-                    break;
-                }
-                Ok(read) => {
-                    if inner.send_keep_data(id, &buffer[..read]).await.is_err() {
-                        break;
-                    }
-                }
-                Err(_) => {
-                    let _ = inner.send_end_frame(id, true).await;
-                    break;
-                }
-            }
-        }
+    let (mut uplink, mut downlink) = split(session);
+    let result = tokio::select! {
+        biased;
+        _ = entry.cancel.cancelled() => return,
+        result = async {
+            target_write.write_all(&prefix).await?;
+            copy(&mut uplink, &mut target_write).await
+        } => result,
+        result = copy(&mut target_read, &mut downlink) => result,
+    };
+    if !entry.swap_end_queued(true) {
+        let _ = inner.send_end_frame(id, result.is_err()).await;
     }
-    inner.remove_session(id, &entry);
-    entry.close_inbound();
-    entry.cancel.cancel();
 }
 
 async fn run_intranet(
@@ -837,6 +836,8 @@ async fn run_intranet(
     stats: Arc<IntranetStats>,
 ) -> Result<(), ProxyError> {
     config.validate()?;
+    let cancel = cancel.child_token();
+    let _cancel_on_drop = cancel.clone().drop_guard();
     let interval = if config.worker_interval.is_zero() {
         Duration::from_millis(1)
     } else {

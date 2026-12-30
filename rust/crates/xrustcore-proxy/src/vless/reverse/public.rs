@@ -342,6 +342,7 @@ impl PublicPortal {
             &config.carrier_config(),
             Some(self.cancel.child_token()),
         );
+        let _cancel_on_drop = carrier.cancel.clone().drop_guard();
 
         let initial_control = match random_control(ControlState::Active) {
             Ok(message) => encode_control(&message),

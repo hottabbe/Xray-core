@@ -145,6 +145,33 @@ impl<'a> Settings<'a> {
             .transpose()
             .context("failed to build sniffing config")
     }
+
+    fn reject_non_vless_reverse(self) -> Result<()> {
+        let nested_reverse = ["users", "clients"]
+            .into_iter()
+            .filter_map(|key| self.field(key).and_then(Value::as_array))
+            .flatten()
+            .filter_map(Value::as_object)
+            .any(|user| {
+                user.iter()
+                    .any(|(key, value)| key.eq_ignore_ascii_case("reverse") && !value.is_null())
+            });
+        if self.field("reverse").is_some() || nested_reverse {
+            return Err(invalid("reverse requires VLESS"));
+        }
+        Ok(())
+    }
+
+    fn reject_unknown(self, section: &str, allowed: &[&str]) -> Result<()> {
+        if let Some(fields) = self.raw.as_object() {
+            for key in fields.keys() {
+                if !allowed.iter().any(|name| key.eq_ignore_ascii_case(name)) {
+                    return Err(invalid(format!("unsupported {section} field {key:?}")));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn unknown(direction: &str, protocol: &str) -> ConfigError {
@@ -165,6 +192,13 @@ pub(super) fn inbound(
     let s = Settings::new(&raw, env, platform).context(format_args!(
         "failed to load inbound detour config for protocol {protocol}"
     ))?;
+    if protocol.eq_ignore_ascii_case("vless") {
+        if s.field("reverse").is_some() {
+            return Err(invalid("VLESS inbound reverse belongs in users or clients"));
+        }
+    } else {
+        s.reject_non_vless_reverse()?;
+    }
     let xdrive = receiver
         .stream_settings
         .as_ref()
@@ -205,6 +239,9 @@ pub(super) fn outbound(
         .as_ref()
         .is_some_and(|s| s.protocol_name == "xdrive");
     let id = protocol.to_ascii_lowercase();
+    if id != "vless" {
+        s.reject_non_vless_reverse()?;
+    }
     let handler = format!("failed to build outbound handler for protocol {protocol}");
     let legacy = match id.as_str() {
         "vless" => Some(("VLESS", "vnext")),

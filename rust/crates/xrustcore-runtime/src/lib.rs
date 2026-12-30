@@ -12,6 +12,7 @@ mod management;
 mod metrics;
 mod mux_pool;
 mod observatory;
+mod reverse;
 mod routing;
 pub mod sniff;
 mod stats;

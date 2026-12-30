@@ -18,7 +18,7 @@ use xrustcore_apps::{
 };
 use xrustcore_core::{CancellationToken, async_trait};
 use xrustcore_dns::{DnsClient, DomainStrategy as Query};
-use xrustcore_mux::{BoxStream as MuxBoxStream, MuxOptions};
+use xrustcore_mux::{BoxStream as MuxBoxStream, FrameEndpoints, MuxOptions};
 use xrustcore_net::{Address, Destination, DialOptions, Network, Port};
 use xrustcore_proto::{
     Name,
@@ -48,6 +48,7 @@ use xrustcore_proxy::{
         connect_vless,
         encryption::{Client, EncryptionError},
         mux::connect_vless_mux_optimistic,
+        reverse::{INTERNAL_DOMAIN, PublicPortal},
     },
     vmess::{
         OptimisticVmessMuxClient, VmessClientConfig, VmessStream, connect_vmess_optimistic,
@@ -65,6 +66,7 @@ use crate::{
     dns_outbound::DnsOutbound,
     log::RuntimeLogger,
     mux_pool::Multiplex,
+    reverse::ReverseWorker,
     routing::RoutingState,
     sniff::{Sniffed, Sniffing, inspect_tcp, sniff_udp},
     stats::Traffic,
@@ -78,7 +80,9 @@ pub(crate) enum OutboundHandler {
         port: Port,
         strategy: DomainStrategy,
         stream: Arc<MemoryStreamConfig>,
+        allow_reverse: bool,
     },
+    ReversePortal(Arc<PublicPortal>),
     Vless(Box<VlessOutbound>),
     Vmess(Box<VmessOutbound>),
     Trojan(Box<TrojanOutbound>),
@@ -438,6 +442,7 @@ pub(crate) struct VlessOutbound {
     pub(crate) client: VlessClientConfig,
     pub(crate) encryption: Option<Client>,
     pub(crate) mux: Option<Multiplex<MuxBoxStream>>,
+    pub(crate) reverse: Option<Box<ReverseWorker>>,
 }
 
 impl VlessOutbound {
@@ -600,6 +605,26 @@ impl Dispatcher {
     async fn dial_transport(&self, mut ctx: DialContext) -> Result<BoxStream, ProxyError> {
         ctx.timeout = self.dial_timeout;
         Ok(self.transports.dial(ctx).await.map_err(io::Error::other)?)
+    }
+
+    pub(crate) fn reverse_workers(&self) -> impl Iterator<Item = (&VlessOutbound, &ReverseWorker)> {
+        self.outbounds
+            .iter()
+            .filter_map(|outbound| match &outbound.handler {
+                OutboundHandler::Vless(vless) => vless
+                    .reverse
+                    .as_deref()
+                    .map(|reverse| (vless.as_ref(), reverse)),
+                _ => None,
+            })
+    }
+
+    pub(crate) fn close_reverse_portals(&self) {
+        for outbound in &self.outbounds {
+            if let OutboundHandler::ReversePortal(portal) = &outbound.handler {
+                portal.close();
+            }
+        }
     }
 
     pub(crate) async fn shutdown(&self) {
@@ -816,7 +841,13 @@ impl RoutedConnector {
                 port,
                 strategy,
                 stream,
+                allow_reverse,
             } => {
+                if self.inbound.name == "vless-reverse" && !allow_reverse {
+                    let reason = "Freedom requires an explicit firewall allow for VLESS reverse";
+                    self.log(original, outbound, AccessStatus::Rejected, Some(reason));
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason).into());
+                }
                 // Go Freedom TCP uses the configured transport to dial the target itself.
                 self.log(original, outbound, AccessStatus::Accepted, None);
                 if let Some(address) = address {
@@ -827,6 +858,34 @@ impl RoutedConnector {
                 }
                 self.connect_stream(stream.clone(), target, *strategy)
                     .await?
+            }
+            OutboundHandler::ReversePortal(portal) => {
+                if matches!(&target.address, Address::Domain(domain) if domain == INTERNAL_DOMAIN) {
+                    return Err(ProxyError::Unsupported("VLESS reverse control destination"));
+                }
+                let endpoints = self.inbound.source.as_ref().map(|source| FrameEndpoints {
+                    source: Some(source.clone()),
+                    local: self.inbound.local.clone(),
+                });
+                match portal.open_stream(target, endpoints).await {
+                    Ok(inner) => {
+                        self.log(original, outbound, AccessStatus::Accepted, None);
+                        Box::new(ProxyOutboundStream {
+                            inner,
+                            peer: None,
+                            local: None,
+                        })
+                    }
+                    Err(error) => {
+                        self.log(
+                            original,
+                            outbound,
+                            AccessStatus::Rejected,
+                            Some(&error.to_string()),
+                        );
+                        return Err(error);
+                    }
+                }
             }
             OutboundHandler::Dns(dns) => {
                 self.log(original, outbound, AccessStatus::Accepted, None);
@@ -1027,6 +1086,9 @@ impl RoutedConnector {
                     Err(ProxyError::Unsupported("management API UDP"))
                 }
                 OutboundHandler::Metrics(_) => Err(ProxyError::Unsupported("metrics UDP")),
+                OutboundHandler::ReversePortal(_) => {
+                    Err(ProxyError::Unsupported("VLESS reverse UDP"))
+                }
                 OutboundHandler::Blackhole => {
                     self.log_from(
                         &inbound,
@@ -1042,6 +1104,7 @@ impl RoutedConnector {
                     port,
                     strategy,
                     stream,
+                    ..
                 } => {
                     self.log_from(&inbound, &original, outbound, AccessStatus::Accepted, None);
                     if let Some(address) = address {

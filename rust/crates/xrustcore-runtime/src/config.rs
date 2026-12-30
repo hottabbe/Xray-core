@@ -48,6 +48,7 @@ use xrustcore_proxy::{
         VlessClientConfig, VlessServerConfig, VlessUser,
         encryption::{Client, EncryptionConfig, Server},
         fallback::FallbackTable,
+        reverse::{IntranetConfig, PublicConfig, PublicPortal},
     },
     vmess::{VmessClientConfig, VmessServerConfig},
 };
@@ -72,7 +73,9 @@ use crate::{
     metrics::{Metrics, MetricsConfig},
     mux_pool::{Multiplex, MuxPool},
     observatory::{DEFAULT_TIMEOUT, ProbeConfig, ProbeTarget},
+    reverse::ReverseWorker,
     routing,
+    sniff::Sniffing,
     stats::Traffic,
 };
 
@@ -100,6 +103,7 @@ impl RuntimeConfig {
             .and_then(|system| system.stats)
             .unwrap_or_default();
         let mut geo = GeoAssets::new(env);
+        let mut portals = HashMap::new();
         let mut inbounds = Vec::new();
         let mut inbound_tags = HashSet::new();
         for inbound in &config.inbound {
@@ -116,6 +120,7 @@ impl RuntimeConfig {
                     stats.as_deref(),
                     &system,
                     &mut geo,
+                    &mut portals,
                 )
             })?;
             inbounds.push(Arc::new(config));
@@ -179,6 +184,21 @@ impl RuntimeConfig {
             return Err(RuntimeError::Config(
                 "proxy inbounds require at least one outbound".into(),
             ));
+        }
+        let mut portals: Vec<_> = portals.into_iter().collect();
+        portals.sort_by(|(left, _), (right, _)| left.cmp(right));
+        for (tag, portal) in portals {
+            if outbound_tags.insert(tag.clone(), outbounds.len()).is_some() {
+                return Err(RuntimeError::Config(format!(
+                    "VLESS reverse portal conflicts with outbound {tag:?}"
+                )));
+            }
+            ordered_tags.push(tag.clone());
+            outbounds.push(Outbound {
+                traffic: Traffic::outbound(stats.as_deref(), &tag, &system),
+                tag,
+                handler: OutboundHandler::ReversePortal(portal),
+            });
         }
         let dns = scoped("application", "xray.app.dns.Config", || {
             dns::build(apps.dns.unwrap_or_default(), &mut geo)
@@ -448,6 +468,7 @@ fn parse_inbound(
     stats: Option<&StatsRegistry>,
     system: &Stats,
     geo: &mut GeoAssets<'_>,
+    portals: &mut HashMap<String, Arc<PublicPortal>>,
 ) -> SettingsResult<InboundConfig> {
     let settings = inbound
         .proxy_settings
@@ -499,7 +520,9 @@ fn parse_inbound(
             }
             Protocol::Http(server)
         }
-        "xray.proxy.vless.inbound.Config" => parse_vless_inbound(settings.unpack()?, policy)?,
+        "xray.proxy.vless.inbound.Config" => {
+            parse_vless_inbound(settings.unpack()?, policy, portals)?
+        }
         "xray.proxy.vmess.inbound.Config" => {
             let mut server =
                 VmessServerConfig::try_from(settings.unpack::<vmess::inbound::Config>()?)?;
@@ -583,8 +606,7 @@ fn parse_inbound(
     if receiver.receive_original_destination {
         return Err("unsupported original destination capture".into());
     }
-    let sniffing =
-        crate::sniff::Sniffing::build(receiver.sniffing_settings.unwrap_or_default(), geo)?;
+    let sniffing = Sniffing::build(receiver.sniffing_settings.unwrap_or_default(), geo)?;
     let address = match receiver.listen {
         None => Address::Ipv4(Ipv4Addr::UNSPECIFIED),
         Some(IpOrDomain {
@@ -798,7 +820,7 @@ fn parse_outbound(
             parse_proxy_outbound(settings, socket_strategy, stream, policy)?
         }
         "xray.proxy.vless.outbound.Config" => {
-            parse_vless_outbound(settings.unpack()?, socket_strategy, stream, policy)?
+            parse_vless_outbound(settings.unpack()?, socket_strategy, stream, policy, geo)?
         }
         "xray.proxy.vmess.outbound.Config" => {
             let mut config = settings.unpack::<vmess::outbound::Config>()?;
@@ -958,8 +980,13 @@ fn parse_freedom(
         return Err("unsupported Freedom fragment or noises".into());
     }
     let strategy = DomainStrategy::try_from(socket_strategy.unwrap_or(config.domain_strategy))?;
+    let allow_reverse = matches!(config.firewall.as_slice(), [rule]
+    if rule == &freedom::FirewallConfig {
+        action: freedom::RuleAction::Allow.into(),
+        ..Default::default()
+    });
     Ok(match config.firewall.as_slice() {
-        [] => {
+        rules if rules.is_empty() || allow_reverse => {
             let mut address = None;
             let mut port = Port::default();
             if let Some(override_) = config.destination_override {
@@ -981,6 +1008,7 @@ fn parse_freedom(
                 port,
                 strategy,
                 stream: Arc::new(stream),
+                allow_reverse,
             }
         }
         [rule]
@@ -1000,7 +1028,7 @@ fn parse_freedom(
             OutboundHandler::Blackhole
         }
         _ => return Err(
-            "unsupported Freedom firewall or blackhole response (only immediate drop is supported)"
+            "unsupported Freedom firewall or blackhole response (only unconditional allow or immediate drop is supported)"
                 .into(),
         ),
     })
@@ -1009,6 +1037,7 @@ fn parse_freedom(
 fn parse_vless_inbound(
     config: vless::inbound::Config,
     policy: Option<&app::policy::Config>,
+    portals: &mut HashMap<String, Arc<PublicPortal>>,
 ) -> SettingsResult<Protocol> {
     if !config.fallbacks.is_empty() && !matches!(config.decryption.as_str(), "" | "none") {
         return Err(
@@ -1019,6 +1048,7 @@ fn parse_vless_inbound(
     let decryption = EncryptionConfig::from_inbound(&config)?
         .map(Server::new)
         .transpose()?;
+    let mut inbound_portals = HashMap::new();
     let users = config
         .users
         .into_iter()
@@ -1027,10 +1057,23 @@ fn parse_vless_inbound(
             if !matches!(account.encryption.as_str(), "" | "none") {
                 return Err("VLESS encryption belongs to inbound decryption, not to a user".into());
             }
-            parse_vless_user(user, &account)
+            let mut user = parse_vless_user(user, &account)?;
+            if let Some(reverse) = &account.reverse {
+                let public = PublicConfig::from_proto(reverse)?;
+                if decryption.is_some() || !fallbacks.is_empty() {
+                    return Err("VLESS reverse does not support decryption or fallbacks".into());
+                }
+                user = user.with_reverse_tag(&reverse.tag);
+                let portal = portals
+                    .entry(reverse.tag.clone())
+                    .or_insert_with(|| Arc::new(PublicPortal::new(public)));
+                inbound_portals.insert(reverse.tag.clone(), portal.clone());
+            }
+            Ok(user)
         })
         .collect::<SettingsResult<Vec<_>>>()?;
     let mut server = VlessServerConfig::new(users);
+    server.reverse_portals = inbound_portals;
     // The inbound handshake starts before the user is known (Go uses level 0).
     if let Some(timeout) = handshake(policy, 0) {
         server.handshake_timeout = timeout;
@@ -1051,6 +1094,7 @@ fn parse_vless_outbound(
     socket_strategy: Option<i32>,
     stream: MemoryStreamConfig,
     policy: Option<&app::policy::Config>,
+    geo: &mut GeoAssets<'_>,
 ) -> SettingsResult<OutboundHandler> {
     let mux = config.multiplex.map(parse_multiplex).transpose()?;
     let server = config.vnext.ok_or("missing VLESS server (vnext)")?;
@@ -1062,6 +1106,9 @@ fn parse_vless_outbound(
     let user = server.user.ok_or("missing VLESS server user")?;
     let account = vless_account(&user)?;
     let user = parse_vless_user(user, &account)?;
+    if account.reverse.is_some() && !matches!(account.encryption.as_str(), "" | "none") {
+        return Err("VLESS reverse does not support encryption".into());
+    }
     let encryption = EncryptionConfig::from_account(&account)?
         .map(Client::new)
         .transpose()?;
@@ -1072,13 +1119,34 @@ fn parse_vless_outbound(
     if let Some(timeout) = handshake(policy, client.user.level) {
         client.handshake_timeout = timeout;
     }
+    let server = Destination::new(Network::Tcp, address, port)?;
+    let reverse = account
+        .reverse
+        .as_ref()
+        .map(|settings| -> SettingsResult<_> {
+            let mut config = IntranetConfig::from_proto(settings, server.clone(), client.clone())?;
+            config.validate()?;
+            config.dispatch_timeout = Some(client.handshake_timeout);
+            let sniffing = config
+                .sniffing
+                .take()
+                .map(|sniffing| Sniffing::build(sniffing, geo))
+                .transpose()?
+                .unwrap_or_default();
+            Ok(Box::new(ReverseWorker {
+                config,
+                sniffing: Arc::new(sniffing),
+            }))
+        })
+        .transpose()?;
     Ok(OutboundHandler::Vless(Box::new(VlessOutbound {
-        server: Destination::new(Network::Tcp, address, port)?,
+        server,
         strategy: DomainStrategy::try_from(socket_strategy.unwrap_or_default())?,
         stream: Arc::new(stream),
         client,
         encryption,
         mux,
+        reverse,
     })))
 }
 
@@ -1123,10 +1191,10 @@ fn vless_account(user: &User) -> SettingsResult<vless::Account> {
 
 fn parse_vless_user(user: User, account: &vless::Account) -> SettingsResult<VlessUser> {
     if !account.flow.is_empty() {
+        if account.reverse.is_some() {
+            return Err("VLESS reverse does not support flow".into());
+        }
         return Err(format!("unsupported VLESS flow {:?}", account.flow).into());
-    }
-    if account.reverse.is_some() {
-        return Err("unsupported VLESS reverse".into());
     }
     if account.testpre != 0 {
         return Err("unsupported VLESS testpre".into());

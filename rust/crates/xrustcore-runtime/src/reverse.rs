@@ -1,0 +1,104 @@
+use std::sync::Arc;
+
+use tokio::io::AsyncRead;
+use xrustcore_core::{CancellationToken, async_trait};
+use xrustcore_net::Destination;
+use xrustcore_proto::xray::transport::internet::DomainStrategy;
+use xrustcore_proxy::{
+    BoxStream, Connector, ProxyError,
+    vless::reverse::{IntranetConfig, IntranetDispatcher, IntranetWorker, ReverseRequest},
+};
+use xrustcore_session::Inbound;
+use xrustcore_transport::MemoryStreamConfig;
+
+use crate::{
+    dispatch::{Dispatcher, RoutedConnector},
+    log::RuntimeLogger,
+    sniff::Sniffing,
+};
+
+pub(crate) struct ReverseWorker {
+    pub(crate) config: IntranetConfig,
+    pub(crate) sniffing: Arc<Sniffing>,
+}
+
+impl ReverseWorker {
+    pub(crate) fn build(
+        &self,
+        dispatcher: Arc<Dispatcher>,
+        logger: Arc<RuntimeLogger>,
+        stream: Arc<MemoryStreamConfig>,
+        strategy: DomainStrategy,
+        cancel: CancellationToken,
+    ) -> IntranetWorker {
+        let connector = RoutedConnector {
+            dispatcher,
+            logger,
+            cancel,
+            sniffing: self.sniffing.clone(),
+            user_email: self.config.client.user.email.clone(),
+            inbound: Inbound {
+                name: "vless-reverse".into(),
+                ..Inbound::default()
+            },
+        };
+        let carrier = Arc::new(CarrierConnector {
+            connector: connector.clone(),
+            stream,
+            strategy,
+        });
+        IntranetWorker::new(
+            carrier,
+            Arc::new(LocalDispatcher(connector)),
+            self.config.clone(),
+        )
+    }
+}
+
+/// The carrier dials the VLESS server, independently of local target routing.
+struct CarrierConnector {
+    connector: RoutedConnector,
+    stream: Arc<MemoryStreamConfig>,
+    strategy: DomainStrategy,
+}
+
+#[async_trait]
+impl Connector for CarrierConnector {
+    async fn connect(&self, server: Destination) -> Result<BoxStream, ProxyError> {
+        self.connector
+            .connect_stream(self.stream.clone(), server, self.strategy)
+            .await
+    }
+}
+
+struct LocalDispatcher(RoutedConnector);
+
+impl LocalDispatcher {
+    fn connector(&self, request: &ReverseRequest) -> RoutedConnector {
+        let mut connector = self.0.clone();
+        connector.inbound.tag.clone_from(&request.tag);
+        if let Some(endpoints) = &request.endpoints {
+            connector.inbound.source.clone_from(&endpoints.source);
+            connector.inbound.local.clone_from(&endpoints.local);
+        }
+        connector
+    }
+}
+
+#[async_trait]
+impl IntranetDispatcher for LocalDispatcher {
+    async fn dispatch(&self, request: ReverseRequest) -> Result<BoxStream, ProxyError> {
+        self.connector(&request).connect(request.target).await
+    }
+
+    async fn dispatch_with_payload(
+        &self,
+        request: ReverseRequest,
+        uplink: &mut (dyn AsyncRead + Unpin + Send),
+        prefix: &mut Vec<u8>,
+    ) -> Result<BoxStream, ProxyError> {
+        self.connector(&request)
+            .connect_with_payload(request.target, uplink, prefix)
+            .await
+    }
+}

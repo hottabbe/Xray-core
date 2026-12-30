@@ -360,6 +360,17 @@ impl Component for Listeners {
                 }
             });
         }
+        for (outbound, reverse) in dispatcher.reverse_workers() {
+            let cancel = self.cancel.child_token();
+            let worker = reverse.build(
+                dispatcher.clone(),
+                self.log.clone(),
+                outbound.stream.clone(),
+                outbound.strategy,
+                cancel.clone(),
+            );
+            tasks.spawn(async move { Ok(worker.run(cancel).await?) });
+        }
         *self
             .addresses
             .lock()
@@ -369,6 +380,14 @@ impl Component for Listeners {
 
     async fn shutdown(&self) -> ComponentResult {
         self.cancel.cancel();
+        let dispatcher = self
+            .dispatcher
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(dispatcher) = &dispatcher {
+            dispatcher.close_reverse_portals();
+        }
         self.api_addr
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -389,11 +408,6 @@ impl Component for Listeners {
             }
         }
         self.log.close();
-        let dispatcher = self
-            .dispatcher
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
         if let Some(dispatcher) = dispatcher {
             dispatcher.shutdown().await;
         }

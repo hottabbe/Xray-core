@@ -203,8 +203,7 @@ async fn intranet_public_tunnel_echo_and_shutdown() {
     ));
     let (worker, _config) = intranet_worker(public.addr, dispatcher);
     let handle = worker.spawn();
-    wait_for(|| public.portal.worker_count() == 1).await;
-    assert_eq!(handle.active_workers(), 1);
+    wait_for(|| public.portal.worker_count() == 1 && handle.active_workers() == 1).await;
 
     let (echo_addr, _echo) = start_echo_target().await;
     let target = tcp_dest(echo_addr);
