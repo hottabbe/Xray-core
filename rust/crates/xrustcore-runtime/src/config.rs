@@ -26,8 +26,8 @@ use xrustcore_proto::{
         },
         core::{Config, InboundHandlerConfig, OutboundHandlerConfig, app::observatory},
         proxy::{
-            dokodemo, freedom, http, hysteria as hysteria_proxy, shadowsocks, shadowsocks_2022,
-            socks, trojan, vless, vmess,
+            dokodemo, freedom, http, hysteria as hysteria_proxy, masque as masque_proto,
+            shadowsocks, shadowsocks_2022, socks, trojan, vless, vmess,
         },
         transport::internet::{
             DomainStrategy, HappyEyeballsConfig, SocketConfig, StreamConfig,
@@ -38,6 +38,7 @@ use xrustcore_proto::{
 use xrustcore_proxy::{
     http::{HttpProxyClientConfig, server::HttpServerConfig},
     hysteria::{HysteriaClientConfig, HysteriaServerConfig},
+    masque::{MasqueProxyConfig, MasqueServerConfig, MasqueUser},
     shadowsocks::{ShadowsocksClientConfig, ShadowsocksServerConfig},
     shadowsocks_2022::{
         Shadowsocks2022ClientConfig, Shadowsocks2022RelayConfig, Shadowsocks2022ServerConfig,
@@ -64,8 +65,9 @@ use xrustcore_util::PlatformEnv;
 use crate::{
     RuntimeError, SettingsResult,
     dispatch::{
-        Dispatcher, HysteriaOutbound, Outbound, OutboundHandler, ProxyClient, ProxyOutbound,
-        ShadowsocksClient, ShadowsocksOutbound, TrojanOutbound, VlessOutbound, VmessOutbound,
+        Dispatcher, HysteriaOutbound, MasqueOutbound, Outbound, OutboundHandler, ProxyClient,
+        ProxyOutbound, ShadowsocksClient, ShadowsocksOutbound, TrojanOutbound, VlessOutbound,
+        VmessOutbound,
     },
     dns,
     dns_outbound::DnsOutbound,
@@ -619,6 +621,25 @@ fn parse_inbound(
         "xray.proxy.dokodemo.Config" => {
             Protocol::Dokodemo(parse_dokodemo(settings.unpack()?, policy)?)
         }
+        "xray.proxy.masque.ServerConfig" => {
+            let config = settings.unpack::<masque_proto::ServerConfig>()?;
+            let mut users = Vec::with_capacity(config.users.len());
+            for user in config.users {
+                let account = user
+                    .account
+                    .ok_or("MASQUE user has no account")?
+                    .unpack::<masque_proto::Account>()?;
+                users.push(MasqueUser::new(user.email, account.password, user.level)?);
+            }
+            let proxy = MasqueProxyConfig::new(&MasqueServerConfig {
+                users,
+                addresses: config.address,
+                mtu: config.mtu,
+                handshake_timeout: handshake(policy, 0).unwrap_or(Duration::from_secs(20)),
+                idle_timeout: connection_idle(policy, 0),
+            })?;
+            Protocol::Masque(Arc::new(proxy))
+        }
         other => return Err(format!("unsupported inbound protocol {other:?}").into()),
     };
 
@@ -640,6 +661,21 @@ fn parse_inbound(
     let wireguard = matches!(protocol, Protocol::WireGuard(_));
     if wireguard {
         validate_wireguard_stream(&stream)?;
+    }
+    let masque_protocol = matches!(protocol, Protocol::Masque(_));
+    if (stream.protocol_name == "masque") != masque_protocol {
+        return Err(if masque_protocol {
+            "MASQUE inbound requires the masque transport"
+        } else {
+            "the masque transport can only be used by the masque inbound"
+        }
+        .into());
+    }
+    if masque_protocol {
+        if stream.security_type != SecurityType::Tls {
+            return Err("MASQUE requires security: tls".into());
+        }
+        stream.validate_masque_settings()?;
     }
     let xdrive = stream.protocol_name == "xdrive";
     if xdrive {
@@ -878,6 +914,21 @@ pub(crate) fn parse_outbound(
     if stream.protocol_name == "xdrive" && settings.r#type != vless::outbound::Config::full_name() {
         return Err("the xdrive transport can only be used by VLESS".into());
     }
+    let masque_protocol = settings.r#type == "xray.proxy.masque.ClientConfig";
+    if (stream.protocol_name == "masque") != masque_protocol {
+        return Err(if masque_protocol {
+            "MASQUE outbound requires the masque transport"
+        } else {
+            "the masque transport can only be used by the masque outbound"
+        }
+        .into());
+    }
+    if masque_protocol {
+        if stream.security_type != SecurityType::Tls {
+            return Err("MASQUE requires security: tls".into());
+        }
+        stream.validate_masque_settings()?;
+    }
     let handler = match settings.r#type.as_str() {
         "xray.proxy.freedom.Config" => parse_freedom(settings.unpack()?, socket_strategy, stream)?,
         "xray.proxy.wireguard.DeviceConfig" => {
@@ -972,6 +1023,49 @@ pub(crate) fn parse_outbound(
                 strategy: DomainStrategy::try_from(socket_strategy.unwrap_or_default())?,
                 stream: Arc::new(stream),
             }))
+        }
+        "xray.proxy.masque.ClientConfig" => {
+            let config = settings.unpack::<masque_proto::ClientConfig>()?;
+            let endpoint = config.server.ok_or("missing MASQUE server endpoint")?;
+            let address = parse_address(endpoint.address.ok_or("missing MASQUE server address")?)?;
+            if matches!(address, Address::Ipv4(ip) if ip.is_unspecified())
+                || matches!(address, Address::Ipv6(ip) if ip.is_unspecified())
+            {
+                return Err("MASQUE server address must not be unspecified".into());
+            }
+            let port = Port::try_from(endpoint.port)?;
+            if port.get() == 0 {
+                return Err("MASQUE: \"port\" is not set".into());
+            }
+            let server = Destination::new(Network::Tcp, address, port)?;
+            let remote_dns = if config.remote_dns.is_empty() {
+                vec![
+                    IpAddr::from([1, 1, 1, 1]),
+                    IpAddr::from([1, 0, 0, 1]),
+                    IpAddr::from([0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111]),
+                    IpAddr::from([0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1001]),
+                ]
+            } else {
+                config
+                    .remote_dns
+                    .iter()
+                    .map(|value| {
+                        let ip = value
+                            .split_once('%')
+                            .map_or(value.as_str(), |(ip, _)| ip)
+                            .parse::<IpAddr>()
+                            .map_err(|_| format!("MASQUE: invalid remoteDNS {value}"))?;
+                        Ok(ip)
+                    })
+                    .collect::<SettingsResult<Vec<_>>>()?
+            };
+            OutboundHandler::Masque(Box::new(MasqueOutbound::new(
+                server,
+                DomainStrategy::try_from(socket_strategy.unwrap_or_default())?,
+                Arc::new(stream),
+                remote_dns,
+                handshake(policy, 0).unwrap_or(Duration::from_secs(10)),
+            )))
         }
         "xray.proxy.shadowsocks.ClientConfig" | "xray.proxy.shadowsocks_2022.ClientConfig" => {
             let (client, server) = if settings.r#type == "xray.proxy.shadowsocks.ClientConfig" {
@@ -1444,7 +1538,15 @@ fn parse_stream(
     }
     if !matches!(
         protocol,
-        "raw" | "websocket" | "httpupgrade" | "grpc" | "xhttp" | "mkcp" | "hysteria" | "xdrive"
+        "raw"
+            | "websocket"
+            | "httpupgrade"
+            | "grpc"
+            | "xhttp"
+            | "mkcp"
+            | "hysteria"
+            | "masque"
+            | "xdrive"
     ) {
         return Err(TransportError::UnsupportedTransport(protocol.to_owned()).into());
     }
@@ -1468,7 +1570,7 @@ fn parse_stream(
         || (stream.quic_params.is_some()
             && !matches!(
                 stream.protocol_name.as_str(),
-                "xhttp" | "hysteria" | "xdrive"
+                "xhttp" | "hysteria" | "masque" | "xdrive"
             ))
     {
         return Err("unsupported stream endpoint or QUIC settings".into());

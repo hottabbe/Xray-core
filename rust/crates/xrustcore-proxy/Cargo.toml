@@ -17,6 +17,7 @@ ctr.workspace = true
 fastrand.workspace = true
 getrandom.workspace = true
 hkdf.workspace = true
+http.workspace = true
 md-5.workspace = true
 ml-kem.workspace = true
 quinn-proto.workspace = true
@@ -27,10 +28,12 @@ subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 x25519-dalek.workspace = true
+xrustcore-dns.workspace = true
 xrustcore-mux.workspace = true
 xrustcore-net.workspace = true
 xrustcore-proto.workspace = true
 xrustcore-transport.workspace = true
+xrustcore-tun.workspace = true
 xrustcore-util.workspace = true
 zeroize.workspace = true
 

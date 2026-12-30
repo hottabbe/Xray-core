@@ -1,7 +1,8 @@
 use serde_json::{Value, json};
 use xrustcore_config::{ConfigValue, build_config};
 use xrustcore_proto::xray::{
-    app::proxyman::SenderConfig,
+    app::proxyman::{ReceiverConfig, SenderConfig},
+    proxy::masque as masque_proxy,
     transport::internet::{masque, splithttp},
 };
 use xrustcore_util::base64;
@@ -231,6 +232,137 @@ fn masque_warp_and_headers_reject_invalid_inputs() {
         let result = build_config(&ConfigValue::Json(json!({"outbounds": [input]})));
         assert!(result.is_err(), "{result:?}");
     }
+}
+
+#[test]
+fn masque_proxy_server_and_client_settings_build_go_compatible_proto() {
+    let config = build(json!({
+        "inbounds": [{
+            "tag": "masque-in",
+            "protocol": "masque",
+            "listen": "127.0.0.1",
+            "port": 443,
+            "settings": {
+                "clients": [{"email": "u@example.com", "pass": "p:q", "level": 1}],
+                "address": ["10.13.0.1/24", "fd13::1/64"],
+                "mtu": 1400
+            },
+            "streamSettings": {
+                "network": "masque",
+                "security": "tls",
+                "masqueSettings": {}
+            }
+        }],
+        "outbounds": [{
+            "tag": "masque-out",
+            "protocol": "masque",
+            "settings": {
+                "address": "example.com",
+                "port": 443,
+                "remoteDNS": ["192.0.2.53"]
+            },
+            "streamSettings": {
+                "network": "masque",
+                "security": "tls",
+                "masqueSettings": {
+                    "path": "/connect-ip",
+                    "user": "u@example.com",
+                    "pass": "p:q"
+                }
+            }
+        }]
+    }));
+    let server: masque_proxy::ServerConfig = config.inbound[0]
+        .proxy_settings
+        .as_ref()
+        .unwrap()
+        .unpack()
+        .unwrap();
+    assert_eq!(server.address, ["10.13.0.1/24", "fd13::1/64"]);
+    assert_eq!(server.mtu, 1400);
+    assert_eq!(server.users.len(), 1);
+    assert_eq!(server.users[0].email, "u@example.com");
+    assert_eq!(server.users[0].level, 1);
+    let account: masque_proxy::Account =
+        server.users[0].account.as_ref().unwrap().unpack().unwrap();
+    assert_eq!(account.password, "p:q");
+    let receiver: ReceiverConfig = config.inbound[0]
+        .receiver_settings
+        .as_ref()
+        .unwrap()
+        .unpack()
+        .unwrap();
+    assert_eq!(receiver.stream_settings.unwrap().protocol_name, "masque");
+
+    let client: masque_proxy::ClientConfig = config.outbound[0]
+        .proxy_settings
+        .as_ref()
+        .unwrap()
+        .unpack()
+        .unwrap();
+    let server = client.server.unwrap();
+    assert_eq!(server.port, 443);
+    assert_eq!(client.remote_dns, ["192.0.2.53"]);
+    let sender: SenderConfig = config.outbound[0]
+        .sender_settings
+        .as_ref()
+        .unwrap()
+        .unpack()
+        .unwrap();
+    assert_eq!(sender.stream_settings.unwrap().protocol_name, "masque");
+}
+
+#[test]
+fn masque_proxy_settings_reject_invalid_inputs() {
+    let inbound = |settings: Value| {
+        build_config(&ConfigValue::Json(json!({
+            "inbounds": [{
+                "tag": "masque-in",
+                "protocol": "masque",
+                "listen": "127.0.0.1",
+                "port": 443,
+                "settings": settings,
+                "streamSettings": {"network": "masque", "security": "tls"}
+            }]
+        })))
+    };
+    for bad in [
+        json!({"users": [{"email": "u:v", "pass": "p"}], "address": ["10.13.0.1/24"]}),
+        json!({"users": [{"email": "", "pass": "p"}], "address": ["10.13.0.1/24"]}),
+        json!({"users": [{"email": "u", "pass": ""}], "address": ["10.13.0.1/24"]}),
+        json!({"users": [{"email": "u", "pass": "p"}, {"email": "U", "pass": "q"}],
+            "address": ["10.13.0.1/24"]}),
+        json!({"users": [{"email": "u", "pass": "p"}]}),
+        json!({"users": [{"email": "u", "pass": "p"}], "address": ["10.13.0.1"]}),
+        json!({"users": [{"email": "u", "pass": "p"}],
+            "address": ["10.13.0.1/24", "10.14.0.1/24"]}),
+        json!({"users": [{"email": "u", "pass": "p"}],
+            "address": ["fd13::1/64", "fd14::1/64"]}),
+        json!({"users": [{"email": "u", "pass": "p"}], "address": ["10.13.0.1/24"],
+            "mtu": 1000}),
+        json!({"users": [{"email": "u", "pass": "p"}], "address": ["10.13.0.1/24"],
+            "mtu": 70000}),
+    ] {
+        assert!(inbound(bad.clone()).is_err(), "{bad}");
+    }
+    let outbound = |settings: Value| {
+        build_config(&ConfigValue::Json(json!({
+            "outbounds": [{
+                "protocol": "masque",
+                "settings": settings,
+                "streamSettings": {"network": "masque", "security": "tls"}
+            }]
+        })))
+    };
+    for bad in [
+        json!({"address": "example.com"}),
+        json!({"address": "example.com", "port": 443, "remoteDNS": ["not-an-ip"]}),
+        json!({"address": "example.com", "port": 443, "remoteDNS": ["1.2.3.4:53"]}),
+    ] {
+        assert!(outbound(bad.clone()).is_err(), "{bad}");
+    }
+    assert!(outbound(json!({"address": "example.com", "port": 443})).is_ok());
+    assert!(inbound(json!({"address": ["10.13.0.1/24"]})).is_ok());
 }
 
 #[test]

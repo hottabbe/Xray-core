@@ -172,4 +172,6 @@ pub enum ProxyError {
     Mux(#[from] xrustcore_mux::MuxSessionError),
     #[error(transparent)]
     Reverse(#[from] crate::vless::reverse::ReverseError),
+    #[error(transparent)]
+    Masque(#[from] crate::masque::MasqueError),
 }

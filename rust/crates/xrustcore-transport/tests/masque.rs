@@ -15,9 +15,9 @@ use xrustcore_proto::{
 };
 use xrustcore_session::CancellationToken;
 use xrustcore_transport::{
-    DialContext, ListenContext, MemoryStreamConfig, StreamConfig,
+    DialContext, ListenContext, MemoryStreamConfig, StreamConfig, TransportError,
     connectip::{IpPrefix, IpRoute, WriteResult},
-    masque::{MasqueClient, MasqueServer},
+    masque::{MasqueClient, MasqueReject, MasqueRequestFilter, MasqueServer},
 };
 
 const LIMIT: Duration = Duration::from_secs(15);
@@ -354,6 +354,45 @@ async fn serve_warp(use_h2: bool) {
     client.close().await;
     tunnel.close().await;
     server.close().await;
+}
+
+#[tokio::test]
+async fn masque_server_filter_rejects_requests_on_h2_and_h3() {
+    timeout(LIMIT, async {
+        for use_h2 in [true, false] {
+            let alpn: &[&str] = if use_h2 { &["h2"] } else { &[] };
+            let (server_tls, cert) = tls_server(alpn);
+            let client_tls = tls_client(&cert, alpn);
+            let server_memory = memory(config("/connect-ip"), server_tls);
+            let client_memory = memory(config("/connect-ip"), client_tls);
+            let filter: MasqueRequestFilter = std::sync::Arc::new(|request| {
+                if request
+                    .headers
+                    .get("authorization")
+                    .is_some_and(|value| value == "Basic dTpw")
+                {
+                    Ok(())
+                } else {
+                    Err(MasqueReject::new(401).with_header("www-authenticate", "Basic realm=x"))
+                }
+            });
+            let server = MasqueServer::listen_with_filter(&listen(server_memory), Some(filter))
+                .await
+                .unwrap();
+            let addr = server.local_addrs()[0];
+            let error = MasqueClient::connect(&dial(addr, client_memory))
+                .await
+                .err()
+                .unwrap();
+            assert!(
+                matches!(error, TransportError::HttpStatus(401)),
+                "{error:?}"
+            );
+            server.close().await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

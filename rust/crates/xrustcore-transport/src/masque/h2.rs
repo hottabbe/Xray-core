@@ -15,7 +15,7 @@ use xrustcore_core::async_trait;
 use xrustcore_session::CancellationToken;
 
 use super::{
-    MasqueConn, MasqueRequest, TransportShutdown,
+    MasqueConn, MasqueReject, MasqueRequest, MasqueRequestFilter, TransportShutdown,
     config::{
         self, H2_CONNECTION_WINDOW, H2_MAX_CONCURRENT_STREAMS, H2_MAX_HEADER_LIST_SIZE,
         H2_STREAM_WINDOW, Settings,
@@ -281,6 +281,7 @@ pub(crate) async fn serve_connection(
     out: mpsc::Sender<MasqueConn>,
     cancel: CancellationToken,
     budget: Duration,
+    filter: Option<MasqueRequestFilter>,
 ) {
     let local = socket_addr(stream.local_addr().ok().flatten());
     let remote = socket_addr(stream.peer_addr().ok().flatten());
@@ -307,14 +308,19 @@ pub(crate) async fn serve_connection(
                 let settings = settings.clone();
                 let out = out.clone();
                 let cancel = cancel.clone();
+                let filter = filter.clone();
                 tokio::spawn(async move {
-                    handle_request(request, respond, settings, out, local, remote, cancel).await;
+                    handle_request(
+                        request, respond, settings, out, local, remote, cancel, filter,
+                    )
+                    .await;
                 });
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_request(
     request: Request<RecvStream>,
     mut respond: SendResponse<Bytes>,
@@ -323,6 +329,7 @@ async fn handle_request(
     local: Option<SocketAddr>,
     remote: Option<SocketAddr>,
     _cancel: CancellationToken,
+    filter: Option<MasqueRequestFilter>,
 ) {
     let method = request.method().clone();
     let protocol = request
@@ -362,6 +369,20 @@ async fn handle_request(
             return;
         }
     };
+    let request_meta = MasqueRequest {
+        method: method.to_string(),
+        protocol: validated.protocol,
+        path: validated.path,
+        authority: validated.authority,
+        headers,
+        warp: validated.warp,
+    };
+    if let Some(filter) = &filter
+        && let Err(reject) = filter(&request_meta)
+    {
+        reject_response(&mut respond, &reject).await;
+        return;
+    }
     let permit = match out.try_reserve() {
         Ok(permit) => permit,
         Err(_) => {
@@ -388,17 +409,9 @@ async fn handle_request(
             stream: send_stream,
         }),
         None,
-        validated.warp,
+        request_meta.warp,
     );
-    let request = MasqueRequest {
-        method: method.to_string(),
-        protocol: validated.protocol,
-        path: validated.path,
-        authority: validated.authority,
-        headers,
-        warp: validated.warp,
-    };
-    let conn = MasqueConn::new(ip, local, remote, Vec::new(), Some(request));
+    let conn = MasqueConn::new(ip, local, remote, Vec::new(), Some(request_meta));
     permit.send(conn);
 }
 
@@ -407,5 +420,20 @@ async fn reject_status(respond: &mut SendResponse<Bytes>, status: StatusCode) {
         .status(status)
         .body(())
         .unwrap_or_else(|_| Response::new(()));
+    let _ = respond.send_response(response, true);
+}
+
+async fn reject_response(respond: &mut SendResponse<Bytes>, reject: &MasqueReject) {
+    let status = StatusCode::from_u16(reject.status).unwrap_or(StatusCode::BAD_REQUEST);
+    let mut builder = Response::builder().status(status);
+    for (name, value) in &reject.headers {
+        if let (Ok(name), Ok(value)) = (
+            http::HeaderName::from_bytes(name.as_bytes()),
+            http::HeaderValue::from_str(value),
+        ) {
+            builder = builder.header(name, value);
+        }
+    }
+    let response = builder.body(()).unwrap_or_else(|_| Response::new(()));
     let _ = respond.send_response(response, true);
 }

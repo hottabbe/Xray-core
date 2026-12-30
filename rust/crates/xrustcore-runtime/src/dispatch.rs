@@ -33,6 +33,7 @@ use xrustcore_proxy::{
     connector::TunnelReply,
     http::{HttpProxyClientConfig, connect_http_proxy},
     hysteria::{HysteriaClientConfig, connect_hysteria, connect_hysteria_udp},
+    masque::{MasqueClientTunnel, MasqueError},
     shadowsocks::{
         ShadowsocksClientConfig, ShadowsocksError, ShadowsocksUdpClient,
         connect_shadowsocks_with_config,
@@ -93,6 +94,7 @@ pub(crate) enum OutboundHandler {
     Trojan(Box<TrojanOutbound>),
     Hysteria(Box<HysteriaOutbound>),
     WireGuard(Box<crate::wireguard::Client>),
+    Masque(Box<MasqueOutbound>),
     Shadowsocks(Box<ShadowsocksOutbound>),
     Proxy(Box<ProxyOutbound>),
     Dns(Arc<DnsOutbound>),
@@ -173,6 +175,201 @@ impl HysteriaOutbound {
             .await?;
         ctx.hysteria_datagram = datagram;
         dispatcher.dial_transport(ctx).await
+    }
+}
+
+/// Client-side MASQUE outbound: one CONNECT-IP tunnel with a userspace stack
+/// shared by all flows of this outbound, reconnected when it dies.
+pub(crate) struct MasqueOutbound {
+    pub(crate) server: Destination,
+    pub(crate) strategy: DomainStrategy,
+    pub(crate) stream: Arc<MemoryStreamConfig>,
+    pub(crate) remote_dns: Vec<IpAddr>,
+    pub(crate) handshake_timeout: Duration,
+    pub(crate) establish_timeout: Duration,
+    pub(crate) tunnel: tokio::sync::Mutex<Option<Arc<MasqueClientTunnel>>>,
+    pub(crate) cancel: CancellationToken,
+}
+
+impl MasqueOutbound {
+    pub(crate) fn new(
+        server: Destination,
+        strategy: DomainStrategy,
+        stream: Arc<MemoryStreamConfig>,
+        remote_dns: Vec<IpAddr>,
+        handshake_timeout: Duration,
+    ) -> Self {
+        Self {
+            server,
+            strategy,
+            stream,
+            remote_dns,
+            handshake_timeout,
+            establish_timeout: Duration::from_secs(10),
+            tunnel: tokio::sync::Mutex::new(None),
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    async fn ensure_tunnel(
+        &self,
+        connector: &RoutedConnector,
+    ) -> Result<Arc<MasqueClientTunnel>, ProxyError> {
+        let mut guard = self.tunnel.lock().await;
+        if let Some(tunnel) = guard.as_ref() {
+            if tunnel.is_alive() {
+                return Ok(tunnel.clone());
+            }
+            if let Some(old) = guard.take() {
+                old.close().await;
+            }
+        }
+        let resolved = connector
+            .dispatcher
+            .resolve_endpoint(&self.server, self.strategy)
+            .await?;
+        let tunnel = timeout(
+            self.establish_timeout,
+            self.establish_tunnel(connector, resolved),
+        )
+        .await
+        .map_err(|_| ProxyError::Timeout("MASQUE establish"))??;
+        *guard = Some(tunnel.clone());
+        Ok(tunnel)
+    }
+
+    async fn establish_tunnel(
+        &self,
+        connector: &RoutedConnector,
+        resolved: Option<IpAddr>,
+    ) -> Result<Arc<MasqueClientTunnel>, ProxyError> {
+        let mut last_error = None;
+        for attempt in 0..5u32 {
+            if self.cancel.is_cancelled() || connector.cancel.is_cancelled() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "MASQUE cancelled").into());
+            }
+            let mut ctx = DialContext::new(
+                self.server.clone(),
+                self.stream.clone(),
+                self.cancel.clone(),
+            );
+            ctx.resolved_addr = resolved;
+            ctx.timeout = self.establish_timeout;
+            match MasqueClientTunnel::connect(&ctx, &self.remote_dns).await {
+                Ok(tunnel) => return Ok(Arc::new(tunnel)),
+                Err(error) => last_error = Some(error),
+            }
+            let delay = Duration::from_millis(100u64 << attempt.min(4));
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "MASQUE cancelled").into());
+                }
+                () = tokio::time::sleep(delay) => {}
+            }
+        }
+        Err(last_error
+            .map(ProxyError::from)
+            .unwrap_or_else(|| MasqueError::Protocol("tunnel establishment failed".into()).into()))
+    }
+
+    async fn resolve_destination(
+        &self,
+        tunnel: &MasqueClientTunnel,
+        target: &Destination,
+    ) -> Result<Vec<SocketAddr>, ProxyError> {
+        let port = target.port.get();
+        if port == 0 {
+            return Err(ProxyError::InvalidMessage("MASQUE target port is zero"));
+        }
+        match &target.address {
+            Address::Ipv4(ip) => Ok(vec![SocketAddr::new(IpAddr::V4(*ip), port)]),
+            Address::Ipv6(ip) => Ok(vec![SocketAddr::new(IpAddr::V6(*ip), port)]),
+            Address::Unix(_) => Err(ProxyError::Unsupported("MASQUE Unix target")),
+            Address::Domain(host) => {
+                let addrs = tunnel.resolve_host(host).await?;
+                let mut v4 = Vec::new();
+                let mut v6 = Vec::new();
+                for addr in addrs {
+                    match addr {
+                        IpAddr::V4(_) => v4.push(SocketAddr::new(addr, port)),
+                        IpAddr::V6(_) => v6.push(SocketAddr::new(addr, port)),
+                    }
+                }
+                let ordered = match self.strategy {
+                    DomainStrategy::ForceIp4 | DomainStrategy::UseIp4 => v4,
+                    DomainStrategy::ForceIp6 | DomainStrategy::UseIp6 => v6,
+                    DomainStrategy::ForceIp46 | DomainStrategy::UseIp46 => {
+                        v4.extend(v6);
+                        v4
+                    }
+                    DomainStrategy::ForceIp64 | DomainStrategy::UseIp64 => {
+                        v6.extend(v4);
+                        v6
+                    }
+                    DomainStrategy::AsIs | DomainStrategy::ForceIp | DomainStrategy::UseIp => {
+                        let mut all = v6;
+                        all.extend(v4);
+                        all
+                    }
+                };
+                if ordered.is_empty() {
+                    return Err(MasqueError::Protocol(format!("no address for {host}")).into());
+                }
+                Ok(ordered)
+            }
+        }
+    }
+
+    pub(crate) async fn connect_tcp(
+        &self,
+        connector: &RoutedConnector,
+        target: Destination,
+    ) -> Result<BoxStream, ProxyError> {
+        let tunnel = self.ensure_tunnel(connector).await?;
+        let targets = self.resolve_destination(&tunnel, &target).await?;
+        let mut last_error = None;
+        for addr in targets {
+            let dial = timeout(self.handshake_timeout, tunnel.dial_tcp(addr));
+            match dial.await {
+                Ok(Ok(stream)) => return Ok(stream),
+                Ok(Err(error)) => last_error = Some(error),
+                Err(_) => last_error = Some(ProxyError::Timeout("MASQUE TCP dial")),
+            }
+            if !tunnel.is_alive() {
+                break;
+            }
+        }
+        Err(last_error
+            .unwrap_or_else(|| MasqueError::Protocol("no MASQUE target address".into()).into()))
+    }
+
+    pub(crate) async fn connect_udp(
+        &self,
+        connector: &RoutedConnector,
+        target: Destination,
+    ) -> Result<Box<dyn UdpSession>, ProxyError> {
+        let tunnel = self.ensure_tunnel(connector).await?;
+        let targets = self.resolve_destination(&tunnel, &target).await?;
+        let mut last_error = None;
+        for addr in targets {
+            match tunnel.dial_udp(addr).await {
+                Ok(session) => return Ok(session),
+                Err(error) => last_error = Some(error),
+            }
+            if !tunnel.is_alive() {
+                break;
+            }
+        }
+        Err(last_error
+            .unwrap_or_else(|| MasqueError::Protocol("no MASQUE target address".into()).into()))
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        self.cancel.cancel();
+        if let Some(tunnel) = self.tunnel.lock().await.take() {
+            tunnel.close().await;
+        }
     }
 }
 
@@ -822,6 +1019,7 @@ impl Dispatcher {
                     }
                 }
                 OutboundHandler::WireGuard(client) => client.shutdown().await,
+                OutboundHandler::Masque(masque) => masque.shutdown().await,
                 _ => {}
             }
         }
@@ -1309,6 +1507,21 @@ impl RoutedConnector {
                     inner: xrustcore_buf::IdleTimeout::new(stream, client.idle()),
                 }));
             }
+            OutboundHandler::Masque(masque) => match masque.connect_tcp(self, target).await {
+                Ok(stream) => {
+                    self.log(original, outbound, AccessStatus::Accepted, None);
+                    stream
+                }
+                Err(error) => {
+                    self.log(
+                        original,
+                        outbound,
+                        AccessStatus::Rejected,
+                        Some(&error.to_string()),
+                    );
+                    return Err(error);
+                }
+            },
             OutboundHandler::Vmess(vmess) => {
                 self.log(original, outbound, AccessStatus::Accepted, None);
                 if let Some(pool) = vmess.mux.as_ref().and_then(|mux| mux.tcp.as_ref()) {
@@ -1636,6 +1849,34 @@ impl RoutedConnector {
                     let session = connect_hysteria_udp(outbound.traffic.wrap(stream), target)?;
                     Ok(Some(Box::new(session) as Box<dyn UdpSession>))
                 }
+                OutboundHandler::Masque(masque) => {
+                    let result = masque.connect_udp(self, target).await;
+                    match result {
+                        Ok(session) => {
+                            self.log_from(
+                                &inbound,
+                                &original,
+                                outbound,
+                                AccessStatus::Accepted,
+                                None,
+                            );
+                            Ok(Some(Box::new(MasqueTrafficUdp {
+                                inner: session,
+                                traffic: outbound.traffic.clone(),
+                            }) as Box<dyn UdpSession>))
+                        }
+                        Err(error) => {
+                            self.log_from(
+                                &inbound,
+                                &original,
+                                outbound,
+                                AccessStatus::Rejected,
+                                Some(&error.to_string()),
+                            );
+                            Err(error)
+                        }
+                    }
+                }
                 OutboundHandler::Trojan(_) => Err(ProxyError::Unsupported("Trojan UDP")),
                 OutboundHandler::Proxy(proxy) => {
                     Err(ProxyError::Unsupported(match &proxy.client {
@@ -1711,6 +1952,26 @@ impl RoutedConnector {
             result = timeout(DialOptions::default().connect_timeout, operation) =>
                 result.map_err(|_| ProxyError::Timeout("UDP dial"))?,
         }
+    }
+}
+
+struct MasqueTrafficUdp {
+    inner: Box<dyn UdpSession>,
+    traffic: Traffic,
+}
+
+#[async_trait]
+impl UdpSession for MasqueTrafficUdp {
+    async fn send(&self, payload: &[u8]) -> Result<(), ProxyError> {
+        self.inner.send(payload).await?;
+        self.traffic.written(payload.len());
+        Ok(())
+    }
+
+    async fn recv(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr), ProxyError> {
+        let result = self.inner.recv(buffer).await?;
+        self.traffic.read(result.0);
+        Ok(result)
     }
 }
 

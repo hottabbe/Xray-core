@@ -10,6 +10,7 @@ mod hray;
 mod inbound;
 mod log;
 mod management;
+mod masque;
 mod metrics;
 mod mux_pool;
 mod observatory;

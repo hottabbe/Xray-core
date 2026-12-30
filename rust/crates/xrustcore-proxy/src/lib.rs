@@ -19,6 +19,7 @@
 pub mod connector;
 pub mod http;
 pub mod hysteria;
+pub mod masque;
 pub mod shadowsocks;
 pub mod shadowsocks_2022;
 pub mod socks;
@@ -36,6 +37,11 @@ pub use hysteria::{
     HysteriaClientConfig, HysteriaConfigError, HysteriaServerConfig, HysteriaUdpSession,
     HysteriaUser, connect_hysteria, connect_hysteria_udp, connect_hysteria_with_early_data,
     handle_hysteria, handle_hysteria_udp,
+};
+pub use masque::{
+    MasqueAuthenticator, MasqueClientTunnel, MasqueError, MasqueProxyConfig, MasqueProxyServer,
+    MasqueServerConfig, MasqueServerHandler, MasqueUser, MasqueUsers, auth_request_filter,
+    unauthorized_reject,
 };
 pub use shadowsocks::{
     ShadowsocksClientConfig, ShadowsocksConfigError, ShadowsocksServerConfig, ShadowsocksStream,

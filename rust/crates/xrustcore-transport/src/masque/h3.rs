@@ -23,7 +23,7 @@ use xrustcore_core::async_trait;
 use xrustcore_session::CancellationToken;
 
 use super::{
-    MasqueConn, MasqueRequest,
+    MasqueConn, MasqueReject, MasqueRequest, MasqueRequestFilter,
     config::{self, Settings},
 };
 use crate::{
@@ -948,6 +948,7 @@ pub(crate) async fn serve_connection(
     settings: Arc<Settings>,
     out: mpsc::Sender<MasqueConn>,
     cancel: CancellationToken,
+    filter: Option<MasqueRequestFilter>,
 ) {
     let pairs = [
         (SETTING_MAX_FIELD_SECTION_SIZE, MAX_HEADERS as u64),
@@ -976,22 +977,52 @@ pub(crate) async fn serve_connection(
         let out = out.clone();
         let router = router.clone();
         let conn = conn.clone();
+        let filter = filter.clone();
         tokio::spawn(async move {
-            let _ = handle_bidi(send, recv, conn, local, settings, out, router).await;
+            let _ = handle_bidi(send, recv, conn, local, settings, out, router, filter).await;
         });
     }
     drop(uni_guard);
 }
 
 async fn send_status(send: &mut SendStream, status: StatusCode) -> Result<(), TransportError> {
+    send_status_with_headers(send, status, &[]).await
+}
+
+async fn send_status_with_headers(
+    send: &mut SendStream,
+    status: StatusCode,
+    headers: &[(String, String)],
+) -> Result<(), TransportError> {
     let status_text = status.as_str().to_owned();
-    let fields = [(":status", status_text.into_bytes())];
+    let mut extra: Vec<(String, Vec<u8>)> = Vec::new();
+    for (name, value) in headers {
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with(':')
+            || http::HeaderName::from_bytes(lower.as_bytes()).is_err()
+            || http::HeaderValue::from_str(value).is_err()
+        {
+            continue;
+        }
+        extra.push((lower, value.as_bytes().to_vec()));
+    }
+    let mut fields: Vec<(&str, Vec<u8>)> = Vec::with_capacity(1 + extra.len());
+    fields.push((":status", status_text.into_bytes()));
+    for (name, value) in &extra {
+        fields.push((name.as_str(), value.clone()));
+    }
     let block = encode_header_block(&fields)?;
     write_frame(send, FRAME_HEADERS, &block).await?;
     send.finish().map_err(|e| TransportError::Io(io_other(e)))?;
     Ok(())
 }
 
+async fn send_reject(send: &mut SendStream, reject: &MasqueReject) -> Result<(), TransportError> {
+    let status = StatusCode::from_u16(reject.status).unwrap_or(StatusCode::BAD_REQUEST);
+    send_status_with_headers(send, status, &reject.headers).await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_bidi(
     mut send: SendStream,
     mut recv: RecvStream,
@@ -1000,6 +1031,7 @@ async fn handle_bidi(
     settings: Arc<Settings>,
     out: mpsc::Sender<MasqueConn>,
     router: Arc<Router>,
+    filter: Option<MasqueRequestFilter>,
 ) -> Result<(), TransportError> {
     let (frame_type, len) = match read_frame_header_opt(&mut recv).await {
         Ok(Some(header)) => header,
@@ -1066,6 +1098,20 @@ async fn handle_bidi(
             return Ok(());
         }
     };
+    let request = MasqueRequest {
+        method: method_text.to_owned(),
+        protocol: validated.protocol.clone(),
+        path: validated.path.clone(),
+        authority: validated.authority.clone(),
+        headers: parsed.headers,
+        warp: validated.warp,
+    };
+    if let Some(filter) = &filter
+        && let Err(reject) = filter(&request)
+    {
+        let _ = send_reject(&mut send, &reject).await;
+        return Ok(());
+    }
     let permit = match out.try_reserve() {
         Ok(permit) => permit,
         Err(_) => {
@@ -1092,14 +1138,6 @@ async fn handle_bidi(
         Some(Arc::new(datagrams)),
         false,
     );
-    let request = MasqueRequest {
-        method: method_text.to_owned(),
-        protocol: validated.protocol.clone(),
-        path: validated.path.clone(),
-        authority: validated.authority.clone(),
-        headers: parsed.headers,
-        warp: validated.warp,
-    };
     let remote = Some(conn.remote_address());
     let conn = MasqueConn::new(
         ip,

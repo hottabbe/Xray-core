@@ -17,6 +17,7 @@ use xrustcore_proxy::{
     Connector, DirectConnector, ProxyError,
     http::server::{HttpServerConfig, handle_http},
     hysteria::{HysteriaServerConfig, handle_hysteria, handle_hysteria_udp},
+    masque::{MasqueAuthenticator, MasqueProxyConfig, auth_request_filter},
     shadowsocks::{ShadowsocksServerConfig, handle_shadowsocks, udp::serve_shadowsocks_udp_live},
     shadowsocks_2022::{
         Shadowsocks2022RelayConfig, Shadowsocks2022ServerConfig, handle_shadowsocks_2022,
@@ -38,7 +39,7 @@ use xrustcore_proxy::{
 use xrustcore_session::Inbound;
 use xrustcore_transport::{
     BoxStream, ListenContext, Listener, MemoryStreamConfig, StreamAddr, TransportError,
-    finalmask::PacketIo, tls::TlsVersion,
+    finalmask::PacketIo, masque::MasqueServer, tls::TlsVersion,
 };
 
 use crate::{
@@ -46,6 +47,7 @@ use crate::{
     config::RuntimeConfig,
     dispatch::{Dispatcher, RoutedConnector},
     dokodemo::{self, Dokodemo},
+    masque::{InboundMasqueAuth, serve_masque},
     sniff::Sniffing,
     stats::Traffic,
     users::LiveProtocol,
@@ -77,6 +79,7 @@ pub(crate) enum Protocol {
     Shadowsocks2022Relay(ShadowsocksInbound<Shadowsocks2022RelayConfig>),
     Dokodemo(Dokodemo),
     WireGuard(Arc<crate::wireguard::Server>),
+    Masque(Arc<MasqueProxyConfig>),
 }
 
 #[derive(Clone)]
@@ -100,6 +103,7 @@ impl Protocol {
             Self::Shadowsocks2022(config) => (config.tcp, config.udp),
             Self::Shadowsocks2022Relay(config) => (config.tcp, config.udp),
             Self::WireGuard(_) => (false, true),
+            Self::Masque(_) => (false, false),
             _ => (true, false),
         }
     }
@@ -117,6 +121,7 @@ impl Protocol {
             Self::Shadowsocks2022Relay(config) => config.server.handshake_timeout,
             Self::Dokodemo(config) => config.dial_timeout,
             Self::WireGuard(_) => Duration::ZERO,
+            Self::Masque(config) => config.handshake_timeout(),
         }
     }
 }
@@ -161,6 +166,7 @@ impl InboundConfig {
                     Protocol::Shadowsocks2022Relay(_) => "shadowsocks-2022-relay",
                     Protocol::Dokodemo(_) => "dokodemo-door",
                     Protocol::WireGuard(_) => "wireguard",
+                    Protocol::Masque(_) => "masque",
                 }
                 .into(),
                 ..Inbound::default()
@@ -176,6 +182,7 @@ impl InboundConfig {
 enum BoundListener {
     Stream(Box<dyn Listener>),
     Datagram(PacketIo),
+    Masque(MasqueServer),
 }
 
 pub(crate) struct Listeners {
@@ -233,6 +240,44 @@ impl Listeners {
         let mut addresses = Vec::new();
         for inbound in &self.inbounds {
             let protocol = inbound.protocol.snapshot();
+            if matches!(protocol.as_ref(), Protocol::Masque(_)) {
+                let auth: Arc<dyn MasqueAuthenticator> =
+                    Arc::new(InboundMasqueAuth::new(inbound.clone()));
+                let filter = auth_request_filter(auth);
+                for endpoint in &inbound.endpoints {
+                    let mut ctx = ListenContext::new(
+                        endpoint.clone(),
+                        inbound.stream.clone(),
+                        self.cancel.clone(),
+                    );
+                    ctx.handshake_timeout = protocol.handshake_timeout();
+                    let listener = MasqueServer::listen_with_filter(&ctx, Some(filter.clone()))
+                        .await
+                        .map_err(|error| {
+                            format!(
+                                "inbound {:?}: could not bind {endpoint}: {error}",
+                                inbound.tag
+                            )
+                        })?;
+                    let Some((addr, network)) =
+                        masque_bound_addr(&inbound.stream, listener.local_addrs())
+                    else {
+                        listener.close().await;
+                        return Err(format!(
+                            "inbound {:?}: MASQUE listener has no bound address",
+                            inbound.tag
+                        )
+                        .into());
+                    };
+                    addresses.push(BoundInbound {
+                        tag: inbound.tag.clone(),
+                        addr,
+                        network,
+                    });
+                    listeners.push((BoundListener::Masque(listener), inbound.clone()));
+                }
+                continue;
+            }
             let (stream_enabled, datagram_enabled) = protocol.listen_networks();
             for endpoint in &inbound.endpoints {
                 let mut udp_port = endpoint.port;
@@ -364,8 +409,10 @@ impl Component for Listeners {
                 dispatcher.shutdown().await;
                 self.log.close();
                 for (listener, _) in listeners {
-                    if let BoundListener::Stream(listener) = listener {
-                        listener.close().await;
+                    match listener {
+                        BoundListener::Stream(listener) => listener.close().await,
+                        BoundListener::Masque(listener) => listener.close().await,
+                        BoundListener::Datagram(_) => {}
                     }
                 }
                 return Err(error);
@@ -393,6 +440,9 @@ impl Component for Listeners {
                     }
                     BoundListener::Datagram(socket) => {
                         serve_udp(socket, inbound, dispatcher, logger, cancel).await
+                    }
+                    BoundListener::Masque(listener) => {
+                        serve_masque(listener, inbound, dispatcher, logger, cancel).await
                     }
                 }
             });
@@ -717,6 +767,9 @@ async fn serve(
                 }
                 Protocol::Dokodemo(config) => config.serve_tcp(stream, &connector).await,
                 Protocol::WireGuard(_) => Err(ProxyError::Unsupported("WireGuard stream listener")),
+                Protocol::Masque(_) => Err(ProxyError::Unsupported(
+                    "MASQUE inbound listener",
+                )),
             }
         } => result,
     };
@@ -753,5 +806,32 @@ pub(crate) fn endpoint(network: Network, addr: SocketAddr) -> Destination {
         network,
         address: addr.ip().to_canonical().into(),
         port: Port::new(addr.port()),
+    }
+}
+
+fn masque_bound_addr(
+    stream: &MemoryStreamConfig,
+    local_addrs: &[SocketAddr],
+) -> Option<(SocketAddr, Network)> {
+    let alpn = stream
+        .security_settings
+        .as_ref()
+        .and_then(|settings| {
+            settings
+                .unpack::<xrustcore_proto::xray::transport::internet::tls::Config>()
+                .ok()
+        })
+        .map(|tls| tls.next_protocol)
+        .unwrap_or_default();
+    let has_h2 = alpn.iter().any(|protocol| protocol == "h2");
+    let has_h3 = alpn.iter().any(|protocol| protocol == "h3");
+    let use_h2 = has_h2 && !has_h3;
+    if use_h2 {
+        local_addrs.last().copied().map(|addr| (addr, Network::Tcp))
+    } else {
+        local_addrs
+            .first()
+            .copied()
+            .map(|addr| (addr, Network::Udp))
     }
 }

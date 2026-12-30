@@ -17,7 +17,7 @@ mod server;
 
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 use http::HeaderMap;
@@ -44,6 +44,35 @@ pub struct MasqueRequest {
     /// True for the Cloudflare `cf-connect-ip`/classic CONNECT variant.
     pub warp: bool,
 }
+
+/// Rejection returned by a [`MasqueRequestFilter`] before the server sends a
+/// successful CONNECT-IP response.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MasqueReject {
+    pub status: u16,
+    /// Additional response headers, such as `WWW-Authenticate`.
+    pub headers: Vec<(String, String)>,
+}
+
+impl MasqueReject {
+    pub fn new(status: u16) -> Self {
+        Self {
+            status,
+            headers: Vec::new(),
+        }
+    }
+
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+}
+
+/// Called after request validation and before accepting a CONNECT-IP tunnel.
+/// Returning a rejection lets the server answer with a non-2xx status (for
+/// example Basic-auth 401) without creating a tunnel.
+pub type MasqueRequestFilter =
+    Arc<dyn Fn(&MasqueRequest) -> Result<(), MasqueReject> + Send + Sync>;
 
 pub(super) enum TransportShutdown {
     H2 {

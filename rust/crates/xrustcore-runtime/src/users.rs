@@ -5,13 +5,15 @@ use xrustcore_proto::{
     TypedMessage,
     xray::{
         common::protocol::User,
-        proxy::{hysteria, shadowsocks, shadowsocks_2022, trojan, vless, vmess, wireguard},
+        proxy::{
+            hysteria, masque, shadowsocks, shadowsocks_2022, trojan, vless, vmess, wireguard,
+        },
         transport::internet::hysteria as transport_hysteria,
     },
 };
 use xrustcore_proxy::{
-    hysteria::HysteriaUser, shadowsocks::ShadowsocksServerConfig, trojan::TrojanServerConfig,
-    vmess::VmessServerConfig,
+    hysteria::HysteriaUser, masque::MasqueUser, shadowsocks::ShadowsocksServerConfig,
+    trojan::TrojanServerConfig, vmess::VmessServerConfig,
 };
 use xrustcore_transport::{HysteriaIdentity, ListenContext, TransportSettings};
 
@@ -38,6 +40,7 @@ impl LiveProtocol {
             Protocol::Trojan(_) => Some(settings.unpack::<trojan::ServerConfig>()?.users),
             Protocol::Hysteria(_) => Some(settings.unpack::<hysteria::ServerConfig>()?.users),
             Protocol::WireGuard(_) => Some(settings.unpack::<wireguard::DeviceConfig>()?.users),
+            Protocol::Masque(_) => Some(settings.unpack::<masque::ServerConfig>()?.users),
             Protocol::Shadowsocks(_) => Some(settings.unpack::<shadowsocks::ServerConfig>()?.users),
             Protocol::Shadowsocks2022(config) if config.server.is_multi_user() => Some(
                 settings
@@ -82,6 +85,21 @@ impl LiveProtocol {
             .filter(|user| !named_only || !user.email.is_empty())
             .cloned()
             .collect())
+    }
+
+    /// Current MASQUE users converted for request authentication.
+    pub(crate) fn masque_users(&self) -> Vec<MasqueUser> {
+        let active = self.current.read().unwrap_or_else(|e| e.into_inner());
+        let Some(users) = active.users.as_ref() else {
+            return Vec::new();
+        };
+        users
+            .iter()
+            .filter_map(|user| {
+                let account = user.account.as_ref()?.unpack::<masque::Account>().ok()?;
+                MasqueUser::new(user.email.clone(), account.password, user.level).ok()
+            })
+            .collect()
     }
 
     pub(crate) fn count(&self) -> Result<i64, Status> {
@@ -191,6 +209,14 @@ impl InboundConfig {
                 }
                 server.users.push(parsed);
             }
+            Protocol::Masque(_) => {
+                let account = user
+                    .account
+                    .as_ref()
+                    .ok_or("MASQUE user has no account")?
+                    .unpack::<masque::Account>()?;
+                MasqueUser::new(user.email.clone(), account.password, user.level)?;
+            }
             _ => return Err("proxy is not a UserManager".into()),
         }
         Ok(None)
@@ -233,6 +259,7 @@ impl InboundConfig {
             Protocol::Hysteria(server) => {
                 server.users.remove(index);
             }
+            Protocol::Masque(_) => {}
             _ => return Err(unsupported()),
         }
         users.remove(index);
