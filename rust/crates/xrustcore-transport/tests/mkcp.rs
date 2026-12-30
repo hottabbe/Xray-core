@@ -306,7 +306,7 @@ async fn legacy_header_chain_aes_and_original() {
 
 #[tokio::test]
 async fn mixed_finalmask_chain_around_arq() {
-    use xrustcore_proto::xray::transport::internet::finalmask::{noise, salamander};
+    use xrustcore_proto::xray::transport::internet::finalmask::{noise, salamander, sudoku};
     timeout(LIMIT, async {
         let mut cfg = plain();
         cfg.finalmask.udp = vec![
@@ -322,6 +322,10 @@ async fn mixed_finalmask_chain_around_arq() {
                 password: "test".into(),
             }),
             header(5),
+            TypedMessage::pack(&sudoku::Config {
+                password: "test".into(),
+                ..Default::default()
+            }),
         ];
         let mut listener = listen(cfg.clone()).await;
         let client = TransportRegistry::new()

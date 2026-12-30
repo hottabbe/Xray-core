@@ -176,6 +176,9 @@ impl Mask {
             (false, "noise") => masks::noise(settings),
             (false, "mkcp-legacy") => masks::mkcp_legacy(settings),
             (false, "udphop") => masks::udp_hop(settings),
+            (_, "sudoku") => masks::extra::sudoku(settings),
+            (false, "turn") => masks::extra::turn(settings),
+            (false, "realm") => masks::extra::realm(settings, platform),
             (true, "proxy-protocol") => {
                 #[derive(Deserialize)]
                 struct Proxy {

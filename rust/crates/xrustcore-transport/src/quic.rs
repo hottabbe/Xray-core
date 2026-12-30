@@ -19,7 +19,7 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 use xrustcore_core::async_trait;
-use xrustcore_net::{Address, Destination, DialOptions, Network};
+use xrustcore_net::{Address, Destination, Network};
 use xrustcore_proto::xray::transport::internet::{QuicParams, tls::Config as TlsConfig};
 use xrustcore_session::CancellationToken;
 
@@ -302,13 +302,7 @@ impl Setup {
     }
 
     pub(crate) async fn connect(self, ctx: &DialContext) -> Result<Connected, TransportError> {
-        let mut dest = udp(&ctx.destination)?;
-        if let Some(ip) = ctx.resolved_addr {
-            if !matches!(dest.address, Address::Domain(_)) {
-                return Err(InvalidConfig("resolved_addr requires a domain destination"));
-            }
-            dest.address = ip.into();
-        }
+        let dest = udp(&ctx.destination)?;
         let (tls, name) = tls::Client::h3(ctx, &self.tls).await?;
         let crypto = Arc::new(
             QuicClientConfig::try_from(tls)
@@ -325,20 +319,13 @@ impl Setup {
             // A dedicated UDP socket per destination allows an empty client CID.
             endpoint_config.cid_generator(|| Box::new(RandomConnectionIdGenerator::new(0)));
         }
-        let socket = DialOptions {
-            connect_timeout: ctx.timeout,
-            address_family: ctx.address_family,
-            domain_strategy: ctx.resolve_strategy,
-            ..DialOptions::default()
-        }
-        .dial_udp(&dest)
-        .await?;
+        let socket = self.masks.dial(ctx, dest).await?;
         let peer = socket.peer_addr()?;
         let local = socket.local_addr()?;
         let endpoint = Endpoint::new_with_abstract_socket(
             endpoint_config,
             None,
-            socket::wrap(socket, self.masks, true)?,
+            socket::wrap(socket)?,
             Arc::new(TokioRuntime),
         )?;
         let conn = endpoint
@@ -350,6 +337,7 @@ impl Setup {
     }
 
     pub(crate) async fn bind(self, ctx: &ListenContext) -> Result<Bound, TransportError> {
+        self.masks.validate_server()?;
         let options = raw::socket_options(ctx.stream_config.sockopt.as_ref(), true)?;
         let bind = udp(&ctx.bind)?;
         if matches!(bind.address, Address::Domain(_)) {
@@ -368,7 +356,7 @@ impl Setup {
         config.migration(false).max_incoming(64);
         let socket = options.listen_udp(&bind).await?;
         let local = socket.local_addr()?;
-        let socket = socket::Socket::new(socket::wrap(socket, self.masks, false)?);
+        let socket = socket::Socket::new(socket::wrap(self.masks.wrap_server(socket)?)?);
         let endpoint = Endpoint::new_with_abstract_socket(
             Default::default(),
             Some(config.clone()),

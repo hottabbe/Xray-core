@@ -131,6 +131,7 @@ impl Hop {
             let mut peer = match socket {
                 Socket::Fixed(s) => s.peer_addr()?,
                 Socket::Rotating(pair, _) => pair.borrow().0.peer_addr()?,
+                _ => return Err(io::ErrorKind::InvalidInput.into()),
             };
             if self.remote {
                 let (ip, port) = self.choose()?;
@@ -152,6 +153,7 @@ impl Hop {
                         *prev = Some(std::mem::replace(cur, Arc::new(new)))
                     });
                 }
+                _ => return Err(io::ErrorKind::InvalidInput.into()),
             }
             *next = self.deadline();
         }
@@ -166,6 +168,8 @@ type Pair = (Arc<UdpSocket>, Option<Arc<UdpSocket>>);
 pub(super) enum Socket {
     Fixed(UdpSocket),
     Rotating(watch::Sender<Pair>, DialOptions),
+    Turn(super::turn::Conn),
+    Realm(super::realm::Listener),
 }
 
 impl Socket {
@@ -181,6 +185,17 @@ impl Socket {
         match self {
             Self::Fixed(s) => s.local_addr(),
             Self::Rotating(pair, _) => pair.borrow().0.local_addr(),
+            Self::Turn(c) => Ok(c.local_addr()),
+            Self::Realm(c) => c.socket.local_addr(),
+        }
+    }
+
+    pub(super) fn physical(&self) -> io::Result<&UdpSocket> {
+        match self {
+            Self::Fixed(s) => Ok(s),
+            Self::Turn(c) => Ok(c.socket()),
+            Self::Realm(c) => Ok(&c.socket),
+            Self::Rotating(..) => Err(io::ErrorKind::Unsupported.into()),
         }
     }
 
@@ -188,6 +203,15 @@ impl Socket {
         match (self, peer) {
             (Self::Fixed(s), Some(addr)) => s.send_to(data, addr).await,
             (Self::Fixed(s), None) => s.send(data).await,
+            (Self::Realm(c), Some(addr)) => c.socket.send_to(data, addr).await,
+            (Self::Realm(_), None) => Err(io::ErrorKind::NotConnected.into()),
+            (Self::Turn(c), _) => loop {
+                c.socket().writable().await?;
+                match c.try_send(data) {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    result => break result,
+                }
+            },
             (Self::Rotating(pair, _), _) => {
                 let s = pair.borrow().0.clone();
                 s.send(data).await
@@ -198,6 +222,8 @@ impl Socket {
     pub(super) async fn recv_from(&self, data: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         let mut sockets = match self {
             Self::Fixed(s) => return s.recv_from(data).await,
+            Self::Turn(c) => return std::future::poll_fn(|cx| c.inbox.poll_recv(cx, data)).await,
+            Self::Realm(c) => return std::future::poll_fn(|cx| c.inbox.poll_recv(cx, data)).await,
             Self::Rotating(pair, _) => pair.subscribe(),
         };
         loop {

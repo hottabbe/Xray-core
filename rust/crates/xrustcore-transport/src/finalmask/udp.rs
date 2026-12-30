@@ -1,6 +1,16 @@
-use std::{io, net::SocketAddr};
+use std::{
+    io,
+    net::SocketAddr,
+    task::{Context, Poll, ready},
+};
 
-use tokio::{net::UdpSocket, sync::Mutex, time::Instant};
+use bytes::Bytes;
+use tokio::{
+    io::ReadBuf,
+    net::UdpSocket,
+    sync::{Mutex, mpsc},
+    time::Instant,
+};
 use xrustcore_net::{Address, Destination, DialOptions, Network};
 use xrustcore_proto::Name;
 
@@ -13,9 +23,10 @@ use super::{
     header::Headers,
     hop::{Hop, Socket},
     noise::Noise,
-    proto,
+    proto, realm,
     salamander::Gecko,
-    unpack,
+    sudoku::{MAX_WIRE, Sudoku},
+    turn, unpack,
 };
 use crate::{DialContext, raw};
 
@@ -25,14 +36,19 @@ enum Stage {
     Custom(Prefix),
     Gecko(Gecko),
     Noise(Noise),
+    Sudoku(Box<Sudoku>),
+    Punch(realm::PunchMetadata),
 }
 
 /// A stateful mask chain for one UDP socket, including any per-peer state.
 pub struct UdpChain {
     stages: Vec<Stage>,
     hop: Option<Hop>,
+    turn: Option<turn::Plan>,
+    realm: Option<realm::Plan>,
     burst: bool,
     limited: bool,
+    wide: bool,
 }
 
 impl FinalMask {
@@ -44,9 +60,12 @@ impl FinalMask {
         check_chain(&self.udp)?;
         let mut stages = Vec::new();
         let mut hop = None;
+        let mut turn = None;
+        let mut realm = None;
         let mut burst = false;
         let mut gecko = false;
         let mut limited = false;
+        let mut wide = false;
         let mut size = mtu;
         let mut messages = self.udp.as_slice();
         while let Some((m, rest)) = messages.split_first() {
@@ -56,16 +75,31 @@ impl FinalMask {
                 let headers = Headers::parse(&messages[..count])?;
                 limited = true;
                 size += headers.overhead;
+                if size > UDP_SIZE {
+                    return Err(InvalidMask("header datagram exceeds 4096 bytes"));
+                }
                 stages.push(Stage::Headers(headers));
                 messages = &messages[count..];
                 continue;
             }
             if name == &proto::filter::Config::full_name() {
                 stages.push(Stage::Filter(Filter::new(unpack(m)?)?));
+            } else if name == &proto::sudoku::Config::full_name() {
+                let plan = Sudoku::new(unpack(m)?)?;
+                size = plan.wire_bound(size);
+                if size > MAX_WIRE {
+                    return Err(InvalidMask("Sudoku exceeds UDP payload limit"));
+                }
+                limited = true;
+                wide = true;
+                stages.push(Stage::Sudoku(Box::new(plan)));
             } else if name == &proto::header::custom::UdpConfig::full_name() {
                 let prefix = Prefix::new(unpack(m)?)?;
                 limited |= prefix.overhead() != 0;
                 size += prefix.overhead();
+                if size > UDP_SIZE {
+                    return Err(InvalidMask("custom datagram exceeds 4096 bytes"));
+                }
                 stages.push(Stage::Custom(prefix));
             } else if name == &proto::salamander::GeckoConfig::full_name() {
                 if gecko {
@@ -74,6 +108,9 @@ impl FinalMask {
                 gecko = true;
                 let g = Gecko::new(unpack(m)?)?;
                 size = (size + 8).max(g.max);
+                if size > UDP_SIZE {
+                    return Err(InvalidMask("Gecko datagram exceeds 4096 bytes"));
+                }
                 stages.push(Stage::Gecko(g));
             } else if name == &proto::noise::Config::full_name() {
                 if burst {
@@ -83,6 +120,18 @@ impl FinalMask {
                 let noise = Noise::new(unpack(m)?)?;
                 size = size.max(noise.max_size);
                 stages.push(Stage::Noise(noise));
+            } else if name == &proto::realm::Config::full_name() {
+                if !rest.is_empty() {
+                    return Err(UnsupportedSetting(
+                        "REALM requires direct access to the UDP socket",
+                    ));
+                }
+                realm = Some(realm::Plan::new(unpack(m)?)?);
+            } else if name == &proto::turn::Config::full_name() {
+                if !rest.is_empty() {
+                    return Err(InvalidMask("TURN must be last in config order"));
+                }
+                turn = Some(turn::Plan::new(unpack(m)?)?);
             } else if name == &proto::udphop::Config::full_name() {
                 if !rest.is_empty() {
                     return Err(InvalidMask("udphop must be last in config order"));
@@ -94,14 +143,17 @@ impl FinalMask {
             messages = rest;
         }
         limited |= gecko || hop.is_some();
-        if limited && size > UDP_SIZE {
-            return Err(InvalidMask("masked datagram exceeds 4096 bytes"));
+        if limited && size > if wide { MAX_WIRE } else { UDP_SIZE } {
+            return Err(InvalidMask("masked datagram exceeds wire limit"));
         }
         Ok(UdpChain {
             stages,
             hop,
+            turn,
+            realm,
             burst,
             limited,
+            wide,
         })
     }
 }
@@ -121,12 +173,23 @@ fn packets<'a>(
 }
 
 impl UdpChain {
+    fn read_size(&self) -> usize {
+        if self.wide { 65_536 } else { UDP_READ_SIZE }
+    }
+
+    fn wire_limit(&self) -> usize {
+        if self.wide { MAX_WIRE } else { UDP_SIZE }
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.stages.is_empty() && self.hop.is_none()
+        self.stages.is_empty() && self.hop.is_none() && self.turn.is_none() && self.realm.is_none()
     }
 
     /// Validate masks that require a client dial before binding a listener.
     pub fn validate_server(&self) -> Result<(), TransportError> {
+        if self.turn.is_some() {
+            return Err(UnsupportedSetting("TURN is client only"));
+        }
         if self.hop.is_some() {
             return Err(UnsupportedSetting("udphop is client only"));
         }
@@ -151,7 +214,7 @@ impl UdpChain {
         peer: SocketAddr,
         packet: &mut Vec<u8>,
     ) -> io::Result<Prelude> {
-        if self.limited && packet.len() > UDP_SIZE {
+        if self.limited && packet.len() > self.wire_limit() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let mut extra = Prelude::new();
@@ -176,7 +239,12 @@ impl UdpChain {
                     frames.extend(parts.into_iter().map(|p| (p, 0)));
                     extra = frames;
                 }
-                Stage::Filter(_) => {}
+                Stage::Filter(_) | Stage::Punch(_) => {}
+                Stage::Sudoku(plan) => {
+                    for data in packets(&mut extra, packet) {
+                        *data = plan.encode_datagram(data)?;
+                    }
+                }
                 Stage::Headers(headers) => {
                     for data in packets(&mut extra, packet) {
                         headers.seal(data)?;
@@ -191,7 +259,7 @@ impl UdpChain {
                 }
             }
         }
-        if self.limited && packets(&mut extra, packet).any(|p| p.len() > UDP_SIZE) {
+        if self.limited && packets(&mut extra, packet).any(|p| p.len() > self.wire_limit()) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         Ok(extra)
@@ -214,12 +282,13 @@ impl UdpChain {
         buf: &mut [u8],
         mut n: usize,
     ) -> Option<usize> {
-        if n > buf.len() || (self.limited && n > UDP_SIZE) {
+        if n > buf.len() || (self.limited && n > self.wire_limit()) {
             return None;
         }
         for stage in self.stages.iter().rev() {
             match stage {
                 Stage::Filter(f) if !client && !f.allows(Some(peer.ip())) => return None,
+                Stage::Punch(meta) if meta.decode(&buf[..n]).is_some() => return None,
                 Stage::Headers(h) => {
                     n = h.open(&mut buf[..n])?.len();
                     buf.copy_within(h.prefix..h.prefix + n, 0);
@@ -230,6 +299,11 @@ impl UdpChain {
                     n -= offset;
                 }
                 Stage::Gecko(g) => n = g.decode(peer, buf, n)?,
+                Stage::Sudoku(plan) => {
+                    let decoded = plan.decode_datagram(&buf[..n]).ok()?;
+                    n = decoded.len();
+                    buf[..n].copy_from_slice(&decoded);
+                }
                 _ => {}
             }
         }
@@ -240,7 +314,7 @@ impl UdpChain {
     /// after a possible per-connection hop has selected its address.
     /// The caller sets the cancellation and timeout budget for this operation.
     pub async fn dial(
-        self,
+        mut self,
         ctx: &DialContext,
         mut dest: Destination,
     ) -> Result<PacketIo, TransportError> {
@@ -273,6 +347,21 @@ impl UdpChain {
             domain_strategy: ctx.resolve_strategy,
             ..DialOptions::default()
         };
+        if let Some(plan) = self.realm.take() {
+            let (socket, peer, meta) = plan.dial().await?;
+            self.stages.push(Stage::Punch(meta));
+            return Ok(self.attach(Socket::Fixed(socket), Some(peer)));
+        }
+        if let Some(plan) = self.turn.take() {
+            let peer = match &dest.address {
+                Address::Ipv4(ip) => SocketAddr::new((*ip).into(), dest.port.get()),
+                Address::Ipv6(ip) => SocketAddr::new((*ip).into(), dest.port.get()),
+                Address::Domain(_) => options.dial_udp(&dest).await?.peer_addr()?,
+                Address::Unix(_) => return Err(InvalidMask("invalid TURN destination")),
+            };
+            let conn = plan.dial(&ctx.stream_config, peer, &options).await?;
+            return Ok(self.attach(Socket::Turn(conn), Some(peer)));
+        }
         let socket = options.dial_udp(&dest).await?;
         let peer = socket.peer_addr()?;
         let socket = Socket::client(socket, self.hop.as_ref(), options);
@@ -282,6 +371,12 @@ impl UdpChain {
     /// Wrap an existing connected socket. Masks which own dial require
     /// [`crate::raw::dial_udp`] instead.
     pub fn wrap_client(self, socket: UdpSocket) -> Result<PacketIo, TransportError> {
+        if self.realm.is_some() {
+            return Err(UnsupportedSetting("REALM requires dial_udp"));
+        }
+        if self.turn.is_some() {
+            return Err(UnsupportedSetting("TURN requires dial_udp"));
+        }
         if self.hop.is_some() {
             return Err(UnsupportedSetting("udphop requires dial_udp"));
         }
@@ -289,8 +384,12 @@ impl UdpChain {
         Ok(self.attach(Socket::Fixed(socket), Some(peer)))
     }
 
-    pub fn wrap_server(self, socket: UdpSocket) -> Result<PacketIo, TransportError> {
+    pub fn wrap_server(mut self, socket: UdpSocket) -> Result<PacketIo, TransportError> {
         self.validate_server()?;
+        if let Some(plan) = self.realm.take() {
+            let listener = plan.listen(socket)?;
+            return Ok(self.attach(Socket::Realm(listener), None));
+        }
         Ok(self.attach(Socket::Fixed(socket), None))
     }
 
@@ -301,6 +400,7 @@ impl UdpChain {
             peer,
             masks: self,
             write: Mutex::new(next),
+            scratch: Mutex::new(Vec::new()),
         }
     }
 }
@@ -312,9 +412,102 @@ pub struct PacketIo {
     peer: Option<SocketAddr>,
     masks: UdpChain,
     write: Mutex<Option<Instant>>,
+    // Keep the large Sudoku wire buffer off the stack and reuse it across
+    // datagrams. The unmasked fast path never acquires the read lock.
+    scratch: Mutex<Vec<u8>>,
+}
+
+pub(super) type Packet = (Bytes, SocketAddr);
+
+/// One bounded datagram inbox per consumer of a control/data socket.
+pub(super) struct Inbox(std::sync::Mutex<mpsc::Receiver<Packet>>);
+
+impl Inbox {
+    pub(super) fn new() -> (mpsc::Sender<Packet>, Self) {
+        let (tx, rx) = mpsc::channel(256);
+        (tx, Self(std::sync::Mutex::new(rx)))
+    }
+
+    pub(super) fn close(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).close();
+    }
+
+    pub(super) fn closed(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).is_closed()
+    }
+
+    pub(super) fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        out: &mut [u8],
+    ) -> Poll<io::Result<(usize, SocketAddr)>> {
+        let mut rx = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (data, addr) = ready!(rx.poll_recv(cx)).ok_or(io::ErrorKind::NotConnected)?;
+        let len = data.len().min(out.len());
+        out[..len].copy_from_slice(&data[..len]);
+        Poll::Ready(Ok((len, addr)))
+    }
 }
 
 impl PacketIo {
+    pub(crate) fn unmasked(&self) -> bool {
+        self.masks.is_empty() && matches!(self.socket, Socket::Fixed(_))
+    }
+
+    pub(crate) fn into_plain(self) -> io::Result<UdpSocket> {
+        match self.socket {
+            Socket::Fixed(s) => Ok(s),
+            _ => Err(io::ErrorKind::InvalidInput.into()),
+        }
+    }
+
+    pub(crate) fn wire_buffer(&self) -> Vec<u8> {
+        vec![0; self.masks.read_size()]
+    }
+
+    pub(crate) async fn writable(&self) -> io::Result<()> {
+        self.socket.physical()?.writable().await
+    }
+
+    // Quinn polls synchronously. validate_quic() excludes delayed stages
+    // and rotating sockets, so both carriers can share the same plans.
+    pub(crate) fn try_send(&self, peer: SocketAddr, mut data: Vec<u8>) -> io::Result<()> {
+        let extra = self.masks.encode(self.peer.is_some(), peer, &mut data)?;
+        for bytes in extra.iter().map(|(b, _)| b).chain(std::iter::once(&data)) {
+            let sent = match &self.socket {
+                Socket::Turn(c) => c.try_send(bytes)?,
+                socket if self.peer.is_some() => socket.physical()?.try_send(bytes)?,
+                socket => socket.physical()?.try_send_to(bytes, peer)?,
+            };
+            if sent != bytes.len() {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+        }
+        self.masks.sent(peer);
+        Ok(())
+    }
+
+    pub(crate) fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<(usize, SocketAddr)>> {
+        loop {
+            let (n, addr) = match &self.socket {
+                Socket::Turn(c) => ready!(c.inbox.poll_recv(cx, buf))?,
+                Socket::Realm(c) => ready!(c.inbox.poll_recv(cx, buf))?,
+                socket => {
+                    let mut out = ReadBuf::new(buf);
+                    let addr = ready!(socket.physical()?.poll_recv_from(cx, &mut out))?;
+                    (out.filled().len(), addr)
+                }
+            };
+            if let Some(n) = self.masks.decode(self.peer.is_some(), addr, buf, n) {
+                return Poll::Ready(Ok((n, addr)));
+            }
+        }
+    }
+
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
     }
@@ -372,12 +565,22 @@ impl PacketIo {
     }
 
     pub async fn recv_from(&self, out: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        if self.masks.limited && out.len() < UDP_READ_SIZE {
-            let mut scratch = vec![0; UDP_READ_SIZE];
-            let (n, peer) = self.receive(&mut scratch).await?;
-            let n = n.min(out.len());
-            out[..n].copy_from_slice(&scratch[..n]);
-            return Ok((n, peer));
+        let punch = matches!(self.masks.stages.last(), Some(Stage::Punch(_)));
+        let size = self.masks.read_size();
+        if (self.masks.limited || punch) && out.len() < size {
+            let mut scratch = self.scratch.lock().await;
+            scratch.resize(size, 0);
+            loop {
+                let (n, peer) = self.receive(&mut scratch).await?;
+                // Go NewUDPConn drops a complete Sudoku payload that cannot
+                // fit in the caller's buffer, rather than passing a prefix.
+                if n > out.len() && matches!(self.masks.stages.first(), Some(Stage::Sudoku(_))) {
+                    continue;
+                }
+                let n = n.min(out.len());
+                out[..n].copy_from_slice(&scratch[..n]);
+                return Ok((n, peer));
+            }
         }
         self.receive(out).await
     }

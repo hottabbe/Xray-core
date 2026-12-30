@@ -10,7 +10,11 @@ pub(crate) mod header;
 mod hop;
 mod noise;
 mod proxy;
+mod realm;
 mod salamander;
+mod stun;
+mod sudoku;
+mod turn;
 mod udp;
 
 use std::{io, net::SocketAddr, sync::Arc, time::Duration};
@@ -23,6 +27,12 @@ use crate::{
     TransportError::{self, InvalidMask, UnsupportedSetting},
 };
 
+pub use proto::realm::{Config as RealmConfig, PortMapping};
+pub use proto::sudoku::Config as SudokuConfig;
+pub use proto::turn::{Config as TurnConfig, Server as TurnServer};
+pub use realm::{PunchMetadata, PunchType};
+pub use sudoku::Sudoku;
+pub use turn::parse_turn_server;
 pub use udp::{PacketIo, UdpChain};
 
 pub(crate) const UDP_SIZE: usize = 4096;
@@ -52,6 +62,7 @@ enum TcpMask {
     Fragment(Arc<fragment::Plan>),
     Proxy(u32),
     Custom(custom::Handshake),
+    Sudoku(Arc<Sudoku>),
 }
 
 impl FinalMask {
@@ -72,6 +83,8 @@ impl FinalMask {
                 TcpMask::Proxy(if version == 0 { 2 } else { version })
             } else if name == &proto::header::custom::TcpConfig::full_name() {
                 TcpMask::Custom(custom::Handshake::new(unpack(m)?)?)
+            } else if name == &proto::sudoku::Config::full_name() {
+                TcpMask::Sudoku(Arc::new(Sudoku::new(unpack(m)?)?))
             } else if name.is_empty() {
                 return Err(UnsupportedSetting("finalmask"));
             } else {
@@ -100,6 +113,7 @@ impl TcpChain {
                 TcpMask::Proxy(version) => proxy::write(&mut stream, source, *version).await?,
                 TcpMask::Fragment(plan) => stream = plan.wrap(stream)?,
                 TcpMask::Custom(handshake) => handshake.run(&mut stream, true).await?,
+                TcpMask::Sudoku(plan) => stream = plan.wrap(stream, true)?,
             }
         }
         Ok(stream)
@@ -129,6 +143,7 @@ impl TcpChain {
                 match mask {
                     TcpMask::Fragment(plan) => stream = plan.wrap(stream)?,
                     TcpMask::Custom(handshake) => handshake.run(&mut stream, false).await?,
+                    TcpMask::Sudoku(plan) => stream = plan.wrap(stream, false)?,
                     TcpMask::Filter(_) | TcpMask::Proxy(_) => {}
                 }
             }
@@ -205,6 +220,9 @@ mod tests {
             proto::salamander::Config::full_name(),
             proto::salamander::GeckoConfig::full_name(),
             proto::udphop::Config::full_name(),
+            proto::sudoku::Config::full_name(),
+            proto::turn::Config::full_name(),
+            proto::realm::Config::full_name(),
         ];
         for i in 0..4096 {
             let mut value = vec![0; rng.usize(0..257)];

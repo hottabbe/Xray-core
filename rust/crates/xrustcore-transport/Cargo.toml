@@ -9,16 +9,19 @@ publish.workspace = true
 [dependencies]
 blake2.workspace = true
 bytes.workspace = true
+crc32fast.workspace = true
 fastrand.workspace = true
 futures-util = { workspace = true, features = ["std", "sink"] }
 h2.workspace = true
 h3.workspace = true
 h3-quinn.workspace = true
 http.workspace = true
+http-body-util.workspace = true
 httpdate.workspace = true
 httparse.workspace = true
 hyper = { workspace = true, features = ["client", "server", "http1", "http2"] }
 hyper-util = { workspace = true, features = ["tokio", "server-auto"] }
+md-5.workspace = true
 percent-encoding.workspace = true
 prost.workspace = true
 quinn.workspace = true
@@ -27,6 +30,8 @@ ring.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
 rustls-pki-types.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }

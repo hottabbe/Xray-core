@@ -2580,6 +2580,7 @@ dependencies = [
 name = "xrustcore-config"
 version = "0.1.0"
 dependencies = [
+ "percent-encoding",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -2755,16 +2756,19 @@ version = "0.1.0"
 dependencies = [
  "blake2",
  "bytes",
+ "crc32fast",
  "fastrand",
  "futures-util",
  "h2",
  "h3",
  "h3-quinn",
  "http",
+ "http-body-util",
  "httparse",
  "httpdate",
  "hyper",
  "hyper-util",
+ "md-5",
  "percent-encoding",
  "prost",
  "quinn",
@@ -2775,6 +2779,8 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "rustls-pki-types",
+ "serde",
+ "serde_json",
  "socket2",
  "subtle",
  "tempfile",

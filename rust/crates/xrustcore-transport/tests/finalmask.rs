@@ -13,7 +13,7 @@ use xrustcore_proto::{
             filter, fragment,
             header::custom::{TcpConfig, TcpItem, TcpSequence, UdpConfig, UdpItem},
             mkcp::header,
-            noise, proxyprotocol, salamander, sudoku, udphop,
+            noise, proxyprotocol, salamander, sudoku, udphop, xmc,
         },
     },
 };
@@ -358,6 +358,87 @@ fn salamander() -> TypedMessage {
     })
 }
 
+fn sudoku() -> TypedMessage {
+    TypedMessage::pack(&sudoku::Config {
+        password: "sudoku-test".into(),
+        ascii: "prefer_entropy".into(),
+        custom_tables: ["xpxvvpvv", "vxpvxvvp", "pxvvxvvp"]
+            .map(String::from)
+            .into(),
+        padding_min: 5,
+        padding_max: 25,
+        ..Default::default()
+    })
+}
+
+#[tokio::test]
+async fn sudoku_tcp_preserves_direction_and_layout_between_writes() {
+    timeout(LIMIT, async {
+        let registry = TransportRegistry::new();
+        let masks = vec![custom(), proxy(2), sudoku()];
+        let mut listener = registry.listen(listen(false, masks.clone())).await.unwrap();
+        let ctx = dial(false, ip(listener.local_addr()), masks);
+        let (mut client, mut server) =
+            tokio::try_join!(registry.dial(ctx), listener.accept()).unwrap();
+        let body: Vec<_> = (0..=255).cycle().take(65_537).collect();
+        for data in [&b"a"[..], b"bc", b"def", &body] {
+            let mut out = vec![0; data.len()];
+            tokio::try_join!(client.write_all(data), server.read_exact(&mut out)).unwrap();
+            assert_eq!(out, data);
+            out.fill(0);
+            tokio::try_join!(server.write_all(data), client.read_exact(&mut out)).unwrap();
+            assert_eq!(out, data);
+        }
+        client.shutdown().await.unwrap();
+        assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn sudoku_udp_never_delivers_a_partial_datagram() {
+    timeout(LIMIT, async {
+        let server = raw::listen_udp(listen(true, vec![sudoku()])).await.unwrap();
+        let client = raw::dial_udp(dial(true, server.local_addr().unwrap(), vec![sudoku()]))
+            .await
+            .unwrap();
+        client.send(b"too long").await.unwrap();
+        client.send(b"ok").await.unwrap();
+        let mut out = [0; 2];
+        assert_eq!(server.recv_from(&mut out).await.unwrap().0, 2);
+        assert_eq!(&out, b"ok");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn sudoku_udp_skips_bad_tuples_and_restarts_each_large_datagram() {
+    timeout(LIMIT, async {
+        let masks = vec![salamander(), sudoku()];
+        let server = raw::listen_udp(listen(true, masks.clone())).await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for wire in [&[0xff][..], &[0xff; 4]] {
+            peer.send_to(wire, addr).await.unwrap();
+        }
+        let client = raw::dial_udp(dial(true, addr, masks)).await.unwrap();
+        let mut out = [0; 4096];
+        for body in [&vec![0xab; 1452][..], b"x", &vec![0x42; 4000]] {
+            client.send(body).await.unwrap();
+            let (n, src) = server.recv_from(&mut out).await.unwrap();
+            assert_eq!(&out[..n], body);
+            server.send_to(&out[..n], src).await.unwrap();
+            let (n, src) = client.recv_from(&mut out).await.unwrap();
+            assert_eq!(src, addr);
+            assert_eq!(&out[..n], body);
+        }
+    })
+    .await
+    .unwrap();
+}
+
 fn noise() -> TypedMessage {
     TypedMessage::pack(&noise::Config {
         items: vec![noise::Item {
@@ -578,7 +659,7 @@ async fn udp_filter_rejects_source_but_only_on_server() {
 #[tokio::test]
 async fn unsupported_and_malformed_masks_fail_before_io() {
     let registry = TransportRegistry::new();
-    let unsupported = TypedMessage::pack(&sudoku::Config::default());
+    let unsupported = TypedMessage::pack(&xmc::Config::default());
     for msg in [
         unsupported.clone(),
         proxy(3),

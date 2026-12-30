@@ -169,8 +169,8 @@ async fn tls_h3_streams_share_quic_and_allow_half_close() {
 }
 
 #[tokio::test]
-async fn quic_over_salamander_and_gecko() {
-    use xrustcore_proto::xray::transport::internet::finalmask::salamander;
+async fn quic_over_salamander_gecko_and_sudoku() {
+    use xrustcore_proto::xray::transport::internet::finalmask::{salamander, sudoku};
     timeout(LIMIT, async {
         for mask in [
             TypedMessage::pack(&salamander::Config {
@@ -178,6 +178,11 @@ async fn quic_over_salamander_and_gecko() {
             }),
             TypedMessage::pack(&salamander::GeckoConfig {
                 password: "test".into(),
+                ..Default::default()
+            }),
+            TypedMessage::pack(&sudoku::Config {
+                password: "test".into(),
+                ascii: "prefer_ascii".into(),
                 ..Default::default()
             }),
         ] {

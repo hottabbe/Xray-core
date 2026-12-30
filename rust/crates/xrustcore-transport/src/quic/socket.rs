@@ -10,13 +10,11 @@ use std::{
     task::{Context, Poll},
 };
 
+use crate::finalmask::{PacketIo, UDP_SIZE};
 use quinn::{
     AsyncUdpSocket, Runtime, TokioRuntime, UdpPoller,
     udp::{RecvMeta, Transmit},
 };
-use tokio::{io::ReadBuf, net::UdpSocket};
-
-use crate::finalmask::{UDP_READ_SIZE, UDP_SIZE, UdpChain};
 
 type Handle = Mutex<Option<Pin<Box<dyn UdpPoller>>>>;
 
@@ -59,45 +57,41 @@ impl Socket {
     }
 }
 
-pub(super) fn wrap(
-    socket: UdpSocket,
-    masks: UdpChain,
-    client: bool,
-) -> io::Result<Arc<dyn AsyncUdpSocket>> {
-    if masks.is_empty() {
-        return TokioRuntime.wrap_udp_socket(socket.into_std()?);
+pub(super) fn wrap(socket: PacketIo) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+    if socket.unmasked() {
+        return TokioRuntime.wrap_udp_socket(socket.into_plain()?.into_std()?);
     }
     Ok(Arc::new(Masked {
+        buffer: Mutex::new(socket.wire_buffer()),
         socket: Arc::new(socket),
-        masks,
-        client,
     }))
 }
 
 // Each datagram has its own mask state and framing, so bypass GSO/GRO and
 // report a single segment to Quinn. Do not expose keys through Debug.
 struct Masked {
-    socket: Arc<UdpSocket>,
-    masks: UdpChain,
-    client: bool,
+    socket: Arc<PacketIo>,
+    buffer: Mutex<Vec<u8>>,
 }
 
 impl std::fmt::Debug for Masked {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Masked")
-            .field("socket", &self.socket)
+            .field("local", &self.socket.local_addr())
             .finish_non_exhaustive()
     }
 }
 
 struct Writable {
-    socket: Arc<UdpSocket>,
+    socket: Arc<PacketIo>,
     wait: Option<Pin<Box<dyn Future<Output = io::Result<()>> + Send + Sync>>>,
 }
 
 impl std::fmt::Debug for Writable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("Writable").field(&self.socket).finish()
+        f.debug_tuple("Writable")
+            .field(&self.socket.local_addr())
+            .finish()
     }
 }
 
@@ -125,20 +119,7 @@ impl AsyncUdpSocket for Masked {
     }
 
     fn try_send(&self, tx: &Transmit<'_>) -> io::Result<()> {
-        let mut data = tx.contents.to_vec();
-        let extra = self.masks.encode(self.client, tx.destination, &mut data)?;
-        for bytes in extra.iter().map(|(b, _)| b).chain(std::iter::once(&data)) {
-            let sent = if self.client {
-                self.socket.try_send(bytes)?
-            } else {
-                self.socket.try_send_to(bytes, tx.destination)?
-            };
-            if sent != bytes.len() {
-                return Err(io::ErrorKind::WriteZero.into());
-            }
-        }
-        self.masks.sent(tx.destination);
-        Ok(())
+        self.socket.try_send(tx.destination, tx.contents.to_vec())
     }
 
     fn poll_recv(
@@ -149,14 +130,9 @@ impl AsyncUdpSocket for Masked {
     ) -> Poll<io::Result<usize>> {
         let dst = bufs.first_mut().ok_or(io::ErrorKind::InvalidInput)?;
         let info = meta.first_mut().ok_or(io::ErrorKind::InvalidInput)?;
-        let mut buf = [0; UDP_READ_SIZE];
+        let mut buf = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            let mut out = ReadBuf::new(&mut buf);
-            let addr = std::task::ready!(self.socket.poll_recv_from(cx, &mut out))?;
-            let n = out.filled().len();
-            let Some(len) = self.masks.decode(self.client, addr, &mut buf, n) else {
-                continue;
-            };
+            let (len, addr) = std::task::ready!(self.socket.poll_recv(cx, &mut buf))?;
             if len == 0 || len > dst.len() || len > UDP_SIZE {
                 continue;
             }
