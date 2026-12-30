@@ -17,7 +17,7 @@ use xrustcore_apps::{
     observatory::ObservationStore,
 };
 use xrustcore_core::{CancellationToken, async_trait};
-use xrustcore_dns::{DnsClient, DomainStrategy as Query};
+use xrustcore_dns::{DnsClient, DomainStrategy as Query, FakeDnsHolder};
 use xrustcore_mux::{BoxStream as MuxBoxStream, FrameEndpoints, MuxOptions};
 use xrustcore_net::{Address, Destination, DialOptions, Network, Port};
 use xrustcore_proto::{
@@ -473,6 +473,7 @@ pub(crate) struct Dispatcher {
     tags: HashMap<String, usize>,
     pub(crate) routing: Option<Arc<RoutingState>>,
     pub(crate) dns: DnsClient,
+    pub(crate) fake_dns: Option<Arc<FakeDnsHolder>>,
     dial_timeout: Duration,
     observations: Option<Arc<ObservationStore>>,
     pub(crate) transports: TransportRegistry,
@@ -484,6 +485,7 @@ impl Dispatcher {
         tags: HashMap<String, usize>,
         routing: Option<Arc<RoutingState>>,
         dns: DnsClient,
+        fake_dns: Option<Arc<FakeDnsHolder>>,
         dial_timeout: Duration,
         observations: Option<Arc<ObservationStore>>,
     ) -> Self {
@@ -492,6 +494,7 @@ impl Dispatcher {
             tags,
             routing,
             dns,
+            fake_dns,
             dial_timeout,
             observations,
             transports: TransportRegistry::new(),
@@ -713,7 +716,8 @@ impl RoutedConnector {
 #[async_trait]
 impl Connector for RoutedConnector {
     async fn connect(&self, target: Destination) -> Result<BoxStream, ProxyError> {
-        self.connect_routed(target, None, "").await
+        let sniffed = self.sniff_fake_dns(&target);
+        self.connect_routed(target, sniffed, "").await
     }
 
     fn inspects_payload(&self) -> bool {
@@ -726,11 +730,10 @@ impl Connector for RoutedConnector {
         uplink: &mut (dyn AsyncRead + Unpin + Send),
         prefix: &mut Vec<u8>,
     ) -> Result<BoxStream, ProxyError> {
-        let sniffed = if self.inspects_payload() {
-            inspect_tcp(uplink, prefix).await
-        } else {
-            None
-        };
+        let mut sniffed = self.sniff_fake_dns(&target);
+        if sniffed.is_none() && self.inspects_payload() {
+            sniffed = inspect_tcp(uplink, prefix).await;
+        }
         self.connect_routed(target, sniffed, "").await
     }
 
@@ -740,30 +743,70 @@ impl Connector for RoutedConnector {
 }
 
 impl RoutedConnector {
+    fn sniff_fake_dns(&self, target: &Destination) -> Option<Sniffed> {
+        if !self.sniffing.request.enabled {
+            return None;
+        }
+        let (holder, ip) = self.fake_dns_target(target)?;
+        Some(Sniffed {
+            protocol: "fakedns",
+            domain: Some(holder.lookup_domain(ip)?),
+        })
+    }
+
+    fn fake_dns_target(&self, target: &Destination) -> Option<(&FakeDnsHolder, IpAddr)> {
+        let holder = self.dispatcher.fake_dns.as_deref()?;
+        let ip = match target.address {
+            Address::Ipv4(ip) => ip.into(),
+            Address::Ipv6(ip) => ip.into(),
+            _ => return None,
+        };
+        Some((holder, ip))
+    }
+
     fn route_targets(
         &self,
         original: &Destination,
-        sniffed: Option<&Sniffed>,
-    ) -> (Destination, SessionOutbound) {
+        sniffed: Option<Sniffed>,
+        protocol: &str,
+    ) -> (Destination, SessionOutbound, Content) {
         let mut session = SessionOutbound {
             original_target: Some(original.clone()),
             ..SessionOutbound::default()
         };
         let mut target = original.clone();
-        if let Some(address) =
-            sniffed.and_then(|result| self.sniffing.override_address(result, original))
-        {
+        let fake_target = sniffed.is_some()
+            && self
+                .fake_dns_target(original)
+                .is_some_and(|(holder, ip)| holder.is_fake_ip(ip));
+        if let Some(address) = sniffed.as_ref().and_then(|result| {
+            self.sniffing
+                .override_address(result, original, fake_target)
+        }) {
             let detected = Destination {
                 address,
                 ..original.clone()
             };
-            if self.sniffing.request.route_only {
+            // A synthetic IP cannot be dialed after the name has been restored.
+            if self.sniffing.request.route_only && !fake_target {
                 session.route_target = Some(detected);
             } else {
                 target = detected;
             }
         }
-        (target, session)
+        let content = Content {
+            protocol: protocol.to_owned(),
+            sniffed_protocol: sniffed.map(|result| {
+                if fake_target && result.protocol != "fakedns" {
+                    "fakedns+others".to_owned()
+                } else {
+                    result.protocol.to_owned()
+                }
+            }),
+            sniffing_request: self.sniffing.request.clone(),
+            ..Content::default()
+        };
+        (target, session, content)
     }
 
     async fn connect_routed(
@@ -772,13 +815,7 @@ impl RoutedConnector {
         sniffed: Option<Sniffed>,
         protocol: &str,
     ) -> Result<BoxStream, ProxyError> {
-        let (target, session) = self.route_targets(&original, sniffed.as_ref());
-        let content = Content {
-            protocol: protocol.to_owned(),
-            sniffed_protocol: sniffed.map(|result| result.protocol.to_owned()),
-            sniffing_request: self.sniffing.request.clone(),
-            ..Content::default()
-        };
+        let (target, session, content) = self.route_targets(&original, sniffed, protocol);
         let context = RouteContext {
             inbound: Some(&self.inbound),
             user: self.user_email.as_deref(),
@@ -1029,7 +1066,8 @@ impl UdpConnector for RoutedConnector {
         source: SocketAddr,
         target: Destination,
     ) -> Result<Option<Box<dyn UdpSession>>, ProxyError> {
-        self.connect_udp_routed(source, target, None).await
+        let sniffed = self.sniff_fake_dns(&target);
+        self.connect_udp_routed(source, target, sniffed).await
     }
 
     async fn connect_udp_with_payload(
@@ -1038,11 +1076,12 @@ impl UdpConnector for RoutedConnector {
         target: Destination,
         payload: &[u8],
     ) -> Result<Option<Box<dyn UdpSession>>, ProxyError> {
-        let sniffed = if self.sniffing.inspects_payload() {
-            sniff_udp(payload)
-        } else {
-            None
-        };
+        let sniffed = self.sniff_fake_dns(&target).or_else(|| {
+            self.sniffing
+                .inspects_payload()
+                .then(|| sniff_udp(payload))
+                .flatten()
+        });
         self.connect_udp_routed(source, target, sniffed).await
     }
 }
@@ -1062,12 +1101,7 @@ impl RoutedConnector {
         let mut inbound = self.inbound.clone();
         inbound.source = Some(crate::inbound::endpoint(Network::Udp, source));
         let operation = async {
-            let (mut target, session) = self.route_targets(&original, sniffed.as_ref());
-            let content = Content {
-                sniffed_protocol: sniffed.map(|result| result.protocol.to_owned()),
-                sniffing_request: self.sniffing.request.clone(),
-                ..Content::default()
-            };
+            let (mut target, session, content) = self.route_targets(&original, sniffed, "");
             let context = RouteContext {
                 inbound: Some(&inbound),
                 user: self.user_email.as_deref(),
@@ -1107,6 +1141,14 @@ impl RoutedConnector {
                     ..
                 } => {
                     self.log_from(&inbound, &original, outbound, AccessStatus::Accepted, None);
+                    // Replies from the resolved socket belong to the requested
+                    // synthetic endpoint (e.g. in a SOCKS UDP response header).
+                    let reply_source = self
+                        .fake_dns_target(&original)
+                        .filter(|(holder, ip)| {
+                            target.address != original.address && holder.is_fake_ip(*ip)
+                        })
+                        .map(|(_, ip)| SocketAddr::new(ip, original.port.get()));
                     if let Some(address) = address {
                         target.address = address.clone();
                     }
@@ -1119,6 +1161,7 @@ impl RoutedConnector {
                     let session: Box<dyn UdpSession> = Box::new(FreedomUdp {
                         socket,
                         traffic: outbound.traffic.clone(),
+                        reply_source,
                     });
                     Ok(Some(session))
                 }
@@ -1255,6 +1298,7 @@ impl RoutedConnector {
 struct FreedomUdp {
     socket: PacketIo,
     traffic: Traffic,
+    reply_source: Option<SocketAddr>,
 }
 
 #[async_trait]
@@ -1267,6 +1311,6 @@ impl UdpSession for FreedomUdp {
     async fn recv(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr), ProxyError> {
         let (size, source) = self.socket.recv_from(buffer).await?;
         self.traffic.read(size);
-        Ok((size, source))
+        Ok((size, self.reply_source.unwrap_or(source)))
     }
 }

@@ -453,7 +453,6 @@ async fn tcp_nameserver_domain_selection_and_cache_disable() {
 #[test]
 fn unsupported_dns_transports_are_configuration_errors() {
     for address in [
-        "fakedns",
         "https://127.0.0.1/dns-query",
         "tls://127.0.0.1",
         "quic+local://127.0.0.1",

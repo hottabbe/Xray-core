@@ -17,8 +17,8 @@ use tokio::{
 };
 use xrustcore_core::async_trait;
 use xrustcore_dns::{
-    DnsError,
-    wire::{Header, Message, RCode, Record, RecordData, RecordType},
+    DnsError, fakedns,
+    wire::{Header, Message, RCode, Record, RecordClass, RecordData, RecordType},
 };
 use xrustcore_geodata::GeoSiteMatcher;
 use xrustcore_net::{Address, Destination, Network, Port};
@@ -169,10 +169,33 @@ impl DnsOutbound {
         }
 
         let (action, mut rcode) = self.action(question.qtype, question.name.as_str());
+        let limit = if target.network == Network::Udp {
+            query
+                .additionals
+                .iter()
+                .find(|record| matches!(record.data, RecordData::Opt(_)))
+                .map_or(512, |record| {
+                    usize::from(record.class.0).clamp(512, FRAME_LIMIT)
+                })
+        } else {
+            FRAME_LIMIT
+        };
+        if action == RuleAction::Hijack
+            && question.qtype == RecordType::PTR
+            && let Some(holder) = &connector.dispatcher.fake_dns
+        {
+            return match fakedns::build_response(holder.as_ref(), &query) {
+                Ok(response) => encode_response(response, packet, limit).ok(),
+                Err(_) => synthesize(query, packet, RCode::SERV_FAIL, Vec::new(), 0, limit).ok(),
+            };
+        }
         let (addresses, ttl) = match action {
             RuleAction::Drop => return None,
             RuleAction::Direct => return self.forward(connector, target, packet).await.ok(),
-            RuleAction::Hijack if matches!(question.qtype, RecordType::A | RecordType::AAAA) => {
+            RuleAction::Hijack
+                if question.class == RecordClass::IN
+                    && matches!(question.qtype, RecordType::A | RecordType::AAAA) =>
+            {
                 // DNS app servers use direct sockets and never re-enter this dispatcher.
                 rcode = RCode::NO_ERROR;
                 let result = connector
@@ -193,17 +216,6 @@ impl DnsOutbound {
                 }
             }
             RuleAction::Return | RuleAction::Hijack => (Vec::new(), 0),
-        };
-        let limit = if target.network == Network::Udp {
-            query
-                .additionals
-                .iter()
-                .find(|record| matches!(record.data, RecordData::Opt(_)))
-                .map_or(512, |record| {
-                    usize::from(record.class.0).clamp(512, FRAME_LIMIT)
-                })
-        } else {
-            FRAME_LIMIT
         };
         synthesize(query, packet, rcode, addresses, ttl, limit).ok()
     }
@@ -339,10 +351,6 @@ fn synthesize(
     let question = &query.questions[0];
     let name = &question.name;
     let class = question.class;
-    // The first question's name cannot use a back-reference to another name.
-    // Keep its exact spelling on the wire (the parser folds ASCII case).
-    let name_len = name.as_str().len() + usize::from(name.as_str() != ".");
-    let name_range = 12..12 + name_len;
     query.header.flags = Header::RESPONSE
         | Header::RECURSION_DESIRED
         | AUTHORITATIVE
@@ -362,6 +370,14 @@ fn synthesize(
         .collect();
     query.authorities.clear();
     query.additionals.clear();
+    encode_response(query, request, limit)
+}
+
+fn encode_response(mut query: Message, request: &[u8], limit: usize) -> Result<Vec<u8>, DnsError> {
+    // Keep the first question's exact spelling (the parser folds ASCII case).
+    let name = query.questions[0].name.as_str();
+    let name_len = name.len() + usize::from(name != ".");
+    let name_range = 12..12 + name_len;
     let mut bytes = match query.to_bytes() {
         Ok(bytes) if bytes.len() <= limit => bytes,
         Ok(_) | Err(DnsError::MessageTooLarge) => {

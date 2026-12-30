@@ -82,6 +82,7 @@ impl Sniffing {
         &self,
         sniffed: &Sniffed,
         original: &Destination,
+        fake_target: bool,
     ) -> Option<Address> {
         let domain = sniffed.domain.as_deref()?;
         if !self
@@ -91,6 +92,7 @@ impl Sniffing {
             .any(|name| {
                 !name.is_empty()
                     && (sniffed.protocol.starts_with(name) || name.starts_with(sniffed.protocol))
+                    || (fake_target && matches!(name.as_str(), "fakedns" | "fakedns+others"))
             })
             || self
                 .domains

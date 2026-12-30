@@ -18,7 +18,11 @@ use xrustcore_util::fill_random;
 use crate::wire::{
     MAX_MESSAGE_SIZE, Message, Name, RCode, RecordClass, RecordData, RecordType, matching_header,
 };
-use crate::{DnsError, TcpPoolConfig, tcp_pool::TcpPool};
+use crate::{
+    DnsError, FakeDnsHolder, TcpPoolConfig,
+    fakedns::{FAKE_DNS_TTL_SECS, IpFamilies},
+    tcp_pool::TcpPool,
+};
 
 const MAX_CNAME_HOPS: usize = 16;
 const HOSTS_TTL: u32 = 10;
@@ -68,6 +72,7 @@ pub struct NameServer {
     /// Adjacent candidates with the same policy race during parallel lookup.
     pub policy_id: u32,
     system: bool,
+    fake_dns: Option<Arc<FakeDnsHolder>>,
 }
 
 impl NameServer {
@@ -87,6 +92,7 @@ impl NameServer {
             avoid_unexpected_ips: false,
             policy_id: 0,
             system: false,
+            fake_dns: None,
         }
     }
 
@@ -100,6 +106,14 @@ impl NameServer {
                 address: Address::from(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
                 port: xrustcore_net::Port::new(53),
             })
+        }
+    }
+
+    /// Answer locally from a FakeDNS holder, without using the DNS cache.
+    pub fn fake_dns(destination: Destination, holder: Arc<FakeDnsHolder>) -> Self {
+        Self {
+            fake_dns: Some(holder),
+            ..Self::new(destination)
         }
     }
 
@@ -491,7 +505,10 @@ impl DnsClient {
         name: &str,
         strategy: DomainStrategy,
     ) -> Result<Vec<IpAddr>, DnsError> {
-        Ok(self.resolve(name, |ip| strategy.allows(ip)).await?.ips)
+        Ok(self
+            .resolve(name, |ip| strategy.allows(ip), false)
+            .await?
+            .ips)
     }
 
     /// Apply a caller's family restriction in addition to the configured strategy.
@@ -501,13 +518,19 @@ impl DnsClient {
         strategy: DomainStrategy,
     ) -> Result<Vec<IpAddr>, DnsError> {
         Ok(self
-            .resolve(name, |ip| strategy.allows(ip) && self.strategy.allows(ip))
+            .resolve(
+                name,
+                |ip| strategy.allows(ip) && self.strategy.allows(ip),
+                false,
+            )
             .await?
             .ips)
     }
 
     /// Resolve one address family, respecting the configured query strategy,
-    /// and return the remaining TTL in seconds for the address set.
+    /// and return the remaining TTL in seconds for the address set. This
+    /// DNS-facing method can return synthetic addresses from FakeDNS servers;
+    /// the IP resolution methods used for routing and dialing skip them.
     pub async fn resolve_record(
         &self,
         name: &Name,
@@ -519,9 +542,11 @@ impl DnsClient {
             _ => return Err(DnsError::NoRecords),
         };
         let records = self
-            .resolve(name.as_str(), |ip| {
-                strategy.allows(ip) && self.strategy.allows(ip)
-            })
+            .resolve(
+                name.as_str(),
+                |ip| strategy.allows(ip) && self.strategy.allows(ip),
+                true,
+            )
             .await?;
         let ttl = records.remaining_ttl();
         Ok((records.ips, ttl))
@@ -531,6 +556,7 @@ impl DnsClient {
         &self,
         name: &str,
         allows: impl Fn(IpAddr) -> bool + Copy,
+        fake_enabled: bool,
     ) -> Result<CachedAddresses, DnsError> {
         if let Ok(ip) = name.parse::<IpAddr>() {
             return CachedAddresses::new(
@@ -570,7 +596,7 @@ impl DnsClient {
                 ips.retain(|&ip| allows(ip) && unique.insert(ip));
                 return CachedAddresses::new(ips, HOSTS_TTL);
             } else {
-                return self.lookup(&name, allows).await;
+                return self.lookup(&name, allows, fake_enabled).await;
             }
         }
         Err(DnsError::InvalidCnameChain)
@@ -611,13 +637,22 @@ impl DnsClient {
         &self,
         name: &Name,
         allows: impl Fn(IpAddr) -> bool + Copy,
+        fake_enabled: bool,
     ) -> Result<CachedAddresses, DnsError> {
-        let candidates = self.candidates(name);
+        let mut candidates = self.candidates(name);
+        let eligible = |index: &usize| fake_enabled || self.name_servers[*index].fake_dns.is_none();
+        if !candidates.is_empty() && !candidates.iter().any(eligible) {
+            return Err(DnsError::NoRecords);
+        }
         let mut error = DnsError::NoNameServers;
         if self.parallel_query {
             let mut groups: FuturesOrdered<_> = candidates
                 .chunk_by(|&a, &b| self.name_servers[a].policy_id == self.name_servers[b].policy_id)
-                .map(|group| self.race(group, name, allows))
+                .filter_map(|group| {
+                    let mut group = group.iter().copied().filter(eligible).peekable();
+                    group.peek()?;
+                    Some(self.race(group, name, allows))
+                })
                 .collect();
             while let Some(result) = groups.next().await {
                 match result {
@@ -627,6 +662,7 @@ impl DnsClient {
             }
             return Err(error);
         }
+        candidates.retain(eligible);
         if !self.apply_server_selection {
             let (ipv4, ipv6) = tokio::join!(
                 self.serial(&candidates, name, |ip| allows(ip) && ip.is_ipv4()),
@@ -660,13 +696,12 @@ impl DnsClient {
 
     async fn race(
         &self,
-        group: &[usize],
+        group: impl Iterator<Item = usize>,
         name: &Name,
         allows: impl Fn(IpAddr) -> bool + Copy,
     ) -> Result<CachedAddresses, DnsError> {
         let mut queries: FuturesUnordered<_> = group
-            .iter()
-            .map(|&index| self.lookup_server(index, name, allows))
+            .map(|index| self.lookup_server(index, name, allows))
             .collect();
         let mut error = DnsError::NoNameServers;
         while let Some(result) = queries.next().await {
@@ -686,7 +721,16 @@ impl DnsClient {
     ) -> Result<CachedAddresses, DnsError> {
         let server = &self.name_servers[index];
         let allows = |ip| allows(ip) && server.strategy.allows(ip);
-        let mut records = if server.system {
+        let mut records = if let Some(holder) = &server.fake_dns {
+            let families = IpFamilies {
+                ipv4: allows(std::net::Ipv4Addr::UNSPECIFIED.into()),
+                ipv6: allows(std::net::Ipv6Addr::UNSPECIFIED.into()),
+            };
+            CachedAddresses::new(
+                holder.lookup_ip(name.as_str(), families)?,
+                FAKE_DNS_TTL_SECS,
+            )?
+        } else if server.system {
             if !allows(std::net::Ipv4Addr::UNSPECIFIED.into())
                 && !allows(std::net::Ipv6Addr::UNSPECIFIED.into())
             {

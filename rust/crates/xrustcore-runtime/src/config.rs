@@ -10,6 +10,7 @@ use xrustcore_apps::{
     observatory::ObservationStore,
     stats::StatsRegistry,
 };
+use xrustcore_dns::FakeDnsHolder;
 use xrustcore_net::{Address, Destination, Network, Port};
 use xrustcore_proto::{
     Name, TypedMessage,
@@ -203,7 +204,11 @@ impl RuntimeConfig {
             });
         }
         let dns = scoped("application", "xray.app.dns.Config", || {
-            dns::build(apps.dns.unwrap_or_default(), &mut geo)
+            dns::build(
+                apps.dns.unwrap_or_default(),
+                &mut geo,
+                apps.fake_dns.as_ref(),
+            )
         })?;
         let observatories = apps
             .observatories
@@ -220,6 +225,7 @@ impl RuntimeConfig {
             outbound_tags,
             router,
             dns,
+            apps.fake_dns,
             xrustcore_net::default_dial_timeout_with_env(env),
             observations.clone(),
         ));
@@ -256,6 +262,7 @@ struct Apps {
     policy: Option<app::policy::Config>,
     router: Option<app::router::Config>,
     dns: Option<app::dns::Config>,
+    fake_dns: Option<Arc<FakeDnsHolder>>,
     observatories: Vec<ObservationApp>,
 }
 
@@ -281,6 +288,22 @@ impl Apps {
                     }
                     "xray.app.router.Config" => result.router = Some(message.unpack()?),
                     "xray.app.dns.Config" => result.dns = Some(message.unpack()?),
+                    "xray.app.dns.fakedns.FakeDnsPool"
+                    | "xray.app.dns.fakedns.FakeDnsPoolMulti" => {
+                        if result.fake_dns.is_some() {
+                            return Err(
+                                "both single and multi FakeDNS applications are configured".into(),
+                            );
+                        }
+                        let pools = if name == app::dns::fakedns::FakeDnsPool::full_name() {
+                            app::dns::fakedns::FakeDnsPoolMulti {
+                                pools: vec![message.unpack()?],
+                            }
+                        } else {
+                            message.unpack()?
+                        };
+                        result.fake_dns = Some(Arc::new(FakeDnsHolder::from_proto(&pools)?));
+                    }
                     "xray.app.geodata.Config" => {
                         let config = message.unpack::<app::geodata::Config>()?;
                         if !config.cron.is_empty() {

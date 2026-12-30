@@ -42,6 +42,8 @@ pub enum DnsError {
     ResponseCode(RCode),
     #[error("DNS response has no matching addresses")]
     NoRecords,
+    #[error("FakeDNS lookup failed: {0}")]
+    FakeDns(#[from] FakeDnsError),
     #[error("invalid or too long DNS CNAME chain")]
     InvalidCnameChain,
     #[error("DNS attempt timed out")]

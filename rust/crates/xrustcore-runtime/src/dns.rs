@@ -1,7 +1,8 @@
 use std::{sync::Arc, time::Duration};
 
 use xrustcore_dns::{
-    DnsClient, DnsClientConfig, DomainStrategy, HostMapping, HostValue, NameServer, wire::RCode,
+    DnsClient, DnsClientConfig, DomainStrategy, FakeDnsHolder, HostMapping, HostValue, NameServer,
+    wire::RCode,
 };
 use xrustcore_geodata::{GeoIpMatcher, GeoSiteMatcher, domain::Type};
 use xrustcore_net::{Address, Destination, Network, Port};
@@ -15,7 +16,11 @@ use xrustcore_proto::xray::{
 
 use crate::{SettingsResult, config::parse_ip, geo::GeoAssets};
 
-pub(crate) fn build(config: dns::Config, geo: &mut GeoAssets<'_>) -> SettingsResult<DnsClient> {
+pub(crate) fn build(
+    config: dns::Config,
+    geo: &mut GeoAssets<'_>,
+    fake_dns: Option<&Arc<FakeDnsHolder>>,
+) -> SettingsResult<DnsClient> {
     if !config.script.is_empty() || !config.client_ip.is_empty() {
         return Err("unsupported DNS script or EDNS client subnet".into());
     }
@@ -25,7 +30,8 @@ pub(crate) fn build(config: dns::Config, geo: &mut GeoAssets<'_>) -> SettingsRes
         .into_iter()
         .enumerate()
         .map(|(index, server)| {
-            nameserver(server, geo).map_err(|error| format!("nameserver #{index}: {error}"))
+            nameserver(server, geo, fake_dns)
+                .map_err(|error| format!("nameserver #{index}: {error}"))
         })
         .collect::<Result<Vec<_>, _>>()?;
     if name_servers.is_empty() {
@@ -74,7 +80,11 @@ fn query_strategy(value: i32) -> SettingsResult<DomainStrategy> {
     })
 }
 
-fn nameserver(config: dns::NameServer, geo: &mut GeoAssets<'_>) -> SettingsResult<NameServer> {
+fn nameserver(
+    config: dns::NameServer,
+    geo: &mut GeoAssets<'_>,
+    fake_dns: Option<&Arc<FakeDnsHolder>>,
+) -> SettingsResult<NameServer> {
     if !config.client_ip.is_empty() {
         return Err("unsupported DNS EDNS client subnet".into());
     }
@@ -98,7 +108,12 @@ fn nameserver(config: dns::NameServer, geo: &mut GeoAssets<'_>) -> SettingsResul
             NameServer::system()
         }
         ip_or_domain::Address::Domain(host) if host.eq_ignore_ascii_case("fakedns") => {
-            return Err("FakeDNS nameserver is not supported".into());
+            NameServer::fake_dns(
+                Destination::new(network, Address::parse_host(&host)?, port)?,
+                fake_dns
+                    .ok_or("fakedns nameserver requires a FakeDNS engine")?
+                    .clone(),
+            )
         }
         address => {
             let address = match address {
