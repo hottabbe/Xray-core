@@ -23,7 +23,7 @@ use crate::{
     TransportError, stream::with_budget,
 };
 
-pub(crate) use config::{h3_server, server as server_config};
+pub(crate) use config::{ClientIdentity, h3_server, server as server_config};
 pub use verify::PeerVerification;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -215,6 +215,60 @@ pub(crate) fn h3_settings(memory: &MemoryStreamConfig) -> Result<Config, Transpo
     tls.min_version = "1.3".into();
     tls.next_protocol = vec!["h3".into()];
     Ok(tls)
+}
+
+/// Read and validate the configured TLS settings for MASQUE.
+pub(crate) fn masque_tls_config(memory: &MemoryStreamConfig) -> Result<Config, TransportError> {
+    let tls: Config = settings(memory)?.unpack()?;
+    config::validate(&tls)?;
+    Ok(tls)
+}
+
+/// Normalize TLS settings for MASQUE over HTTP/3: TLS 1.3 and ALPN h3, while
+/// accepting any configured ALPN (Go overrides `NextProtos = ["h3"]`).
+pub(crate) fn masque_h3_settings(memory: &MemoryStreamConfig) -> Result<Config, TransportError> {
+    let mut tls = masque_tls_config(memory)?;
+    if tls.max_version == "1.2" {
+        return Err(TransportError::InvalidConfig("QUIC requires TLS 1.3"));
+    }
+    tls.min_version = "1.3".into();
+    tls.next_protocol = vec!["h3".into()];
+    Ok(tls)
+}
+
+/// Build a MASQUE client TLS configuration with an optional WARP client
+/// identity and SPKI-pinned WARP server verifier.
+pub(crate) fn masque_client_config(
+    ctx: &DialContext,
+    mut tls: Config,
+    h3: bool,
+    identity: Option<ClientIdentity>,
+    warp_spki: Option<Vec<u8>>,
+) -> Result<(Arc<rustls::ClientConfig>, ServerName<'static>, String), TransportError> {
+    if h3 {
+        if tls.max_version == "1.2" {
+            return Err(TransportError::InvalidConfig("QUIC requires TLS 1.3"));
+        }
+        tls.min_version = "1.3".into();
+        tls.next_protocol = vec!["h3".into()];
+    } else if tls.next_protocol.is_empty() {
+        tls.next_protocol = vec!["h2".into()];
+    }
+    let policy = ctx.stream_config.tls.verification;
+    let (client, configured_name) = config::client_with(tls, policy, identity, warp_spki)?;
+    let name = match (&configured_name, &ctx.destination.address) {
+        (Some(name), _) => name.clone(),
+        (_, Address::Domain(name)) => config::server_name(name)?,
+        (_, Address::Ipv4(ip)) => ServerName::from(*ip),
+        (_, Address::Ipv6(ip)) => ServerName::from(*ip),
+        (_, Address::Unix(_)) => {
+            return Err(TransportError::InvalidConfig(
+                "TLS on Unix requires serverName",
+            ));
+        }
+    };
+    let text = name.to_str().into_owned();
+    Ok((Arc::new(client), name, text))
 }
 
 struct CachedClient {

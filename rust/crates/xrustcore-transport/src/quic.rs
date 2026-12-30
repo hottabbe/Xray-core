@@ -37,7 +37,13 @@ pub(crate) const HYSTERIA_MAX_FRAME: u16 = 1200;
 #[derive(Clone, Copy)]
 pub(crate) enum Profile {
     Hysteria,
-    Xhttp { keep_alive: Option<Duration> },
+    Xhttp {
+        keep_alive: Option<Duration>,
+    },
+    Masque {
+        keep_alive: Option<Duration>,
+        connection_id_len: Option<usize>,
+    },
 }
 
 pub(crate) struct Setup {
@@ -88,6 +94,15 @@ impl Settings {
                     _ => {}
                 }
                 (2, 3, 15)
+            }
+            Profile::Masque { .. } => {
+                // MASQUE treats "brutal" as BBR; only "force-brutal" uses the
+                // Brutal controller, matching transport/internet/masque.
+                match q.congestion.as_str() {
+                    "" | "brutal" => q.congestion = "bbr".into(),
+                    _ => {}
+                }
+                (6, 3, 15)
             }
         };
         // Quinn has a fixed stream window. Never silently discard an
@@ -148,6 +163,7 @@ impl Settings {
         }
         let period = match (self.params.keep_alive_period, self.profile) {
             (0, Profile::Xhttp { keep_alive }) => keep_alive?,
+            (0, Profile::Masque { keep_alive, .. }) => keep_alive?,
             (0, _) => return None,
             (n, _) => Duration::from_secs(n as u64),
         };
@@ -195,6 +211,19 @@ impl Settings {
                     t.initial_mtu(1280)
                         .max_concurrent_bidi_streams(limit.into());
                 }
+                rate.negotiate(q, server, 0);
+            }
+            Profile::Masque { .. } => {
+                t.initial_mtu(1350)
+                    .datagram_receive_buffer_size(Some(256 * 1024))
+                    .datagram_send_buffer_size(1024 * 1024);
+                let limit = if server && q.max_incoming_streams > 0 {
+                    q.max_incoming_streams as u32
+                } else {
+                    100
+                };
+                t.max_concurrent_bidi_streams(limit.into())
+                    .max_concurrent_uni_streams(limit.into());
                 rate.negotiate(q, server, 0);
             }
         }
@@ -250,7 +279,10 @@ impl Connected {
             sni: data.server_name,
             settings,
         };
-        if matches!(link.settings.profile, Profile::Xhttp { .. }) {
+        if matches!(
+            link.settings.profile,
+            Profile::Xhttp { .. } | Profile::Masque { .. }
+        ) {
             link.expand_window();
         }
         Ok(link)
@@ -301,8 +333,37 @@ impl Setup {
         })
     }
 
+    pub(crate) fn parse_with_tls(
+        memory: &MemoryStreamConfig,
+        profile: Profile,
+        tls: TlsConfig,
+    ) -> Result<Self, TransportError> {
+        raw::validate_security(memory)?;
+        memory.finalmask.tcp_chain()?;
+        let masks = memory.finalmask.udp_chain_for(1452)?;
+        masks.validate_quic()?;
+        let mut params = memory.quic_params.clone().unwrap_or_default();
+        params.disable_gso |= !masks.is_empty();
+        let settings = Arc::new(Settings::new(params, profile)?);
+        Ok(Self {
+            settings,
+            tls,
+            masks,
+        })
+    }
+
     pub(crate) async fn connect(self, ctx: &DialContext) -> Result<Connected, TransportError> {
         self.connect_with(ctx, |masks, dest| masks.dial(ctx, dest))
+            .await
+    }
+
+    pub(crate) async fn connect_rustls(
+        self,
+        ctx: &DialContext,
+        tls: Arc<rustls::ClientConfig>,
+        name: String,
+    ) -> Result<Connected, TransportError> {
+        self.connect_with_tls(ctx, tls, name, |masks, dest| masks.dial(ctx, dest))
             .await
     }
 
@@ -330,20 +391,41 @@ impl Setup {
     where
         Fut: Future<Output = Result<PacketIo, TransportError>>,
     {
-        let dest = udp(&ctx.destination)?;
         let (tls, name) = tls::Client::h3(ctx, &self.tls).await?;
+        self.connect_with_tls(ctx, tls, name, open).await
+    }
+
+    async fn connect_with_tls<Fut>(
+        self,
+        ctx: &DialContext,
+        tls: Arc<rustls::ClientConfig>,
+        name: String,
+        open: impl FnOnce(UdpChain, Destination) -> Fut,
+    ) -> Result<Connected, TransportError>
+    where
+        Fut: Future<Output = Result<PacketIo, TransportError>>,
+    {
+        let dest = udp(&ctx.destination)?;
         let crypto = Arc::new(
             QuicClientConfig::try_from(tls)
                 .map_err(|_| InvalidConfig("invalid QUIC client TLS"))?,
         );
         let mut config = ClientConfig::new(match self.settings.profile {
             Profile::Hysteria => Arc::new(parameters::Client(crypto)),
-            Profile::Xhttp { .. } => crypto,
+            Profile::Xhttp { .. } | Profile::Masque { .. } => crypto,
         });
         let rate = Arc::new(Rate::default());
         config.transport_config(self.settings.transport(false, &rate));
         let mut endpoint_config = EndpointConfig::default();
-        if !self.settings.params.disable_chrome_parrot {
+        if let Profile::Masque {
+            connection_id_len: Some(len),
+            ..
+        } = self.settings.profile
+        {
+            endpoint_config.cid_generator(move || Box::new(RandomConnectionIdGenerator::new(len)));
+        } else if !matches!(self.settings.profile, Profile::Masque { .. })
+            && !self.settings.params.disable_chrome_parrot
+        {
             // A dedicated UDP socket per destination allows an empty client CID.
             endpoint_config.cid_generator(|| Box::new(RandomConnectionIdGenerator::new(0)));
         }
@@ -379,7 +461,7 @@ impl Setup {
         );
         let mut config = ServerConfig::with_crypto(match self.settings.profile {
             Profile::Hysteria => Arc::new(parameters::Server(crypto)),
-            Profile::Xhttp { .. } => crypto,
+            Profile::Xhttp { .. } | Profile::Masque { .. } => crypto,
         });
         config.migration(false).max_incoming(64);
         let socket = self.masks.listen(&options, &bind).await?;

@@ -281,18 +281,51 @@ pub(super) struct Masque {
     user: String,
     pass: String,
     headers: Option<HashMap<String, String>>,
-    warp: Option<Value>,
+    warp: Option<MasqueWarp>,
     xmux: Xmux,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+struct MasqueWarp {
+    private_key: String,
+    public_key: String,
+    address: Vec<String>,
 }
 
 impl Masque {
     pub(super) fn build(self) -> Result<masque::Config> {
-        if self.warp.is_some() {
-            return Err(invalid("MASQUE warp settings not implemented"));
-        }
-        let mut path = with_default(&self.path, "/.well-known/masque/ip/*/*/")
+        let mut host = self.host;
+        let mut path = self.path;
+        let auth = !self.user.is_empty() || !self.pass.is_empty();
+        let warp = if let Some(warp) = self.warp {
+            if auth {
+                return Err(invalid("\"user\" and \"pass\" can't be used with \"warp\""));
+            }
+            let private_key = super::masque_warp::parse_warp_private_key(&warp.private_key)
+                .map_err(|e| invalid(format!("invalid \"privateKey\" in \"warp\": {e}")))?;
+            let public_key = super::masque_warp::parse_warp_public_key(&warp.public_key)
+                .map_err(|e| invalid(format!("invalid \"publicKey\" in \"warp\": {e}")))?;
+            let address =
+                super::masque_warp::parse_warp_addresses(&warp.address).map_err(invalid)?;
+            if host.is_empty() {
+                host = "cloudflareaccess.com".into();
+            }
+            if path.is_empty() {
+                path = "/".into();
+            }
+            Some(masque::Warp {
+                private_key,
+                public_key,
+                address,
+            })
+        } else {
+            None
+        };
+        let path = with_default(&path, "/.well-known/masque/ip/*/*/")
             .replace("{target}", "*")
             .replace("{ipproto}", "*");
+        let mut path = path;
         for prefix in ["?", "&"] {
             for pair in ["target,ipproto", "ipproto,target"] {
                 path = path.replace(
@@ -304,11 +337,10 @@ impl Masque {
         if !path.starts_with('/') || path.contains(['{', '}']) {
             return Err(invalid("invalid MASQUE path"));
         }
-        if self.host.contains(['/', ' ', '#', '?', '@']) {
+        if !valid_masque_host(&host) {
             return Err(invalid("invalid MASQUE host"));
         }
         let mut headers = self.headers.unwrap_or_default();
-        let auth = !self.user.is_empty() || !self.pass.is_empty();
         for (k, v) in &headers {
             if !valid_header(k, v)
                 || matches!(k.to_ascii_lowercase().as_str(), "host" | "capsule-protocol")
@@ -325,13 +357,55 @@ impl Masque {
             headers.insert("Authorization".into(), format!("Basic {token}"));
         }
         Ok(masque::Config {
-            host: self.host,
+            host,
             path,
             headers,
-            warp: None,
+            warp,
             xmux: Some(self.xmux.build(1, false)?),
         })
     }
+}
+
+// Go builds `url.Parse("https://" + host)` and requires u.Host == host.
+fn valid_masque_host(host: &str) -> bool {
+    if host.is_empty() {
+        return true;
+    }
+    if host.contains(['/', ' ', '\t', '\r', '\n', '#', '?', '@', '\\']) {
+        return false;
+    }
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some((inside, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if inside.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        if after.is_empty() {
+            return true;
+        }
+        return after
+            .strip_prefix(':')
+            .is_some_and(|port| port.parse::<u16>().is_ok());
+    }
+    let colon_count = host.bytes().filter(|&b| b == b':').count();
+    if colon_count > 1 {
+        return false;
+    }
+    let (name, port) = match host.split_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (host, None),
+    };
+    if name.is_empty() {
+        return false;
+    }
+    if let Some(port) = port
+        && (port.is_empty() || port.parse::<u16>().is_err())
+    {
+        return false;
+    }
+    name.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'%'))
 }
 
 #[derive(Default, Deserialize, Serialize)]

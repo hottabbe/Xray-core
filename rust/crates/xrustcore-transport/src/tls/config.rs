@@ -7,13 +7,13 @@ use rustls::{
     server::{NoServerSessionStorage, WebPkiClientVerifier},
     version::{TLS12, TLS13},
 };
-use rustls_pki_types::ServerName;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use xrustcore_proto::xray::transport::internet::tls::Config;
 
 use super::{
     PeerVerification,
     certificates::{self, ServerKeys, invalid},
-    verify::PeerVerifier,
+    verify::{PeerVerifier, WarpSpkiVerifier},
 };
 use crate::{SecurityType, TransportError};
 
@@ -108,9 +108,23 @@ fn add_default_roots(roots: &mut RootCertStore, use_system: bool) -> Result<(), 
     Ok(())
 }
 
+pub(crate) struct ClientIdentity {
+    pub(crate) chain: Vec<CertificateDer<'static>>,
+    pub(crate) key: PrivateKeyDer<'static>,
+}
+
 pub(super) fn client(
     config: Config,
     policy: PeerVerification,
+) -> Result<(ClientConfig, Option<ServerName<'static>>), TransportError> {
+    client_with(config, policy, None, None)
+}
+
+pub(super) fn client_with(
+    config: Config,
+    policy: PeerVerification,
+    override_identity: Option<ClientIdentity>,
+    warp_spki: Option<Vec<u8>>,
 ) -> Result<(ClientConfig, Option<ServerName<'static>>), TransportError> {
     let versions = validate(&config)?;
     let protocols = alpn(&config)?;
@@ -139,7 +153,19 @@ pub(super) fn client(
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(versions)
         .map_err(|_| TransportError::InvalidConfig("invalid TLS client versions"))?;
-    let builder = if policy != PeerVerification::AllowInsecure
+    let warp_spki = warp_spki.filter(|_| {
+        policy != PeerVerification::AllowInsecure
+            && config.pinned_peer_cert_sha256.is_empty()
+            && names.is_empty()
+    });
+    let builder = if let Some(spki) = warp_spki {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(WarpSpkiVerifier {
+                spki,
+                algorithms: provider.signature_verification_algorithms,
+            }))
+    } else if policy != PeerVerification::AllowInsecure
         && config.pinned_peer_cert_sha256.is_empty()
         && names.is_empty()
     {
@@ -155,12 +181,18 @@ pub(super) fn client(
                 algorithms: provider.signature_verification_algorithms,
             }))
     };
-    if certs.identities.len() > 1 {
+    if override_identity.is_none() && certs.identities.len() > 1 {
         return Err(TransportError::UnsupportedSetting(
             "multiple TLS client identities",
         ));
     }
-    let mut client = match certs.identities.pop() {
+    let identity = override_identity.or_else(|| {
+        certs.identities.pop().map(|identity| ClientIdentity {
+            chain: identity.chain,
+            key: identity.key,
+        })
+    });
+    let mut client = match identity {
         Some(identity) => builder
             .with_client_auth_cert(identity.chain, identity.key)
             .map_err(invalid)?,

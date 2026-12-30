@@ -155,3 +155,56 @@ impl ServerCertVerifier for PeerVerifier {
         self.algorithms.supported_schemes()
     }
 }
+
+/// WARP endpoint verification: ignore chain/name and require the leaf
+/// certificate's SubjectPublicKeyInfo to equal the configured Cloudflare key.
+#[derive(Debug)]
+pub(super) struct WarpSpkiVerifier {
+    pub spki: Vec<u8>,
+    pub algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for WarpSpkiVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        let Ok((_, cert)) = parse_x509_certificate(end_entity.as_ref()) else {
+            return Err(Error::InvalidCertificate(CertificateError::BadEncoding));
+        };
+        let leaf_spki = cert.public_key().raw;
+        if leaf_spki.len() != self.spki.len() || !bool::from(leaf_spki.ct_eq(self.spki.as_slice()))
+        {
+            return Err(Error::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            ));
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}

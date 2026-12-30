@@ -11,6 +11,7 @@ crypto-primes.workspace = true
 getrandom = { workspace = true, features = ["sys_rng"] }
 idna.workspace = true
 percent-encoding.workspace = true
+ring.workspace = true
 rsa.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }

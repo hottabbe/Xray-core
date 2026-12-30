@@ -1,6 +1,7 @@
 mod chimera;
 mod http_header;
 mod masks;
+mod masque_warp;
 mod methods;
 mod security;
 mod socket;

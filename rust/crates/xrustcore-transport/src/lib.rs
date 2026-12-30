@@ -2,10 +2,12 @@
 
 pub mod chimera;
 mod config;
+pub mod connectip;
 pub mod finalmask;
 mod grpc;
 mod http_common;
 mod hysteria;
+pub mod masque;
 mod mkcp;
 mod quic;
 pub mod raw;
@@ -84,6 +86,8 @@ pub enum TransportError {
     InvalidAddress(#[from] AddressError),
     #[error(transparent)]
     TypedMessage(#[from] TypedMessageError),
+    #[error(transparent)]
+    ConnectIp(#[from] crate::connectip::ConnectIpError),
     #[error("transport operation cancelled")]
     Cancelled,
     #[error("transport operation timed out after {0:?}")]

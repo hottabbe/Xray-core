@@ -1,0 +1,411 @@
+//! Minimal HTTP/2 CONNECT-IP transport built on the `h2` crate.
+
+use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+
+use bytes::{Buf, Bytes};
+use h2::{RecvStream, SendStream, client::SendRequest, ext::Protocol, server::SendResponse};
+use http::{Method, Request, Response, StatusCode, Uri};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::mpsc,
+    task::JoinHandle,
+    time::timeout,
+};
+use xrustcore_core::async_trait;
+use xrustcore_session::CancellationToken;
+
+use super::{
+    MasqueConn, MasqueRequest, TransportShutdown,
+    config::{
+        self, H2_CONNECTION_WINDOW, H2_MAX_CONCURRENT_STREAMS, H2_MAX_HEADER_LIST_SIZE,
+        H2_STREAM_WINDOW, Settings,
+    },
+};
+use crate::{
+    BoxStream, TransportError,
+    connectip::{
+        ConnectIpConn, HTTP3_EXCESSIVE_LOAD, HTTP3_NO_ERROR, HTTP3_REQUEST_CANCELLED, TunnelRead,
+        TunnelWrite,
+    },
+    stream::StreamAddr,
+};
+
+pub(crate) struct H2Read {
+    stream: RecvStream,
+    pending: Bytes,
+}
+
+#[async_trait]
+impl TunnelRead for H2Read {
+    async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pending.is_empty() {
+            match self.stream.data().await {
+                Some(Ok(data)) => self.pending = data,
+                Some(Err(error)) => return Err(io::Error::other(error)),
+                None => return Ok(0),
+            }
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let n = buf.len().min(self.pending.len());
+        buf[..n].copy_from_slice(&self.pending[..n]);
+        self.pending.advance(n);
+        self.stream
+            .flow_control()
+            .release_capacity(n)
+            .map_err(io::Error::other)?;
+        Ok(n)
+    }
+}
+
+pub(crate) struct H2Write {
+    stream: SendStream<Bytes>,
+}
+
+#[async_trait]
+impl TunnelWrite for H2Write {
+    async fn write_all(&mut self, mut data: &[u8]) -> io::Result<()> {
+        while !data.is_empty() {
+            let want = data.len().min(64 * 1024);
+            self.stream.reserve_capacity(want);
+            let capacity = std::future::poll_fn(|cx| self.stream.poll_capacity(cx))
+                .await
+                .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?
+                .map_err(io::Error::other)?;
+            if capacity == 0 {
+                tokio::task::yield_now().await;
+                continue;
+            }
+            let n = capacity.min(want);
+            self.stream
+                .send_data(Bytes::copy_from_slice(&data[..n]), false)
+                .map_err(io::Error::other)?;
+            data = &data[n..];
+        }
+        Ok(())
+    }
+
+    async fn finish(&mut self) -> io::Result<()> {
+        self.stream
+            .send_data(Bytes::new(), true)
+            .map_err(io::Error::other)
+    }
+
+    fn cancel_write(&mut self, code: u64) {
+        let reason = if code == HTTP3_NO_ERROR {
+            h2::Reason::NO_ERROR
+        } else if code == HTTP3_EXCESSIVE_LOAD {
+            h2::Reason::ENHANCE_YOUR_CALM
+        } else if code == HTTP3_REQUEST_CANCELLED {
+            h2::Reason::CANCEL
+        } else {
+            h2::Reason::PROTOCOL_ERROR
+        };
+        self.stream.send_reset(reason);
+    }
+}
+
+pub(crate) struct H2Client {
+    sender: Option<SendRequest<Bytes>>,
+    driver: Option<JoinHandle<()>>,
+    ping: Option<JoinHandle<()>>,
+    local: Option<SocketAddr>,
+    remote: Option<SocketAddr>,
+}
+
+impl H2Client {
+    pub(crate) async fn handshake<S>(
+        stream: S,
+        local: Option<SocketAddr>,
+        remote: Option<SocketAddr>,
+        settings: &Settings,
+        cancel: CancellationToken,
+    ) -> Result<Self, TransportError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let mut builder = h2::client::Builder::new();
+        builder
+            .initial_window_size(H2_STREAM_WINDOW)
+            .initial_connection_window_size(H2_CONNECTION_WINDOW)
+            .max_header_list_size(H2_MAX_HEADER_LIST_SIZE)
+            .max_frame_size(16 * 1024)
+            .max_concurrent_reset_streams(64);
+        let (sender, mut connection): (SendRequest<Bytes>, _) = builder
+            .handshake(stream)
+            .await
+            .map_err(TransportError::Http2)?;
+        let ping_pong = connection.ping_pong();
+        let cancel_driver = cancel.clone();
+        let driver = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = cancel_driver.cancelled() => (),
+                _ = &mut connection => (),
+            }
+        });
+        let keep_alive = settings.h2_keep_alive;
+        let ping = keep_alive.and_then(|period| {
+            let mut ping = ping_pong?;
+            if period.is_zero() {
+                return None;
+            }
+            Some(tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(period).await;
+                    if ping.ping(h2::Ping::opaque()).await.is_err() {
+                        break;
+                    }
+                }
+            }))
+        });
+        Ok(Self {
+            sender: Some(sender),
+            driver: Some(driver),
+            ping,
+            local,
+            remote,
+        })
+    }
+
+    pub(crate) async fn connect(
+        &mut self,
+        settings: &Settings,
+        server_name: &str,
+        port: u16,
+        cancel: CancellationToken,
+    ) -> Result<MasqueConn, TransportError> {
+        let built = config::client_request(settings, server_name, port)?;
+        let warp = built.warp;
+        let uri: Uri = if warp {
+            format!("https://{}", built.authority)
+                .parse()
+                .map_err(|_| TransportError::InvalidConfig("invalid MASQUE authority"))?
+        } else {
+            format!("https://{}{}", built.authority, built.h3_path)
+                .parse()
+                .map_err(|_| TransportError::InvalidConfig("invalid MASQUE request URI"))?
+        };
+        let mut request = Request::builder()
+            .method(Method::CONNECT)
+            .uri(uri)
+            .body(())
+            .map_err(|_| TransportError::InvalidConfig("invalid MASQUE request"))?;
+        if !warp {
+            request
+                .extensions_mut()
+                .insert(Protocol::from("connect-ip"));
+        }
+        *request.headers_mut() = built.headers.clone();
+
+        let mut sender = self
+            .sender
+            .take()
+            .ok_or(TransportError::InvalidConfig("HTTP/2 client already used"))?;
+        if !warp {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            while !sender.is_extended_connect_protocol_enabled() {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(TransportError::InvalidConfig(
+                        "HTTP/2 server did not enable extended CONNECT",
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        let (response_future, send_stream) = sender
+            .send_request(request, false)
+            .map_err(TransportError::Http2)?;
+        let response = response_future.await.map_err(TransportError::Http2)?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(TransportError::HttpStatus(status.as_u16()));
+        }
+        let recv_stream = response.into_body();
+        let ip = ConnectIpConn::new(
+            Box::new(H2Read {
+                stream: recv_stream,
+                pending: Bytes::new(),
+            }),
+            Box::new(H2Write {
+                stream: send_stream,
+            }),
+            None,
+            warp,
+        );
+        let request = MasqueRequest {
+            method: "CONNECT".into(),
+            protocol: if warp {
+                "cf-connect-ip".into()
+            } else {
+                "connect-ip".into()
+            },
+            path: built.h3_path,
+            authority: built.authority,
+            headers: built.headers,
+            warp,
+        };
+        let conn = MasqueConn::new(ip, self.local, self.remote, Vec::new(), Some(request));
+        conn.set_shutdown(TransportShutdown::H2 {
+            cancel,
+            driver: self.driver.take(),
+            ping: self.ping.take(),
+        });
+        Ok(conn)
+    }
+}
+
+impl Drop for H2Client {
+    fn drop(&mut self) {
+        if let Some(driver) = self.driver.take() {
+            driver.abort();
+        }
+        if let Some(ping) = self.ping.take() {
+            ping.abort();
+        }
+    }
+}
+
+fn socket_addr(addr: Option<StreamAddr>) -> Option<SocketAddr> {
+    match addr {
+        Some(StreamAddr::Ip(addr)) => Some(addr),
+        _ => None,
+    }
+}
+
+/// Serve one HTTP/2 connection, spawning a handler for each request.
+pub(crate) async fn serve_connection(
+    stream: BoxStream,
+    settings: Arc<Settings>,
+    out: mpsc::Sender<MasqueConn>,
+    cancel: CancellationToken,
+    budget: Duration,
+) {
+    let local = socket_addr(stream.local_addr().ok().flatten());
+    let remote = socket_addr(stream.peer_addr().ok().flatten());
+    let mut builder = h2::server::Builder::new();
+    builder
+        .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS)
+        .initial_window_size(H2_STREAM_WINDOW)
+        .initial_connection_window_size(H2_CONNECTION_WINDOW)
+        .max_header_list_size(H2_MAX_HEADER_LIST_SIZE)
+        .max_frame_size(16 * 1024);
+    builder.enable_connect_protocol();
+    let handshake = builder.handshake::<_, Bytes>(stream);
+    let mut connection = match timeout(budget, handshake).await {
+        Ok(Ok(connection)) => connection,
+        Ok(Err(_)) | Err(_) => return,
+    };
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            next = connection.accept() => {
+                let Some(result) = next else { break };
+                let Ok((request, respond)) = result else { break };
+                let settings = settings.clone();
+                let out = out.clone();
+                let cancel = cancel.clone();
+                tokio::spawn(async move {
+                    handle_request(request, respond, settings, out, local, remote, cancel).await;
+                });
+            }
+        }
+    }
+}
+
+async fn handle_request(
+    request: Request<RecvStream>,
+    mut respond: SendResponse<Bytes>,
+    settings: Arc<Settings>,
+    out: mpsc::Sender<MasqueConn>,
+    local: Option<SocketAddr>,
+    remote: Option<SocketAddr>,
+    _cancel: CancellationToken,
+) {
+    let method = request.method().clone();
+    let protocol = request
+        .extensions()
+        .get::<Protocol>()
+        .map(|p| p.as_str().to_owned());
+    let uri = request.uri().clone();
+    let authority = uri
+        .authority()
+        .map(|a| a.as_str().to_owned())
+        .or_else(|| {
+            request
+                .headers()
+                .get(http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    let path = uri.path().to_owned();
+    let query = uri.query().map(str::to_owned);
+    let headers = request.headers().clone();
+    let validated = match config::validate_request(
+        &settings,
+        config::RequestHead {
+            method: &method,
+            protocol: protocol.as_deref(),
+            path: &path,
+            query: query.as_deref(),
+            authority: &authority,
+            headers: &headers,
+            h3: false,
+        },
+    ) {
+        Ok(validated) => validated,
+        Err(reject) => {
+            reject_status(&mut respond, reject.status()).await;
+            return;
+        }
+    };
+    let permit = match out.try_reserve() {
+        Ok(permit) => permit,
+        Err(_) => {
+            reject_status(&mut respond, StatusCode::SERVICE_UNAVAILABLE).await;
+            return;
+        }
+    };
+    let response = Response::builder()
+        .status(StatusCode::OK)
+        .header("capsule-protocol", "?1")
+        .body(())
+        .unwrap_or_else(|_| Response::new(()));
+    let send_stream = match respond.send_response(response, false) {
+        Ok(stream) => stream,
+        Err(_) => return,
+    };
+    let body = request.into_body();
+    let ip = ConnectIpConn::new(
+        Box::new(H2Read {
+            stream: body,
+            pending: Bytes::new(),
+        }),
+        Box::new(H2Write {
+            stream: send_stream,
+        }),
+        None,
+        validated.warp,
+    );
+    let request = MasqueRequest {
+        method: method.to_string(),
+        protocol: validated.protocol,
+        path: validated.path,
+        authority: validated.authority,
+        headers,
+        warp: validated.warp,
+    };
+    let conn = MasqueConn::new(ip, local, remote, Vec::new(), Some(request));
+    permit.send(conn);
+}
+
+async fn reject_status(respond: &mut SendResponse<Bytes>, status: StatusCode) {
+    let response = Response::builder()
+        .status(status)
+        .body(())
+        .unwrap_or_else(|_| Response::new(()));
+    let _ = respond.send_response(response, true);
+}
