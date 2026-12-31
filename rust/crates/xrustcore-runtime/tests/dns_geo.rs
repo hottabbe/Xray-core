@@ -51,10 +51,7 @@ async fn request(proxy: SocketAddr, host: &str, port: u16) -> bool {
             .unwrap();
         let mut status = String::new();
         client.read_line(&mut status).await.unwrap();
-        if !status.starts_with("HTTP/1.1 200 ") {
-            assert!(status.starts_with("HTTP/1.1 502 "), "{status:?}");
-            return false;
-        }
+        assert!(status.starts_with("HTTP/1.1 200 "), "{status:?}");
         loop {
             let mut line = String::new();
             client.read_line(&mut line).await.unwrap();
@@ -63,11 +60,31 @@ async fn request(proxy: SocketAddr, host: &str, port: u16) -> bool {
                 break;
             }
         }
-        client.write_all(b"echo").await.unwrap();
-        let mut echoed = [0; 4];
-        client.read_exact(&mut echoed).await.unwrap();
-        assert_eq!(&echoed, b"echo");
-        true
+        let echo = async {
+            client.write_all(b"echo").await?;
+            let mut echoed = [0; 4];
+            client.read_exact(&mut echoed).await?;
+            Ok::<_, std::io::Error>(echoed)
+        };
+        // CONNECT acknowledges before routing and dialing. A denied or
+        // unresolved destination now closes the tunnel after the 200 reply.
+        match echo.await {
+            Ok(echoed) => {
+                assert_eq!(&echoed, b"echo");
+                true
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                ) =>
+            {
+                false
+            }
+            Err(error) => panic!("read tunnel echo: {error}"),
+        }
     })
     .await
     .unwrap()
