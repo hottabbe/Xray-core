@@ -67,14 +67,22 @@ impl Default for Policy {
     }
 }
 
+/// Go's zero-value manager treats level one specially until a policy
+/// application is configured (even an empty one).
+pub fn default_connection_idle(level: u32, configured: bool) -> Duration {
+    if !configured && level == 1 {
+        Duration::from_secs(600)
+    } else {
+        Timeouts::default().connection_idle
+    }
+}
+
 impl Policy {
     /// Resolves an exact level match. An absent policy section (`None`), as
     /// opposed to an explicitly empty one, gives level 1 a 600s idle timeout.
     pub fn for_level(level: u32, config: Option<&PolicyConfig>) -> Result<Self, InvalidBufferSize> {
         let mut policy = Self::default();
-        if config.is_none() && level == 1 {
-            policy.session.timeouts.connection_idle = Duration::from_secs(600);
-        }
+        policy.session.timeouts.connection_idle = default_connection_idle(level, config.is_some());
         let Some(overrides) = config.and_then(|config| config.levels.get(&level)) else {
             return Ok(policy);
         };

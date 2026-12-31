@@ -75,11 +75,12 @@ pub(super) fn execute(mut args: &[OsString]) -> CliResult {
         let config = load_sources(&sources, &options, &mut stdin).map_err(fail)?;
         let built = build_config_with_env(&config).map_err(fail)?;
         drop(stdin);
+        let init_error = |error| start_error(format!("main: failed to create server > {error}"));
+        let runtime = Runtime::from_built_config(&built).map_err(init_error)?;
         if test {
-            Runtime::validate_scripts(&built).map_err(start_error)?;
+            runtime.validate_for_test().map_err(init_error)?;
             return write_line("Configuration OK.");
         }
-        let runtime = Runtime::from_built_config(&built).map_err(start_error)?;
         tokio_runtime_builder()
             .build()
             .map_err(start_error)?

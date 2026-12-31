@@ -201,9 +201,15 @@ impl MemoryStreamConfig {
                 return Err(InvalidConfig("chimera: missing TLS server identity"));
             }
         } else {
-            cfg.client_tls(tls.as_ref())?;
+            cfg.client_tls(tls.as_ref(), false)?;
         }
         Ok(())
+    }
+
+    /// Validate destination-dependent Route12 settings during handler construction.
+    pub fn validate_chimera_destination(&self, dest: &Destination) -> Result<(), TransportError> {
+        let (config, _) = ChimeraConfig::parse(self)?;
+        config.check_destination(dest)
     }
 
     /// Validate common Chimera settings (including role-specific Route12
@@ -212,7 +218,7 @@ impl MemoryStreamConfig {
     pub fn validate_chimera_settings(&self) -> Result<(), TransportError> {
         let (cfg, tls) = ChimeraConfig::parse(self)?;
         if cfg.route12.is_some() {
-            cfg.client_tls(tls.as_ref())?;
+            cfg.client_tls(tls.as_ref(), true)?;
         }
         Ok(())
     }
@@ -253,9 +259,6 @@ impl ChimeraConfig {
             ));
         }
         raw::validate_base(memory)?;
-        if memory.quic_params.is_some() {
-            return Err(TransportError::UnsupportedSetting("chimera quicParams"));
-        }
         let cfg = Self::try_from(Self::settings(memory)?)?;
         let tls = memory
             .security_settings
@@ -301,7 +304,20 @@ impl ChimeraConfig {
         Ok((cfg, tls))
     }
 
-    fn client_tls(&self, tls: Option<&tls::Config>) -> Result<(), TransportError> {
+    fn check_destination(&self, dest: &Destination) -> Result<(), TransportError> {
+        if self
+            .route12
+            .as_ref()
+            .is_some_and(|r| r.bootstrap_port == Some(dest.port.get()))
+        {
+            return Err(InvalidConfig(
+                "chimera: bootstrapPort must differ from destination port",
+            ));
+        }
+        Ok(())
+    }
+
+    fn client_tls(&self, tls: Option<&tls::Config>, dialing: bool) -> Result<(), TransportError> {
         let t = tls.ok_or(InvalidConfig("chimera requires TLS security"))?;
         if self.tls13_tunnel {
             return Err(InvalidConfig("chimera: tls13Tunnel is a listener setting"));
@@ -312,13 +328,18 @@ impl ChimeraConfig {
                     "chimera requires fingerprint yandex and ALPN h2",
                 ));
             }
-            if !matches!(
-                (t.min_version.as_str(), t.max_version.as_str()),
-                ("1.2", "1.2" | "1.3") | ("1.3", "1.3")
-            ) {
+            // Go's Chimera dialer requires explicit versions, but omitted
+            // bounds are valid at core.New time.
+            let check_versions = dialing || !t.min_version.is_empty() || !t.max_version.is_empty();
+            if check_versions
+                && !matches!(
+                    (t.min_version.as_str(), t.max_version.as_str()),
+                    ("1.2", "1.2" | "1.3") | ("1.3", "1.3")
+                )
+            {
                 return Err(InvalidConfig("chimera requires TLS 1.2 or TLS 1.3"));
             }
-            if self.route12.is_some() && t.max_version != "1.2" {
+            if check_versions && self.route12.is_some() && t.max_version != "1.2" {
                 return Err(InvalidConfig("chimera: route12 requires TLS 1.2 only"));
             }
         }
@@ -352,17 +373,9 @@ impl ClientPlan {
             return Err(TransportError::UnsupportedNetwork(dest.network));
         }
         let (config, tls) = ChimeraConfig::parse(memory)?;
-        config.client_tls(tls.as_ref())?;
+        config.client_tls(tls.as_ref(), true)?;
         let tls = tls.ok_or(InvalidConfig("chimera requires TLS security"))?;
-        if config
-            .route12
-            .as_ref()
-            .is_some_and(|r| r.bootstrap_port == Some(dest.port.get()))
-        {
-            return Err(InvalidConfig(
-                "chimera: bootstrapPort must differ from destination port",
-            ));
-        }
+        config.check_destination(dest)?;
         let name = if tls.server_name.is_empty() {
             dest.address.to_string()
         } else {

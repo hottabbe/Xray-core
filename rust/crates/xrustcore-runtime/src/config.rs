@@ -1,3 +1,5 @@
+mod version;
+
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr},
@@ -30,8 +32,8 @@ use xrustcore_proto::{
             shadowsocks, shadowsocks_2022, socks, trojan, vless, vmess,
         },
         transport::internet::{
-            DomainStrategy, StreamConfig, headers::noop::ConnectionConfig, hysteria,
-            masque as masque_transport, tls, xdrive,
+            DomainStrategy, StreamConfig, headers, hysteria, masque as masque_transport, tls,
+            xdrive,
         },
     },
 };
@@ -125,7 +127,7 @@ impl RuntimeConfig {
         for inbound in &config.inbound {
             if !inbound.tag.is_empty() && !inbound_tags.insert(&inbound.tag) {
                 return Err(RuntimeError::Config(format!(
-                    "duplicate inbound tag {:?}",
+                    "app/proxyman/inbound: existing tag found: {}",
                     inbound.tag
                 )));
             }
@@ -153,7 +155,7 @@ impl RuntimeConfig {
         for outbound in &config.outbound {
             if !outbound.tag.is_empty() && !outbound_tags.insert(outbound.tag.clone()) {
                 return Err(RuntimeError::Config(format!(
-                    "duplicate outbound tag {:?}",
+                    "multierr: app/proxyman/outbound: existing tag found: {} | ",
                     outbound.tag
                 )));
             }
@@ -192,11 +194,6 @@ impl RuntimeConfig {
                 )));
             }
             outbounds.push(outbound);
-        }
-        if !inbounds.is_empty() && outbounds.is_empty() {
-            return Err(RuntimeError::Config(
-                "proxy inbounds require at least one outbound".into(),
-            ));
         }
         let mut portals: Vec<_> = portals.into_iter().collect();
         portals.sort_by(|(left, _), (right, _)| left.cmp(right));
@@ -318,6 +315,7 @@ impl Apps {
     fn parse(apps: &[TypedMessage]) -> Result<Self, RuntimeError> {
         let mut result = Self::default();
         let mut types = HashSet::new();
+        let mut version = None;
         for message in apps {
             let name = message.r#type.as_str();
             if !types.insert(name) {
@@ -327,6 +325,7 @@ impl Apps {
             }
             scoped("application", name, || {
                 match name {
+                    "xray.app.version.Config" => version = Some(message.unpack()?),
                     "xray.app.log.Config" => result.log = Some(message.unpack()?),
                     "xray.app.commander.Config" => {
                         result.commander = Some(CommanderConfig::parse(message.unpack()?)?);
@@ -377,11 +376,17 @@ impl Apps {
                             .observatories
                             .push(ObservationApp::Burst(message.unpack()?));
                     }
-                    // Apps outside the M2 data path are not started.
-                    _ => {}
+                    _ => {
+                        message.unpack_dynamic()?;
+                        return Err(format!("unsupported app configuration: {name}").into());
+                    }
                 }
                 Ok(())
             })?;
+        }
+        if let Some(config) = version {
+            version::validate(&config)
+                .map_err(|e| RuntimeError::Config(format!("app/version: {e}")))?;
         }
         Ok(result)
     }
@@ -964,8 +969,8 @@ pub(crate) fn connection_idle(policy: Option<&app::policy::Config>, level: u32) 
         .and_then(|policy| policy.level.get(&level))
         .and_then(|policy| policy.timeout.as_ref())
         .and_then(|timeout| timeout.connection_idle)
-        .map_or(300, |timeout| timeout.value);
-    Duration::from_secs(idle.into())
+        .map(|timeout| Duration::from_secs(timeout.value.into()));
+    idle.unwrap_or_else(|| xrustcore_apps::policy::default_connection_idle(level, policy.is_some()))
 }
 
 pub(crate) fn handshake(policy: Option<&app::policy::Config>, level: u32) -> Option<Duration> {
@@ -1137,7 +1142,7 @@ pub(crate) fn parse_outbound(
                 .take()
                 .ok_or("missing VMess server endpoint")?;
             if stream.protocol_name == "chimera" {
-                xrustcore_transport::chimera::ClientPlan::new(&stream, &server)?;
+                stream.validate_chimera_destination(&server)?;
             }
             if let Some(timeout) = handshake(policy, client.user.level) {
                 client.handshake_timeout = timeout;
@@ -1161,7 +1166,7 @@ pub(crate) fn parse_outbound(
                 .take()
                 .ok_or("missing Trojan server endpoint")?;
             if stream.protocol_name == "chimera" {
-                xrustcore_transport::chimera::ClientPlan::new(&stream, &server)?;
+                stream.validate_chimera_destination(&server)?;
             }
             if let Some(timeout) = handshake(policy, client.user.level) {
                 client.handshake_timeout = timeout;
@@ -1563,7 +1568,7 @@ fn parse_vless_outbound(
     }
     let server = Destination::new(Network::Tcp, address, port)?;
     if stream.protocol_name == "chimera" {
-        xrustcore_transport::chimera::ClientPlan::new(&stream, &server)?;
+        stream.validate_chimera_destination(&server)?;
     }
     let timeouts = policy_timeouts(policy, client.user.level);
     let reverse = account
@@ -1771,15 +1776,8 @@ fn parse_stream(
         }
         other => return Err(TransportError::UnsupportedSecurity(other).into()),
     };
-    if ((stream.address.is_some() || stream.port.get() != 0) && stream.protocol_name != "xdrive")
-        || (stream.quic_params.is_some()
-            && !matches!(
-                stream.protocol_name.as_str(),
-                "xhttp" | "hysteria" | "masque" | "xdrive"
-            ))
-    {
-        return Err("unsupported stream endpoint or QUIC settings".into());
-    }
+    // Stream endpoints and quicParams are shared fields. Only transports
+    // that use them select a front endpoint or configure a QUIC connection.
     // Transport validators check UDP framing against their own MTU. For a
     // TCP carrier, also validate the lists that the socket may never use.
     if !matches!(
@@ -1824,10 +1822,15 @@ fn parse_stream(
     if let Some(TransportSettings::Raw(raw)) = &stream.transport_settings
         && let Some(header) = &raw.header_settings
     {
-        if header.r#type != ConnectionConfig::full_name() {
+        // Go decodes the HTTP cover at initialization. The RAW backend
+        // still rejects unsupported framing before opening a socket.
+        if header.r#type == headers::http::Config::full_name() {
+            header.unpack::<headers::http::Config>()?;
+        } else if header.r#type == headers::noop::ConnectionConfig::full_name() {
+            header.unpack::<headers::noop::ConnectionConfig>()?;
+        } else {
             return Err("unsupported RAW header".into());
         }
-        header.unpack::<ConnectionConfig>()?;
     }
     // Listener-only fields and dial-only fields may coexist. Validate kernel
     // options at the actual bind/dial, with its network and role.
@@ -1882,9 +1885,35 @@ pub(crate) fn parse_address(address: IpOrDomain) -> SettingsResult<Address> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+    use xrustcore_proto::xray::app::policy;
     use xrustcore_util::PlatformEnv;
 
-    use super::hray_reject_udp_443;
+    use super::{hray_reject_udp_443, policy_timeouts};
+
+    #[test]
+    fn absent_and_empty_policy_level_one() {
+        let mut policy = policy::Config::default();
+        for level in [0, 1, 2] {
+            let expected = if level == 1 { 600 } else { 300 };
+            assert_eq!(
+                policy_timeouts(None, level).connection_idle,
+                Duration::from_secs(expected)
+            );
+            assert_eq!(
+                policy_timeouts(Some(&policy), level).connection_idle,
+                Duration::from_secs(300)
+            );
+        }
+        policy.level.entry(1).or_default().timeout = Some(policy::policy::Timeout {
+            connection_idle: Some(policy::Second { value: 0 }),
+            ..Default::default()
+        });
+        assert_eq!(
+            policy_timeouts(Some(&policy), 1).connection_idle,
+            Duration::ZERO
+        );
+    }
 
     #[test]
     fn hray_reject_udp443_env_aliases_and_exact_true() {

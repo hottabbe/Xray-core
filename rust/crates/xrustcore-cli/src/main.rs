@@ -69,14 +69,17 @@ fn main() -> ExitCode {
 
 fn run(argv: &[OsString]) -> CliResult {
     let Some((command, args)) = argv.split_first() else {
-        return Err(CliError::Usage(USAGE.into()));
+        return run::execute(argv);
     };
     match command.to_str() {
-        Some("version" | "--version" | "-version") if args.is_empty() => {
-            write_line(format_args!("XRustCore {}", xrustcore_core::VERSION))
+        Some("version") => {
+            let mut args = args;
+            if let Some(flag) = Flag::next(&mut args, "Usage: xrustcore version")? {
+                return Err(flag.unknown());
+            }
+            version()
         }
         Some("help") => help(args),
-        Some("-h" | "-help" | "--help") => write_line(USAGE),
         Some("uuid") => uuid(args),
         Some("base64") => base64::run(args),
         Some("convert") => convert::run(args),
@@ -84,8 +87,37 @@ fn run(argv: &[OsString]) -> CliResult {
         Some("api") => api::run(args),
         Some("probe") => probe::run(args),
         Some("run") => run::execute(args),
-        Some(flag) if flag.starts_with('-') => run::execute(argv),
+        Some(flag) if flag.starts_with('-') => legacy(argv),
         _ => keys::Command::parse(command)?.run(args),
+    }
+}
+
+fn version() -> CliResult {
+    write_line(format_args!("XRustCore {}", xrustcore_core::VERSION))
+}
+
+// main.getArgsV4Compatible silently parses a FlagSet containing only
+// -version. On an unknown flag it stops and keeps the last boolean value.
+fn legacy(argv: &[OsString]) -> CliResult {
+    let mut args = argv;
+    let mut show_version = false;
+    while let Ok(Some(flag)) = Flag::next(&mut args, USAGE) {
+        match flag.name {
+            "h" | "help" => return help(&[]),
+            "version" => match flag.boolean() {
+                Ok(value) => show_version = value,
+                Err(_) => {
+                    show_version = false;
+                    break;
+                }
+            },
+            _ => break,
+        }
+    }
+    if show_version {
+        version()
+    } else {
+        run::execute(argv)
     }
 }
 

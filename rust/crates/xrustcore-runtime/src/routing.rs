@@ -204,7 +204,14 @@ impl RoutingState {
             overrides: HashMap::new(),
             webhooks: Vec::new(),
         };
-        table.rebuild(&[], env)?;
+        // An inbound-only instance can receive its first handlers via the
+        // management API. Keep route targets pending until they are added.
+        let deferred = if table.outbounds.is_empty() {
+            table.deferred_tags()
+        } else {
+            Vec::new()
+        };
+        table.rebuild(&deferred, env)?;
         table.webhooks = compile_webhooks(table.config.as_ref());
         Ok(Self {
             current: RwLock::new(Arc::new(table)),

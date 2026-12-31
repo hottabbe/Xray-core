@@ -9,6 +9,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
+use xrustcore_proto::{Message, TypedMessage, xray};
 
 fn cli(dir: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_xrustcore"));
@@ -207,6 +208,98 @@ fn discovers_default_and_environment_files_and_honors_strict_mode() {
     );
     fs::write(path.join("config.yaml"), "api: {tag: api}").unwrap();
     assert_eq!(dump(run().output().unwrap()), json!({"api":{"tag":"api"}}));
+}
+
+#[test]
+fn no_arguments_runs_the_default_config() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("config.json"),
+        r#"{"version":{"min":"27"}}"#,
+    )
+    .unwrap();
+    let result = cli(dir.path()).output().unwrap();
+    assert_eq!(result.status.code(), Some(23));
+    assert!(String::from_utf8_lossy(&result.stdout).contains("version 27 or higher"));
+    assert!(result.stderr.is_empty());
+}
+
+#[test]
+fn test_constructs_handlers_and_log_sinks_without_binding() {
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let inbound = json!({"tag":"in","protocol":"socks","listen":"127.0.0.1","port":occupied.local_addr().unwrap().port()});
+    let outbound = json!({"tag":"out","protocol":"freedom"});
+    let check = |config: Value| stdin(&["run", "-test"], config.to_string().as_bytes());
+    assert!(check(json!({"inbounds":[inbound]})).status.success());
+    for (config, reason) in [
+        (
+            json!({"inbounds":[inbound,inbound]}),
+            "existing tag found: in",
+        ),
+        (
+            json!({"outbounds":[outbound,outbound]}),
+            "existing tag found: out",
+        ),
+        (json!({"version":{"max":"26.12"}}), "version 26.12 or lower"),
+        (
+            json!({"version":{"min":"26.bad"}}),
+            "invalid version component bad",
+        ),
+        (
+            json!({"log":{"access":"missing/dir/access.log"}}),
+            "access.log",
+        ),
+    ] {
+        let output = check(config.clone());
+        assert_eq!(output.status.code(), Some(23), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(reason),
+            "{output:?}"
+        );
+        assert!(output.stderr.is_empty());
+        assert!(
+            stdin(&["run", "-dump"], config.to_string().as_bytes())
+                .status
+                .success()
+        );
+    }
+    for min in ["25.bad", "026.12.22.0", "0"] {
+        assert!(check(json!({"version":{"min":min}})).status.success());
+    }
+}
+
+#[test]
+fn protobuf_test_decodes_and_validates_every_application() {
+    let check = |message| {
+        let config = xray::core::Config {
+            app: vec![message],
+            ..Default::default()
+        };
+        stdin(&["-test", "-format=pb"], &config.encode_to_vec())
+    };
+    for (name, reason) in [
+        ("unknown.Config", "unknown Xray protobuf message"),
+        ("xray.proxy.freedom.Config", "unsupported app configuration"),
+        ("", "unknown Xray protobuf message"),
+    ] {
+        let result = check(TypedMessage {
+            r#type: name.into(),
+            value: vec![],
+        });
+        assert_eq!(result.status.code(), Some(23), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stdout).contains(reason));
+    }
+    let mut version = xray::app::version::Config {
+        core_version: "1.0".into(),
+        min_version: "2".into(),
+        ..Default::default()
+    };
+    assert_eq!(check(TypedMessage::pack(&version)).status.code(), Some(23));
+    version.core_version = "2".into();
+    assert!(check(TypedMessage::pack(&version)).status.success());
+    let mut malformed = TypedMessage::pack(&version);
+    malformed.value = vec![0x80];
+    assert_eq!(check(malformed).status.code(), Some(23));
 }
 
 #[test]

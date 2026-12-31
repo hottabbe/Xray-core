@@ -120,36 +120,6 @@ impl Component for BrowserDialerService {
 }
 
 impl Runtime {
-    /// Validate file-backed application scripts for `run -test` without
-    /// initializing a VM or requiring runnable transports and listeners.
-    pub fn validate_scripts(built: &BuiltConfig) -> Result<(), RuntimeError> {
-        let env = built.platform_env();
-        for app in &built.config.app {
-            let (kind, script) = match app.r#type.as_str() {
-                "xray.app.router.Config" => (
-                    "routing",
-                    app.unpack::<xray::app::router::Config>()
-                        .map(|config| config.script),
-                ),
-                "xray.app.dns.Config" => (
-                    "DNS",
-                    app.unpack::<xray::app::dns::Config>()
-                        .map(|config| config.script),
-                ),
-                _ => continue,
-            };
-            let script = script.map_err(|error| RuntimeError::Config(error.to_string()))?;
-            if !script.is_empty() {
-                xrustcore_lua::Program::compile(&script, &env).map_err(|error| {
-                    RuntimeError::Config(format!(
-                        "failed to prepare {kind} script {script:?}: {error}"
-                    ))
-                })?;
-            }
-        }
-        Ok(())
-    }
-
     pub fn from_config_value(config: &ConfigValue) -> Result<Self, RuntimeError> {
         Self::from_built_config(&build_config_with_env(config)?)
     }
@@ -237,7 +207,7 @@ impl Runtime {
         self.tun_inbound_tags.clone()
     }
 
-    /// Perform construction-side effects needed by libXray `testXray`:
+    /// Perform construction-side effects needed by `run -test` and libXray `testXray`:
     /// open/create configured log sinks and close them again. Listeners and
     /// TUN devices are not opened, and the instance is not started.
     pub fn validate_for_test(&self) -> Result<(), RuntimeError> {
