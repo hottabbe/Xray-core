@@ -415,6 +415,46 @@ async fn async_stream_roundtrip_all_securities_and_half_close() {
     }
 }
 
+#[tokio::test]
+async fn write_half_does_not_strand_tail_without_flush() {
+    let (client_io, server_io) = tokio::io::duplex(512);
+    let security = SecurityType::Aes128Gcm;
+    let plain = option(false, false, false);
+    let payload = seq(20_000);
+    let server_payload = payload.clone();
+    let server = tokio::spawn(async move {
+        let mut server =
+            VmessStream::new_server(server_io, request_key(), request_iv(), security, plain)
+                .unwrap();
+        let mut received = vec![0u8; server_payload.len()];
+        server.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, server_payload);
+        server.write_all(&received).await.unwrap();
+        server.flush().await.unwrap();
+    });
+    let client = VmessStream::new_client(
+        client_io,
+        request_key(),
+        request_iv(),
+        security,
+        plain,
+        true,
+    )
+    .unwrap();
+    tokio::time::timeout(WAIT, async move {
+        let mut client = client;
+        client.write_all(&payload).await.unwrap();
+        // Deliberately no flush(): a relay waits for the response after its
+        // last uplink write while both directions remain open.
+        let mut response = vec![0u8; payload.len()];
+        client.read_exact(&mut response).await.unwrap();
+        assert_eq!(response, payload);
+    })
+    .await
+    .expect("VMess tail was stranded waiting for an explicit flush");
+    server.await.unwrap();
+}
+
 async fn client_read_error(
     wire: Vec<u8>,
     security: SecurityType,

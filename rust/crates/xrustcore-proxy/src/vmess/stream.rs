@@ -181,6 +181,7 @@ pub struct VmessWriteHalf<W> {
     writer: VmessBodyWriter,
     pending: Vec<u8>,
     pending_pos: usize,
+    pending_plain: usize,
     send_final_chunk: bool,
     finished: bool,
 }
@@ -194,6 +195,7 @@ impl<W> VmessWriteHalf<W> {
             writer,
             pending: Vec::new(),
             pending_pos: 0,
+            pending_plain: 0,
             send_final_chunk,
             finished: false,
         }
@@ -241,6 +243,13 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for VmessWriteHalf<W> {
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Ready(Ok(())) => {}
             }
+            if this.pending_plain > 0 {
+                // The previous poll_write returned Pending after encoding
+                // this chunk; report the retried buffer as accepted now that
+                // the whole chunk reached the transport.
+                let count = std::mem::take(&mut this.pending_plain);
+                return Poll::Ready(Ok(count));
+            }
         }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
@@ -250,14 +259,19 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for VmessWriteHalf<W> {
         if let Err(error) = this.writer.write_chunk(&buf[..count], &mut this.pending) {
             return Poll::Ready(Err(invalid_data(error)));
         }
-        // The plaintext chunk is now buffered (bounded by one 8 KiB chunk), so
-        // report it accepted even when the transport is not writable yet.
+        this.pending_plain = count;
         match this.drain_pending(cx) {
-            Poll::Pending => {}
-            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Ready(Ok(())) => {
+                this.pending_plain = 0;
+                Poll::Ready(Ok(count))
+            }
+            // Do not report the chunk as accepted while wire bytes are still
+            // buffered here. Callers (e.g. bidirectional relays) only flush at
+            // EOF, so returning Ready(Ok) here would strand the tail until
+            // another write happens to arrive.
+            Poll::Pending => Poll::Pending,
         }
-        Poll::Ready(Ok(count))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -267,6 +281,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for VmessWriteHalf<W> {
             Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
             Poll::Ready(Ok(())) => {}
         }
+        this.pending_plain = 0;
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
@@ -279,6 +294,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for VmessWriteHalf<W> {
                 Poll::Ready(Ok(())) => {}
             }
         }
+        this.pending_plain = 0;
         if !this.finished {
             if this.send_final_chunk
                 && let Err(error) = this.writer.write_final_chunk(&mut this.pending)
