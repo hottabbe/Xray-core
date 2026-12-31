@@ -26,7 +26,7 @@ use xrustcore_proto::xray::proxy::vless::Reverse;
 
 use super::super::{
     RequestCommand, VlessClientConfig, VlessStream,
-    client::{read_response_header, request_wire, wrap_tcp_flow, write_request},
+    client::{read_response_header, request_wire, wrap_carrier_flow, write_request},
     vision::Flow,
 };
 use super::{
@@ -519,7 +519,7 @@ where
     if !flow.is_vision() {
         write_request(&mut stream, config.handshake_timeout, &header).await?;
     }
-    let mut stream = wrap_tcp_flow(stream, config, flow);
+    let mut stream = wrap_carrier_flow(stream, config, flow);
     if let VlessStream::Vision(vision) = &mut stream {
         vision.buffer_request_header(&header);
         crate::timed(

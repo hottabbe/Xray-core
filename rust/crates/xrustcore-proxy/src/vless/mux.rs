@@ -23,7 +23,7 @@ use super::{
     RequestCommand, VlessStream,
     client::{
         VlessClientConfig, read_response_addons, read_response_header, read_response_version,
-        request_wire, wrap_tcp_flow, write_request,
+        request_wire, wrap_carrier_flow, write_request,
     },
     vision::Flow,
 };
@@ -306,7 +306,10 @@ where
         read_response_header(&mut stream),
     )
     .await?;
-    Ok(MuxClient::new(wrap_tcp_flow(stream, config, flow), options))
+    Ok(MuxClient::new(
+        wrap_carrier_flow(stream, config, flow),
+        options,
+    ))
 }
 
 /// An optimistic VLESS Mux carrier with a pending response header.
@@ -331,7 +334,7 @@ where
     let flow = write_mux_request(&mut stream, config).await?;
     let stream = with_pending_response(stream, config.handshake_timeout, None);
     Ok(MuxClient::new(
-        Box::new(wrap_tcp_flow(stream, config, flow)),
+        Box::new(wrap_carrier_flow(stream, config, flow)),
         options,
     ))
 }

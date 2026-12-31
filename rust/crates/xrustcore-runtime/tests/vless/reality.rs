@@ -9,7 +9,7 @@ use xrustcore_transport::tls::{SecurityLayer, TlsSecurity, TlsVersion};
 use super::*;
 
 #[path = "reality/go.rs"]
-mod go;
+pub(super) mod go;
 
 const ENTRY: &str = "entry.test";
 const SIZE: usize = 131_079;
@@ -20,7 +20,7 @@ fn random_key() -> [u8; 32] {
     key
 }
 
-fn pair(network: &str, dest: SocketAddr, pq: bool) -> (Value, Value) {
+pub(super) fn pair(network: &str, dest: SocketAddr, pq: bool) -> (Value, Value) {
     let key = random_key();
     let mut config = RealityServerConfig::new(
         dest.to_string(),

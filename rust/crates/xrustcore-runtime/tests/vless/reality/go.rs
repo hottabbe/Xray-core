@@ -49,7 +49,7 @@ fn socks(addr: SocketAddr, out: Value) -> Value {
 
 /// Go REALITY observes the TLS records of its Target. Use a second inbound
 /// of the same process, with room in the leaf for a full ML-DSA-65 proof.
-fn target(addr: SocketAddr) -> Value {
+pub(crate) fn target(addr: SocketAddr) -> Value {
     let key = KeyPair::generate().unwrap();
     let mut params = CertificateParams::new(vec![ENTRY.to_owned()]).unwrap();
     params

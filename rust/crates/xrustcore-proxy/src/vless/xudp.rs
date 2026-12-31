@@ -11,7 +11,7 @@ use xrustcore_net::{Destination, Network};
 
 use super::{
     RequestCommand, VlessClientConfig,
-    client::{request_wire, wrap_tcp_flow},
+    client::{request_wire, wrap_carrier_flow},
     mux::{mux_destination, with_pending_response},
     vision::Flow,
 };
@@ -51,7 +51,7 @@ where
     }
     let header = request_wire(config, flow, RequestCommand::Mux, mux_destination())?;
     let stream = with_pending_response(stream, config.handshake_timeout, None);
-    let mut stream = wrap_tcp_flow(stream, config, flow);
+    let mut stream = wrap_carrier_flow(stream, config, flow);
     let header = if let super::VlessStream::Vision(vision) = &mut stream {
         vision.buffer_request_header(&header);
         Vec::new()

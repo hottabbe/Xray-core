@@ -402,11 +402,18 @@ pub(super) async fn write_request(
     .await
 }
 
-pub(super) fn wrap_tcp_flow<S>(
+pub(super) fn wrap_carrier_flow<S>(
     stream: S,
     config: &VlessClientConfig,
     flow: Flow,
 ) -> VlessStream<S> {
+    match wrap_tcp_flow(stream, config, flow) {
+        VlessStream::Vision(vision) => VlessStream::Vision(vision.buffered_carrier()),
+        plain => plain,
+    }
+}
+
+fn wrap_tcp_flow<S>(stream: S, config: &VlessClientConfig, flow: Flow) -> VlessStream<S> {
     if flow.is_vision() {
         let testseed = TestSeed::resolve(&config.user.testseed, &[]);
         VlessStream::Vision(wrap_client(stream, config.user.id.into_bytes(), testseed))

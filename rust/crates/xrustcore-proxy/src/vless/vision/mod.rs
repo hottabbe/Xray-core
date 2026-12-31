@@ -1,11 +1,8 @@
-//! Pure XTLS Vision protocol primitives: padding, unpadding, TLS detection and
-//! padding-write planning.
+//! XTLS Vision protocol primitives and asynchronous byte stream.
 //!
-//! This module is intentionally free of network I/O. It mirrors the behaviour
-//! of Go `proxy/proxy.go` (`XtlsPadding`, `XtlsUnpadding`, `XtlsFilterTls`,
-//! `tlsRecordEnd`, `ReshapeMultiBuffer` and the padding part of
-//! `VisionWriter`/`VisionReader`) and is meant to be called by future async
-//! VLESS handlers and the TLS/REALITY stream layer.
+//! Padding, unpadding, TLS detection and write planning mirror Go
+//! `proxy/proxy.go` without performing I/O. [`VisionStream`] applies the
+//! plans, including directional Direct handoffs below the record layer.
 //!
 //! Differences and streaming extensions are documented on the individual
 //! items and in `AGENTS/reports/m3-vless-vision-core.md`.

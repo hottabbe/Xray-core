@@ -124,7 +124,16 @@ impl Client {
             Self::Tls(client) if upgrade => client.connect_alpn(stream, b"http/1.1").await,
             Self::Tls(client) if protocol == "grpc" => client.connect_alpn(stream, b"h2").await,
             Self::Tls(client) => client.connect(stream).await,
-            Self::Reality(config) => reality::connect(stream, &config, upgrade, &ctx.cancel).await,
+            Self::Reality(config) => {
+                reality::connect(
+                    stream,
+                    &config,
+                    upgrade,
+                    ctx.stream_config.tls.vision_direct,
+                    &ctx.cancel,
+                )
+                .await
+            }
         }
     }
 }
@@ -238,7 +247,7 @@ pub(crate) async fn listen(
             let server = match ctx.stream_config.security_type {
                 SecurityType::None => None,
                 SecurityType::Tls => Some(Server::Tls(tls::Server::prepare(&ctx).await?)),
-                SecurityType::Reality => Some(Server::Reality(reality::server(&ctx).await?)),
+                SecurityType::Reality => Some(Server::Reality(reality::server(&ctx).await?, ctx.stream_config.tls.vision_direct)),
                 other => return Err(TransportError::UnsupportedSecurity(other)),
             };
             Ok::<_, TransportError>((bind_raw(&ctx).await?, masks, server))
@@ -370,7 +379,7 @@ impl BoundSocket {
 #[derive(Clone)]
 enum Server {
     Tls(tls::Server),
-    Reality(Arc<RealityServer>),
+    Reality(Arc<RealityServer>, bool),
 }
 
 enum Handshake {
@@ -389,10 +398,14 @@ async fn handshake(
     };
     let stream = match server {
         Some(Server::Tls(server)) => server.accept(stream).await?,
-        Some(Server::Reality(server)) => match reality::accept(&server, stream).await? {
-            Accepted::Session(stream) => Box::new(stream) as BoxStream,
-            Accepted::Fallback { relay, .. } => return Ok(Some(Handshake::Relay(relay))),
-        },
+        Some(Server::Reality(server, vision_direct)) => {
+            match reality::accept(&server, stream).await? {
+                Accepted::Session(stream) => {
+                    Box::new(stream.with_vision_direct(vision_direct)) as BoxStream
+                }
+                Accepted::Fallback { relay, .. } => return Ok(Some(Handshake::Relay(relay))),
+            }
+        }
         None => stream,
     };
     let stream = match upgrade {
@@ -431,7 +444,7 @@ impl RawListener {
         // One listener-scoped job, cancelled with the accept set on close.
         // A Target timeout is never a failed inbound handshake.
         let mut handshakes = JoinSet::new();
-        if let Some(Server::Reality(server)) = &server {
+        if let Some(Server::Reality(server, _)) = &server {
             let server = server.clone();
             handshakes.spawn(async move {
                 reality::detect(server).await;

@@ -677,11 +677,14 @@ fn wrap_carrier<S>(
 ) -> VlessStream<PrefixedStream<S>> {
     let stream = PrefixedStream::new(early_data, stream);
     if flow.is_vision() {
-        VlessStream::Vision(wrap_server(
-            stream,
-            *request.uuid.as_bytes(),
-            user.resolved_testseed(&config.testseed),
-        ))
+        VlessStream::Vision(
+            wrap_server(
+                stream,
+                *request.uuid.as_bytes(),
+                user.resolved_testseed(&config.testseed),
+            )
+            .buffered_carrier(),
+        )
     } else {
         VlessStream::Plain(stream)
     }

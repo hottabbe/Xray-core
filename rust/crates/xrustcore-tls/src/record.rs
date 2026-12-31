@@ -120,6 +120,10 @@ fn fill<S: AsyncRead + Unpin>(
 }
 
 impl Incoming {
+    pub(crate) fn at_boundary(&self) -> bool {
+        self.header_read == 0 && self.body_read == 0
+    }
+
     pub(crate) fn poll_record<S: AsyncRead + Unpin>(
         &mut self,
         io: &mut S,

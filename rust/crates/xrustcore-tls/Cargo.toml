@@ -14,7 +14,7 @@ ring.workspace = true
 rustls.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tracing.workspace = true
 x25519-dalek.workspace = true
 xrustcore-utls.workspace = true

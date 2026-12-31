@@ -8,6 +8,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use crate::{
     Error, Negotiated, Result,
     crypto::Traffic,
+    direct::Handoff,
     messages::KEY_UPDATE,
     record::{self, ALERT, APP, HANDSHAKE, Incoming, MAX_PLAIN},
 };
@@ -29,6 +30,8 @@ pub struct Stream<S, N> {
     pub(crate) accept_tickets: bool,
     ignored: usize,
     eof: bool,
+    vision_direct: bool,
+    raw_read: bool,
     output: Outgoing,
     failed: bool,
 }
@@ -42,6 +45,7 @@ struct Outgoing {
     reply: bool,
     flush_control: bool,
     writer_waiting: bool,
+    raw: bool,
     closing: bool,
     notified: bool,
     closed: bool,
@@ -147,6 +151,8 @@ impl<S, N> Stream<S, N> {
             accept_tickets: false,
             ignored: 0,
             eof: false,
+            vision_direct: false,
+            raw_read: false,
             output: Outgoing {
                 tx,
                 bytes: Vec::new(),
@@ -154,6 +160,7 @@ impl<S, N> Stream<S, N> {
                 reply: false,
                 flush_control: false,
                 writer_waiting: false,
+                raw: false,
                 closing: false,
                 notified: false,
                 closed: false,
@@ -168,6 +175,14 @@ impl<S, N> Stream<S, N> {
 
     pub fn get_ref(&self) -> &S {
         &self.io
+    }
+
+    /// Opt in only on the TLS 1.3 layer immediately below VLESS Vision.
+    /// `Incoming` reads exact record sizes, so the only read-ahead to drain
+    /// on a handoff is the remaining authenticated application plaintext.
+    pub fn with_vision_direct(mut self, enabled: bool) -> Self {
+        self.vision_direct = enabled && !self.rx.is_tls12();
+        self
     }
 
     pub(crate) fn into_inner(self) -> S {
@@ -197,7 +212,7 @@ impl<S, N> Stream<S, N> {
         if self.post.len() == 5 {
             match self.post[4] {
                 0 => {}
-                1 => self.output.reply = !self.output.closing,
+                1 => self.output.reply = !self.output.closing && !self.output.raw,
                 _ => return Err(Error::Protocol("invalid KeyUpdate request")),
             }
             self.rx.update()?;
@@ -221,7 +236,7 @@ impl<S: AsyncWrite + Unpin> RealityStream<S> {
     /// towards xtls/reality 4bb46b2afd8b: its server padding code cannot
     /// encode a KeyUpdate response. uTLS clients can answer `true`.
     pub async fn key_update(&mut self, request: bool) -> io::Result<()> {
-        if self.output.closing {
+        if self.output.closing || self.output.raw {
             return Err(broken_pipe());
         }
         self.flush().await?;
@@ -268,6 +283,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, N> Stream<S, N> {
             // will drain any pending KeyUpdate response itself.
             if !self.output.writer_waiting
                 && !self.output.closed
+                && !self.output.raw
                 && let Poll::Ready(result) = self.output.drain(&mut self.io, cx)
             {
                 result?;
@@ -278,6 +294,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin, N> Stream<S, N> {
                 dst.put_slice(&self.input.payload[start..start + n]);
                 self.available -= n;
                 return Poll::Ready(Ok(()));
+            }
+            if self.raw_read {
+                return Pin::new(&mut self.io).poll_read(cx, dst);
             }
             match ready!(
                 self.input
@@ -318,6 +337,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin, N: Unpin> AsyncRead for Stream<S, N> {
         if this.failed {
             return Poll::Ready(Err(broken_pipe()));
         }
+        if this.vision_direct && Handoff::Read.take() {
+            if !this.input.at_boundary() || !this.post.is_empty() || this.eof {
+                this.failed = true;
+                return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
+            }
+            this.raw_read = true;
+        }
         let result = this.read_plain(cx, buf);
         if matches!(result, Poll::Ready(Err(_))) {
             this.failed = true;
@@ -336,6 +362,9 @@ impl<S: AsyncWrite + Unpin, N: Unpin> AsyncWrite for Stream<S, N> {
         if this.failed || this.output.closing {
             return Poll::Ready(Err(broken_pipe()));
         }
+        if this.output.raw {
+            return Pin::new(&mut this.io).poll_write(cx, data);
+        }
         let result = this.output.write(&mut this.io, cx, data);
         this.write_result(result)
     }
@@ -345,10 +374,17 @@ impl<S: AsyncWrite + Unpin, N: Unpin> AsyncWrite for Stream<S, N> {
         if this.failed {
             return Poll::Ready(Err(broken_pipe()));
         }
+        let switch = this.vision_direct && Handoff::Write.take();
+        if this.output.raw {
+            return Pin::new(&mut this.io).poll_flush(cx);
+        }
         let result = match this.output.drain(&mut this.io, cx) {
             Poll::Ready(Ok(())) => Pin::new(&mut this.io).poll_flush(cx),
             other => other,
         };
+        if switch && matches!(result, Poll::Ready(Ok(()))) {
+            this.output.raw = true;
+        }
         this.write_result(result)
     }
 
@@ -356,6 +392,10 @@ impl<S: AsyncWrite + Unpin, N: Unpin> AsyncWrite for Stream<S, N> {
         let this = self.get_mut();
         if this.failed {
             return Poll::Ready(Err(broken_pipe()));
+        }
+        // Never append an outer alert to an inner TLS byte stream.
+        if this.output.raw || this.raw_read {
+            this.output.notified = true;
         }
         let result = this.output.shutdown(&mut this.io, cx);
         this.write_result(result)

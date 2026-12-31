@@ -11,6 +11,9 @@ use xrustcore_transport::tls::{SecurityLayer, TlsSecurity};
 
 use super::*;
 
+#[path = "vision/direct.rs"]
+mod direct;
+
 const UDP443_FLOW: &str = "xtls-rprx-vision-udp443";
 
 pub(super) fn server_tls(key: &CertifiedKey<KeyPair>, version: &str) -> Value {
@@ -139,10 +142,12 @@ async fn vision_test_listener(
         .unwrap()
         .stream_settings
         .unwrap();
+    let mut config = xrustcore_transport::MemoryStreamConfig::try_from(config).unwrap();
+    config.tls.vision_direct = true;
     TransportRegistry::new()
         .listen(ListenContext::new(
             "127.0.0.1:0".parse().unwrap(),
-            Arc::new(config.try_into().unwrap()),
+            Arc::new(config),
             CancellationToken::new(),
         ))
         .await

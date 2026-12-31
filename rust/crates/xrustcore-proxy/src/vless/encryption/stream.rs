@@ -5,7 +5,10 @@ use std::{
 };
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
-use xrustcore_transport::{AsyncStream, StreamAddr, tls::TlsInfo};
+use xrustcore_transport::{
+    AsyncStream, StreamAddr,
+    tls::{TlsInfo, direct::Handoff},
+};
 use zeroize::Zeroizing;
 
 use super::{
@@ -31,6 +34,46 @@ pub(super) fn header_len(header: &[u8]) -> Result<usize> {
 pub(super) struct Direction {
     aead: Aead,
     mask: Option<Mask>,
+}
+
+/// `random` leaves Go's XorConn *below* CommonConn. After Vision drops
+/// CommonConn the same CTR cursor masks only inner TLS record headers,
+/// including headers split across arbitrary reads or partial writes.
+#[derive(Default)]
+struct Direct {
+    header: [u8; HEADER],
+    filled: usize,
+    skip: usize,
+}
+
+impl Direct {
+    fn apply(&mut self, mask: &mut Mask, mut bytes: &mut [u8], writing: bool) -> Result<()> {
+        while !bytes.is_empty() {
+            let skip = self.skip.min(bytes.len());
+            self.skip -= skip;
+            bytes = &mut bytes[skip..];
+            let n = (HEADER - self.filled).min(bytes.len());
+            let (part, rest) = bytes.split_at_mut(n);
+            if !writing {
+                mask.apply(part)?;
+            }
+            self.header[self.filled..self.filled + n].copy_from_slice(part);
+            if writing {
+                mask.apply(part)?;
+            }
+            self.filled += n;
+            if self.filled == HEADER {
+                // XorConn ignores DecodeHeader errors: only 17 03 03
+                // establishes a body skip. No allocation uses this length.
+                if let [23, 3, 3, hi, lo] = self.header {
+                    self.skip = usize::from(u16::from_be_bytes([hi, lo]));
+                }
+                self.filled = 0;
+            }
+            bytes = rest;
+        }
+        Ok(())
+    }
 }
 
 impl Direction {
@@ -99,7 +142,8 @@ enum Stage {
     Failed,
 }
 
-/// Bidirectional VLESS record stream. Reads expose only authenticated plaintext.
+/// Bidirectional VLESS record stream. Until a Vision Direct handoff reads
+/// expose only authenticated plaintext.
 /// Writes buffer at most one record plus a handshake prefix; call `flush` at
 /// request boundaries. `shutdown` drains that record and half-closes the writer.
 pub struct EncryptedStream<S> {
@@ -107,11 +151,13 @@ pub struct EncryptedStream<S> {
     key: Secret<96>,
     resumed: bool,
     tx: Direction,
+    direct_tx: Option<Direct>,
     prewrite: Vec<u8>,
     output: Vec<u8>,
     sent: usize,
     closed: bool,
     rx: Option<Direction>,
+    direct_rx: Option<Direct>,
     retry: Option<Resumption>,
     stage: Stage,
     input: Zeroizing<Vec<u8>>,
@@ -130,11 +176,13 @@ impl<S> EncryptedStream<S> {
             key: traffic.key,
             resumed: traffic.resumed,
             tx: traffic.tx,
+            direct_tx: None,
             prewrite,
             output: Vec::new(),
             sent: 0,
             closed: false,
             rx,
+            direct_rx: None,
             retry,
             stage,
             input: Zeroizing::new(vec![0; length]),
@@ -240,6 +288,13 @@ impl<S: AsyncRead + Unpin> AsyncRead for EncryptedStream<S> {
         if dst.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
+        if Handoff::Read.take() && this.direct_rx.is_none() {
+            if this.stage != Stage::Plaintext && !(this.stage == Stage::Header && this.pos == 0) {
+                this.stage = Stage::Failed;
+                return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
+            }
+            this.direct_rx = Some(Direct::default());
+        }
         loop {
             if this.stage == Stage::Failed {
                 return Poll::Ready(Err(io::Error::from(io::ErrorKind::InvalidData)));
@@ -250,6 +305,18 @@ impl<S: AsyncRead + Unpin> AsyncRead for EncryptedStream<S> {
                 this.pos += count;
                 if this.pos == this.input.len() {
                     this.read_header();
+                }
+                return Poll::Ready(Ok(()));
+            }
+            if let Some(direct) = &mut this.direct_rx {
+                let before = dst.filled().len();
+                ready!(Pin::new(&mut this.io).poll_read(cx, dst))?;
+                if let Some(mask) = this.rx.as_mut().and_then(|rx| rx.mask.as_mut())
+                    && let Err(error) = direct.apply(mask, &mut dst.filled_mut()[before..], false)
+                {
+                    dst.set_filled(before);
+                    this.stage = Stage::Failed;
+                    return Poll::Ready(Err(error.into()));
                 }
                 return Poll::Ready(Ok(()));
             }
@@ -304,10 +371,19 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EncryptedStream<S> {
         }
         ready!(this.drain(cx))?;
         let count = src.len().min(MAX_WRITE);
-        if !this.prewrite.is_empty() {
-            this.output = std::mem::take(&mut this.prewrite);
-        }
-        if let Err(error) = this.tx.encode(&src[..count], &this.key, &mut this.output) {
+        let result = if let Some(direct) = &mut this.direct_tx {
+            let Some(mask) = &mut this.tx.mask else {
+                return Pin::new(&mut this.io).poll_write(cx, src);
+            };
+            this.output.extend_from_slice(&src[..count]);
+            direct.apply(mask, &mut this.output, true)
+        } else {
+            if !this.prewrite.is_empty() {
+                this.output = std::mem::take(&mut this.prewrite);
+            }
+            this.tx.encode(&src[..count], &this.key, &mut this.output)
+        };
+        if let Err(error) = result {
             this.output.clear();
             this.closed = true;
             return Poll::Ready(Err(error.into()));
@@ -323,8 +399,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EncryptedStream<S> {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        let switch = Handoff::Write.take();
         ready!(this.drain(cx))?;
-        Pin::new(&mut this.io).poll_flush(cx)
+        ready!(Pin::new(&mut this.io).poll_flush(cx))?;
+        if switch {
+            this.direct_tx.get_or_insert_default();
+        }
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -353,6 +434,45 @@ impl<S: AsyncStream> AsyncStream for EncryptedStream<S> {
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+    use xrustcore_transport::tls::direct;
+
+    #[tokio::test]
+    async fn vision_uses_the_next_go_ctr_bytes_for_fragmented_inner_headers() {
+        let suite = CipherSuite::Aes256Gcm;
+        let mut writer = records(Vec::new(), suite, Mode::Random);
+        writer.write_all(b"protected").await.unwrap();
+        std::future::poll_fn(|cx| direct::poll_flush(&mut writer, cx))
+            .await
+            .unwrap();
+        let plain = [
+            [23, 3, 3, 0, 30].as_slice(),
+            &[41; 30],
+            &[23, 3, 3, 0, 17],
+            &[90; 17],
+        ]
+        .concat();
+        for &byte in &plain {
+            writer.write_u8(byte).await.unwrap();
+        }
+        let wire = writer.get_ref();
+        let raw = &wire[wire.len() - plain.len()..];
+        // Same lengths and cursor as headers #2/#3 in the Go vector below.
+        assert_eq!(&raw[..5], &[0xd5, 0x70, 0x64, 0x66, 0x68]);
+        assert_eq!(&raw[35..40], &[0xfb, 0x78, 0x31, 0xeb, 0xd6]);
+        assert_eq!(&raw[5..35], &[41; 30]);
+        let mut reader = records(wire.as_slice(), suite, Mode::Random);
+        assert_eq!(reader.read_u8().await.unwrap(), b'p');
+        let mut dst = [0; 9];
+        let mut buf = ReadBuf::new(&mut dst);
+        std::future::poll_fn(|cx| direct::poll_read(&mut reader, cx, &mut buf))
+            .await
+            .unwrap();
+        assert_eq!(buf.filled(), b"rotected");
+        for byte in plain {
+            assert_eq!(reader.read_u8().await.unwrap(), byte);
+        }
+        assert_eq!(reader.read(&mut dst).await.unwrap(), 0);
+    }
 
     fn records<S>(io: S, suite: CipherSuite, mode: Mode) -> EncryptedStream<S> {
         let key = Zeroizing::new(std::array::from_fn(|i| i as u8));

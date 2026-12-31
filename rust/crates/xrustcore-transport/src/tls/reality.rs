@@ -48,6 +48,7 @@ impl SecurityLayer for RealitySecurity {
                 stream,
                 &config,
                 matches!(protocol, "websocket" | "httpupgrade"),
+                ctx.stream_config.tls.vision_direct,
                 &ctx.cancel,
             )
             .await
@@ -69,7 +70,8 @@ impl SecurityLayer for RealitySecurity {
         tokio::select! {
             biased;
             () = ctx.cancel.cancelled() => Err(TransportError::Cancelled),
-            result = accepted.finish() => Ok(Box::new(result.map_err(|e| TlsHandshake(e.into()))?) as BoxStream),
+            result = accepted.finish() => Ok(Box::new(result.map_err(|e| TlsHandshake(e.into()))?
+                .with_vision_direct(ctx.stream_config.tls.vision_direct)) as BoxStream),
         }
     }
 }
@@ -226,10 +228,12 @@ pub(crate) async fn connect(
     stream: BoxStream,
     config: &RealityClientConfig,
     http1: bool,
+    vision_direct: bool,
     cancel: &CancellationToken,
 ) -> Result<BoxStream, TransportError> {
     let verifier = super::config::site_verifier().await?;
-    connect_with_verifier(stream, config, http1, cancel, verifier).await
+    let stream = connect_with_verifier(stream, config, http1, cancel, verifier).await?;
+    Ok(Box::new(stream.with_vision_direct(vision_direct)))
 }
 
 async fn connect_with_verifier(
@@ -238,7 +242,7 @@ async fn connect_with_verifier(
     http1: bool,
     cancel: &CancellationToken,
     verifier: Arc<rustls::client::WebPkiServerVerifier>,
-) -> Result<BoxStream, TransportError> {
+) -> Result<RealityStream<BoxStream>, TransportError> {
     // Keep the browser preset (including ALPN) for Go-compatible carriers.
     // Only the HTTP/1.1 upgrades need the WebSocket ALPN/ALPS adjustment.
     let spec = config.spec().map_err(|e| RealityConfig(e.into()))?;
@@ -253,7 +257,7 @@ async fn connect_with_verifier(
         .await
         .map_err(|e| TlsHandshake(e.into()))?
     {
-        Connected::Session(stream) => Ok(Box::new(stream)),
+        Connected::Session(stream) => Ok(stream),
         Connected::Redirect(stream) => {
             tracing::warn!("REALITY: received real certificate (potential MITM or redirection)");
             spider::navigate(stream, config, spec, cancel).await;

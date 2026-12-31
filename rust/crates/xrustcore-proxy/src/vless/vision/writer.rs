@@ -142,7 +142,7 @@ fn set_is_padding(state: &mut TrafficState, is_uplink: bool, value: bool) {
     }
 }
 
-fn take_writer_switch(state: &mut TrafficState, is_uplink: bool) -> bool {
+pub(super) fn take_writer_switch(state: &mut TrafficState, is_uplink: bool) -> bool {
     if is_uplink {
         std::mem::take(&mut state.outbound.uplink_writer_direct_copy)
     } else {

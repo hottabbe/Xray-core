@@ -8,7 +8,6 @@ use std::{io, sync::Arc};
 
 use rustls::{ServerConfig, client::EchConfig};
 use tokio::time::Instant;
-use tokio_rustls::{TlsAcceptor, TlsStream};
 use xrustcore_net::{TcpKeepAliveConfig, hray_tcp_keepalive};
 use xrustcore_proto::xray::transport::internet::{HappyEyeballsConfig, SocketConfig, tls::Config};
 use xrustcore_tls::{P256, P384, ServerOptions, X25519, X25519_MLKEM768, ech};
@@ -138,7 +137,7 @@ fn handshake(error: xrustcore_tls::Error) -> TransportError {
 impl Server {
     pub(super) async fn accept(
         &self,
-        tls: &TlsAcceptor,
+        tls: &super::Server,
         mut io: BoxStream,
     ) -> Result<BoxStream, TransportError> {
         let (raw, wire) = xrustcore_tls::browser::read_client_hello(&mut io)
@@ -155,27 +154,11 @@ impl Server {
                 inner
                     .accept(io, &self.options, &key)
                     .await
-                    .map_err(handshake)?,
+                    .map_err(handshake)?
+                    .with_vision_direct(tls.vision_direct),
             ));
         }
-        // Feed the original records to rustls, including any fragmentation.
-        // The socket itself retains FinalMask wrappers and address metadata.
-        let mut replay = Ok(());
-        let accept = tls.accept_with(io, |session| {
-            let mut input = wire.as_slice();
-            replay = (|| {
-                while !input.is_empty() {
-                    if session.read_tls(&mut input)? == 0 {
-                        return Err(io::ErrorKind::UnexpectedEof.into());
-                    }
-                    session.process_new_packets().map_err(io::Error::other)?;
-                }
-                Ok(())
-            })();
-        });
-        replay.map_err(TransportError::TlsHandshake)?;
-        let stream = accept.await.map_err(TransportError::TlsHandshake)?;
-        Ok(Box::new(TlsStream::Server(stream)))
+        tls.accept_rustls(io, &wire).await
     }
 }
 

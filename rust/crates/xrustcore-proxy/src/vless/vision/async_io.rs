@@ -11,14 +11,9 @@
 //! * reads unpadding streaming chunks, feed decoded bytes to [`TlsFilter`],
 //!   return payload bytes to the caller and switch to pass-through after a
 //!   `Direct` block;
-//! * once padding ends (`End`/`Direct`) bytes pass through the *same*
-//!   underlying stream unchanged.
-//!
-//! Unlike Go's splice mode, this buffered implementation never unwraps outer
-//! TLS/encryption layers: it is protocol-compatible on the Vision wire and
-//! keeps every byte in the existing stream. Go's `UnwrapRawConn`/TCP splice,
-//! `SuppressOuterCloseNotify` and uTLS buffer extraction are therefore not
-//! reproduced (see `AGENTS/reports/m3-vless-vision-runtime.md`).
+//! * `End` preserves the carrier. `Direct` hands each direction independently
+//!   to the nearest participating record layer, retaining the surrounding
+//!   accounting, cancellation and timeout adapters.
 
 use std::{
     io,
@@ -28,7 +23,8 @@ use std::{
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use xrustcore_transport::{
-    AsyncStream, HysteriaDatagram, HysteriaIdentity, StreamAddr, tls::TlsInfo,
+    AsyncStream, HysteriaDatagram, HysteriaIdentity, StreamAddr,
+    tls::{TlsInfo, direct},
 };
 
 use super::{
@@ -90,8 +86,13 @@ pub struct VisionStream<S, R = OsRandom> {
     pending: Vec<u8>,
     pending_offset: usize,
     read_eof: bool,
+    switch_read: bool,
     out_buf: Vec<u8>,
     out_offset: usize,
+    // Offset immediately *after* the protected Direct block. The same
+    // write may also contain a partial inner record destined for raw I/O.
+    switch_at: Option<usize>,
+    carrier: bool,
     write_closed: bool,
 }
 
@@ -114,8 +115,11 @@ where
             pending: Vec::new(),
             pending_offset: 0,
             read_eof: false,
+            switch_read: false,
             out_buf: Vec::new(),
             out_offset: 0,
+            switch_at: None,
+            carrier: false,
             write_closed: false,
         }
     }
@@ -141,6 +145,12 @@ where
 
     pub(crate) fn get_mut(&mut self) -> &mut S {
         &mut self.io
+    }
+
+    /// Mux, XUDP and reverse frames never take over the transport.
+    pub(crate) fn buffered_carrier(mut self) -> Self {
+        self.carrier = true;
+        self
     }
 
     /// Queue the request header immediately before the initial empty block.
@@ -212,6 +222,9 @@ where
         for block in plan.blocks {
             self.out_buf.extend_from_slice(&block);
         }
+        if plan.direct_copy && !plan.switch_before_blocks {
+            self.switch_at = Some(self.out_buf.len());
+        }
         for block in plan.raw_tail {
             self.out_buf.extend_from_slice(&block);
         }
@@ -229,8 +242,21 @@ where
     }
 
     fn drain_out(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.out_offset < self.out_buf.len() {
-            let remaining = &self.out_buf[self.out_offset..];
+        loop {
+            if self.switch_at == Some(self.out_offset) {
+                if !self.carrier {
+                    ready!(direct::poll_flush(&mut self.io, cx))?;
+                }
+                // With no raw_tail the pure planner leaves the switch for
+                // the next call. The async fast path skips that call.
+                super::writer::take_writer_switch(&mut self.state, self.is_client);
+                self.switch_at = None;
+            }
+            if self.out_offset == self.out_buf.len() {
+                break;
+            }
+            let end = self.switch_at.unwrap_or(self.out_buf.len());
+            let remaining = &self.out_buf[self.out_offset..end];
             match Pin::new(&mut self.io).poll_write(cx, remaining) {
                 Poll::Ready(Ok(0)) => {
                     return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
@@ -269,6 +295,9 @@ where
     pub async fn write_empty_padding(&mut self) -> io::Result<()> {
         if self.write_closed {
             return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+        }
+        if !self.is_padding() {
+            return std::future::poll_fn(|cx| self.poll_flush_inner(cx)).await;
         }
         let is_uplink = self.is_client;
         let plan = self
@@ -320,11 +349,12 @@ where
             // Opportunistically drain queued writes so a caller that writes
             // once and then only polls reads still makes progress on a
             // flow-controlled underlying stream.
-            if this.out_offset < this.out_buf.len()
+            if (this.out_offset < this.out_buf.len() || this.switch_at.is_some())
                 && let Poll::Ready(Err(error)) = this.drain_out(cx)
             {
                 this.out_buf.clear();
                 this.out_offset = 0;
+                this.switch_at = None;
                 this.write_closed = true;
                 return Poll::Ready(Err(error));
             }
@@ -346,6 +376,11 @@ where
 
             let read_is_uplink = !this.is_client;
             if this.state.reader_direct_copy(read_is_uplink) {
+                if this.switch_read {
+                    ready!(direct::poll_read(&mut this.io, cx, dst))?;
+                    this.switch_read = false;
+                    return Poll::Ready(Ok(()));
+                }
                 return Pin::new(&mut this.io).poll_read(cx, dst);
             }
 
@@ -371,6 +406,7 @@ where
                 this.pending_offset = 0;
             }
             if this.state.reader_direct_copy(read_is_uplink) {
+                this.switch_read = !this.carrier;
                 // Partial TLS records no longer matter after direct switch.
                 this.read_filter = TlsFilter::new();
             }
@@ -396,11 +432,15 @@ where
             return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
         }
         ready!(this.drain_out(cx))?;
+        if this.writer.direct_active() {
+            return Pin::new(&mut this.io).poll_write(cx, src);
+        }
         let count = src.len().min(BUFFER_SIZE);
         this.encode_write(&src[..count])?;
         if let Poll::Ready(Err(error)) = this.drain_out(cx) {
             this.out_buf.clear();
             this.out_offset = 0;
+            this.switch_at = None;
             this.write_closed = true;
             return Poll::Ready(Err(error));
         }
@@ -506,4 +546,71 @@ pub fn wrap_with_config<S>(
     config: VisionStreamConfig,
 ) -> Result<VisionStream<S, OsRandom>, VisionError> {
     VisionStream::from_config(io, config, OsRandom)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[derive(Default)]
+    struct ShortWrites {
+        protected: Vec<u8>,
+        blocked: bool,
+        raw: Option<Vec<u8>>,
+    }
+
+    impl AsyncWrite for ShortWrites {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            src: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            let n = 3.min(src.len());
+            this.raw
+                .as_mut()
+                .unwrap_or(&mut this.protected)
+                .extend_from_slice(&src[..n]);
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if direct::Handoff::Write.take() {
+                assert!(self.raw.is_none());
+                if !self.blocked {
+                    self.blocked = true;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                self.raw = Some(Vec::new());
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.poll_flush(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_flush_backpressure_keeps_partial_record_on_the_raw_side() {
+        let id = [1; 16];
+        let mut io = wrap_client(ShortWrites::default(), id, TestSeed::DEFAULT);
+        io.state.is_tls = true;
+        io.state.enable_xtls = true;
+        let record = [23, 3, 3, 0, 3, 11, 12, 13];
+        let first = [&record[..], &record[..2]].concat();
+        io.write_all(&first).await.unwrap();
+        assert!(io.get_ref().blocked);
+        assert_eq!(io.pending_write_len(), 2);
+        assert!(io.get_ref().raw.is_none());
+        io.write_all(&record[2..]).await.unwrap();
+        io.shutdown().await.unwrap();
+        let wire = io.into_inner();
+        let decoded = xtls_unpadding(&mut TrafficState::new(id), &wire.protected, true);
+        assert!(decoded.switched_to_direct());
+        assert_eq!(decoded.content, record);
+        assert_eq!(wire.raw.unwrap(), record);
+    }
 }

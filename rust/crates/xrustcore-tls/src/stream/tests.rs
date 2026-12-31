@@ -1,7 +1,61 @@
 use super::*;
+use crate::direct;
 use crate::{CipherSuite, Peer, X25519, crypto::Handshake};
 use std::task::Waker;
 use tokio::io::{AsyncReadExt, duplex};
+
+#[tokio::test]
+async fn vision_drains_plaintext_before_raw_and_keeps_reverse_records() {
+    let (a, b) = duplex(256);
+    let mut client = stream(a, true).with_vision_direct(true);
+    let mut server = stream(b, false).with_vision_direct(true);
+    client.write_all(b"Direct:residual").await.unwrap();
+    std::future::poll_fn(|cx| direct::poll_flush(&mut client, cx))
+        .await
+        .unwrap();
+    assert!(client.key_update(true).await.is_err());
+    client.write_all(b"raw").await.unwrap();
+    client.shutdown().await.unwrap();
+    let mut head = [0; 7];
+    server.read_exact(&mut head).await.unwrap();
+    assert_eq!(&head, b"Direct:");
+    let mut dst = [0; 3];
+    let mut buf = ReadBuf::new(&mut dst);
+    std::future::poll_fn(|cx| direct::poll_read(&mut server, cx, &mut buf))
+        .await
+        .unwrap();
+    let mut tail = buf.filled().to_vec();
+    server.read_to_end(&mut tail).await.unwrap();
+    assert_eq!(tail, b"residualraw");
+    // KeyUpdate in the protected direction cannot inject a reply into raw.
+    server.key_update(true).await.unwrap();
+    server.write_all(b"still protected").await.unwrap();
+    server.flush().await.unwrap();
+    let mut data = [0; 15];
+    client.read_exact(&mut data).await.unwrap();
+    assert_eq!(&data, b"still protected");
+    assert!(!client.output.reply);
+}
+
+#[tokio::test]
+async fn vision_does_not_abandon_an_incomplete_record() {
+    let (mut peer, socket) = duplex(256);
+    let mut server = stream(socket, false).with_vision_direct(true);
+    peer.write_all(&[APP, 3, 3, 0, 20, 42]).await.unwrap();
+    let mut dst = [0; 5];
+    let mut buf = ReadBuf::new(&mut dst);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        Pin::new(&mut server)
+            .poll_read(&mut cx, &mut buf)
+            .is_pending()
+    );
+    let err = std::future::poll_fn(|cx| direct::poll_read(&mut server, cx, &mut buf))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(buf.filled().is_empty());
+}
 
 fn keys() -> (Traffic, Traffic) {
     Handshake::new(CipherSuite::Aes128GcmSha256, &[0; 32], b"client", b"server")

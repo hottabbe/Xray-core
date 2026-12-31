@@ -687,7 +687,7 @@ pub(crate) fn parse_inbound(
         Protocol::Hysteria(_) => HysteriaMode::Proxy,
         _ => HysteriaMode::Transport,
     };
-    let stream = parse_stream(receiver.stream_settings, true, hysteria)?;
+    let mut stream = parse_stream(receiver.stream_settings, true, hysteria)?;
     let wireguard = matches!(protocol, Protocol::WireGuard(_));
     let tun_protocol = matches!(protocol, Protocol::Tun(_));
     if wireguard {
@@ -776,9 +776,13 @@ pub(crate) fn parse_inbound(
     if let Protocol::Vless {
         server, decryption, ..
     } = &protocol
-        && server.users.iter().any(|user| user.flow.is_some())
     {
-        validate_vision_transport(&stream, decryption.is_some())?;
+        if server.users.iter().any(|user| user.flow.is_some()) {
+            validate_vision_transport(&stream, decryption.is_some())?;
+        }
+        // A Vision user can be added to a live listener after bind. Only
+        // authenticated Vision TCP may actually request the transition.
+        stream.tls.vision_direct = stream.protocol_name == "raw" && decryption.is_none();
     }
     let network = if wireguard {
         Network::Udp
@@ -1449,6 +1453,7 @@ fn parse_vless_outbound(
         .map(Arc::new);
     if flow.is_vision() {
         validate_vision_transport(&stream, encryption.is_some())?;
+        stream.tls.vision_direct = stream.protocol_name == "raw" && encryption.is_none();
         if stream.security_type == SecurityType::Tls
             && (encryption.is_none() || stream.protocol_name == "raw")
         {

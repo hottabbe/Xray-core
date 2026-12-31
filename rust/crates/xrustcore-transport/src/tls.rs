@@ -10,12 +10,17 @@ mod config;
 mod ech;
 pub(crate) mod reality;
 mod verify;
+mod vision;
 
 use std::{fmt, io, str::FromStr, sync::Arc};
 
 use rustls::{HandshakeKind, ProtocolVersion};
 use rustls_pki_types::ServerName;
-use tokio::{sync::Mutex, task::spawn_blocking};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::Mutex,
+    task::spawn_blocking,
+};
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 use xrustcore_core::async_trait;
 use xrustcore_net::Address;
@@ -31,6 +36,7 @@ pub(crate) use config::{
 };
 pub use reality::RealitySecurity;
 pub use verify::PeerVerification;
+pub use xrustcore_tls::direct;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SecurityType {
@@ -106,6 +112,9 @@ pub struct TlsOptions {
     pub verification: PeerVerification,
     /// Require a client chain rooted in an explicit AUTHORITY_VERIFY certificate.
     pub require_client_certificate: bool,
+    /// Allow a VLESS TCP Vision stream on RAW to hand off one direction at
+    /// a time. Set before the handshake so rustls cannot consume raw tails.
+    pub vision_direct: bool,
     client: Mutex<Option<Box<CachedClient>>>,
     lifetime: std::sync::OnceLock<tokio::sync::watch::Sender<()>>,
 }
@@ -125,6 +134,7 @@ impl Clone for TlsOptions {
         Self {
             verification: self.verification,
             require_client_certificate: self.require_client_certificate,
+            vision_direct: self.vision_direct,
             // A new configuration has its own trust and session lifetime.
             client: Mutex::default(),
             lifetime: Default::default(),
@@ -157,21 +167,25 @@ impl AsyncStream for TlsStream<BoxStream> {
     }
 
     fn tls_info(&self) -> Option<TlsInfo<'_>> {
-        let (_, state) = self.get_ref();
-        Some(TlsInfo {
-            version: match state.protocol_version()? {
-                ProtocolVersion::TLSv1_2 => TlsVersion::Tls12,
-                ProtocolVersion::TLSv1_3 => TlsVersion::Tls13,
-                _ => return None,
-            },
-            alpn: state.alpn_protocol(),
-            server_name: match self {
-                Self::Server(stream) => stream.get_ref().1.server_name(),
-                Self::Client(_) => None,
-            },
-            resumed: state.handshake_kind() == Some(HandshakeKind::Resumed),
-        })
+        tls_info(self)
     }
+}
+
+fn tls_info<S>(stream: &TlsStream<S>) -> Option<TlsInfo<'_>> {
+    let (_, state) = stream.get_ref();
+    Some(TlsInfo {
+        version: match state.protocol_version()? {
+            ProtocolVersion::TLSv1_2 => TlsVersion::Tls12,
+            ProtocolVersion::TLSv1_3 => TlsVersion::Tls13,
+            _ => return None,
+        },
+        alpn: state.alpn_protocol(),
+        server_name: match stream {
+            TlsStream::Server(stream) => stream.get_ref().1.server_name(),
+            TlsStream::Client(_) => None,
+        },
+        resumed: state.handshake_kind() == Some(HandshakeKind::Resumed),
+    })
 }
 
 /// Wrap an existing [`BoxStream`] with [`SecurityLayer::connect`] or
@@ -326,6 +340,7 @@ pub(crate) struct Client {
     connector: TlsConnector,
     name: ServerName<'static>,
     ech: bool,
+    vision_direct: bool,
     pub(crate) explicit_name: bool,
 }
 
@@ -407,6 +422,7 @@ impl Client {
             connector: cached.connector.clone(),
             name,
             ech: cached.ech,
+            vision_direct: config.tls.vision_direct,
             explicit_name: cached.name.is_some(),
         })
     }
@@ -420,6 +436,18 @@ impl Client {
         stream: BoxStream,
         protocol: Option<&[u8]>,
     ) -> Result<BoxStream, TransportError> {
+        if self.vision_direct {
+            let tls = self.connect_io(vision::Gate::new(stream), protocol).await?;
+            return Ok(Box::new(vision::Secured(tls)));
+        }
+        Ok(Box::new(self.connect_io(stream, protocol).await?))
+    }
+
+    async fn connect_io<S: AsyncRead + AsyncWrite + Unpin>(
+        self,
+        stream: S,
+        protocol: Option<&[u8]>,
+    ) -> Result<TlsStream<S>, TransportError> {
         let stream = match protocol {
             Some(protocol) => self
                 .connector
@@ -434,17 +462,22 @@ impl Client {
                 "ECH was not accepted",
             )));
         }
-        Ok(Box::new(TlsStream::Client(stream)))
+        Ok(TlsStream::Client(stream))
     }
 }
 
 #[derive(Clone)]
-pub(crate) struct Server(TlsAcceptor, Option<Arc<ech::Server>>);
+pub(crate) struct Server {
+    acceptor: TlsAcceptor,
+    ech: Option<Arc<ech::Server>>,
+    vision_direct: bool,
+}
 
 impl Server {
     pub(crate) async fn prepare(ctx: &ListenContext) -> Result<Self, TransportError> {
         let settings = settings(&ctx.stream_config)?.clone();
         let require = ctx.stream_config.tls.require_client_certificate;
+        let vision_direct = ctx.stream_config.tls.vision_direct;
         let chimera = ctx.stream_config.protocol_name == "chimera";
         spawn_blocking(move || {
             let tls = settings.unpack()?;
@@ -453,20 +486,56 @@ impl Server {
             } else {
                 ech::server(tls, require)?
             };
-            Ok(Self(TlsAcceptor::from(Arc::new(server)), ech))
+            Ok(Self {
+                acceptor: TlsAcceptor::from(Arc::new(server)),
+                ech,
+                vision_direct,
+            })
         })
         .await?
     }
 
     pub(crate) async fn accept(&self, stream: BoxStream) -> Result<BoxStream, TransportError> {
-        if let Some(ech) = &self.1 {
-            return ech.accept(&self.0, stream).await;
+        if let Some(ech) = &self.ech {
+            return ech.accept(self, stream).await;
         }
-        let stream = self
-            .0
-            .accept(stream)
-            .await
-            .map_err(TransportError::TlsHandshake)?;
-        Ok(Box::new(TlsStream::Server(stream)))
+        self.accept_rustls(stream, &[]).await
+    }
+
+    async fn accept_rustls(
+        &self,
+        stream: BoxStream,
+        hello: &[u8],
+    ) -> Result<BoxStream, TransportError> {
+        if self.vision_direct {
+            let tls = self.accept_io(vision::Gate::new(stream), hello).await?;
+            return Ok(Box::new(vision::Secured(tls)));
+        }
+        Ok(Box::new(self.accept_io(stream, hello).await?))
+    }
+
+    async fn accept_io<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: S,
+        mut hello: &[u8],
+    ) -> Result<TlsStream<S>, TransportError> {
+        // A non-ECH or GREASE hello already read by the ECH adapter consists
+        // of complete records only. Replay it before polling the gated socket.
+        let mut replay = Ok(());
+        let accept = self.acceptor.accept_with(stream, |session| {
+            replay = (|| {
+                while !hello.is_empty() {
+                    if session.read_tls(&mut hello)? == 0 {
+                        return Err(io::ErrorKind::UnexpectedEof.into());
+                    }
+                    session.process_new_packets().map_err(io::Error::other)?;
+                }
+                Ok(())
+            })();
+        });
+        replay.map_err(TransportError::TlsHandshake)?;
+        Ok(TlsStream::Server(
+            accept.await.map_err(TransportError::TlsHandshake)?,
+        ))
     }
 }

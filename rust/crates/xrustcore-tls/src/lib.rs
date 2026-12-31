@@ -11,6 +11,7 @@ pub mod browser;
 mod compression;
 mod crypto;
 mod detect;
+pub mod direct;
 pub mod ech;
 mod fallback;
 mod handshake;
