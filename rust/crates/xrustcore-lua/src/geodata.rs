@@ -21,8 +21,8 @@ use crate::{
 };
 
 struct IpRule {
-    matcher: Arc<GeoIpMatcher>,
-    invert: bool,
+    matchers: Vec<Arc<GeoIpMatcher>>,
+    reverse: AtomicBool,
 }
 
 struct DomainRule {
@@ -31,15 +31,22 @@ struct DomainRule {
 
 struct LuaIpMatcher {
     rules: Arc<[IpRule]>,
-    reverse: AtomicBool,
 }
 
 impl LuaIpMatcher {
     fn matches(&self, ip: IpAddr) -> bool {
-        let reverse = self.reverse.load(Ordering::Relaxed);
         self.rules.iter().any(|rule| {
-            rule.matcher
-                .contains_with_inversion(ip, rule.invert ^ reverse)
+            let reverse = rule.reverse.load(Ordering::Relaxed);
+            // Invert the union only for families present in the group.
+            let mut family_present = false;
+            for matcher in &rule.matchers {
+                match matcher.raw_membership(ip) {
+                    Some(true) => return !reverse,
+                    Some(false) => family_present = true,
+                    None => {}
+                }
+            }
+            reverse && family_present
         })
     }
 }
@@ -132,7 +139,11 @@ impl GeodataService {
     }
 
     fn parse_ip_rules(&self, rules: Vec<String>) -> Result<Vec<IpRule>, String> {
-        let mut parsed = Vec::with_capacity(rules.len());
+        // Go unions each kind/polarity before inversion. Keep the four
+        // groups distinct even when SetReverse later changes their sign.
+        let mut groups: [Vec<Arc<GeoIpMatcher>>; 4] = Default::default();
+        let mut custom: [Vec<Cidr>; 2] = Default::default();
+        let mut assets = std::collections::HashSet::new();
         for original in rules {
             let mut rule = original.as_str();
             let mut invert = false;
@@ -145,7 +156,7 @@ impl GeodataService {
                 owned = format!("ext:geoip.dat:{code}");
                 rule = &owned;
             }
-            let matcher = if let Some(rest) = rule
+            if let Some(rest) = rule
                 .strip_prefix("ext:")
                 .or_else(|| rule.strip_prefix("ext-ip:"))
             {
@@ -161,8 +172,13 @@ impl GeodataService {
                 if code.is_empty() {
                     return Err(format!("illegal ip rule: {original}: empty code"));
                 }
-                self.load_geoip(file, &code.to_ascii_uppercase())
-                    .map_err(|error| format!("illegal ip rule: {original}: {error}"))?
+                let code = code.to_ascii_uppercase();
+                if assets.insert((file.to_owned(), code.clone(), invert)) {
+                    groups[2 + usize::from(invert)].push(
+                        self.load_geoip(file, &code)
+                            .map_err(|error| format!("illegal ip rule: {original}: {error}"))?,
+                    );
+                }
             } else {
                 let (address, prefix) = match rule.split_once('/') {
                     Some((address, prefix)) => {
@@ -186,14 +202,30 @@ impl GeodataService {
                         "illegal ip rule: {original}: CIDR prefix length {prefix} exceeds max {max_prefix}"
                     ));
                 }
-                Arc::new(
-                    GeoIpMatcher::new([Cidr { ip: bytes, prefix }], false)
-                        .map_err(|error| format!("illegal ip rule: {original}: {error}"))?,
-                )
-            };
-            parsed.push(IpRule { matcher, invert });
+                custom[usize::from(invert)].push(Cidr { ip: bytes, prefix });
+            }
         }
-        Ok(parsed)
+        for (index, cidrs) in custom.into_iter().enumerate() {
+            if !cidrs.is_empty() {
+                groups[index].push(Arc::new(
+                    GeoIpMatcher::new(cidrs, false).map_err(|error| error.to_string())?,
+                ));
+            }
+        }
+        if groups.iter().all(Vec::is_empty) {
+            return Err("no valid ip matcher".into());
+        }
+        groups
+            .into_iter()
+            .enumerate()
+            .filter(|(_, group)| !group.is_empty())
+            .map(|(index, group)| {
+                Ok(IpRule {
+                    matchers: group,
+                    reverse: AtomicBool::new(index % 2 != 0),
+                })
+            })
+            .collect()
     }
 
     fn parse_domain_rules(&self, rules: Vec<String>) -> Result<Vec<DomainRule>, String> {
@@ -333,7 +365,7 @@ fn value_to_ips_any(value: &Value, message: &str) -> mlua::Result<Vec<IpAddr>> {
         }
         Value::Table(table) => {
             let len = table.raw_len();
-            let mut ips = Vec::with_capacity(len);
+            let mut ips = Vec::new();
             for index in 1..=len {
                 let item: Value = table.raw_get(index)?;
                 match item {
@@ -438,7 +470,9 @@ fn ip_methods(lua: &Lua) -> mlua::Result<Table> {
                 return Err(mlua::Error::runtime("SetReverse requires a boolean"));
             };
             let this = ud.borrow::<IpMatcherUserData>()?;
-            this.inner.reverse.store(value, Ordering::Relaxed);
+            for rule in this.inner.rules.iter() {
+                rule.reverse.store(value, Ordering::Relaxed);
+            }
             Ok(())
         })?,
     )?;
@@ -450,7 +484,9 @@ fn ip_methods(lua: &Lua) -> mlua::Result<Table> {
         lua.create_function(|_, (ud, args): (AnyUserData, Variadic<Value>)| {
             method_args(&args, 0)?;
             let this = ud.borrow::<IpMatcherUserData>()?;
-            this.inner.reverse.fetch_xor(true, Ordering::Relaxed);
+            for rule in this.inner.rules.iter() {
+                rule.reverse.fetch_xor(true, Ordering::Relaxed);
+            }
             Ok(())
         })?,
     )?;
@@ -520,7 +556,6 @@ pub fn module(service: Arc<GeodataService>) -> Module {
             let userdata = IpMatcherUserData {
                 inner: Arc::new(LuaIpMatcher {
                     rules: parsed.into(),
-                    reverse: AtomicBool::new(false),
                 }),
                 methods: ip_table.clone(),
             };

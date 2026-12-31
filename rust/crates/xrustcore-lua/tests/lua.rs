@@ -7,7 +7,7 @@ use std::{
 };
 
 use tokio_util::sync::CancellationToken;
-use xrustcore_geodata::{Cidr, GeoIp, GeoIpList};
+use xrustcore_geodata::{Cidr, GeoIp, GeoIpList, GeoRegistry};
 use xrustcore_lua::{
     LuaError, MAX_IDLE_STATES, Module, NativeError, Pool, Program, StateSetup,
     geodata::GeodataService,
@@ -64,6 +64,110 @@ fn program_states_are_independent_and_snapshot_source() {
     };
     assert_eq!(read(&program), 1);
     assert_eq!(read(&program), 1);
+}
+
+#[test]
+fn rejects_compiled_chunks_and_nonregular_sources() {
+    let (_dir, path) = script_file("");
+    let chunk = Lua::new()
+        .load("return true")
+        .into_function()
+        .unwrap()
+        .dump(true);
+    std::fs::write(&path, chunk).unwrap();
+    assert!(Program::compile(&path, &env()).is_err());
+    std::fs::write(&path, b"\x1bLua").unwrap();
+    assert!(
+        Program::compile(&path, &env())
+            .unwrap_err()
+            .to_string()
+            .contains("binary")
+    );
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(Program::compile(&path, &env()).is_err());
+}
+
+#[test]
+fn protected_calls_cannot_suppress_interruptions() {
+    for code in [
+        "while true do pcall(function() while true do end end) end",
+        "xpcall(function() while true do end end, function() while true do end end)",
+        "while true do xpcall(function() error('x') end, function() while true do end end) end",
+    ] {
+        let (_dir, program) = compile(code);
+        let err = program
+            .new_state(
+                Duration::from_millis(25),
+                StateSetup::new(),
+                &CancellationToken::new(),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("deadline"), "{err}");
+    }
+    let (_dir, program) = compile("dirty = false");
+    let pool = Pool::new(
+        Duration::from_secs(2),
+        program.new_state_factory(Duration::from_secs(1), StateSetup::new()),
+    )
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let err = pool
+        .with_state(None, &cancel, |lua| {
+            lua.globals().set("dirty", true)?;
+            cancel.cancel();
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("canceled"));
+    let err = pool
+        .with_state(
+            Some(Duration::from_millis(30)),
+            &CancellationToken::new(),
+            |lua| {
+                assert!(!lua.globals().get::<bool>("dirty")?);
+                lua.load("dirty = true; pcall(function() while true do end end)")
+                    .exec()?;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("deadline"));
+    pool.with_state(None, &CancellationToken::new(), |lua| {
+        assert!(!lua.globals().get::<bool>("dirty")?);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn format_limits_binary_strings_and_protected_diagnostics() {
+    let (_dir, program) = compile(
+        r#"
+        local b = string.char(255,0,254)
+        assert(tostring(b) == b and string.format(b .. "%s", b) == b .. b)
+        assert(string.format("%.2s", b) == string.sub(b, 1, 2))
+        assert(string.format("%q", b) == '"\\xff\\x00\\xfe"')
+        for _, spec in ipairs({"%18446744073709551615s", "%.18446744073709551617f",
+            "%[18446744073709551615]d%d", string.rep("%[1]16384s", 65)}) do
+            assert(not pcall(string.format, spec, 1))
+        end
+        local ok, err = pcall(error, "failure 0x1234", 0)
+        assert(not ok and err == "failure <address>")
+        ok, err = pcall(error, b .. "0x12" .. b, 0)
+        assert(not ok and err == b .. "<address>" .. b)
+        ok, err = xpcall(function() error("0xabc", 0) end, function(e)
+            assert(e == "<address>")
+            return "0x123"
+        end)
+        assert(not ok and err == "<address>")
+        assert(not pcall(require, "coroutine"))
+    "#,
+    );
+    run(&program, StateSetup::new(), Duration::from_secs(1), |_| {
+        Ok(())
+    })
+    .unwrap();
 }
 
 #[test]
@@ -325,7 +429,17 @@ function Check(ips, empty, ip)
     assert(ips[1]:String() == "127.0.0.1" and ips[2]:String() == "8.8.8.8")
     assert(ips[1]:Equal(ips[1]:To16()) and ips[1]:To4() ~= nil)
     assert(ips[2]:To4() ~= nil)
-    assert(ips[1]:DefaultMask():String() == "255.255.255.255")
+    assert(ips[1]:DefaultMask():String() == "255.0.0.0")
+    assert(classB:defaultMask():String() == "255.255.0.0")
+    assert(classC:DefaultMask():String() == "255.255.255.0")
+    assert(v6:DefaultMask() == nil)
+    assert(ips()(1e30) == nil)
+    local neg = geodata.BuildIPMatcher("!127.0.0.0/8", "!8.8.8.8")
+    assert(not neg:AnyMatch(ips))
+    neg:SetReverse(false)
+    assert(neg:Matches(ips))
+    local mixed = geodata.BuildIPMatcher("!127.0.0.0/8", "!8.8.8.8", "8.8.8.8")
+    assert(not mixed:Match(ip) and mixed:Match(ips[2]))
     assert(ips[1].AppendText == nil and ips[1].appendText == nil)
     assert(not pcall(function() ips[1] = ips[2] end))
     assert(not pcall(function() return ips + 7 end))
@@ -383,6 +497,14 @@ end
     let result = run(&program, setup, Duration::from_secs(1), |lua| {
         let check: mlua::Function = lua.globals().get("Check")?;
         let ips = vec!["127.0.0.1".parse().unwrap(), "8.8.8.8".parse().unwrap()];
+        for (name, address) in [
+            ("classB", "172.16.0.1"),
+            ("classC", "192.0.2.1"),
+            ("v6", "::1"),
+        ] {
+            lua.globals()
+                .set(name, xrustcore_lua::push_ip(lua, address.parse().unwrap())?)?;
+        }
         let ip = lua.create_userdata(xrustcore_lua::LuaIp("127.0.0.1".parse().unwrap()))?;
         let value = push_ip_list(lua, Some(&ips))?;
         let empty = push_ip_list(lua, Some(&[]))?;
@@ -401,7 +523,7 @@ fn geodata_rejects_invalid_rules_and_loads_geoip_assets() {
                 ip: vec![127, 0, 0, 1],
                 prefix: 32,
             }],
-            reverse_match: false,
+            reverse_match: true,
         }],
     }
     .encode_to_vec();
@@ -420,6 +542,7 @@ function Check(ip)
     local matcher = geodata.BuildIPMatcher("geoip:cn")
     assert(matcher:Match(ip))
     assert(not matcher:Match(require("_G").other))
+    assert(geodata.BuildIPMatcher("!geoip:cn", "!8.8.8.8"):Match(ip))
     return true
 end
 "#,
@@ -441,6 +564,60 @@ end
     // `other` is set after require/_G lookup; resolve the helper assertion via a
     // second script lookup is unnecessary, the IP matcher itself succeeded.
     assert!(result.unwrap());
+}
+
+#[test]
+fn live_geoip_inverts_the_group_and_ignores_asset_reverse_across_reload() {
+    let (dir, program) = compile(
+        r#"
+local matcher = require("xray.geodata").BuildIPMatcher("!geoip:a", "geoip:!b")
+function Check(first, second, absent, v6)
+    assert(not matcher:Match(first) and not matcher:Match(second))
+    assert(matcher:Match(absent) and not matcher:Match(v6))
+    matcher:SetReverse(false)
+    assert(matcher:Match(first) and matcher:Match(second))
+    assert(not matcher:Match(absent) and not matcher:Match(v6))
+    matcher:SetReverse(true)
+end
+"#,
+    );
+    let write = |last| {
+        let entry = |code: &str, last| GeoIp {
+            code: code.into(),
+            cidr: vec![Cidr {
+                ip: vec![192, 0, 2, last],
+                prefix: 32,
+            }],
+            reverse_match: true,
+        };
+        let list = GeoIpList {
+            entry: vec![entry("A", last), entry("B", 2)],
+        };
+        std::fs::write(dir.path().join("geoip.dat"), list.encode_to_vec()).unwrap();
+    };
+    write(1);
+    let env = PlatformEnv::from_iter([(
+        "xray.location.asset".to_owned(),
+        dir.path().to_string_lossy().into_owned(),
+    )]);
+    let registry = GeoRegistry::new(env.clone());
+    let setup = StateSetup::new().module(xrustcore_lua::geodata::module(Arc::new(
+        GeodataService::new(&env).with_registry(Some(registry.clone())),
+    )));
+    run(&program, setup, Duration::from_secs(1), |lua| {
+        let check: mlua::Function = lua.globals().get("Check")?;
+        let ip = |s: &str| xrustcore_lua::LuaIp(s.parse().unwrap());
+        let a = ip("192.0.2.1");
+        let b = ip("192.0.2.2");
+        let c = ip("192.0.2.3");
+        let v6 = ip("2001:db8::1");
+        check.call::<()>((a, b, c, v6))?;
+        write(3);
+        registry.reload().unwrap();
+        check.call::<()>((c, b, a, v6))?;
+        Ok(())
+    })
+    .unwrap();
 }
 
 struct CollectLogger {
@@ -668,7 +845,7 @@ fn pool_close_waits_for_active_work() {
                 finish_rx.recv().unwrap();
                 Ok(())
             })
-            .unwrap();
+            .unwrap_err();
     });
     started_rx.recv().unwrap();
     let close_pool = pool.clone();

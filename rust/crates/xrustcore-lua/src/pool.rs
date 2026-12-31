@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     error::LuaError,
-    program::{StateFactory, install_hook},
+    program::{StateFactory, deadline_after, finish_hook, install_hook},
 };
 
 pub const MAX_IDLE_STATES: usize = 16;
@@ -44,10 +44,17 @@ impl Drop for StateGuard<'_> {
 
 impl Pool {
     pub fn new(timeout: Duration, factory: StateFactory) -> Result<Self, LuaError> {
+        let pool = Self::deferred(timeout, factory)?;
+        pool.start()?;
+        Ok(pool)
+    }
+
+    /// Prepare a cancellable pool without executing script initialization.
+    pub fn deferred(timeout: Duration, factory: StateFactory) -> Result<Self, LuaError> {
         if timeout.is_zero() {
             return Err(LuaError::message("Lua pool timeout must be positive"));
         }
-        let pool = Self {
+        Ok(Self {
             timeout,
             factory,
             cancel: CancellationToken::new(),
@@ -57,17 +64,13 @@ impl Pool {
                 closed: false,
             }),
             done: Condvar::new(),
-        };
-        let state = pool.factory.create(&pool.cancel)?;
-        let mut inner = pool.lock();
-        if inner.closed || pool.cancel.is_cancelled() {
-            drop(inner);
-            drop(state);
-            return Err(LuaError::message("Lua pool is closed"));
-        }
-        inner.idle.push(state);
-        drop(inner);
-        Ok(pool)
+        })
+    }
+
+    /// Initialize and validate a first state at service startup.
+    pub fn start(&self) -> Result<(), LuaError> {
+        self.release(self.acquire()?, true);
+        Ok(())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, PoolInner> {
@@ -84,6 +87,13 @@ impl Pool {
 
     /// Acquire an exclusive initialized state.
     pub fn acquire(&self) -> Result<mlua::Lua, LuaError> {
+        self.acquire_for(None)
+    }
+
+    fn acquire_for(
+        &self,
+        caller: Option<(&CancellationToken, Instant)>,
+    ) -> Result<mlua::Lua, LuaError> {
         let mut inner = self.lock();
         if inner.closed {
             return Err(LuaError::message("Lua pool is closed"));
@@ -98,7 +108,7 @@ impl Pool {
         inner.active += 1;
         drop(inner);
 
-        match self.factory.create(&self.cancel) {
+        match self.factory.create_for(&self.cancel, caller) {
             Ok(state) => {
                 let mut inner = self.lock();
                 if inner.closed || self.cancel.is_cancelled() {
@@ -138,7 +148,7 @@ impl Pool {
         self.done.notify_all();
     }
 
-    /// Run work on an exclusive state. The execution timeout starts after
+    /// Run work on an exclusive state. The execution timeout includes
     /// acquisition; `timeout == None` uses the pool default. A state is reused
     /// only when work returns Ok.
     pub fn with_state<T>(
@@ -150,21 +160,20 @@ impl Pool {
         if cancel.is_cancelled() {
             return Err(LuaError::message("context canceled"));
         }
-        let state = self.acquire()?;
+        let deadline = deadline_after(timeout.unwrap_or(self.timeout))?;
+        let state = self.acquire_for(Some((cancel, deadline)))?;
         let mut guard = StateGuard {
             pool: self,
             state: Some(state),
             reusable: false,
         };
-        let timeout = timeout.unwrap_or(self.timeout);
-        let deadline = Instant::now() + timeout;
         {
             let lua = guard.state.as_ref().expect("state present");
             install_hook(lua, deadline, vec![self.cancel.clone(), cancel.clone()])?;
         }
         let result = work(guard.state.as_ref().expect("state present"));
         if let Some(lua) = guard.state.as_ref() {
-            lua.remove_hook();
+            finish_hook(lua)?;
         }
         if result.is_ok() {
             guard.reusable = true;
@@ -175,9 +184,6 @@ impl Pool {
     pub fn close(&self) {
         let idle = {
             let mut inner = self.lock();
-            if inner.closed {
-                return;
-            }
             inner.closed = true;
             self.cancel.cancel();
             std::mem::take(&mut inner.idle)

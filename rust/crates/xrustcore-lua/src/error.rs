@@ -98,12 +98,14 @@ impl From<std::io::Error> for LuaError {
 /// Replace hexadecimal memory addresses in Lua-visible diagnostics, matching
 /// the sandbox's address redaction.
 pub(crate) fn redact_memory_addresses(message: &str) -> String {
-    if !message.contains("0x") && !message.contains("0X") {
-        return message.to_owned();
-    }
-    let bytes = message.as_bytes();
-    let mut out = String::with_capacity(message.len());
+    String::from_utf8_lossy(&redact_bytes(message.as_bytes())).into_owned()
+}
+
+/// Lua errors may contain arbitrary bytes, including malformed UTF-8.
+pub(crate) fn redact_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let mut out = Vec::new();
     let mut index = 0;
+    let mut start = 0;
     while index < bytes.len() {
         if bytes[index] == b'0'
             && index + 2 < bytes.len()
@@ -114,13 +116,17 @@ pub(crate) fn redact_memory_addresses(message: &str) -> String {
             while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
                 end += 1;
             }
-            out.push_str("<address>");
+            out.extend_from_slice(&bytes[start..index]);
+            out.extend_from_slice(b"<address>");
+            start = end;
             index = end;
         } else {
-            let ch = message[index..].chars().next().unwrap_or('\0');
-            out.push(ch);
-            index += ch.len_utf8();
+            index += 1;
         }
     }
-    out
+    if start == 0 {
+        return bytes.into();
+    }
+    out.extend_from_slice(&bytes[start..]);
+    out.into()
 }

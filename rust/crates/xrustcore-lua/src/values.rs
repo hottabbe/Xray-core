@@ -1,5 +1,5 @@
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr},
     sync::Arc,
 };
 
@@ -50,10 +50,11 @@ fn parse_index_key(key: &Value, len: usize) -> mlua::Result<usize> {
         Value::Number(number) if number.is_finite() && number.fract() == 0.0 => *number as i64,
         _ => return Err(mlua::Error::runtime("slice index must be an integer")),
     };
-    if index < 1 || index as usize > len {
-        return Err(mlua::Error::runtime("index out of range"));
-    }
-    Ok(index as usize - 1)
+    usize::try_from(index)
+        .ok()
+        .and_then(|index| index.checked_sub(1))
+        .filter(|&index| index < len)
+        .ok_or_else(|| mlua::Error::runtime("index out of range"))
 }
 
 impl UserData for LuaIp {
@@ -96,24 +97,19 @@ impl UserData for LuaIp {
             };
             Ok(Value::UserData(lua.create_userdata(LuaIp(value))?))
         });
-        methods.add_method("DefaultMask", |lua, this, ()| {
-            let mask = match canonical_ip(this.0) {
-                IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)),
-                IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::new(
-                    0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
-                )),
-            };
-            Ok(Value::UserData(lua.create_userdata(LuaIp(mask))?))
-        });
-        methods.add_method("defaultMask", |lua, this, ()| {
-            let mask = match canonical_ip(this.0) {
-                IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)),
-                IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::new(
-                    0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
-                )),
-            };
-            Ok(Value::UserData(lua.create_userdata(LuaIp(mask))?))
-        });
+        for name in ["DefaultMask", "defaultMask"] {
+            methods.add_method(name, |lua, this, ()| {
+                let IpAddr::V4(ip) = canonical_ip(this.0) else {
+                    return Ok(Value::Nil);
+                };
+                let mask = match ip.octets()[0] {
+                    0..=127 => Ipv4Addr::new(255, 0, 0, 0),
+                    128..=191 => Ipv4Addr::new(255, 255, 0, 0),
+                    _ => Ipv4Addr::new(255, 255, 255, 0),
+                };
+                push_ip(lua, IpAddr::V4(mask))
+            });
+        }
         methods.add_method("MarshalText", |lua, this, ()| {
             let bytes = ip_string(this.0).into_bytes();
             let text = lua.create_userdata(LuaBytes { bytes })?;
@@ -163,9 +159,11 @@ fn make_ip_iterator(lua: &Lua, ips: Arc<[IpAddr]>) -> mlua::Result<mlua::Functio
                     .map(|n| n as i64)
             })
         });
-        let next = control.map_or(1, |index| index + 1);
-        if next >= 1 && (next as usize) <= ips.len() {
-            let ip = ips[next as usize - 1];
+        let index = control.unwrap_or(0);
+        if let Ok(offset) = usize::try_from(index)
+            && let Some(&ip) = ips.get(offset)
+        {
+            let next = index + 1;
             let userdata = lua.create_userdata(LuaIp(ip))?;
             return Ok(MultiValue::from_vec(vec![
                 Value::Integer(next),
@@ -343,7 +341,7 @@ pub fn value_to_ips(_lua: &Lua, value: &Value, message: &str) -> mlua::Result<Ve
         }
         Value::Table(table) => {
             let len = table.raw_len();
-            let mut ips = Vec::with_capacity(len);
+            let mut ips = Vec::new();
             for index in 1..=len {
                 let item: Value = table.raw_get(index)?;
                 match item {

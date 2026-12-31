@@ -4,9 +4,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mlua::{HookTriggers, Lua, LuaOptions, StdLib, VmState};
+use mlua::{ChunkMode, HookTriggers, Lua, LuaOptions, StdLib, VmState};
 use tokio_util::sync::CancellationToken;
 use xrustcore_util::PlatformEnv;
+use xrustcore_util::input::{CONFIG_LIMIT, read_limited_file};
 use xrustcore_util::platform::executable_dir;
 
 use crate::{
@@ -78,7 +79,7 @@ impl Program {
             return Err(LuaError::message("currently unavailable"));
         }
         let path = resolve_lua_file(script, env)?;
-        let bytes = std::fs::read(&path)?;
+        let bytes = read_limited_file(&path, CONFIG_LIMIT)?;
         let source = String::from_utf8(bytes).map_err(|_| {
             LuaError::message(format!("Lua file {} is not valid UTF-8", path.display()))
         })?;
@@ -106,9 +107,24 @@ impl Program {
         setup: StateSetup,
         cancel: &CancellationToken,
     ) -> Result<Lua, LuaError> {
+        self.initialize(init_timeout, setup, cancel, None)
+    }
+
+    fn initialize(
+        &self,
+        init_timeout: Duration,
+        setup: StateSetup,
+        cancel: &CancellationToken,
+        caller: Option<(&CancellationToken, Instant)>,
+    ) -> Result<Lua, LuaError> {
         let lua = new_lua(setup.modules)?;
-        let deadline = Instant::now() + init_timeout;
-        install_hook(&lua, deadline, vec![cancel.clone()])?;
+        let mut deadline = deadline_after(init_timeout)?;
+        let mut tokens = vec![cancel.clone()];
+        if let Some((token, limit)) = caller {
+            deadline = deadline.min(limit);
+            tokens.push(token.clone());
+        }
+        install_hook(&lua, deadline, tokens)?;
         let result = (|| -> Result<(), LuaError> {
             if cancel.is_cancelled() {
                 return Err(LuaError::message("context canceled"));
@@ -118,6 +134,7 @@ impl Program {
             }
             let function = lua
                 .load(self.source.as_ref())
+                .set_mode(ChunkMode::Text)
                 .set_name(format!("@{}", self.name))
                 .into_function()?;
             function
@@ -128,7 +145,7 @@ impl Program {
             }
             Ok(())
         })();
-        lua.remove_hook();
+        finish_hook(&lua)?;
         match result {
             Ok(()) => Ok(lua),
             Err(error) => Err(error),
@@ -138,14 +155,16 @@ impl Program {
     pub fn new_state_factory(&self, init_timeout: Duration, setup: StateSetup) -> StateFactory {
         let program = self.clone();
         StateFactory {
-            inner: Arc::new(move |cancel: &CancellationToken| {
-                program.new_state(init_timeout, setup.clone(), cancel)
+            inner: Arc::new(move |cancel, caller| {
+                program.initialize(init_timeout, setup.clone(), cancel, caller)
             }),
         }
     }
 }
 
-type StateFactoryFn = dyn Fn(&CancellationToken) -> Result<Lua, LuaError> + Send + Sync;
+type StateFactoryFn = dyn Fn(&CancellationToken, Option<(&CancellationToken, Instant)>) -> Result<Lua, LuaError>
+    + Send
+    + Sync;
 
 /// Creates initialized states on demand for a [`crate::Pool`].
 #[derive(Clone)]
@@ -155,7 +174,15 @@ pub struct StateFactory {
 
 impl StateFactory {
     pub fn create(&self, cancel: &CancellationToken) -> Result<Lua, LuaError> {
-        (self.inner)(cancel)
+        (self.inner)(cancel, None)
+    }
+
+    pub(crate) fn create_for(
+        &self,
+        cancel: &CancellationToken,
+        caller: Option<(&CancellationToken, Instant)>,
+    ) -> Result<Lua, LuaError> {
+        (self.inner)(cancel, caller)
     }
 
     pub fn from_fn<F>(factory: F) -> Self
@@ -163,9 +190,39 @@ impl StateFactory {
         F: Fn(&CancellationToken) -> Result<Lua, LuaError> + Send + Sync + 'static,
     {
         Self {
-            inner: Arc::new(factory),
+            inner: Arc::new(move |cancel, _| factory(cancel)),
         }
     }
+}
+
+pub(crate) fn deadline_after(timeout: Duration) -> Result<Instant, LuaError> {
+    Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| LuaError::message("invalid Lua timeout"))
+}
+
+struct Execution {
+    deadline: Instant,
+    tokens: Vec<CancellationToken>,
+}
+
+pub(crate) fn check_interrupt(lua: &Lua) -> mlua::Result<()> {
+    if let Some(run) = lua.app_data_ref::<Execution>() {
+        if run.tokens.iter().any(CancellationToken::is_cancelled) {
+            return Err(mlua::Error::runtime("context canceled"));
+        }
+        if Instant::now() >= run.deadline {
+            return Err(mlua::Error::runtime("context deadline exceeded"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn finish_hook(lua: &Lua) -> mlua::Result<()> {
+    lua.remove_hook();
+    let result = check_interrupt(lua);
+    lua.remove_app_data::<Execution>();
+    result
 }
 
 pub(crate) fn install_hook(
@@ -173,23 +230,19 @@ pub(crate) fn install_hook(
     deadline: Instant,
     tokens: Vec<CancellationToken>,
 ) -> mlua::Result<()> {
-    lua.set_hook(
-        HookTriggers::new().every_nth_instruction(1000),
-        move |_, _| {
-            if tokens.iter().any(CancellationToken::is_cancelled) {
-                return Err(mlua::Error::runtime("context canceled"));
-            }
-            if Instant::now() >= deadline {
-                return Err(mlua::Error::runtime("context deadline exceeded"));
-            }
-            Ok(VmState::Continue)
-        },
-    )
+    lua.set_app_data(Execution { deadline, tokens });
+    check_interrupt(lua)?;
+    lua.set_hook(HookTriggers::new().every_nth_instruction(1000), |lua, _| {
+        check_interrupt(lua)?;
+        Ok(VmState::Continue)
+    })
 }
 
 fn validate_syntax(source: &str, name: &str) -> Result<(), LuaError> {
     let lua = Lua::new_with(StdLib::NONE, LuaOptions::new())?;
+    lua.set_memory_limit(crate::sandbox::MAX_VM_BYTES)?;
     lua.load(source)
+        .set_mode(ChunkMode::Text)
         .set_name(format!("@{name}"))
         .into_function()
         .map_err(|error| LuaError::message(error.to_string()))?;

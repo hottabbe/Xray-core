@@ -70,6 +70,16 @@ impl GeoIpMatcher {
         if let Some(live) = &self.live {
             return live.current().contains_with_inversion(ip, invert);
         }
+        self.raw_membership(ip)
+            .is_some_and(|matched| matched ^ self.reverse_match ^ invert)
+    }
+
+    /// CIDR membership before applying the entry's reverse bit. A missing
+    /// family is distinct from a miss when a caller inverts a union of codes.
+    pub fn raw_membership(&self, ip: IpAddr) -> Option<bool> {
+        if let Some(live) = &self.live {
+            return live.current().raw_membership(ip);
+        }
         let (ranges, address) = match ip.to_canonical() {
             IpAddr::V4(ip) => (&self.ipv4, u128::from(ip.to_bits())),
             IpAddr::V6(ip) => (&self.ipv6, ip.to_bits()),
@@ -78,7 +88,7 @@ impl GeoIpMatcher {
         let matched = ranges
             .get(index)
             .is_some_and(|range| range.first <= address);
-        !ranges.is_empty() && (matched ^ self.reverse_match ^ invert)
+        (!ranges.is_empty()).then_some(matched)
     }
 }
 

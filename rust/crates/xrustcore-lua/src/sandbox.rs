@@ -132,18 +132,23 @@ fn string_value(value: &Value) -> String {
     }
 }
 
-fn go_quote(text: &str) -> String {
+fn go_quote(text: &[u8]) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
-    for ch in text.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            ch if ch.is_control() => out.push_str(&format!("\\x{:02x}", ch as u32)),
-            ch => out.push(ch),
+    for chunk in text.utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                ch if ch.is_control() => out.push_str(&format!("\\x{:02x}", ch as u32)),
+                ch => out.push(ch),
+            }
+        }
+        for byte in chunk.invalid() {
+            out.push_str(&format!("\\x{byte:02x}"));
         }
     }
     out.push('"');
@@ -246,8 +251,8 @@ fn format_directive(
         }
         'q' => {
             let text = match value {
-                Value::String(value) => go_quote(&value.to_string_lossy()),
-                _ => go_quote(&string_value(value)),
+                Value::String(value) => go_quote(&value.as_bytes()),
+                _ => go_quote(string_value(value).as_bytes()),
             };
             pad_text(text, width, flags)
         }
@@ -258,7 +263,7 @@ fn format_directive(
         'v' => {
             if flags.contains('#') {
                 let text = match value {
-                    Value::String(value) => go_quote(&value.to_string_lossy()),
+                    Value::String(value) => go_quote(&value.as_bytes()),
                     _ => string_value(value),
                 };
                 pad_text(text, width, flags)
@@ -350,25 +355,49 @@ fn format_directive(
     }
 }
 
-fn format_lua(format: &str, values: &[Value]) -> String {
-    let bytes = format.as_bytes();
-    let mut out = String::new();
+const MAX_FORMAT_FIELD: usize = 16_384;
+const MAX_FORMAT_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_VM_BYTES: usize = 64 * 1024 * 1024;
+
+fn format_limit() -> mlua::Error {
+    mlua::Error::runtime("string.format size limit exceeded")
+}
+
+fn format_field(bytes: &[u8], index: &mut usize) -> mlua::Result<usize> {
+    let mut field = 0;
+    while let Some(&digit @ b'0'..=b'9') = bytes.get(*index) {
+        field = field * 10 + usize::from(digit - b'0');
+        if field > MAX_FORMAT_FIELD {
+            return Err(format_limit());
+        }
+        *index += 1;
+    }
+    Ok(field)
+}
+
+fn format_lua(bytes: &[u8], values: &[Value]) -> mlua::Result<Vec<u8>> {
+    if bytes.len() > MAX_FORMAT_BYTES {
+        return Err(format_limit());
+    }
+    let mut out = Vec::new();
+    // Explicit argument indices can reference the same large input many
+    // times, even when a zero precision suppresses all output.
+    let mut input_budget = MAX_FORMAT_BYTES;
     let mut index = 0;
     let mut next_arg = 0usize;
     while index < bytes.len() {
         if bytes[index] != b'%' {
-            let ch = format[index..].chars().next().unwrap_or('\0');
-            out.push(ch);
-            index += ch.len_utf8();
+            out.push(bytes[index]);
+            index += 1;
             continue;
         }
         index += 1;
         if index >= bytes.len() {
-            out.push('%');
+            out.push(b'%');
             break;
         }
         if bytes[index] == b'%' {
-            out.push('%');
+            out.push(b'%');
             index += 1;
             continue;
         }
@@ -384,40 +413,30 @@ fn format_lua(format: &str, values: &[Value]) -> String {
                     index += 1;
                 }
                 b'1'..=b'9' => {
-                    let digits = format[index..]
-                        .chars()
-                        .take_while(char::is_ascii_digit)
-                        .collect::<String>();
-                    width = digits.parse::<usize>().ok();
-                    index += digits.len();
+                    width = Some(format_field(bytes, &mut index)?);
                 }
                 b'.' => {
                     index += 1;
-                    let digits = format[index..]
-                        .chars()
-                        .take_while(char::is_ascii_digit)
-                        .collect::<String>();
-                    precision = Some(digits.parse::<usize>().unwrap_or(0));
-                    index += digits.len();
+                    precision = Some(format_field(bytes, &mut index)?);
                 }
                 b'[' => {
-                    let Some(end) = format[index..].find(']') else {
-                        break;
-                    };
-                    let digits = &format[index + 1..index + end];
-                    explicit_index = digits.parse::<usize>().ok();
-                    index += end + 1;
+                    index += 1;
+                    explicit_index = Some(format_field(bytes, &mut index)?);
+                    if bytes.get(index) != Some(&b']') {
+                        return Err(mlua::Error::runtime("invalid format index"));
+                    }
+                    index += 1;
                 }
                 _ => break,
             }
         }
         if index >= bytes.len() {
-            out.push('%');
-            out.push_str(&format[start..index]);
+            out.push(b'%');
+            out.extend_from_slice(&bytes[start..index]);
             continue;
         }
-        let verb = format[index..].chars().next().unwrap_or('\0');
-        index += verb.len_utf8();
+        let verb = char::from(bytes[index]);
+        index += 1;
         let arg = if let Some(number) = explicit_index {
             next_arg = number;
             number.checked_sub(1).and_then(|index| values.get(index))
@@ -426,9 +445,69 @@ fn format_lua(format: &str, values: &[Value]) -> String {
             next_arg += 1;
             value
         };
-        out.push_str(&format_directive(verb, &flags, width, precision, arg));
+        if let Some(Value::String(s)) = arg {
+            let raw = s.as_bytes();
+            input_budget = input_budget
+                .checked_sub(raw.len())
+                .ok_or_else(format_limit)?;
+            if !matches!(verb, 's' | 'v' | 'q' | 'x' | 'X' | 'o' | 'b') {
+                out.extend_from_slice(format!("%!{verb}(string=").as_bytes());
+                out.extend_from_slice(&raw);
+                out.push(b')');
+                if out.len() > MAX_FORMAT_BYTES {
+                    return Err(format_limit());
+                }
+                continue;
+            }
+            if verb == 's' || (verb == 'v' && !flags.contains('#')) {
+                // Go pads by rune count, counting malformed bytes as individual
+                // runes but preserving their original bytes.
+                let mut end = 0;
+                let mut runes = 0;
+                for chunk in raw.utf8_chunks() {
+                    for size in chunk
+                        .valid()
+                        .chars()
+                        .map(char::len_utf8)
+                        .chain(std::iter::repeat_n(1, chunk.invalid().len()))
+                    {
+                        if precision == Some(runes) {
+                            break;
+                        }
+                        end += size;
+                        runes += 1;
+                    }
+                    if precision == Some(runes) {
+                        break;
+                    }
+                }
+                let pad = width.unwrap_or_default().saturating_sub(runes);
+                if out.len() + end + pad > MAX_FORMAT_BYTES {
+                    return Err(format_limit());
+                }
+                if !flags.contains('-') {
+                    out.resize(
+                        out.len() + pad,
+                        if flags.contains('0') { b'0' } else { b' ' },
+                    );
+                }
+                out.extend_from_slice(&raw[..end]);
+                if flags.contains('-') {
+                    out.resize(out.len() + pad, b' ');
+                }
+                continue;
+            }
+        }
+        let field = format_directive(verb, &flags, width, precision, arg);
+        if out.len() + field.len() > MAX_FORMAT_BYTES {
+            return Err(format_limit());
+        }
+        out.extend_from_slice(field.as_bytes());
     }
-    out
+    if out.len() > MAX_FORMAT_BYTES {
+        return Err(format_limit());
+    }
+    Ok(out)
 }
 
 pub(crate) fn new_lua(modules: Vec<Module>) -> Result<Lua, LuaError> {
@@ -436,7 +515,51 @@ pub(crate) fn new_lua(modules: Vec<Module>) -> Result<Lua, LuaError> {
         StdLib::NONE | StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::OS | StdLib::PACKAGE,
         LuaOptions::new(),
     )?;
+    lua.set_memory_limit(MAX_VM_BYTES)?;
     let globals = lua.globals();
+    // Keep the stock protected call private. Check *outside* its protected
+    // frame, including before entering an xpcall error handler. Each enclosing
+    // protected call must propagate an interruption to the host.
+    let check = lua.create_function(|lua, ()| crate::program::check_interrupt(lua))?;
+    let redact = lua.create_function(|lua, value: Value| {
+        if let Value::String(s) = &value
+            && let std::borrow::Cow::Owned(bytes) = crate::error::redact_bytes(&s.as_bytes())
+        {
+            return Ok(Value::String(lua.create_string(bytes)?));
+        }
+        Ok(value)
+    })?;
+    lua.load(
+        r#"
+        local check, redact = ...
+        local protected, kind, raise = pcall, type, error
+        local function finish(ok, ...)
+            check()
+            if ok then return true, ... end
+            return false, redact((...))
+        end
+        function pcall(...)
+            check()
+            return finish(protected(...))
+        end
+        function xpcall(f, handler)
+            check()
+            if kind(f) ~= 'function' then raise('function expected') end
+            if kind(handler) ~= 'function' then raise('error handler must be a function') end
+            local function handle(ok, ...)
+                check()
+                if ok then return true, ... end
+                local handled, message = protected(handler, redact((...)))
+                check()
+                if not handled then return false, 'error in error handling' end
+                return false, redact(message)
+            end
+            return handle(protected(f))
+        end
+    "#,
+    )
+    .set_name("=xray.sandbox.protected")
+    .call::<()>((check, redact))?;
     let builtins = SandboxBuiltins {
         select: globals.get::<Function>("select")?,
         unpack: globals.get::<Function>("unpack")?,
@@ -574,7 +697,10 @@ pub(crate) fn new_lua(modules: Vec<Module>) -> Result<Lua, LuaError> {
                 "bad argument #1 to 'tostring' (value expected)",
             ));
         };
-        tostring_value(lua, &tostring_copy, value)
+        if let Value::String(s) = value {
+            return Ok(s.clone());
+        }
+        lua.create_string(tostring_value(lua, &tostring_copy, value)?)
     })?;
     let tostring = wrap_function(&lua, tostring_raw)?;
     globals.set("tostring", tostring)?;
@@ -592,7 +718,7 @@ pub(crate) fn new_lua(modules: Vec<Module>) -> Result<Lua, LuaError> {
                     "bad argument #1 to 'format' (string expected)",
                 ));
             };
-            let format_string = format_string.to_string_lossy().to_owned();
+            let format_string = format_string.clone();
             for value in values.iter_mut().skip(1) {
                 match value {
                     Value::Boolean(_) | Value::Integer(_) | Value::Number(_) | Value::String(_) => {
@@ -604,7 +730,7 @@ pub(crate) fn new_lua(modules: Vec<Module>) -> Result<Lua, LuaError> {
                 }
             }
             let values = &values[1..];
-            let formatted = format_lua(&format_string, values);
+            let formatted = format_lua(&format_string.as_bytes(), values)?;
             Ok(Value::String(lua.create_string(&formatted)?))
         })?;
         let format = wrap_function(&lua, format_raw)?;
