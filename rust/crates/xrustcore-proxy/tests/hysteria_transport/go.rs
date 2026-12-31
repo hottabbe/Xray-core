@@ -48,9 +48,15 @@ async fn echo(listener: TcpListener) {
     peer.shutdown().await.unwrap();
 }
 
-async fn exchange(mut stream: impl AsyncRead + AsyncWrite + Unpin) {
+async fn exchange(mut stream: impl AsyncRead + AsyncWrite + Unpin, hop: bool) {
     let body: Vec<_> = (0..TCP_SIZE).map(|i| (i % 251) as u8).collect();
-    stream.write_all(&body).await.unwrap();
+    let split = if hop { TCP_SIZE / 2 } else { 0 };
+    if hop {
+        stream.write_all(&body[..split]).await.unwrap();
+        stream.flush().await.unwrap();
+        sleep(Duration::from_millis(5300)).await;
+    }
+    stream.write_all(&body[split..]).await.unwrap();
     let mut reply = vec![0; TCP_SIZE];
     stream.read_exact(&mut reply).await.unwrap();
     assert_eq!(body, reply);
@@ -60,7 +66,17 @@ async fn exchange(mut stream: impl AsyncRead + AsyncWrite + Unpin) {
 #[tokio::test]
 #[ignore = "requires XRUSTCORE_GO_XRAY=/path/to/xray"]
 async fn rust_client_go_server_tcp_and_fragmented_udp() {
-    timeout(WAIT, async {
+    rust_client(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires XRUSTCORE_GO_XRAY=/path/to/xray"]
+async fn rust_client_go_server_local_port_hop() {
+    rust_client(true).await;
+}
+
+async fn rust_client(hop: bool) {
+    timeout(WAIT + Duration::from_secs(6), async {
         let pair = Identity::new();
         let addr = UdpSocket::bind("127.0.0.1:0")
             .await
@@ -86,22 +102,35 @@ async fn rust_client_go_server_tcp_and_fragmented_udp() {
         }));
         let registry = TransportRegistry::new();
         let mut ctx = pair.dial(addr, AUTH);
+        if hop {
+            use xrustcore_proto::xray::transport::internet::finalmask::udphop;
+            let cfg = Arc::get_mut(&mut ctx.stream_config).unwrap();
+            cfg.finalmask.udp.push(TypedMessage::pack(&udphop::Config {
+                local: true,
+                interval_min: 5,
+                interval_max: 5,
+                ..Default::default()
+            }));
+        }
         ctx.timeout = Duration::from_secs(2);
-        let stream = loop {
+        // A connected UDP socket can get ECONNREFUSED before Xray binds.
+        // In the hopping carrier this terminates the whole endpoint.
+        loop {
             assert!(go.0.try_wait().unwrap().is_none());
-            sleep(Duration::from_millis(40)).await;
-            match registry.dial(ctx.clone()).await {
-                Ok(stream) => break stream,
-                Err(TransportError::TimedOut(_) | TransportError::Io(_)) => continue,
-                Err(error) => panic!("Go server: {error}"),
+            sleep(Duration::from_millis(20)).await;
+            match UdpSocket::bind(addr).await {
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => break,
+                Err(e) => panic!("checking Go server: {e}"),
             }
-        };
+        }
+        let stream = registry.dial(ctx.clone()).await.unwrap();
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = tcp.local_addr().unwrap().to_string().parse().unwrap();
         let client = connect_hysteria(stream, &HysteriaClientConfig::default(), target)
             .await
             .unwrap();
-        tokio::join!(exchange(client), echo(tcp));
+        tokio::join!(exchange(client, hop), echo(tcp));
 
         ctx.hysteria_datagram = true;
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -122,7 +151,17 @@ async fn rust_client_go_server_tcp_and_fragmented_udp() {
 #[tokio::test]
 #[ignore = "requires XRUSTCORE_GO_XRAY=/path/to/xray"]
 async fn go_client_rust_server_tcp_and_fragmented_udp() {
-    timeout(WAIT, async {
+    go_client(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires XRUSTCORE_GO_XRAY=/path/to/xray"]
+async fn go_client_rust_server_local_port_hop() {
+    go_client(true).await;
+}
+
+async fn go_client(hop: bool) {
+    timeout(WAIT + Duration::from_secs(6), async {
         let pair = Identity::new();
         let mut pin = String::new();
         for byte in Sha256::digest(pair.cert.der()) {
@@ -135,7 +174,7 @@ async fn go_client_rust_server_tcp_and_fragmented_udp() {
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let tcp_in = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
         let udp_in = UdpSocket::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
-        let mut go = launch(json!({
+        let mut cfg = json!({
             "log":{"loglevel":"warning"},
             "inbounds":[
                 {"listen":"127.0.0.1","port":tcp_in.port(),"protocol":"tunnel",
@@ -150,7 +189,13 @@ async fn go_client_rust_server_tcp_and_fragmented_udp() {
                     "tlsSettings":{"serverName":HOST, "alpn":["h3"], "pinnedPeerCertSha256":pin}
                 }
             }]
-        }));
+        });
+        if hop {
+            cfg["outbounds"][0]["streamSettings"]["finalmask"] = json!({
+                "udp":[{"type":"udphop","settings":{"mode":"intervalLocal","interval":5}}]
+            });
+        }
+        let mut go = launch(cfg);
         let stream = loop {
             assert!(go.0.try_wait().unwrap().is_none());
             if let Ok(stream) = TcpStream::connect(tcp_in).await {
@@ -158,13 +203,19 @@ async fn go_client_rust_server_tcp_and_fragmented_udp() {
             }
             sleep(Duration::from_millis(20)).await;
         };
-        tokio::join!(exchange(stream), echo(tcp), async {
-            tcp_proxy(listener.accept().await.unwrap(), &config).await;
+        let ((), (), first) = tokio::join!(exchange(stream, hop), echo(tcp), async {
+            let stream = listener.accept().await.unwrap();
+            let first = ip(&stream.peer_addr().unwrap().unwrap());
+            tcp_proxy(stream, &config).await;
+            first
         });
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let data: Vec<_> = (0..UDP_SIZE).map(|i| (i % 239) as u8).collect();
         client.send_to(&data, udp_in).await.unwrap();
         let packets = listener.accept().await.unwrap();
+        if hop {
+            assert_ne!(first.port(), ip(&packets.peer_addr().unwrap().unwrap()).port());
+        }
         let (result, (), ()) = tokio::join!(
             handle_hysteria_udp(packets, &DirectUdpConnector, &config),
             udp_echo(&udp, 1),
