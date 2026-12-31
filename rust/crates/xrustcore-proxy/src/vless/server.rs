@@ -17,7 +17,7 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split},
-    net::{UdpSocket, lookup_host},
+    net::UdpSocket,
 };
 use xrustcore_mux::{MuxOptions, MuxServer, UdpConnector, XudpManager, serve_mux};
 use xrustcore_net::{Address, AddressError, Destination, Network, SocketError};
@@ -788,13 +788,16 @@ async fn resolve_udp_peer(dest: &Destination) -> Result<SocketAddr, ProxyError> 
         Address::Ipv4(ip) => Ok(SocketAddr::new((*ip).into(), port)),
         Address::Ipv6(ip) => Ok(normalize_socket_addr(SocketAddr::new((*ip).into(), port))),
         Address::Domain(host) => {
-            let mut addresses = lookup_host((host.as_str(), port)).await.map_err(|source| {
-                ProxyError::Socket(SocketError::Resolve {
-                    destination: dest.clone(),
-                    source,
-                })
-            })?;
+            let addresses = xrustcore_net::system_lookup(host, port)
+                .await
+                .map_err(|source| {
+                    ProxyError::Socket(SocketError::Resolve {
+                        destination: dest.clone(),
+                        source,
+                    })
+                })?;
             addresses
+                .into_iter()
                 .next()
                 .map(normalize_socket_addr)
                 .ok_or_else(|| ProxyError::Socket(SocketError::NoAddresses(dest.clone())))

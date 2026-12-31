@@ -107,14 +107,16 @@ pub(super) async fn resolve(
         Address::Ipv4(ip) => Ok(vec![SocketAddr::new((*ip).into(), port)]),
         Address::Ipv6(ip) => Ok(vec![unmap(SocketAddr::new((*ip).into(), port))]),
         Address::Domain(host) if host.len() <= 255 && valid_domain(host) => {
-            let addresses = tokio::net::lookup_host((host.as_str(), port))
-                .await
-                .map_err(|source| SocketError::Resolve {
-                    destination: dest.clone(),
-                    source,
-                })?;
+            let addresses =
+                crate::system_lookup(host, port)
+                    .await
+                    .map_err(|source| SocketError::Resolve {
+                        destination: dest.clone(),
+                        source,
+                    })?;
             let mut seen = HashSet::new();
             Ok(addresses
+                .into_iter()
                 .map(unmap)
                 .filter(|&addr| seen.insert(addr))
                 .collect())

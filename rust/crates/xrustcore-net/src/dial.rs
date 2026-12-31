@@ -14,7 +14,7 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use socket2::Protocol as SockProtocol;
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 #[cfg(unix)]
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd};
 use tokio::{
     net::{TcpSocket, TcpStream, UdpSocket},
     time::{Instant, sleep_until, timeout},
@@ -358,6 +358,8 @@ async fn connect_with_keepalive(
     let protocol = tcp_protocol(socket_options.tcp_mptcp);
     let socket = Socket::new(Domain::for_address(address), Type::STREAM, Some(protocol))?;
     socket.set_nonblocking(true)?;
+    #[cfg(unix)]
+    crate::controller::check_dialer(socket.as_raw_fd(), Network::Tcp, address)?;
     socket_options.apply_outbound(&SockRef::from(&socket), Network::Tcp, address.is_ipv6())?;
     keepalive.apply(&SockRef::from(&socket))?;
     apply_outbound_interface(&socket, address.ip())?;
@@ -388,6 +390,8 @@ async fn connect_udp_owned(
     };
     let socket = Socket::new(Domain::for_address(peer), Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_nonblocking(true)?;
+    #[cfg(unix)]
+    crate::controller::check_dialer(socket.as_raw_fd(), Network::Udp, peer)?;
     apply_outbound_interface(&socket, peer.ip())?;
     socket_options.apply_outbound(&SockRef::from(&socket), Network::Udp, peer.is_ipv6())?;
     socket.bind(&local.into())?;

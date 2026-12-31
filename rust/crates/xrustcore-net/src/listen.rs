@@ -1,5 +1,8 @@
 use std::{future::Future, io, net::SocketAddr};
 
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::net::{TcpListener, UdpSocket};
 
@@ -60,6 +63,8 @@ impl ListenOptions {
         self.listen(bind, Network::Tcp, |address| async move {
             let socket =
                 self.socket(address, Type::STREAM, Protocol::TCP, self.socket.tcp_mptcp)?;
+            #[cfg(unix)]
+            crate::controller::check_listener(socket.as_raw_fd(), Network::Tcp, address)?;
             {
                 let reference = SockRef::from(&socket);
                 self.socket.apply_inbound(
@@ -88,6 +93,8 @@ impl ListenOptions {
         self.socket.validate(Network::Udp, true, false)?;
         self.listen(bind, Network::Udp, |address| async move {
             let socket = self.socket(address, Type::DGRAM, Protocol::UDP, false)?;
+            #[cfg(unix)]
+            crate::controller::check_listener(socket.as_raw_fd(), Network::Udp, address)?;
             {
                 let reference = SockRef::from(&socket);
                 self.socket

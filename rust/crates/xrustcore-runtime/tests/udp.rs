@@ -343,9 +343,10 @@ async fn socks_domain_rules_and_freedom_dns() {
 
     // Resolve localhost using the system resolver, binding the echo to the same
     // first available address family (UDP connect cannot probe service liveness).
-    let local = tokio::net::lookup_host(("localhost", 0))
+    let local = xrustcore_net::system_lookup("localhost", 0)
         .await
         .unwrap()
+        .into_iter()
         .next()
         .unwrap();
     let echo_v6 = if local.is_ipv6() {

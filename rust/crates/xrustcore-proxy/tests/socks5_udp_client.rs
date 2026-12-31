@@ -8,7 +8,7 @@ use std::{
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream, UdpSocket, lookup_host},
+    net::{TcpListener, TcpStream, UdpSocket},
     sync::oneshot,
     task::JoinHandle,
     time::{sleep, timeout},
@@ -639,10 +639,11 @@ async fn bnd_domain_reply_is_resolved_and_echoed() {
     let (relay_tx, relay_rx) = oneshot::channel();
     let (proxy_addr, server) = spawn_proxy(move |mut control| async move {
         accept_associate(&mut control, None).await;
-        let first = timeout(WAIT, lookup_host(("localhost", 1)))
+        let first = timeout(WAIT, xrustcore_net::system_lookup("localhost", 1))
             .await
             .unwrap()
             .unwrap()
+            .into_iter()
             .next()
             .unwrap();
         let relay = match first {

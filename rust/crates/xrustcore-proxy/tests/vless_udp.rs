@@ -2,7 +2,7 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream, UdpSocket, lookup_host},
+    net::{TcpListener, TcpStream, UdpSocket},
     task::JoinHandle,
     time::{Instant, sleep, timeout},
 };
@@ -247,11 +247,11 @@ async fn vless_udp_multiple_clients_are_isolated() {
 
 #[tokio::test]
 async fn vless_udp_supports_domain_destination() {
-    let mut resolved = timeout(WAIT, lookup_host(("localhost", 0)))
+    let resolved = timeout(WAIT, xrustcore_net::system_lookup("localhost", 0))
         .await
         .unwrap()
         .unwrap();
-    let first = resolved.next().unwrap();
+    let first = resolved.into_iter().next().unwrap();
     let socket = UdpSocket::bind(SocketAddr::new(first.ip(), 0))
         .await
         .unwrap();

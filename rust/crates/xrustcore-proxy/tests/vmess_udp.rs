@@ -12,7 +12,7 @@ use std::{
 use async_trait::async_trait;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream, UdpSocket, lookup_host},
+    net::{TcpListener, TcpStream, UdpSocket},
     task::JoinHandle,
     time::{sleep, timeout},
 };
@@ -495,11 +495,11 @@ async fn vmess_udp_early_packets_multiple_clients_and_domain_ipv6() {
     stop_task(echo).await;
 
     // Domain destination resolved by the server.
-    let mut resolved = timeout(WAIT, lookup_host(("localhost", 0)))
+    let resolved = timeout(WAIT, xrustcore_net::system_lookup("localhost", 0))
         .await
         .unwrap()
         .unwrap();
-    let first = resolved.next().unwrap();
+    let first = resolved.into_iter().next().unwrap();
     let socket = UdpSocket::bind(SocketAddr::new(first.ip(), 0))
         .await
         .unwrap();

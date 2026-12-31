@@ -74,7 +74,7 @@ pub(super) async fn resolve(
         }
     }
     if addrs.is_empty() {
-        addrs.extend(tokio::net::lookup_host((name.as_str(), port)).await?);
+        addrs.extend(xrustcore_net::system_lookup(name, port).await?);
         match strategy {
             UseIp4 => addrs.retain(SocketAddr::is_ipv4),
             UseIp6 => addrs.retain(SocketAddr::is_ipv6),

@@ -22,7 +22,7 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
-    net::{UdpSocket, lookup_host},
+    net::UdpSocket,
     sync::Mutex,
 };
 use xrustcore_net::{Address, AddressError, Destination, Network, Port};
@@ -241,8 +241,11 @@ async fn resolve_relay_addr(
 }
 
 async fn resolve_domain(domain: &str, port: u16) -> Result<IpAddr, ProxyError> {
-    let mut resolved = lookup_host((domain, port)).await.map_err(ProxyError::Io)?;
+    let resolved = xrustcore_net::system_lookup(domain, port)
+        .await
+        .map_err(ProxyError::Io)?;
     let address = resolved
+        .into_iter()
         .next()
         .ok_or(SocksError::UdpReply("BND domain resolved to no addresses"))?;
     Ok(address.ip().to_canonical())

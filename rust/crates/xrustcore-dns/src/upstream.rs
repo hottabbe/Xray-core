@@ -3,11 +3,11 @@ use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    net::{UdpSocket, lookup_host},
+    net::UdpSocket,
     sync::Mutex,
     time::Instant,
 };
-use xrustcore_net::{Address, Destination, SocketError, dial_tcp};
+use xrustcore_net::{Address, Destination, SocketError, dial_tcp, system_lookup};
 
 use crate::DnsError;
 
@@ -101,8 +101,9 @@ impl Bootstrap {
         target: &Destination,
     ) -> Result<Arc<[SocketAddr]>, DnsError> {
         self.resolve_with(target, async |host, port| {
-            Ok(lookup_host((host, port))
+            Ok(system_lookup(host, port)
                 .await?
+                .into_iter()
                 .take(32)
                 .collect::<Vec<_>>()
                 .into())

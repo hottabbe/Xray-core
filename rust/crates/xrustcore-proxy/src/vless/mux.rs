@@ -11,7 +11,7 @@ use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use tokio::{
     io::{AsyncRead, AsyncWrite, join, split},
-    net::{UdpSocket, lookup_host},
+    net::UdpSocket,
 };
 use xrustcore_mux::{
     BoxStream as MuxBoxStream, BoxUdpSession, MuxClient, MuxConnector, MuxOptions, MuxSessionError,
@@ -195,11 +195,11 @@ impl UdpSession for DirectUdpSession {
                     .map_err(MuxSessionError::Io)
             }
             Address::Domain(host) => {
-                let mut addresses = lookup_host((host.as_str(), port))
+                let addresses = xrustcore_net::system_lookup(host, port)
                     .await
                     .map_err(MuxSessionError::Io)?;
                 let mut last_error = None;
-                for address in addresses.by_ref() {
+                for address in addresses {
                     match self.send_socket(address, payload).await {
                         Ok(_) => return Ok(()),
                         Err(error) => last_error = Some(error),

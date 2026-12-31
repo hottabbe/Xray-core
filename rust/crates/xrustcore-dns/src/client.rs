@@ -1235,13 +1235,14 @@ impl DnsClient {
             }
             let addresses = time::timeout(
                 server.timeout,
-                tokio::net::lookup_host((domain_text(name), 0)),
+                xrustcore_net::system_lookup(domain_text(name), 0),
             )
             .await
             .map_err(|_| DnsError::Timeout)??;
             let mut unique = HashSet::new();
             CachedAddresses::new(
                 addresses
+                    .into_iter()
                     .map(|addr| addr.ip())
                     .filter(|&ip| allows(ip) && unique.insert(ip))
                     .collect(),

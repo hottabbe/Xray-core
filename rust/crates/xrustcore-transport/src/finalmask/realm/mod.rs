@@ -17,7 +17,7 @@ use std::{
 use bytes::Bytes;
 use serde::Deserialize;
 use tokio::{
-    net::{UdpSocket, lookup_host},
+    net::UdpSocket,
     sync::{mpsc, watch},
     time::{Instant, MissedTickBehavior, interval, sleep, timeout, timeout_at},
 };
@@ -118,13 +118,29 @@ impl Plan {
         timeout(STUN_TIMEOUT, async {
             let mut addrs = Vec::new();
             for server in &self.stun {
-                if let Ok(mut ips) = lookup_host(server).await
-                    && let Some(addr) = ips.find(|a| {
-                        self.allows(a)
-                            && local.is_none_or(|l| l.is_ipv4() == a.is_ipv4())
-                            && !addrs.contains(a)
-                    })
-                {
+                let Ok(dest) = format!("udp:{server}").parse::<xrustcore_net::Destination>() else {
+                    continue;
+                };
+                let ips = match &dest.address {
+                    xrustcore_net::Address::Ipv4(ip) => {
+                        vec![SocketAddr::new((*ip).into(), dest.port.get())]
+                    }
+                    xrustcore_net::Address::Ipv6(ip) => {
+                        vec![SocketAddr::new((*ip).into(), dest.port.get())]
+                    }
+                    xrustcore_net::Address::Domain(host) => {
+                        match xrustcore_net::system_lookup(host, dest.port.get()).await {
+                            Ok(addresses) => addresses,
+                            Err(_) => continue,
+                        }
+                    }
+                    xrustcore_net::Address::Unix(_) => continue,
+                };
+                if let Some(addr) = ips.into_iter().find(|a| {
+                    self.allows(a)
+                        && local.is_none_or(|l| l.is_ipv4() == a.is_ipv4())
+                        && !addrs.contains(a)
+                }) {
                     addrs.push(addr);
                 }
             }

@@ -4,9 +4,12 @@
 //! also require its time driver.
 
 mod codec;
+mod controller;
 mod dial;
 mod keepalive;
 mod listen;
+mod process;
+mod resolver;
 mod socket;
 mod sockopt;
 
@@ -20,6 +23,7 @@ use std::{
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 pub use codec::AddressCodec;
+pub use controller::{SocketController, set_dialer_controller, set_listener_controller};
 pub use dial::{
     AddressFamilyPreference, DialOptions, DomainStrategy, OutboundInterfaceGuard,
     default_dial_timeout, default_dial_timeout_with_env, dial_tcp, dial_udp, hray_fast_dial,
@@ -27,6 +31,10 @@ pub use dial::{
 };
 pub use keepalive::{TcpKeepAliveConfig, TcpKeepAliveError, hray_tcp_keepalive};
 pub use listen::{ListenOptions, listen_tcp, listen_udp};
+pub use process::{
+    ProcessFinder, ProcessInfo, ProcessLookupError, find_process, set_process_finder,
+};
+pub use resolver::{SystemResolver, set_system_resolver, system_lookup, system_resolver};
 pub use socket::{AddressAttempt, AddressAttempts, SocketError};
 #[cfg(unix)]
 pub use socket::{dial_unix, listen_unix};
