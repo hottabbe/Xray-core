@@ -1,10 +1,18 @@
-use std::{collections::BTreeMap, convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    borrow::Cow, collections::BTreeMap, convert::Infallible, net::SocketAddr, sync::Arc,
+    time::Duration,
+};
 
 use futures_util::{StreamExt, stream};
 use http::{HeaderValue, Method, Request, Response, StatusCode, header};
-use http_body_util::Full;
-use hyper::{body::Bytes, server::conn::http1, service::service_fn};
+use http_body_util::{BodyExt, Full, StreamBody, combinators::UnsyncBoxBody};
+use hyper::{
+    body::{Bytes, Frame, Incoming},
+    server::conn::http1,
+    service::service_fn,
+};
 use hyper_util::rt::{TokioIo, TokioTimer};
+use percent_encoding::percent_decode_str;
 use serde_json::{Map, Value, json};
 use tokio::{
     net::TcpListener,
@@ -34,18 +42,9 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const TEXT: &str = "text/plain; charset=utf-8";
 const HTML: &str = "text/html; charset=utf-8";
 const JSON: &str = "application/json; charset=utf-8";
-const PROFILES: &[&str] = &[
-    "allocs",
-    "block",
-    "goroutine",
-    "goroutineleak",
-    "heap",
-    "mutex",
-    "profile",
-    "symbol",
-    "threadcreate",
-    "trace",
-];
+
+mod pprof;
+mod process;
 
 pub(crate) struct MetricsConfig {
     tag: String,
@@ -191,11 +190,12 @@ impl BoundMetrics {
 }
 
 async fn serve_connection(socket: BoxStream, vars: Arc<Vars>, cancel: CancellationToken) {
-    let service = service_fn(|request| async { Ok::<_, Infallible>(vars.respond(request)) });
+    let service = service_fn(|request| async { Ok::<_, Infallible>(vars.respond(request).await) });
+    // Let Hyper drop a pending service future when the peer disconnects,
+    // releasing the CPU/trace/delta permit even during the sampling window.
     let connection = http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(HEADER_TIMEOUT)
-        .half_close(true)
         .serve_connection(TokioIo::new(socket), service);
     tokio::pin!(connection);
     tokio::select! {
@@ -283,70 +283,108 @@ impl Vars {
         )
     }
 
-    fn debug_vars(&self) -> Response<Full<Bytes>> {
+    fn debug_vars(&self) -> MetricsResponse {
         let payload = json!({
             "cmdline": self.args,
-            // There is no Go heap or GC in this process.
-            "memstats": {},
-            "stats": self.stats(),
+            "memstats": process::Memory::read().memstats(),
             "observatory": self.observatory(),
+            "stats": self.stats(),
         });
-        response(StatusCode::OK, JSON, payload.to_string())
+        let payload = payload
+            .to_string()
+            .replace('&', "\\u0026")
+            .replace('<', "\\u003c")
+            .replace('>', "\\u003e")
+            .replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029");
+        response(StatusCode::OK, Some(JSON), payload)
     }
 
-    fn respond<B>(&self, request: Request<B>) -> Response<Full<Bytes>> {
-        let path = request.uri().path();
-        let route = match path {
-            "/debug/vars" => Route::Vars,
-            "/debug/pprof" => Route::PprofRedirect,
-            "/debug/pprof/" => Route::PprofIndex,
-            "/debug/pprof/cmdline" => Route::Cmdline,
-            path if path
-                .strip_prefix("/debug/pprof/")
-                .is_some_and(|profile| PROFILES.contains(&profile)) =>
-            {
-                Route::Profile
-            }
-            _ => return response(StatusCode::NOT_FOUND, TEXT, "404 page not found\n"),
+    async fn respond(&self, request: Request<Incoming>) -> MetricsResponse {
+        let uri = request.uri().clone();
+        let path = uri.path();
+        // Xray registers on its own ServeMux without Go's method-qualified
+        // patterns from the expvar and pprof package initializers.
+        let clean = if *request.method() == Method::CONNECT {
+            Cow::Borrowed(path)
+        } else {
+            clean_path(path)
         };
-        if !matches!(*request.method(), Method::GET | Method::HEAD) {
-            let mut denied = response(StatusCode::METHOD_NOT_ALLOWED, TEXT, "method not allowed\n");
-            denied
-                .headers_mut()
-                .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
-            return denied;
-        }
-        match route {
-            Route::Vars => self.debug_vars(),
-            Route::PprofRedirect => {
-                let mut moved = response(StatusCode::MOVED_PERMANENTLY, HTML, "");
-                moved
-                    .headers_mut()
-                    .insert(header::LOCATION, HeaderValue::from_static("/debug/pprof/"));
-                moved
+        let mut segments = clean.strip_prefix('/').unwrap_or_default().splitn(3, '/');
+        if segments.next().map(decode).as_deref() == Some("debug") {
+            let name = segments.next().map(decode);
+            let tail = segments.next();
+            if name.as_deref() == Some("pprof") && tail.is_none() {
+                return redirect(request.method(), format!("{clean}/"), uri.query());
             }
-            Route::PprofIndex => response(
-                StatusCode::OK,
-                HTML,
-                "<!doctype html><title>/debug/pprof/</title><h1>/debug/pprof/</h1>\
-                 <p><a href=\"cmdline\">cmdline</a></p><p>Go runtime profiles are unavailable.</p>",
-            ),
-            Route::Cmdline => response(StatusCode::OK, TEXT, self.args.join("\0")),
-            Route::Profile => response(
-                StatusCode::NOT_IMPLEMENTED,
-                TEXT,
-                "Go runtime profiles are unavailable in XRustCore\n",
-            ),
+            if clean == path {
+                match (name.as_deref(), tail) {
+                    (Some("vars"), None) => return self.debug_vars(),
+                    (Some("pprof"), Some(tail)) => {
+                        return pprof::respond(request, &decode(tail), &self.args).await;
+                    }
+                    _ => {}
+                }
+            }
         }
+        if clean != path && path.starts_with('/') {
+            return redirect(request.method(), clean.into_owned(), uri.query());
+        }
+        nosniff(response(
+            StatusCode::NOT_FOUND,
+            Some(TEXT),
+            "404 page not found\n",
+        ))
     }
 }
 
-enum Route {
-    Vars,
-    PprofRedirect,
-    PprofIndex,
-    Cmdline,
-    Profile,
+fn decode(value: &str) -> Cow<'_, str> {
+    percent_decode_str(value).decode_utf8_lossy()
+}
+
+fn clean_path(path: &str) -> Cow<'_, str> {
+    if !path.contains("//") && !path.split('/').any(|part| matches!(part, "." | "..")) {
+        return Cow::Borrowed(path);
+    }
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    let mut clean = format!("/{}", parts.join("/"));
+    if clean != "/" && path.ends_with('/') {
+        clean.push('/');
+    }
+    Cow::Owned(clean)
+}
+
+fn redirect(method: &Method, mut location: String, query: Option<&str>) -> MetricsResponse {
+    if let Some(query) = query.filter(|query| !query.is_empty()) {
+        location.push('?');
+        location.push_str(query);
+    }
+    let content_type = matches!(*method, Method::GET | Method::HEAD).then_some(HTML);
+    let body = if *method == Method::GET {
+        let link = location
+            .replace('&', "&amp;")
+            .replace('"', "&#34;")
+            .replace('\'', "&#39;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        format!("<a href=\"{link}\">Temporary Redirect</a>.\n\n")
+    } else {
+        String::new()
+    };
+    let mut reply = response(StatusCode::TEMPORARY_REDIRECT, content_type, body);
+    if let Ok(value) = HeaderValue::from_str(&location) {
+        reply.headers_mut().insert(header::LOCATION, value);
+    }
+    reply
 }
 
 fn insert_nonzero(fields: &mut Map<String, Value>, key: &str, value: i64) {
@@ -355,16 +393,36 @@ fn insert_nonzero(fields: &mut Map<String, Value>, key: &str, value: i64) {
     }
 }
 
+type MetricsBody = UnsyncBoxBody<Bytes, Infallible>;
+type MetricsResponse = Response<MetricsBody>;
+
 fn response(
     status: StatusCode,
-    content_type: &'static str,
+    content_type: Option<&'static str>,
     body: impl Into<Bytes>,
-) -> Response<Full<Bytes>> {
-    let mut response = Response::new(Full::new(body.into()));
+) -> MetricsResponse {
+    let bytes = body.into();
+    // net/http only infers Content-Length for writes up to 2 KiB.
+    let body = if bytes.len() > 2048 {
+        streamed(bytes)
+    } else {
+        Full::new(bytes).boxed_unsync()
+    };
+    let mut response = Response::new(body);
     *response.status_mut() = status;
+    if let Some(content_type) = content_type {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    }
     response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+}
+
+fn streamed(bytes: Bytes) -> MetricsBody {
+    StreamBody::new(stream::iter([Ok(Frame::data(bytes))])).boxed_unsync()
+}
+
+fn nosniff(mut response: MetricsResponse) -> MetricsResponse {
     response.headers_mut().insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),

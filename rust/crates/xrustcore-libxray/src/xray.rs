@@ -9,7 +9,8 @@ use std::{
 use http::{Method, Request, StatusCode, header};
 use http_body_util::Empty;
 use hyper::body::Bytes;
-use hyper_util::rt::TokioIo;
+use hyper::client::conn::{http1, http2};
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
 use url::Url;
@@ -656,6 +657,7 @@ async fn http_head_once(
     } else {
         stream
     };
+    let h2 = scheme == "https" && stream.tls_info().and_then(|tls| tls.alpn) == Some(b"h2");
     let host_display = if bracketed {
         format!("[{host}]")
     } else {
@@ -673,41 +675,61 @@ async fn http_head_once(
         path.push('?');
         path.push_str(query);
     }
-    let request = Request::builder()
-        .method(Method::HEAD)
-        .uri(&path)
-        .header(header::HOST, host_header)
-        .header(header::CONNECTION, "close")
-        .header(header::ACCEPT_ENCODING, "identity")
-        .body(Empty::<Bytes>::new())
-        .map_err(|error| error.to_string())?;
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-        .await
-        .map_err(|error| error.to_string())?;
-    let connection_task = tokio::spawn(async move {
-        let _ = connection.await;
-    });
-    let result = match sender.send_request(request).await {
-        Ok(response) => {
-            let status = response.status();
-            let location = response
-                .headers()
-                .get(header::LOCATION)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned);
-            Ok((status, location))
+    let request = Request::builder().method(Method::HEAD);
+    let request = if h2 {
+        request
+            .uri(format!("https://{host_header}{path}"))
+            .header(header::USER_AGENT, "Go-http-client/2.0")
+    } else {
+        request
+            .uri(&path)
+            .header(header::HOST, host_header)
+            .header(header::CONNECTION, "close")
+            .header(header::USER_AGENT, "Go-http-client/1.1")
+    }
+    .body(Empty::<Bytes>::new())
+    .map_err(|error| error.to_string())?;
+    let io = TokioIo::new(stream);
+    let response = async {
+        if h2 {
+            let (mut sender, connection) = http2::handshake(TokioExecutor::new(), io).await?;
+            let response = sender.send_request(request);
+            tokio::pin!(response);
+            tokio::select! {
+                result = &mut response => result,
+                result = connection => { result?; response.await }
+            }
+        } else {
+            let (mut sender, connection) = http1::handshake(io).await?;
+            let response = sender.send_request(request);
+            tokio::pin!(response);
+            tokio::select! {
+                result = &mut response => result,
+                result = connection => { result?; response.await }
+            }
         }
-        Err(error) => Err(error.to_string()),
-    };
-    connection_task.abort();
-    result
+    }
+    .await
+    .map_err(|error| error.to_string())?;
+    let location = response
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    Ok((response.status(), location))
 }
 
 async fn tls_wrap(stream: BoxStream, destination: Destination) -> Result<BoxStream, String> {
     let memory = MemoryStreamConfig {
         security_type: SecurityType::Tls,
         security_settings: Some(TypedMessage::pack(&tls::Config {
-            next_protocol: vec!["http/1.1".into()],
+            next_protocol: vec!["h2".into(), "http/1.1".into()],
+            // Honor an explicit native CA override while retaining the
+            // bundled roots by default, including in mobile embeddings.
+            use_system_ca: cfg!(unix)
+                && ["SSL_CERT_FILE", "SSL_CERT_DIR"]
+                    .iter()
+                    .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty())),
             ..tls::Config::default()
         })),
         ..MemoryStreamConfig::default()
@@ -924,6 +946,148 @@ mod tests {
             "{request}"
         );
         assert!(request.to_ascii_lowercase().contains("host: 127.0.0.1:"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ping_batch_negotiates_https_and_follows_redirect_to_http1() {
+        use http::{Response, Version};
+        use hyper::{server::conn, service::service_fn};
+        use rcgen::{CertifiedKey, generate_simple_self_signed};
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+        use std::{convert::Infallible, process::Command};
+        use tokio::{net::TcpListener, time::timeout};
+        use tokio_rustls::TlsAcceptor;
+
+        const CHILD_URL: &str = "XRUST_TEST_PING_BATCH_TLS_URL";
+        if let Ok(url) = std::env::var(CHILD_URL) {
+            std::thread::spawn(move || {
+                let results = ping_batch(
+                    &[PingBatchItem {
+                        xray_json: r#"{"outbounds":[{"protocol":"freedom","tag":"proxy"}]}"#.into(),
+                        outbound_tag: "proxy".into(),
+                    }],
+                    5,
+                    &url,
+                )
+                .unwrap();
+                assert!(results[0].success, "{results:?}");
+            })
+            .join()
+            .unwrap();
+            return;
+        }
+
+        let CertifiedKey { cert, signing_key } =
+            generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let cert_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(cert_file.path(), cert.pem()).unwrap();
+
+        #[allow(deprecated, reason = "use the workspace ring TLS provider")]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
+            )
+            .unwrap();
+        tls.alpn_protocols = vec![b"h2".to_vec()];
+
+        let h2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h2_url = format!(
+            "https://localhost:{}/ping?x=1",
+            h2.local_addr().unwrap().port()
+        );
+        let h1_authority = format!("localhost:{}", h1.local_addr().unwrap().port());
+        let redirect = format!("https://{h1_authority}/next");
+
+        let h2_accept = TlsAcceptor::from(Arc::new(tls.clone()));
+        // Also cover an HTTPS origin without ALPN.
+        tls.alpn_protocols.clear();
+        let h1_accept = TlsAcceptor::from(Arc::new(tls));
+        let h2_origin = tokio::spawn(async move {
+            let (socket, _) = h2.accept().await.unwrap();
+            let stream = h2_accept.accept(socket).await.unwrap();
+            assert_eq!(stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+            assert_eq!(stream.get_ref().1.server_name(), Some("localhost"));
+            let service = service_fn(|request: Request<_>| {
+                let redirect = redirect.clone();
+                async move {
+                    assert_eq!(request.version(), Version::HTTP_2);
+                    assert_eq!(request.method(), Method::HEAD);
+                    assert_eq!(request.uri().path_and_query().unwrap(), "/ping?x=1");
+                    assert!(
+                        request
+                            .uri()
+                            .authority()
+                            .unwrap()
+                            .as_str()
+                            .starts_with("localhost:")
+                    );
+                    assert_eq!(request.headers()[header::USER_AGENT], "Go-http-client/2.0");
+                    assert!(!request.headers().contains_key(header::CONNECTION));
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(302)
+                            .header(header::LOCATION, redirect)
+                            .body(Empty::<Bytes>::new())
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        });
+        let h1_origin = tokio::spawn(async move {
+            let (socket, _) = h1.accept().await.unwrap();
+            let stream = h1_accept.accept(socket).await.unwrap();
+            assert_eq!(stream.get_ref().1.alpn_protocol(), None);
+            assert_eq!(stream.get_ref().1.server_name(), Some("localhost"));
+            let service = service_fn(|request: Request<_>| {
+                let authority = h1_authority.clone();
+                async move {
+                    assert_eq!(request.version(), Version::HTTP_11);
+                    assert_eq!(request.method(), Method::HEAD);
+                    assert_eq!(request.uri().path(), "/next");
+                    assert_eq!(request.headers()[header::HOST], authority.as_str());
+                    assert_eq!(request.headers()[header::USER_AGENT], "Go-http-client/1.1");
+                    Ok::<_, Infallible>(Response::new(Empty::<Bytes>::new()))
+                }
+            });
+            let _ = conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        });
+        // Isolate SSL_CERT_FILE to the probe process, without mutating the
+        // environment of the parallel test runner.
+        let output = tokio::task::spawn_blocking(move || {
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "xray::tests::ping_batch_negotiates_https_and_follows_redirect_to_http1",
+                ])
+                .env(CHILD_URL, h2_url)
+                .env("SSL_CERT_FILE", cert_file.path())
+                .output()
+                .unwrap()
+        });
+        let output = output.await.unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        timeout(Duration::from_secs(2), async {
+            h2_origin.await.unwrap();
+            h1_origin.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[cfg(unix)]

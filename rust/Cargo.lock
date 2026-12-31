@@ -1615,6 +1615,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "object"
+version = "0.40.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "oid-registry"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2108,6 +2117,12 @@ dependencies = [
  "spki",
  "zeroize",
 ]
+
+[[package]]
+name = "rustc-demangle"
+version = "0.1.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb"
 
 [[package]]
 name = "rustc-hash"
@@ -3486,6 +3501,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ml-kem",
+ "rcgen",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
@@ -3493,6 +3510,7 @@ dependencies = [
  "socket2",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "url",
  "x25519-dalek",
  "xrustcore-config",
@@ -3658,10 +3676,13 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "object",
+ "percent-encoding",
  "prost",
  "quinn",
  "rcgen",
  "ring",
+ "rustc-demangle",
  "rustix",
  "rustls",
  "rustls-native-certs",

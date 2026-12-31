@@ -14,7 +14,7 @@ hkdf.workspace = true
 hmac.workspace = true
 http.workspace = true
 http-body-util.workspace = true
-hyper = { workspace = true, features = ["client", "http1"] }
+hyper = { workspace = true, features = ["client", "http1", "http2"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 ml-kem.workspace = true
 serde = { workspace = true, features = ["derive"] }
@@ -36,7 +36,11 @@ xrustcore-transport.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+hyper = { workspace = true, features = ["server"] }
+rcgen.workspace = true
+rustls.workspace = true
 tempfile.workspace = true
+tokio-rustls.workspace = true
 
 [lints]
 workspace = true
