@@ -76,7 +76,7 @@ fn incoming(stream: Value, port: u16) -> Value {
     handler["listen"] = json!("127.0.0.1");
     handler["port"] = json!(port);
     handler["streamSettings"] = stream;
-    json!({"inbounds":[handler],"outbounds":[{"protocol":"freedom"}]})
+    json!({"inbounds":[handler],"outbounds":[{"protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]})
 }
 
 fn outgoing(stream: Value, port: u16, server: SocketAddr) -> Value {

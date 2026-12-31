@@ -354,7 +354,7 @@ async fn socks_and_dokodemo_route_through_both_udp_outbounds() {
                 json!({"finalmask":masks}),
             );
             remote["outbounds"] = json!([{"protocol":"blackhole"},{"protocol":"freedom","tag":"direct",
-                "settings":{"domainStrategy":"ForceIPv4"}}]);
+                "settings":{"firewall":[{"action":"allow"}],"domainStrategy":"ForceIPv4"}}]);
             remote["dns"] = json!({"hosts":{"echo.test":"127.0.0.1"}});
             remote["routing"] = json!({"rules":[{"inboundTag":["ss"],"network":"udp",
                 "domain":["full:echo.test"],"outboundTag":"direct"}]});
@@ -502,7 +502,7 @@ async fn inbound_sniffs_decrypted_utp_for_routing() {
         );
         config["inbounds"][0]["sniffing"] = json!({"enabled":true});
         config["outbounds"] = json!([{"protocol":"blackhole"},
-            {"protocol":"freedom","tag":"direct"}]);
+            {"protocol":"freedom","tag":"direct","settings":{"firewall":[{"action":"allow"}]}}]);
         config["routing"] = json!({"rules":[{"protocol":["bittorrent"],"outboundTag":"direct"}]});
         let proxy = runtime(config);
         proxy.start().await.unwrap();

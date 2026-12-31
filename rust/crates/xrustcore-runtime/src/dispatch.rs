@@ -74,6 +74,9 @@ use crate::{
     dns::is_upstream_query,
     dns_outbound::DnsOutbound,
     fakedns::UnmappedFakeUdp,
+    freedom::{
+        BlockedUdp, Firewall, FirewallRule, FragmentConfig, NoiseSpec, NoiseState, wrap_fragment,
+    },
     hray::{FlowLog, PreconnectPool, WARM_TIMEOUT, WarmPool, retry_transport},
     log::RuntimeLogger,
     mux_pool::Multiplex,
@@ -91,7 +94,9 @@ pub(crate) enum OutboundHandler {
         port: Port,
         strategy: DomainStrategy,
         stream: Arc<MemoryStreamConfig>,
-        allow_reverse: bool,
+        firewall: Arc<Firewall>,
+        fragment: Option<Arc<FragmentConfig>>,
+        noises: Arc<[NoiseSpec]>,
         policy: PolicyTimeouts,
     },
     ReversePortal(Arc<ReversePortal>),
@@ -1416,6 +1421,59 @@ impl Dispatcher {
         }
     }
 
+    /// Resolve every address for a Freedom firewall check. `AsIs` uses the
+    /// system resolver as Go does; non-force errors are ignored because the
+    /// transport dialer may still resolve the name.
+    pub(crate) async fn resolve_ips(
+        &self,
+        target: &Destination,
+        strategy: DomainStrategy,
+    ) -> io::Result<Vec<IpAddr>> {
+        if is_upstream_query() {
+            return Ok(Vec::new());
+        }
+        let Address::Domain(name) = &target.address else {
+            return Ok(Vec::new());
+        };
+        use DomainStrategy::*;
+        let (preferred, fallback) = match strategy {
+            AsIs => {
+                return Ok(xrustcore_net::system_lookup(name, target.port.get())
+                    .await
+                    .map(|addresses| {
+                        addresses
+                            .into_iter()
+                            .map(|address| address.ip().to_canonical())
+                            .collect()
+                    })
+                    .unwrap_or_default());
+            }
+            UseIp | ForceIp => (Query::UseIP, None),
+            UseIp4 | ForceIp4 => (Query::UseIPv4, None),
+            UseIp6 | ForceIp6 => (Query::UseIPv6, None),
+            UseIp46 | ForceIp46 => (Query::UseIPv4, Some(Query::UseIPv6)),
+            UseIp64 | ForceIp64 => (Query::UseIPv6, Some(Query::UseIPv4)),
+        };
+        let mut result = self.dns.resolve_ip_restricted(name, preferred).await;
+        if result.is_err()
+            && let Some(fallback) = fallback
+        {
+            result = self.dns.resolve_ip_restricted(name, fallback).await;
+        }
+        match result {
+            Ok(ips) => Ok(ips),
+            Err(error)
+                if matches!(
+                    strategy,
+                    ForceIp | ForceIp4 | ForceIp6 | ForceIp46 | ForceIp64
+                ) =>
+            {
+                Err(io::Error::other(error))
+            }
+            Err(_) => Ok(Vec::new()),
+        }
+    }
+
     async fn open_transport(self: &Arc<Self>, ctx: DialContext) -> io::Result<BoxStream> {
         if ctx.stream_config.protocol_name == "xhttp" {
             let dispatcher = self.clone();
@@ -1933,25 +1991,98 @@ impl RoutedConnector {
                 port,
                 strategy,
                 stream,
-                allow_reverse,
+                firewall,
+                fragment,
+                noises: _,
                 policy,
             } => {
-                if self.inbound.name == "vless-reverse" && !allow_reverse {
+                if self.inbound.name == "vless-reverse" && firewall.is_unconfigured() {
                     let reason = "Freedom requires an explicit firewall allow for VLESS reverse";
                     self.log(original, outbound, AccessStatus::Rejected, Some(reason));
                     return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason).into());
                 }
                 // Go Freedom TCP uses the configured transport to dial the target itself.
                 self.log(original, outbound, AccessStatus::Accepted, None);
+                if let Some(rule) = firewall.unconditional_block() {
+                    return Ok(outbound
+                        .traffic
+                        .wrap(rule.blocked_stream(&self.logger, &target)));
+                }
                 if let Some(address) = address {
                     target.address = address.clone();
                 }
                 if port.get() != 0 {
                     target.port = *port;
                 }
+                let default_rule = firewall.default_rule(&self.inbound.name);
+                let firewall_active = firewall.active(default_rule);
+                let domain_target = matches!(target.address, Address::Domain(_));
+                if firewall_active {
+                    match &target.address {
+                        Address::Domain(_) => {
+                            for ip in self.dispatcher.resolve_ips(&target, *strategy).await? {
+                                let address = Address::from(ip);
+                                if let Some(rule) = firewall.match_rule(
+                                    target.network,
+                                    &address,
+                                    target.port,
+                                    default_rule,
+                                ) && rule.is_block()
+                                {
+                                    let blocked = Destination {
+                                        network: target.network,
+                                        address,
+                                        port: target.port,
+                                    };
+                                    return Ok(outbound
+                                        .traffic
+                                        .wrap(rule.blocked_stream(&self.logger, &blocked)));
+                                }
+                            }
+                        }
+                        Address::Ipv4(_) | Address::Ipv6(_) | Address::Unix(_) => {
+                            if let Some(rule) = firewall.match_rule(
+                                target.network,
+                                &target.address,
+                                target.port,
+                                default_rule,
+                            ) && rule.is_block()
+                            {
+                                return Ok(outbound
+                                    .traffic
+                                    .wrap(rule.blocked_stream(&self.logger, &target)));
+                            }
+                        }
+                    }
+                }
                 let stream = self
-                    .connect_stream(stream.clone(), target, *strategy)
+                    .connect_stream(stream.clone(), target.clone(), *strategy)
                     .await?;
+                if firewall_active
+                    && domain_target
+                    && let Ok(Some(StreamAddr::Ip(remote))) = stream.peer_addr()
+                {
+                    let address = Address::from(remote.ip().to_canonical());
+                    let port = Port::new(remote.port());
+                    if let Some(rule) =
+                        firewall.match_rule(target.network, &address, port, default_rule)
+                        && rule.is_block()
+                    {
+                        drop(stream);
+                        let blocked = Destination {
+                            network: target.network,
+                            address,
+                            port,
+                        };
+                        return Ok(outbound
+                            .traffic
+                            .wrap(rule.blocked_stream(&self.logger, &blocked)));
+                    }
+                }
+                let stream = match fragment {
+                    Some(fragment) => wrap_fragment(stream, fragment.clone())?,
+                    None => stream,
+                };
                 Box::new(PolicyTimeoutStream::new(stream, *policy)) as BoxStream
             }
             OutboundHandler::ReversePortal(portal) => {
@@ -2314,32 +2445,125 @@ impl RoutedConnector {
                     port,
                     strategy,
                     stream,
+                    firewall,
+                    noises,
                     ..
                 } => {
-                    self.log_from(&inbound, &original, outbound, AccessStatus::Accepted, None);
-                    // Replies from the resolved socket belong to the requested
-                    // synthetic endpoint (e.g. in a SOCKS UDP response header).
-                    let reply_source = self
-                        .fake_dns_target(&original)
-                        .filter(|(holder, ip)| {
-                            target.address != original.address && holder.is_fake_ip(*ip)
-                        })
-                        .map(|(_, ip)| SocketAddr::new(ip, original.port.get()));
-                    if let Some(address) = address {
-                        target.address = address.clone();
+                    let result: Result<Option<Box<dyn UdpSession>>, ProxyError> = async {
+                        self.log_from(&inbound, &original, outbound, AccessStatus::Accepted, None);
+                        if let Some(rule) = firewall.unconditional_block() {
+                            rule.log_udp_block(&self.logger, &target);
+                            return Ok(Some(
+                                Box::new(BlockedUdp::new(rule, &target)) as Box<dyn UdpSession>
+                            ));
+                        }
+                        // Replies from the resolved socket belong to the requested
+                        // synthetic endpoint (e.g. in a SOCKS UDP response header).
+                        let reply_source = self
+                            .fake_dns_target(&original)
+                            .filter(|(holder, ip)| {
+                                target.address != original.address && holder.is_fake_ip(*ip)
+                            })
+                            .map(|(_, ip)| SocketAddr::new(ip, original.port.get()));
+                        let override_port = port.get();
+                        if let Some(address) = address {
+                            target.address = address.clone();
+                        }
+                        if override_port != 0 {
+                            target.port = *port;
+                        }
+                        let default_rule = firewall.default_rule(&inbound.name);
+                        let firewall_active = firewall.active(default_rule);
+                        let domain_target = matches!(target.address, Address::Domain(_));
+                        if firewall_active {
+                            match &target.address {
+                                Address::Domain(_) => {
+                                    for ip in
+                                        self.dispatcher.resolve_ips(&target, *strategy).await?
+                                    {
+                                        let address = Address::from(ip);
+                                        if let Some(rule) = firewall.match_rule(
+                                            target.network,
+                                            &address,
+                                            target.port,
+                                            default_rule,
+                                        ) && rule.is_block()
+                                        {
+                                            rule.log_udp_block(&self.logger, &target);
+                                            let blocked = Destination {
+                                                network: target.network,
+                                                address,
+                                                port: target.port,
+                                            };
+                                            return Ok(Some(
+                                                Box::new(BlockedUdp::new(rule, &blocked))
+                                                    as Box<dyn UdpSession>,
+                                            ));
+                                        }
+                                    }
+                                }
+                                Address::Ipv4(_) | Address::Ipv6(_) | Address::Unix(_) => {
+                                    if let Some(rule) = firewall.match_rule(
+                                        target.network,
+                                        &target.address,
+                                        target.port,
+                                        default_rule,
+                                    ) && rule.is_block()
+                                    {
+                                        rule.log_udp_block(&self.logger, &target);
+                                        return Ok(Some(Box::new(BlockedUdp::new(rule, &target))
+                                            as Box<dyn UdpSession>));
+                                    }
+                                }
+                            }
+                        }
+                        let socket = self
+                            .connect_packet(stream.clone(), target.clone(), *strategy)
+                            .await?;
+                        if firewall_active
+                            && domain_target
+                            && let Ok(remote) = socket.peer_addr()
+                        {
+                            let address = Address::from(remote.ip().to_canonical());
+                            let port = Port::new(remote.port());
+                            if let Some(rule) =
+                                firewall.match_rule(Network::Udp, &address, port, default_rule)
+                                && rule.is_block()
+                            {
+                                drop(socket);
+                                let blocked = Destination {
+                                    network: Network::Udp,
+                                    address,
+                                    port,
+                                };
+                                rule.log_udp_block(&self.logger, &blocked);
+                                return Ok(Some(Box::new(BlockedUdp::new(rule, &blocked))
+                                    as Box<dyn UdpSession>));
+                            }
+                        }
+                        let remote_is_v6 = socket
+                            .peer_addr()
+                            .ok()
+                            .map(|remote| remote.ip().is_ipv6())
+                            .or(match &target.address {
+                                Address::Ipv4(_) => Some(false),
+                                Address::Ipv6(_) => Some(true),
+                                Address::Domain(_) | Address::Unix(_) => None,
+                            });
+                        let noise = (!noises.is_empty() && override_port != 53)
+                            .then(|| NoiseState::new(noises.clone(), remote_is_v6));
+                        let session: Box<dyn UdpSession> = Box::new(FreedomUdp {
+                            socket,
+                            traffic: outbound.traffic.clone(),
+                            reply_source,
+                            firewall: firewall.clone(),
+                            default_rule,
+                            noise,
+                        });
+                        Ok(Some(session))
                     }
-                    if port.get() != 0 {
-                        target.port = *port;
-                    }
-                    let socket = self
-                        .connect_packet(stream.clone(), target, *strategy)
-                        .await?;
-                    let session: Box<dyn UdpSession> = Box::new(FreedomUdp {
-                        socket,
-                        traffic: outbound.traffic.clone(),
-                        reply_source,
-                    });
-                    Ok(Some(session))
+                    .await;
+                    result
                 }
                 OutboundHandler::Dns(dns) => {
                     self.log_from(&inbound, &original, outbound, AccessStatus::Accepted, None);
@@ -2858,18 +3082,38 @@ struct FreedomUdp {
     socket: PacketIo,
     traffic: Traffic,
     reply_source: Option<SocketAddr>,
+    firewall: Arc<Firewall>,
+    default_rule: Option<&'static FirewallRule>,
+    noise: Option<NoiseState>,
 }
 
 #[async_trait]
 impl UdpSession for FreedomUdp {
     async fn send(&self, payload: &[u8]) -> Result<(), ProxyError> {
-        self.traffic.written(self.socket.send(payload).await?);
-        Ok(())
+        if let Some(noise) = &self.noise {
+            noise.send(&self.socket, &self.traffic, payload).await
+        } else {
+            self.traffic.written(self.socket.send(payload).await?);
+            Ok(())
+        }
     }
 
     async fn recv(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr), ProxyError> {
-        let (size, source) = self.socket.recv_from(buffer).await?;
-        self.traffic.read(size);
-        Ok((size, self.reply_source.unwrap_or(source)))
+        loop {
+            let (size, source) = self.socket.recv_from(buffer).await?;
+            if self.firewall.active(self.default_rule) {
+                let address = Address::from(source.ip().to_canonical());
+                let port = Port::new(source.port());
+                if let Some(rule) =
+                    self.firewall
+                        .match_rule(Network::Udp, &address, port, self.default_rule)
+                    && rule.is_block()
+                {
+                    continue;
+                }
+            }
+            self.traffic.read(size);
+            return Ok((size, self.reply_source.unwrap_or(source)));
+        }
     }
 }

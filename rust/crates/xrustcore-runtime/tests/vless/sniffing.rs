@@ -46,7 +46,7 @@ async fn vless_sniffing_override_route_only_and_exclusions() {
             ],
             "dns":{"hosts":{"echo.test":"127.0.0.1","route.test":"127.0.0.2"}},
             "outbounds":[
-                {"tag":"direct","protocol":"freedom","settings":{"domainStrategy":"ForceIPv4"}},
+                {"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}],"domainStrategy":"ForceIPv4"}},
                 {"tag":"deny","protocol":"blackhole"}
             ],
             "routing":{"rules":[
@@ -102,7 +102,7 @@ async fn vless_sniffed_tls_sni_routes_and_preserves_a_real_tls_handshake() {
         let proto = build_config_with_env(&ConfigValue::Json(json!({
             "inbounds":[{"protocol":"vless", "listen":"127.0.0.1", "port":0,
                 "settings":{"clients":[{"id":ID}], "decryption":"none"}, "streamSettings":tls_server(&identity)}],
-            "outbounds":[{"protocol":"freedom"}]
+            "outbounds":[{"protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]
         }))).unwrap().config.inbound[0].receiver_settings.as_ref().unwrap()
             .unpack::<ReceiverConfig>().unwrap().stream_settings.unwrap();
         let origin_context = ListenContext::new(target.clone(), Arc::new(proto.try_into().unwrap()), CancellationToken::new());
@@ -118,7 +118,7 @@ async fn vless_sniffed_tls_sni_routes_and_preserves_a_real_tls_handshake() {
         });
         let proxy = runtime(json!({
             "inbounds":[sniffing("incoming","vless",json!({"enabled":true,"destOverride":["https"],"routeOnly":true}))],
-            "outbounds":[{"protocol":"blackhole"},{"tag":"direct","protocol":"freedom"}],
+            "outbounds":[{"protocol":"blackhole"},{"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}],
             "routing":{"rules":[{"protocol":["tls"],"domain":[format!("full:{NAME}")],"outboundTag":"direct"}]}
         }));
         proxy.start().await.unwrap();
@@ -158,7 +158,7 @@ async fn vless_sniffed_domain_matches_geosite_and_geoip_after_resolution() {
             "env":{"XRAY_LOCATION_ASSET":dir.path()},
             "inbounds":[sniffing("incoming","vless",json!({"enabled":true,"destOverride":["http"],"routeOnly":true}))],
             "dns":{"hosts":{"echo.test":"127.0.0.2"}},
-            "outbounds":[{"protocol":"blackhole"},{"tag":"direct","protocol":"freedom"}],
+            "outbounds":[{"protocol":"blackhole"},{"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}],
             "routing":{"domainStrategy":"IPIfNonMatch","rules":[
                 {"domain":["geosite:sniffed"],"ip":["geoip:sniffed"],"protocol":["http"],"outboundTag":"direct"}
             ]}
@@ -180,7 +180,7 @@ async fn socks_http_and_trojan_sniff_decoded_tcp_payload() {
         trojan["settings"] = json!({"users":[{"password":"loopback-test"}]});
         let proxy = runtime(json!({
             "inbounds":[sniffing("socks","socks",cfg.clone()),sniffing("http","http",cfg),trojan],
-            "outbounds":[{"protocol":"blackhole"},{"tag":"direct","protocol":"freedom"}],
+            "outbounds":[{"protocol":"blackhole"},{"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}],
             "routing":{"rules":[{"domain":["full:echo.test"],"protocol":["http1"],"outboundTag":"direct"}]}
         }));
         proxy.start().await.unwrap();
@@ -205,7 +205,7 @@ async fn http_plain_forward_routes_on_handler_protocol_without_sniffing_body() {
         let address = origin.local_addr().unwrap();
         let proxy = runtime(json!({
             "inbounds":[sniffing("http","http",json!({"enabled":true,"destOverride":["http"]}))],
-            "outbounds":[{"protocol":"blackhole"},{"tag":"direct","protocol":"freedom"}],
+            "outbounds":[{"protocol":"blackhole"},{"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}],
             "routing":{"rules":[{"protocol":["http/1.1"],"outboundTag":"direct"}]}
         }));
         proxy.start().await.unwrap();
@@ -247,7 +247,7 @@ async fn vless_sniffing_timeout_delivers_partial_bytes_and_shutdown_cancels_wait
     timeout(LIMIT, async {
         let proxy = runtime(json!({
             "inbounds":[sniffing("incoming","vless",json!({"enabled":true,"destOverride":["http","tls"]}))],
-            "outbounds":[{"protocol":"freedom"}]
+            "outbounds":[{"protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]
         }));
         proxy.start().await.unwrap();
         let addr = proxy.local_addrs()[0].addr;

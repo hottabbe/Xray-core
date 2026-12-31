@@ -34,7 +34,7 @@ fn socks_config(enabled: bool) -> Value {
         "log":{"loglevel":"none"},
         "inbounds":[{"tag":"socks","listen":"127.0.0.1","port":0,"protocol":"socks",
                      "settings":{"udp":enabled}}],
-        "outbounds":[{"tag":"direct","protocol":"freedom"}]
+        "outbounds":[{"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]
     })
 }
 
@@ -43,7 +43,7 @@ fn dokodemo_config(network: &str, port: u16) -> Value {
         "log":{"loglevel":"none"},
         "inbounds":[{"tag":"door","listen":"127.0.0.1","port":0,"protocol":"dokodemo-door",
                      "settings":{"network":network,"address":"127.0.0.1","port":port}}],
-        "outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"deny","protocol":"blackhole"}]
+        "outbounds":[{"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}},{"tag":"deny","protocol":"blackhole"}]
     })
 }
 
@@ -52,7 +52,7 @@ fn vless_server() -> Value {
         "log":{"loglevel":"none"},
         "inbounds":[{"tag":"remote","listen":"127.0.0.1","port":0,"protocol":"vless",
                      "settings":{"clients":[{"id":VLESS_ID}],"decryption":"none"}}],
-        "outbounds":[{"tag":"direct","protocol":"freedom"}]
+        "outbounds":[{"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]
     })
 }
 
@@ -303,8 +303,8 @@ async fn socks_domain_rules_and_freedom_dns() {
     config["dns"] = json!({"queryStrategy":"UseIPv4","servers":[format!("udp+local://{}", dns.local_addr().unwrap())]});
     config["outbounds"] = json!([
         {"tag":"deny","protocol":"blackhole"},
-        {"tag":"direct","protocol":"freedom","settings":{"domainStrategy":"ForceIPv4"}},
-        {"tag":"local","protocol":"freedom"},
+        {"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}],"domainStrategy":"ForceIPv4"}},
+        {"tag":"local","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}},
     ]);
     config["routing"] = json!({"domainStrategy":"IPOnDemand","rules":[
         {"network":"udp","inboundTag":["socks"],"domain":["full:localhost"],"port":port,"outboundTag":"local"},
@@ -383,7 +383,7 @@ async fn freedom_redirect_applies_after_udp_routing() {
     let mut config = socks_config(true);
     config["outbounds"] = json!([
         {"tag":"deny","protocol":"blackhole"},
-        {"tag":"direct","protocol":"freedom","settings":{"redirect":echo.local_addr().unwrap().to_string()}}
+        {"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}],"redirect":echo.local_addr().unwrap().to_string()}}
     ]);
     config["routing"] = json!({"rules":[
         {"network":"udp","port":target.port.get(),"outboundTag":"direct"}

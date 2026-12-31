@@ -94,6 +94,9 @@ fn dns_response(mut message: Message) -> Option<Vec<u8>> {
         return None;
     }
     message.header.flags |= 0x8000;
+    // DoH queries carry an EDNS0 OPT record whose TTL contains the extended
+    // RCODE bits; this mock does not echo request options.
+    message.additionals.clear();
     if name.starts_with("missing.") || name == "localhost." {
         message.header.flags |= 3;
     } else {

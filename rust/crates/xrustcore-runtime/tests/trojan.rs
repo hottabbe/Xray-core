@@ -43,7 +43,7 @@ fn server(stream: Value) -> Value {
     let mut handler = inbound("trojan", "trojan");
     handler["settings"] = json!({"users": [{"password": PASSWORD, "email": "primary"}, {"password": OTHER, "level": 1}]});
     handler["streamSettings"] = stream;
-    json!({"inbounds": [handler], "outbounds": [{"protocol": "freedom"}]})
+    json!({"inbounds": [handler], "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]})
 }
 
 fn outbound(addr: SocketAddr, stream: Value) -> Value {

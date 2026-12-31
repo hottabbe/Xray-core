@@ -71,7 +71,7 @@ fn server(key: &CertifiedKey<KeyPair>, users: Value, auth: &str) -> Value {
             "key":key.signing_key.serialize_pem().lines().collect::<Vec<_>>()
         }]}
     });
-    json!({"inbounds":[handler], "outbounds":[{"tag":"direct","protocol":"freedom"}]})
+    json!({"inbounds":[handler], "outbounds":[{"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]})
 }
 
 fn outbound(addr: SocketAddr, key: &CertifiedKey<KeyPair>, auth: &str) -> Value {
@@ -226,7 +226,7 @@ async fn inbound_users_quic_reuse_early_data_and_route() {
             TOKEN,
         );
         config["outbounds"] =
-            json!([{"protocol":"blackhole"}, {"tag":"direct","protocol":"freedom"}]);
+            json!([{"protocol":"blackhole"}, {"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]);
         config["routing"] = json!({"rules":[
             {"inboundTag":["hy"], "user":["primary"], "vlessRoute":"42", "outboundTag":"direct"},
             {"user":["secondary"], "outboundTag":"direct"}
@@ -374,7 +374,7 @@ async fn inbound_sniffs_decrypted_tcp_and_checks_certificate() {
         config["inbounds"][0]["sniffing"] =
             json!({"enabled":true, "routeOnly":true, "destOverride":["http"]});
         config["outbounds"] =
-            json!([{"protocol":"blackhole"},{"tag":"direct","protocol":"freedom"}]);
+            json!([{"protocol":"blackhole"},{"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]);
         config["routing"] = json!({"rules":[
             {"protocol":["http1"],"domain":["full:echo.test"],"outboundTag":"direct"}
         ]});
@@ -484,7 +484,7 @@ async fn quic_datagrams_route_multiple_targets_and_chain_socks_and_dokodemo() {
         let mut config = server(&key, json!([]), TOKEN);
         config["stats"] = json!({});
         config["policy"] = json!({"system":{"statsInboundUplink":true,"statsInboundDownlink":true}});
-        config["outbounds"] = json!([{"protocol":"blackhole"},{"tag":"direct","protocol":"freedom"}]);
+        config["outbounds"] = json!([{"protocol":"blackhole"},{"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]);
         config["routing"] = json!({"rules":[{"inboundTag":["hy"], "network":"udp",
             "port":format!("{},{}", first.local_addr().unwrap().port(), second.local_addr().unwrap().port()),
             "outboundTag":"direct"}]});

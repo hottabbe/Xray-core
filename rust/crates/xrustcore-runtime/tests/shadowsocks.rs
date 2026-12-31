@@ -57,7 +57,7 @@ fn outgoing(addr: SocketAddr, credentials: (&str, &str), stream: Value) -> Value
 
 fn server(settings: Value, stream: Value) -> Value {
     json!({"inbounds":[incoming("shadowsocks", "ss", settings, stream)],
-           "outbounds":[{"protocol":"freedom"}]})
+           "outbounds":[{"protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]})
 }
 
 fn runtime(value: Value) -> Runtime {
@@ -476,7 +476,7 @@ async fn sniffing_routes_decrypted_http_and_tls_and_replays_prefix() {
             config["inbounds"][0]["sniffing"] = json!({"enabled":true,"destOverride":["http","tls"],"routeOnly":route_only});
             config["dns"] = json!({"hosts":{"echo.test":"127.0.0.1","c.s-microsoft.com":"127.0.0.2"}});
             config["outbounds"] = json!([{"protocol":"blackhole"},{"protocol":"freedom","tag":"direct",
-                "settings":{"domainStrategy":"ForceIPv4"}}]);
+                "settings":{"firewall":[{"action":"allow"}],"domainStrategy":"ForceIPv4"}}]);
             config["routing"] = json!({"rules":[
                 {"protocol":["http"],"domain":["full:echo.test"],"outboundTag":"direct"},
                 {"protocol":["tls"],"domain":["full:c.s-microsoft.com"],"outboundTag":"direct"}]});
@@ -591,7 +591,7 @@ async fn bind_error_rolls_back_earlier_ss_listener() {
     };
     let proxy = runtime(json!({"inbounds":[handler("first",candidate.port()),
         handler("occupied",occupied.local_addr().unwrap().port())],
-        "outbounds":[{"protocol":"freedom"}]}));
+        "outbounds":[{"protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]}));
     let error = proxy.start().await.unwrap_err();
     assert!(error.to_string().contains("occupied"), "{error}");
     assert!(proxy.local_addrs().is_empty());

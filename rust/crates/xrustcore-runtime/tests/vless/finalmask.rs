@@ -43,7 +43,7 @@ async fn finalmask_raw_tls_chains_filter_the_forwarded_source() {
             }
             incoming["streamSettings"] = server_stream.clone();
             let remote = runtime(json!({
-                "inbounds":[incoming], "outbounds":[{"protocol":"freedom"}]
+                "inbounds":[incoming], "outbounds":[{"protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]
             }));
             remote.start().await.unwrap();
             let addr = remote.local_addrs()[0].addr;
@@ -111,7 +111,7 @@ fn finalmask_is_validated_when_building_runtime() {
     for (stream, expected) in cases {
         let config = ConfigValue::Json(json!({
             "inbounds":[inbound("first","socks")],
-            "outbounds":[{"tag":"invalid","protocol":"freedom","streamSettings":stream}]
+            "outbounds":[{"tag":"invalid","protocol":"freedom","streamSettings":stream,"settings":{"firewall":[{"action":"allow"}]}}]
         }));
         let error = Runtime::from_config_value(&config)
             .err()

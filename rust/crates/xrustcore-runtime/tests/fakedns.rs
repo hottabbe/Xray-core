@@ -277,7 +277,7 @@ async fn restored_destination_reaches_real_dns_and_tcp_and_udp_origins() {
     value["outbounds"]
         .as_array_mut()
         .unwrap()
-        .push(json!({"tag":"real","protocol":"freedom","settings":{"domainStrategy":"ForceIPv4"}}));
+        .push(json!({"tag":"real","protocol":"freedom","settings":{"firewall":[{"action":"allow"}],"domainStrategy":"ForceIPv4"}}));
     value["routing"]["domainStrategy"] = json!("IPOnDemand");
     value["routing"]["rules"]
         .as_array_mut()
@@ -398,7 +398,7 @@ async fn payload_recovers_unmapped_fake_targets_and_regular_sniffing_remains_ava
                 "sniffing":{"enabled":true,"destOverride":overrides,"domainsExcluded":exclusions}}],
             "outbounds":[
                 {"tag":"deny","protocol":"blackhole"},
-                {"tag":"echo","protocol":"freedom","settings":{"domainStrategy":"ForceIPv4"}}
+                {"tag":"echo","protocol":"freedom","settings":{"firewall":[{"action":"allow"}],"domainStrategy":"ForceIPv4"}}
             ],
             "dns":{"hosts":{"payload.test":"127.0.0.1"}},
             "routing":{"rules":[{

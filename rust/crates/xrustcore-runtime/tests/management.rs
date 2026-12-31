@@ -118,7 +118,7 @@ async fn live_services_read_runtime_state_and_rotate_the_access_log() {
                     {"id":"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee","email":"bob"}
                 ]}}
             ],
-            "outbounds": [{"tag":"direct","protocol":"freedom"}],
+            "outbounds": [{"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}],
             "observatory": {"subjectSelector":["direct"],"probeUrl":probe_url,"probeInterval":"1h"}
         })).unwrap();
         assert!(runtime.api_addrs().is_empty());
@@ -208,7 +208,7 @@ async fn live_inbound_bind_rollback_and_removal_preserve_other_listeners() {
         let runtime = runtime(json!({
             "api":{"tag":"api","listen":"127.0.0.1:0","services":["HandlerService"]},
             "inbounds":[tunnel("existing", 0, target)],
-            "outbounds":[{"tag":"blocked","protocol":"blackhole"},{"tag":"direct","protocol":"freedom"}],
+            "outbounds":[{"tag":"blocked","protocol":"blackhole"},{"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}],
             "routing":{"rules":[{"inboundTag":["existing", "new"],"outboundTag":"direct"}]},
             "stats":{}, "policy":{"system":{"statsInboundUplink":true}}
         })).unwrap();
@@ -271,7 +271,7 @@ async fn live_unix_inbound_relays_and_unlinks_its_path() {
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let runtime = runtime(json!({
             "api":{"tag":"api","listen":"127.0.0.1:0","services":["HandlerService"]},
-            "outbounds":[{"protocol":"freedom"}]
+            "outbounds":[{"protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]
         }))
         .unwrap();
         runtime.start().await.unwrap();
@@ -344,7 +344,7 @@ async fn live_route_edits_are_atomic_and_affect_dispatch() {
         let runtime = runtime(json!({
             "api":{"tag":"api","listen":"127.0.0.1:0","services":["RoutingService"]},
             "inbounds":[tunnel("tunnel", 0, origin.local_addr().unwrap())],
-            "outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"reject","protocol":"blackhole"}],
+            "outbounds":[{"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}},{"tag":"reject","protocol":"blackhole"}],
             "routing":{
                 "balancers":[{"tag":"pool","selector":["direct"]}],
                 "rules":[{"ruleTag":"pool-rule","domain":["full:pool.test"],"balancerTag":"pool"}]
@@ -403,7 +403,7 @@ async fn live_outbounds_overrides_and_routing_stream_share_a_snapshot() {
         let config = runtime(json!({
             "api":{"tag":"api","listen":"127.0.0.1:0","services":["HandlerService","RoutingService","StatsService"]},
             "inbounds":[tunnel("tunnel", 0, origin.local_addr().unwrap())],
-            "outbounds":[{"tag":"candidate","protocol":"freedom"}],
+            "outbounds":[{"tag":"candidate","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}],
             "stats":{},
             "policy":{"system":{"statsOutboundUplink":true}},
             "routing":{"balancers":[{"tag":"pool","selector":["candidate"]}],
@@ -476,7 +476,7 @@ async fn stalled_routing_subscriber_does_not_block_publishing() {
     timeout(LIMIT, async {
         let config = runtime(json!({
             "api":{"tag":"api","listen":"127.0.0.1:0","services":["RoutingService"]},
-            "outbounds":[{"tag":"direct","protocol":"freedom"}],
+            "outbounds":[{"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}],
             "routing":{"rules":[{"inboundTag":["test"],"outboundTag":"direct"}]}
         }))
         .unwrap();
@@ -650,7 +650,7 @@ async fn authenticated_socks_and_http_logins_are_used_as_user_stats_labels() {
         let proxy = runtime(json!({
             "api":{"tag":"api","listen":"127.0.0.1:0","services":["HandlerService","StatsService","RoutingService"]},
             "stats":{}, "policy":{"levels":{"7":{"statsUserOnline":true,"statsUserUplink":true}}},
-            "outbounds":[{"tag":"direct","protocol":"freedom"}]
+            "outbounds":[{"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]
         })).unwrap();
         proxy.start().await.unwrap();
         let echo = tokio::spawn(async move {
@@ -711,7 +711,7 @@ async fn live_user_mutations_and_online_stats_use_authenticated_sessions() {
             let config = runtime(json!({
                 "api":{"tag":"api","listen":"127.0.0.1:0","services":["HandlerService","StatsService"]},
                 "stats":{}, "policy":{"levels":{"7":{"statsUserOnline":true,"statsUserUplink":true,"statsUserDownlink":true}}},
-                "outbounds":[{"protocol":"freedom"}]
+                "outbounds":[{"protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]
             })).unwrap();
             config.start().await.unwrap();
             let mut api = client(config.api_addrs()[0]).await;
@@ -819,7 +819,7 @@ async fn tagged_commander_accepts_routed_http2_without_a_separate_socket() {
         let runtime = runtime(json!({
             "api":{"tag":"admin-out","services":["StatsService","HandlerService"]},
             "inbounds":[tunnel("admin-in", 0, unused)],
-            "outbounds":[{"tag":"direct","protocol":"freedom"}],
+            "outbounds":[{"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}],
             "routing":{"rules":[{"inboundTag":["admin-in"],"outboundTag":"admin-out"}]}
         }))
         .unwrap();
@@ -882,7 +882,7 @@ async fn bind_failures_roll_back_api_and_proxy_ports() {
             let runtime = runtime(json!({
                 "api":{"tag":"api","listen":api.to_string()},
                 "inbounds":[tunnel("tunnel",proxy.port(),address)],
-                "outbounds":[{"protocol":"freedom"}]
+                "outbounds":[{"protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]
             }))
             .unwrap();
             let error = runtime.start().await.unwrap_err();

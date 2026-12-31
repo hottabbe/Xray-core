@@ -41,7 +41,7 @@ fn client_stream_json(key: &CertifiedKey<KeyPair>) -> Value {
 fn server_config(stream: Value) -> Value {
     let mut incoming = inbound("hysteria-vless", "vless");
     incoming["streamSettings"] = stream;
-    json!({"inbounds": [incoming], "outbounds": [{"protocol": "freedom"}]})
+    json!({"inbounds": [incoming], "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]})
 }
 
 #[tokio::test]

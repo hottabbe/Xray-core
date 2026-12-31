@@ -3,9 +3,16 @@ use std::{
     sync::Arc,
 };
 
-use xrustcore_geodata::{GeoData, GeoIpMatcher, GeoSiteMatcher};
-use xrustcore_proto::xray::common::geodata::{GeoIpRule, GeoSiteRule};
-use xrustcore_util::{PlatformEnv, platform::executable_dir};
+use xrustcore_geodata::{Cidr, GeoData, GeoIpList, GeoIpMatcher, GeoSiteMatcher};
+use xrustcore_proto::{
+    Message,
+    xray::common::geodata::{GeoIpRule, GeoSiteRule},
+};
+use xrustcore_util::{
+    PlatformEnv,
+    input::{GEODATA_LIMIT, read_limited_file},
+    platform::executable_dir,
+};
 
 use crate::SettingsResult;
 
@@ -33,6 +40,23 @@ impl<'a> GeoAssets<'a> {
         self.data
             .shared_geoip_in(file, &rule.code)
             .ok_or_else(|| format!("{path:?}: unknown GeoIP code {:?}", rule.code).into())
+    }
+
+    /// Go's Freedom firewall compiles IP rules by unioning raw GeoIP CIDRs
+    /// and ignoring the dataset entry's own reverse flag.
+    pub(crate) fn firewall_ip_cidrs(&self, rule: &GeoIpRule) -> SettingsResult<Vec<Cidr>> {
+        let file = ip_file(rule);
+        let path = self.env.asset_path(&self.executable_dir, Path::new(file))?;
+        let bytes = read_limited_file(&path, GEODATA_LIMIT)
+            .map_err(|error| format!("{path:?}: {error}"))?;
+        let list =
+            GeoIpList::decode(bytes.as_slice()).map_err(|error| format!("{path:?}: {error}"))?;
+        let entry = list
+            .entry
+            .into_iter()
+            .find(|entry| entry.code.eq_ignore_ascii_case(&rule.code))
+            .ok_or_else(|| format!("{path:?}: unknown GeoIP code {:?}", rule.code))?;
+        Ok(entry.cidr)
     }
 
     pub(crate) fn site(

@@ -91,7 +91,7 @@ async fn routes_authenticated_socks_and_http_outbounds_and_blocks_unmatched_inbo
         socks["settings"] = json!({"auth":"password","accounts":[{"user":"proxy","pass":"secret"}]});
         let mut http = inbound("http-proxy", "http");
         http["settings"] = json!({"accounts":[{"user":"proxy","pass":"secret"}]});
-        let upstream = start(json!([socks, http]), json!([{"protocol":"freedom"}])).await;
+        let upstream = start(json!([socks, http]), json!([{"protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}])).await;
         let addrs = upstream.local_addrs();
         let mut socks = outbound("via-socks", "socks", addrs[0].addr);
         let mut http = outbound("via-http", "http", addrs[1].addr);
@@ -141,7 +141,7 @@ async fn http_vless_trojan_vmess_and_shadowsocks_inbounds_share_proxy_dispatch()
     bounded(async {
         let upstream = start(
             json!([inbound("socks", "socks"), inbound("http", "http")]),
-            json!([{"protocol":"freedom"}]),
+            json!([{"protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]),
         )
         .await;
         let remote = upstream.local_addrs();
@@ -223,7 +223,11 @@ async fn carrier_round_trip(protocol: &str, mut stream: Value, tls: bool) {
                 "certificates":[{"usage":"verify","certificate":pem.lines().collect::<Vec<_>>()}]
             });
         }
-        let upstream = start(json!([upstream]), json!([{"protocol":"freedom"}])).await;
+        let upstream = start(
+            json!([upstream]),
+            json!([{"protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]),
+        )
+        .await;
         let remote = upstream.local_addrs().remove(0);
         let mut proxy = outbound("hop", protocol, remote.addr);
         if tls {
@@ -298,13 +302,13 @@ async fn socks4_ipv4_and_socks4a_domain_with_and_without_udp_enabled() {
         });
         let upstream = start(
             json!([inbound("socks", "socks")]),
-            json!([{"protocol":"freedom"}]),
+            json!([{"protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]),
         )
         .await;
         let proxy = outbound("proxy", "socks", upstream.local_addrs()[0].addr);
         let local = start_config(json!({
             "inbounds":[ipv4, domain, password],
-            "outbounds":[{"protocol":"blackhole"}, {"protocol":"freedom","tag":"direct"}, proxy],
+            "outbounds":[{"protocol":"blackhole"}, {"protocol":"freedom","tag":"direct","settings":{"firewall":[{"action":"allow"}]}}, proxy],
             "routing":{"rules":[
                 {"inboundTag":["ipv4"],"outboundTag":"direct"},
                 {"inboundTag":["domain"],"domain":["full:localhost"],"outboundTag":"proxy"}

@@ -68,7 +68,7 @@ async fn inner_pair(socks: SocketAddr, version: &str) -> (BoxStream, BoxStream, 
     let dest: Destination = observed.to_string().parse().unwrap();
     let server = client_stream(&json!({
         "protocol": "freedom", "streamSettings": server_tls(&key, version)
-    }));
+    ,"settings":{"firewall":[{"action":"allow"}]}}));
     let server = ListenContext::new(
         dest.clone(),
         Arc::new(server.try_into().unwrap()),

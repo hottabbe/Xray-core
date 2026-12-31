@@ -96,7 +96,7 @@ impl Origin {
     }
 
     fn outbound(&self, tag: &str) -> Value {
-        json!({"tag":tag, "protocol":"freedom", "settings":{"redirect":self.addr.to_string()}})
+        json!({"tag":tag, "protocol":"freedom", "settings":{"firewall":[{"action":"allow"}],"redirect":self.addr.to_string()}})
     }
 
     fn mode(&self, mode: u8) {
@@ -544,7 +544,7 @@ fn malformed_observatory_configs_fail_at_construction() {
             "probe URL",
         ),
     ] {
-        let mut config = json!({"outbounds":[{"tag":"node","protocol":"freedom"}]});
+        let mut config = json!({"outbounds":[{"tag":"node","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]});
         config[app] = settings;
         let error = Runtime::from_config_value(&ConfigValue::Json(config))
             .err()

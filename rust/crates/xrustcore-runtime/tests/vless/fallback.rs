@@ -9,7 +9,7 @@ const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
 fn config(fallbacks: Value) -> Value {
     let mut handler = inbound("incoming", "vless");
     handler["settings"]["fallbacks"] = fallbacks;
-    json!({"inbounds": [handler], "outbounds": [{"protocol": "freedom"}]})
+    json!({"inbounds": [handler], "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]})
 }
 
 async fn serve_http(origin: TcpListener, request: &[u8], reply: &[u8]) {
@@ -41,7 +41,7 @@ async fn http_path_routes_fragmented_requests_directly_and_preserves_valid_vless
         ]));
         settings["inbounds"][0]["sniffing"] = json!({"enabled":true, "destOverride":["http"]});
         settings["outbounds"] = json!([
-            {"tag": "direct", "protocol": "freedom"},
+            {"tag": "direct", "protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}},
             {"tag": "block", "protocol": "blackhole"}
         ]);
         settings["routing"] = json!({"rules": [{
@@ -332,7 +332,7 @@ async fn fallback_keeps_standalone_udp_and_xudp_routed() {
         settings["inbounds"][0]["sniffing"] = json!({"enabled":true, "destOverride":["quic","http"]});
         settings["outbounds"] = json!([
             {"tag": "deny", "protocol": "blackhole"},
-            {"tag": "udp", "protocol": "freedom", "settings": {"redirect": echo.local_addr().unwrap().to_string()}}
+            {"tag": "udp", "protocol": "freedom", "settings": {"firewall":[{"action":"allow"}],"redirect": echo.local_addr().unwrap().to_string()}}
         ]);
         settings["routing"] = json!({"rules": [
             {"inboundTag": ["incoming"], "network": "udp", "outboundTag": "udp"}

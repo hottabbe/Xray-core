@@ -64,7 +64,7 @@ fn incoming(stream: Value) -> Value {
     let mut entry = inbound("secure", "vless");
     entry["listen"] = json!("127.0.0.1");
     entry["streamSettings"] = stream;
-    json!({"inbounds":[entry], "outbounds":[{"protocol":"freedom"}]})
+    json!({"inbounds":[entry], "outbounds":[{"protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]})
 }
 
 fn tunnel(server: SocketAddr, stream: Value) -> Value {
@@ -155,7 +155,9 @@ impl Target {
         settings["tlsSettings"]["minVersion"] = json!("1.3");
         settings["tlsSettings"]["maxVersion"] = json!("1.3");
         settings["tlsSettings"]["rejectUnknownSni"] = json!(false);
-        let config = client_stream(&json!({"protocol":"freedom","streamSettings":settings}));
+        let config = client_stream(
+            &json!({"protocol":"freedom","streamSettings":settings,"settings":{"firewall":[{"action":"allow"}]}}),
+        );
         let mut target = TransportRegistry::new()
             .listen(ListenContext::new(
                 "127.0.0.1:0".parse().unwrap(),
@@ -247,7 +249,8 @@ async fn corpus_vision_and_fallback_rate_policy() {
         runtime(config.clone());
         let dest = Target::start().await;
         let mut out = config["outbounds"][0].take();
-        config["outbounds"] = json!([{"protocol":"freedom"}]);
+        config["outbounds"] =
+            json!([{"protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]);
         config["inbounds"][0]["port"] = json!(0);
         config["inbounds"][0]["streamSettings"]["realitySettings"]["target"] =
             json!(dest.addr.to_string());
@@ -350,7 +353,7 @@ async fn inner_tls_sniffing_routes_by_inner_sni_and_preserves_payload() {
         let (server, mut client) = pair("raw", dest.addr, false);
         let mut cfg = incoming(server);
         cfg["inbounds"][0]["sniffing"] = json!({"enabled":true,"destOverride":["tls"],"routeOnly":true});
-        cfg["outbounds"] = json!([{"protocol":"blackhole"},{"tag":"direct","protocol":"freedom"}]);
+        cfg["outbounds"] = json!([{"protocol":"blackhole"},{"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]);
         cfg["routing"] = json!({"rules":[{"protocol":["tls"],"domain":[format!("full:{NAME}")],"outboundTag":"direct"}]});
         let (remote, addr) = start(cfg).await;
         client["realitySettings"]["serverName"] = json!("");

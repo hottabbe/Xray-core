@@ -85,7 +85,7 @@ async fn tcp_and_udp_multihop_multiple_destinations_and_identities() {
             let entrypoint = runtime(json!({
                 "inbounds":[entry_inbound],
                 "outbounds":[{"protocol":"blackhole"},{"protocol":"freedom","tag":"direct",
-                    "settings":{"domainStrategy":"ForceIPv4"}}],
+                    "settings":{"firewall":[{"action":"allow"}],"domainStrategy":"ForceIPv4"}}],
                 "routing":{"rules":[{"inboundTag":["entry"],"network":"tcp,udp","outboundTag":"direct"}]}
             }));
             entrypoint.start().await.unwrap();

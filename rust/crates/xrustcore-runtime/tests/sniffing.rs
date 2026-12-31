@@ -185,7 +185,7 @@ async fn dokodemo_udp_routes_quic_and_replays_first_datagram() {
                 "settings":{"address":"127.0.0.1", "port":origin.local_addr().unwrap().port(), "network":"udp"},
                 "sniffing":{"enabled":true, "routeOnly":true, "destOverride":["quic"]}
             }],
-            "outbounds":[{"protocol":"blackhole"}, {"tag":"direct","protocol":"freedom"}],
+            "outbounds":[{"protocol":"blackhole"}, {"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}],
             "routing":{"rules":[{"type":"field","protocol":["quic"], "domain":["full:www.google.com"],"outboundTag":"direct"}]}
         }))).unwrap();
         runtime.start().await.unwrap();
@@ -227,7 +227,7 @@ async fn vless_datagram_carriers_recover_fake_dns_misses_from_the_first_packet()
             "dns":{"hosts":{"www.google.com":"127.0.0.1"}},
             "outbounds":[
                 {"protocol":"blackhole"},
-                {"tag":"direct","protocol":"freedom","settings":{"domainStrategy":"ForceIPv4"}}
+                {"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}],"domainStrategy":"ForceIPv4"}}
             ],
             "routing":{"rules":[{
                 "protocol":["fakedns+others"],"domain":["full:www.google.com"],"outboundTag":"direct"

@@ -6,6 +6,7 @@ mod dns;
 mod dns_outbound;
 mod dokodemo;
 mod fakedns;
+mod freedom;
 mod geo;
 mod hray;
 mod inbound;

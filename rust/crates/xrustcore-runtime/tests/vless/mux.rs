@@ -141,7 +141,7 @@ async fn inbound_mux_tls_routes_each_target_and_keeps_carrier_after_errors() {
         incoming["streamSettings"] = tls_server(&key);
         let runtime = runtime(json!({
             "inbounds": [incoming],
-            "outbounds": [{"protocol": "blackhole"}, {"protocol": "freedom", "tag": "allow"}],
+            "outbounds": [{"protocol": "blackhole"}, {"protocol": "freedom", "tag": "allow","settings":{"firewall":[{"action":"allow"}]}}],
             "routing": {"rules": [{
                 "inboundTag": ["mux-in"],
                 "port": format!("{},{},{}", addr.port(), refused_addr.port(), held_addr.port()),
@@ -200,7 +200,7 @@ async fn inbound_mux_rejects_malformed_frames_without_stopping_listener() {
     timeout(LIMIT, async {
         let runtime = runtime(json!({
             "inbounds": [inbound("mux-in", "vless")],
-            "outbounds": [{"protocol": "freedom"}]
+            "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]
         }));
         runtime.start().await.unwrap();
         let proxy = runtime.local_addrs()[0].addr;

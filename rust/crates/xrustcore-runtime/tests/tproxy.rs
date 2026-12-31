@@ -95,7 +95,7 @@ async fn dokodemo_follow_redirect_tcp_falls_back_and_accepts_missing_rewrite() {
                     "port": echo_addr.port()
                 }
             }],
-            "outbounds": [{"protocol": "freedom"}]
+            "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]
         });
         let runtime = runtime(config.clone());
         runtime.start().await.unwrap();
@@ -154,7 +154,7 @@ async fn dokodemo_port_map_overrides_target_and_follow_redirect_ignores_map() {
                     "portMap": port_map
                 }
             }],
-            "outbounds": [{"protocol": "freedom"}]
+            "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]
         });
         let first = runtime(config.clone());
         first.start().await.unwrap();
@@ -239,7 +239,7 @@ async fn runtime_applies_inbound_and_outbound_sockopt() {
                 "tag": "direct",
                 "protocol": "freedom",
                 "streamSettings": {"sockopt": outbound_sockopt}
-            }]
+            ,"settings":{"firewall":[{"action":"allow"}]}}]
         });
         let runtime = runtime(config);
         runtime.start().await.unwrap();
@@ -281,7 +281,7 @@ async fn runtime_accept_proxy_protocol_reads_header_before_dokodemo() {
                     "port": echo_addr.port()
                 }
             }],
-            "outbounds": [{"protocol": "freedom"}]
+            "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]
         });
         let runtime = runtime(config);
         runtime.start().await.unwrap();
@@ -389,7 +389,7 @@ async fn tproxy_tcp_redirect_follows_original_destination_with_mark_bypass() {
                 "tag": "direct",
                 "protocol": "freedom",
                 "streamSettings": {"sockopt": {"mark": 42}}
-            }]
+            ,"settings":{"firewall":[{"action":"allow"}]}}]
         });
         let runtime = runtime(config);
         runtime.start().await.unwrap();
@@ -420,7 +420,7 @@ async fn runtime_reports_unsupported_or_invalid_socket_options_before_bind() {
                 "protocol": "socks",
                 "streamSettings": {"sockopt": {}}
             }],
-            "outbounds": [{"protocol": "freedom"}]
+            "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]
         });
         for (option, message) in [
             (json!({"tcpWindowClamp": 65535}), "tcpWindowClamp"),
@@ -473,7 +473,7 @@ async fn dokodemo_udp_socket_options_and_original_dst_capture() {
                     "port": echo_addr.port()
                 }
             }],
-            "outbounds": [{"protocol": "freedom"}]
+            "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]
         });
         let runtime = runtime(config);
         runtime.start().await.unwrap();

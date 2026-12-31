@@ -1057,7 +1057,7 @@ pub(crate) fn parse_outbound(
     }
     let handler = match settings.r#type.as_str() {
         "xray.proxy.freedom.Config" => {
-            parse_freedom(settings.unpack()?, socket_strategy, stream, policy)?
+            parse_freedom(settings.unpack()?, socket_strategy, stream, policy, geo)?
         }
         "xray.proxy.wireguard.DeviceConfig" => {
             validate_wireguard_stream(&stream)?;
@@ -1334,64 +1334,62 @@ fn parse_freedom(
     socket_strategy: Option<i32>,
     stream: MemoryStreamConfig,
     policy: Option<&app::policy::Config>,
+    geo: &mut GeoAssets<'_>,
 ) -> SettingsResult<OutboundHandler> {
     let timeouts = policy_timeouts(policy, config.user_level);
-    if config.fragment.is_some() || !config.noises.is_empty() {
-        return Err("unsupported Freedom fragment or noises".into());
-    }
     let strategy = DomainStrategy::try_from(socket_strategy.unwrap_or(config.domain_strategy))?;
-    let allow_reverse = matches!(config.firewall.as_slice(), [rule]
-    if rule == &freedom::FirewallConfig {
-        action: freedom::RuleAction::Allow.into(),
-        ..Default::default()
-    });
-    Ok(match config.firewall.as_slice() {
-        rules if rules.is_empty() || allow_reverse => {
-            let mut address = None;
-            let mut port = Port::default();
-            if let Some(override_) = config.destination_override {
-                let server = override_
-                    .server
-                    .ok_or("missing Freedom redirect endpoint")?;
-                address = server
-                    .address
-                    .map(parse_address)
-                    .transpose()?
-                    .filter(|addr| {
-                        !matches!(addr, Address::Ipv4(ip) if ip.is_unspecified())
-                            && !matches!(addr, Address::Ipv6(ip) if ip.is_unspecified())
-                    });
-                port = Port::try_from(server.port)?;
-            }
-            OutboundHandler::Freedom {
-                address,
-                port,
-                strategy,
-                stream: Arc::new(stream),
-                allow_reverse,
-                policy: timeouts,
-            }
-        }
-        [rule]
-            if config.destination_override.is_none()
-                && rule.action == i32::from(freedom::RuleAction::Block)
-                && rule.networks.is_empty()
-                && rule.port_list.is_none()
-                && rule.ip.is_empty()
-                && rule.delay == Some(freedom::Range::default())
-                && rule.log_level == Some(Severity::Unknown.into())
-                && rule.reply.as_ref().is_none_or(|reply| {
-                    matches!(reply.r#type.as_str(), "" | "none")
-                        && reply.custom_response_data.is_empty()
-                }) =>
-        {
-            // Current Go and Rust schema builders encode blackhole as this rule.
-            OutboundHandler::Blackhole
-        }
-        _ => return Err(
-            "unsupported Freedom firewall or blackhole response (only unconditional allow or immediate drop is supported)"
-                .into(),
-        ),
+    let firewall_disabled = stream
+        .sockopt
+        .as_ref()
+        .is_some_and(|socket| !socket.dialer_proxy.is_empty());
+    let blackhole = !firewall_disabled
+        && config.destination_override.is_none()
+        && matches!(config.firewall.as_slice(), [rule]
+        if rule.action == i32::from(freedom::RuleAction::Block)
+            && rule.networks.is_empty()
+            && rule.port_list.is_none()
+            && rule.ip.is_empty()
+            && rule.delay == Some(freedom::Range::default())
+            && rule.log_level == Some(Severity::Unknown.into())
+            && rule.reply.as_ref().is_none_or(|reply| {
+                matches!(reply.r#type.as_str(), "" | "none")
+                    && reply.custom_response_data.is_empty()
+            }));
+    let fragment = config
+        .fragment
+        .map(crate::freedom::parse_fragment)
+        .transpose()?;
+    let noises = crate::freedom::parse_noises(config.noises)?;
+    let firewall = crate::freedom::Firewall::parse(config.firewall, geo, firewall_disabled)?;
+    let mut address = None;
+    let mut port = Port::default();
+    if let Some(override_) = config.destination_override {
+        let server = override_
+            .server
+            .ok_or("missing Freedom redirect endpoint")?;
+        address = server
+            .address
+            .map(parse_address)
+            .transpose()?
+            .filter(|addr| {
+                !matches!(addr, Address::Ipv4(ip) if ip.is_unspecified())
+                    && !matches!(addr, Address::Ipv6(ip) if ip.is_unspecified())
+            });
+        port = Port::try_from(server.port)?;
+    }
+    if blackhole {
+        // Current Go and Rust schema builders encode blackhole as this rule.
+        return Ok(OutboundHandler::Blackhole);
+    }
+    Ok(OutboundHandler::Freedom {
+        address,
+        port,
+        strategy,
+        stream: Arc::new(stream),
+        firewall: Arc::new(firewall),
+        fragment,
+        noises,
+        policy: timeouts,
     })
 }
 

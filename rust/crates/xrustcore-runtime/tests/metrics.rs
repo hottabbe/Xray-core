@@ -139,8 +139,8 @@ async fn debug_vars_reports_live_traffic_and_observations_to_concurrent_clients(
             }},
             "inbounds": [{"tag": "socks", "listen": "127.0.0.1", "port": 0, "protocol": "socks"}],
             "outbounds": [
-                {"tag": "direct", "protocol": "freedom"},
-                {"tag": "probe-alive", "protocol": "freedom"},
+                {"tag": "direct", "protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}},
+                {"tag": "probe-alive", "protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}},
                 {"tag": "probe-dead", "protocol": "blackhole"}
             ],
             "observatory": {"subjectSelector": ["probe-"], "probeUrl": probe_url,
@@ -210,7 +210,7 @@ async fn burst_observatory_exports_health_ping_in_nanoseconds() {
         let probe = tokio::spawn(http_origin(origin));
         let runtime = runtime(json!({
             "metrics": {"listen": "127.0.0.1:0"},
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            "outbounds": [{"tag": "direct", "protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}],
             "burstObservatory": {"subjectSelector": ["direct"], "pingConfig": {
                 "destination": destination, "interval": "1h", "sampling": 1
             }}
@@ -362,7 +362,7 @@ async fn tag_only_and_default_json_tag_route_to_the_same_http_service() {
                 "metrics": setup, "stats": {},
                 "policy": {"system": {"statsOutboundUplink": true, "statsOutboundDownlink": true}},
                 "inbounds": [tunnel(0)],
-                "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+                "outbounds": [{"tag": "direct", "protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}],
                 "observatory": {},
                 "routing": {"rules": [{"inboundTag": ["metrics-in"], "outboundTag": tag}]}
             }))
@@ -441,7 +441,7 @@ fn rejects_invalid_metrics_configuration_before_binding() {
     }
     let error = runtime(json!({
         "metrics": {"tag": "direct"},
-        "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        "outbounds": [{"tag": "direct", "protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}],
     }))
     .err()
     .unwrap();

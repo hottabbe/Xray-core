@@ -84,7 +84,7 @@ fn server_config(key: &CertifiedKey<KeyPair>, alpn: &[&str], redirect: SocketAdd
         "outbounds": [{
             "tag": "direct",
             "protocol": "freedom",
-            "settings": {"redirect": redirect.to_string()}
+            "settings": {"firewall":[{"action":"allow"}],"redirect": redirect.to_string()}
         }]
     })
 }
@@ -769,12 +769,12 @@ async fn domain_target_uses_remote_dns_and_ip_strategy() {
             {
                 "tag": "direct",
                 "protocol": "freedom",
-                "settings": {"redirect": redirect.to_string()}
+                "settings": {"firewall":[{"action":"allow"}],"redirect": redirect.to_string()}
             },
             {
                 "tag": "dns",
                 "protocol": "freedom",
-                "settings": {"redirect": dns_addr.to_string()}
+                "settings": {"firewall":[{"action":"allow"}],"redirect": dns_addr.to_string()}
             }
         ]);
         server_cfg["routing"] = json!({
@@ -832,7 +832,7 @@ async fn routing_blackhole_user_and_http_sniffing() {
             {
                 "tag": "direct",
                 "protocol": "freedom",
-                "settings": {"redirect": redirect.to_string()}
+                "settings": {"firewall":[{"action":"allow"}],"redirect": redirect.to_string()}
             },
             {"tag": "blocked", "protocol": "blackhole"}
         ]);
@@ -1009,7 +1009,7 @@ async fn run_warp(alpn: &[&str]) {
         "outbounds": [{
             "tag": "direct",
             "protocol": "freedom",
-            "settings": {"redirect": redirect.to_string()}
+            "settings": {"firewall":[{"action":"allow"}],"redirect": redirect.to_string()}
         }]
     });
     let server = start(warp_server).await;
@@ -2174,7 +2174,7 @@ async fn rejects_invalid_masque_configurations() {
                 },
                 "streamSettings": stream
             }],
-            "outbounds": [{"protocol": "freedom"}]
+            "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]
         })
     };
     // Missing TLS on a masque inbound is rejected by runtime validation.

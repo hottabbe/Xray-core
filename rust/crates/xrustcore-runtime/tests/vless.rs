@@ -205,11 +205,62 @@ async fn socks_handshake<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 #[tokio::test]
+async fn freedom_default_private_rule_blocks_vless_target_unless_allowed() {
+    timeout(Duration::from_secs(10), async {
+        let origin = listener().await;
+        let addr = origin.local_addr().unwrap();
+        let target: Destination = addr.to_string().parse().unwrap();
+        let blocked_runtime = runtime(json!({
+            "log": {"loglevel": "none"},
+            "inbounds": [inbound("incoming", "vless")],
+            "outbounds": [{"protocol": "freedom"}]
+        }));
+        blocked_runtime.start().await.unwrap();
+        let proxy = blocked_runtime.local_addrs()[0].addr;
+        let stream = TcpStream::connect(proxy).await.unwrap();
+        let mut tunnel = vless_dial(stream, ID, target).await;
+        tunnel.write_all(b"denied").await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(300), origin.accept())
+                .await
+                .is_err(),
+            "the VLESS default firewall dialed a private target"
+        );
+        let _ = tunnel.shutdown().await;
+        drop(tunnel);
+        blocked_runtime.shutdown().await.unwrap();
+        drop(origin);
+
+        let origin = listener().await;
+        let addr = origin.local_addr().unwrap();
+        let target: Destination = addr.to_string().parse().unwrap();
+        let allowed_runtime = runtime(json!({
+            "log": {"loglevel": "none"},
+            "inbounds": [inbound("incoming", "vless")],
+            "outbounds": [{"protocol": "freedom", "settings": {
+                "firewall": [{"action": "allow", "ip": ["127.0.0.1/32"]}]
+            }}]
+        }));
+        allowed_runtime.start().await.unwrap();
+        let proxy = allowed_runtime.local_addrs()[0].addr;
+        let client = async {
+            let stream = TcpStream::connect(proxy).await.unwrap();
+            let tunnel = vless_dial(stream, ID, target).await;
+            round_trip(tunnel, b"allowed").await;
+        };
+        tokio::join!(echo(origin, 1), client);
+        allowed_runtime.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn raw_inbound_auth_concurrency_half_close_and_shutdown() {
     timeout(LIMIT, async {
         let runtime = runtime(json!({
             "inbounds": [inbound("incoming", "vless")],
-            "outbounds": [{"protocol": "freedom"}]
+            "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]
         }));
         runtime.start().await.unwrap();
         let bound = &runtime.local_addrs()[0];
@@ -374,7 +425,7 @@ async fn vless_upgrade_inbound(network: &str, secure: bool) {
     }
     inbound["streamSettings"] = stream;
     let runtime = runtime(json!({
-        "inbounds": [inbound], "outbounds": [{"protocol": "freedom"}]
+        "inbounds": [inbound], "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]
     }));
     runtime.start().await.unwrap();
     let proxy = runtime.local_addrs()[0].addr;
@@ -472,7 +523,7 @@ async fn vless_upgrade_outbound(network: &str, tls: bool) {
     }
     remote_inbound["streamSettings"] = remote_stream;
     let remote = runtime(json!({
-        "inbounds": [remote_inbound], "outbounds": [{"protocol": "freedom"}]
+        "inbounds": [remote_inbound], "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]
     }));
     remote.start().await.unwrap();
     let mut outbound = outbound(remote.local_addrs()[0].addr);
@@ -548,7 +599,7 @@ async fn socks_inbound_over_websocket_and_freedom_over_httpupgrade() {
             "outbounds": [{
                 "protocol": "freedom",
                 "streamSettings": upgrade_json("httpupgrade", "origin", NAME)
-            }]
+            ,"settings":{"firewall":[{"action":"allow"}]}}]
         }));
         let mut origin = TransportRegistry::new()
             .listen(ListenContext::new(
@@ -634,7 +685,7 @@ async fn grpc_vless_inbound(secure: bool) {
         config["streamSettings"]["tlsSettings"] = tls_server(&key)["tlsSettings"].clone();
     }
     let runtime = runtime(json!({
-        "inbounds": [config], "outbounds": [{"protocol": "freedom"}]
+        "inbounds": [config], "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]
     }));
     runtime.start().await.unwrap();
     let bound = &runtime.local_addrs()[0];
@@ -749,7 +800,7 @@ async fn grpc_vless_outbound(secure: bool) {
         incoming["streamSettings"]["tlsSettings"]["alpn"] = json!(["h2"]);
     }
     let remote = runtime(json!({
-        "inbounds": [incoming], "outbounds": [{"protocol": "freedom"}]
+        "inbounds": [incoming], "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]
     }));
     remote.start().await.unwrap();
     let mut tunnel = outbound(remote.local_addrs()[0].addr);
@@ -819,7 +870,7 @@ async fn grpc_tls_listener_requires_a_certificate() {
     incoming["streamSettings"]["security"] = json!("tls");
     incoming["streamSettings"]["tlsSettings"] = json!({"alpn": ["h2"]});
     let runtime = runtime(json!({
-        "inbounds": [incoming], "outbounds": [{"protocol": "freedom"}]
+        "inbounds": [incoming], "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]
     }));
     let error = runtime.start().await.unwrap_err().to_string();
     assert!(error.contains("certificate"), "{error}");
@@ -836,7 +887,7 @@ fn malformed_transport_settings_fail_before_start() {
             _ => upgrade_json(network, "tunnel", NAME),
         };
         let built = build_config_with_env(&ConfigValue::Json(json!({
-            "inbounds": [inbound], "outbounds": [{"protocol": "freedom"}]
+            "inbounds": [inbound], "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]
         })))
         .unwrap();
         let mut config = built.config;
@@ -861,7 +912,7 @@ fn malformed_transport_settings_fail_before_start() {
     let mut inbound = inbound("bad", "vless");
     inbound["streamSettings"] = upgrade_json("websocket", "tunnel", "invalid/host");
     let error = Runtime::from_config_value(&ConfigValue::Json(json!({
-        "inbounds": [inbound], "outbounds": [{"protocol": "freedom"}]
+        "inbounds": [inbound], "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]
     })))
     .err()
     .unwrap()
@@ -889,7 +940,7 @@ fn invalid_grpc_config_is_rejected_before_start() {
     let mut incoming = inbound("grpc", "vless");
     incoming["streamSettings"] = json!({"network": "gun"});
     let error = Runtime::from_config_value(&ConfigValue::Json(json!({
-        "inbounds": [incoming], "outbounds": [{"protocol": "freedom"}]
+        "inbounds": [incoming], "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]
     })))
     .err()
     .unwrap()
@@ -905,7 +956,7 @@ async fn tls_inbound_survives_untrusted_and_stalled_handshakes() {
         inbound["streamSettings"] = tls_server(&key);
         let runtime = runtime(json!({
             "inbounds": [inbound],
-            "outbounds": [{"protocol": "freedom"}],
+            "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}],
             "policy": {"levels": {"0": {"handshake": 1}}}
         }));
         runtime.start().await.unwrap();
@@ -948,7 +999,7 @@ async fn routed_vless_chain(mux: bool) {
         let remote = runtime(json!({
             "inbounds": [inbound("remote", "vless")],
             "dns": {"hosts": {NAME: "127.0.0.1"}},
-            "outbounds": [{"protocol": "freedom", "settings": {"domainStrategy": "ForceIP"}}]
+            "outbounds": [{"protocol": "freedom", "settings": {"firewall":[{"action":"allow"}],"domainStrategy": "ForceIP"}}]
         }));
         remote.start().await.unwrap();
         let mut tunnel = outbound(remote.local_addrs()[0].addr);
@@ -961,7 +1012,7 @@ async fn routed_vless_chain(mux: bool) {
             "inbounds": [inbound("socks", "socks"), inbound("http", "http"),
                          inbound("vless", "vless"), inbound("other", "socks")],
             "outbounds": [{"protocol": "blackhole"}, tunnel,
-                          {"tag": "direct", "protocol": "freedom"}],
+                          {"tag": "direct", "protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}],
             "routing": {
                 "balancers": [{"tag": "pick-tunnel", "selector": ["tunnel"]}],
                 "rules": [
@@ -1039,7 +1090,7 @@ async fn tls_outbound_verifies_the_server_and_uses_its_logical_address_for_sni()
         secure["streamSettings"] = tls_server(&key);
         let remote = runtime(json!({
             "inbounds": [secure],
-            "outbounds": [{"protocol": "freedom"}]
+            "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]
         }));
         remote.start().await.unwrap();
 
@@ -1179,7 +1230,7 @@ async fn vless_policy_sliding_idle_activity_and_half_close() {
     timeout(LIMIT, async {
         let config = runtime(json!({
             "inbounds": [inbound("incoming", "vless")],
-            "outbounds": [{"protocol": "freedom"}],
+            "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}],
             "policy": {"levels": {"0": {"connIdle": 1, "uplinkOnly": 3, "downlinkOnly": 1}}}
         }));
         config.start().await.unwrap();

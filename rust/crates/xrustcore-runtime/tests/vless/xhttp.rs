@@ -78,7 +78,7 @@ async fn routed_round_trip(mode: &str, alpn: Option<&'static str>) {
     }
     let remote = runtime(json!({
         "inbounds": [incoming],
-        "outbounds": [{"protocol": "freedom"}]
+        "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]
     }));
     remote.start().await.unwrap();
     let proxy = remote.local_addrs()[0].addr;
@@ -168,7 +168,7 @@ async fn freedom_dials_socks_and_http_inbounds_over_xhttp() {
         let mut http = inbound("xhttp-http", "http");
         http["streamSettings"] = stream.clone();
         let remote = runtime(json!({
-            "inbounds": [socks, http], "outbounds": [{"protocol": "freedom"}]
+            "inbounds": [socks, http], "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]
         }));
         remote.start().await.unwrap();
         let forwards: Vec<_> = remote
@@ -186,7 +186,7 @@ async fn freedom_dials_socks_and_http_inbounds_over_xhttp() {
             .collect();
         let local = runtime(json!({
             "inbounds": forwards,
-            "outbounds": [{"protocol": "freedom", "streamSettings": stream}]
+            "outbounds": [{"protocol": "freedom", "streamSettings": stream,"settings":{"firewall":[{"action":"allow"}]}}]
         }));
         local.start().await.unwrap();
         let origin = listener().await;
@@ -218,14 +218,14 @@ async fn xhttp_dialer_proxy_routes_server_connection_through_socks() {
         remote_socks["streamSettings"] = stream.clone();
         let remote = runtime(json!({
             "inbounds": [remote_socks],
-            "outbounds": [{"protocol": "freedom"}]
+            "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]
         }));
         remote.start().await.unwrap();
         let remote_addr = remote.local_addrs()[0].addr;
 
         let gateway = runtime(json!({
             "inbounds": [inbound("gateway", "socks")],
-            "outbounds": [{"protocol": "freedom"}]
+            "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]
         }));
         gateway.start().await.unwrap();
         let gateway_addr = gateway.local_addrs()[0].addr;
@@ -245,7 +245,7 @@ async fn xhttp_dialer_proxy_routes_server_connection_through_socks() {
         let local = runtime(json!({
             "inbounds": [forward],
             "outbounds": [
-                {"protocol": "freedom", "streamSettings": local_stream},
+                {"protocol": "freedom", "streamSettings": local_stream,"settings":{"firewall":[{"action":"allow"}]}},
                 {
                     "tag": "chain",
                     "protocol": "socks",
@@ -287,7 +287,7 @@ async fn xhttp_survives_bad_handshakes_and_cancels_active_requests() {
         incoming["streamSettings"]["security"] = json!("tls");
         incoming["streamSettings"]["tlsSettings"] = tls_server(&key)["tlsSettings"].clone();
         let remote = runtime(json!({
-            "inbounds": [incoming], "outbounds": [{"protocol": "freedom"}]
+            "inbounds": [incoming], "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]
         }));
         remote.start().await.unwrap();
         let proxy = remote.local_addrs()[0].addr;
@@ -373,7 +373,7 @@ fn xhttp_validates_json_and_typed_settings_before_start() {
         let (parent, field) = pointer.rsplit_once('/').unwrap();
         candidate["streamSettings"].pointer_mut(parent).unwrap()[field] = value;
         let error = Runtime::from_config_value(&ConfigValue::Json(json!({
-            "inbounds": [candidate], "outbounds": [{"protocol": "freedom"}]
+            "inbounds": [candidate], "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]
         })))
         .err()
         .unwrap()
@@ -391,7 +391,7 @@ fn xhttp_validates_json_and_typed_settings_before_start() {
     );
 
     let mut proto = build_config_with_env(&ConfigValue::Json(json!({
-        "inbounds": [incoming], "outbounds": [{"protocol": "freedom"}]
+        "inbounds": [incoming], "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]
     })))
     .unwrap()
     .config;

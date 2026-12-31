@@ -7,18 +7,24 @@ use std::{
     time::Duration,
 };
 
+use prost::Message as _;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpStream, UdpSocket},
     task::JoinSet,
     time::timeout,
 };
 use xrustcore_config::{ConfigValue, build_config};
-use xrustcore_net::{Destination, ProcessFinder, set_process_finder};
-use xrustcore_proto::TypedMessage;
+use xrustcore_geodata::{Cidr, GeoIp, GeoIpList};
+use xrustcore_net::{Address, Destination, Network, Port, ProcessFinder, set_process_finder};
+use xrustcore_proto::{
+    TypedMessage,
+    xray::proxy::freedom::{self as freedom_proto, Reply, RuleAction},
+};
 use xrustcore_proxy::socks::{
-    Socks5ReplyCode, SocksCommand, SocksRequest, decode_reply, encode_request,
+    Socks5ReplyCode, SocksCommand, SocksRequest, decode_reply, decode_udp_packet, encode_request,
+    encode_udp_packet,
 };
 use xrustcore_runtime::{BoundInbound, Runtime, RuntimeError};
 
@@ -335,8 +341,8 @@ fn unsupported_settings_fail_before_start() {
             "unsupported outbound protocol",
         ),
         (
-            json!({"protocol":"freedom","settings":{"firewall":[{"action":"block","ip":["127.0.0.1"]}]}}),
-            "unsupported Freedom firewall",
+            json!({"protocol":"freedom","settings":{"firewall":[{"action":"block","reply":{"type":"smtp"}}]}}),
+            "unknown firewall reply",
         ),
     ] {
         let config = ConfigValue::Json(json!({"outbounds":[outbound]}));
@@ -605,4 +611,581 @@ async fn dial_tcp_outbound_uses_named_outbound_and_reports_errors() {
     })
     .await
     .unwrap();
+}
+
+async fn socks_associate(proxy: SocketAddr) -> (TcpStream, SocketAddr) {
+    let mut tcp = TcpStream::connect(proxy).await.unwrap();
+    tcp.write_all(&[5, 1, 0]).await.unwrap();
+    let mut method = [0; 2];
+    tcp.read_exact(&mut method).await.unwrap();
+    assert_eq!(method, [5, 0]);
+    let mut request = Vec::new();
+    encode_request(
+        &SocksRequest {
+            command: SocksCommand::UdpAssociate,
+            destination: "udp:0.0.0.0:0".parse().unwrap(),
+        },
+        &mut request,
+    )
+    .unwrap();
+    tcp.write_all(&request).await.unwrap();
+    let mut reply = vec![0; 4];
+    tcp.read_exact(&mut reply).await.unwrap();
+    let address_size = match reply[3] {
+        1 => 4,
+        4 => 16,
+        other => panic!("unexpected relay ATYP {other}"),
+    };
+    reply.resize(4 + address_size + 2, 0);
+    tcp.read_exact(&mut reply[4..]).await.unwrap();
+    let (reply, _) = decode_reply(&reply).unwrap();
+    assert_eq!(reply.code, Socks5ReplyCode::Success);
+    (
+        tcp,
+        format!("{}:{}", reply.address, reply.port).parse().unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn freedom_firewall_blocks_by_rule_order_network_port_and_ip() {
+    timeout(Duration::from_secs(10), async {
+        let blocked = listener().await;
+        let blocked_addr = blocked.local_addr().unwrap();
+        let allowed = listener().await;
+        let allowed_addr = allowed.local_addr().unwrap();
+        let port = blocked_addr.port();
+        let runtime = runtime(json!({
+            "inbounds":[{"listen":"127.0.0.1","port":0,"protocol":"socks"}],
+            "outbounds":[{"protocol":"freedom","settings":{"firewall":[
+                {"action":"block","network":"udp","port":port,"ip":["127.0.0.1/32"],"delay":"0-0"},
+                {"action":"block","network":"tcp","port":format!("{port}-{port}"),"ip":["127.0.0.0/8"],"delay":"0-0"},
+                {"action":"allow","ip":["127.0.0.1/32"]}
+            ]}}]
+        }));
+        runtime.start().await.unwrap();
+        let proxy = runtime.local_addrs()[0].addr;
+
+        let (mut blocked_client, status) = socks(proxy, false, &blocked_addr.to_string()).await;
+        assert_eq!(status, Socks5ReplyCode::Success);
+        let mut byte = [0u8; 1];
+        assert_eq!(
+            timeout(Duration::from_secs(2), blocked_client.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert!(
+            timeout(Duration::from_millis(200), blocked.accept())
+                .await
+                .is_err(),
+            "blocked target was dialed"
+        );
+        drop(blocked_client);
+
+        let origin = tokio::spawn(async move {
+            let (mut stream, _) = allowed.accept().await.unwrap();
+            let mut payload = [0u8; 4];
+            stream.read_exact(&mut payload).await.unwrap();
+            stream.write_all(&payload).await.unwrap();
+        });
+        let (mut allowed_client, status) = socks(proxy, false, &allowed_addr.to_string()).await;
+        assert_eq!(status, Socks5ReplyCode::Success);
+        allowed_client.write_all(b"ping").await.unwrap();
+        let mut payload = [0u8; 4];
+        allowed_client.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"ping");
+        origin.await.unwrap();
+        drop(allowed_client);
+        runtime.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn freedom_firewall_udp_rules_block_and_allow_datagrams() {
+    timeout(Duration::from_secs(10), async {
+        let blocked = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let blocked_addr = blocked.local_addr().unwrap();
+        let allowed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let allowed_addr = allowed.local_addr().unwrap();
+        let runtime = runtime(json!({
+            "inbounds":[{"listen":"127.0.0.1","port":0,"protocol":"socks","settings":{"udp":true}}],
+            "outbounds":[{"protocol":"freedom","settings":{"firewall":[
+                {"action":"block","network":"udp","port":blocked_addr.port(),
+                 "ip":["127.0.0.1/32"],"delay":"0-0"}
+            ]}}]
+        }));
+        runtime.start().await.unwrap();
+        let proxy = runtime.local_addrs()[0].addr;
+        let (_control, relay) = socks_associate(proxy).await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let blocked_target = Destination::new(
+            Network::Udp,
+            Address::from(blocked_addr.ip()),
+            Port::new(blocked_addr.port()),
+        )
+        .unwrap();
+        let mut frame = Vec::new();
+        encode_udp_packet(&blocked_target, b"denied", &mut frame).unwrap();
+        client.send_to(&frame, relay).await.unwrap();
+        let mut buffer = [0u8; 2048];
+        assert!(
+            timeout(Duration::from_millis(250), client.recv_from(&mut buffer))
+                .await
+                .is_err()
+        );
+        assert!(
+            timeout(Duration::from_millis(250), blocked.recv_from(&mut buffer))
+                .await
+                .is_err(),
+            "blocked UDP target received a datagram"
+        );
+
+        let allowed_task = tokio::spawn(async move {
+            let mut buffer = [0u8; 2048];
+            let (size, peer) = allowed.recv_from(&mut buffer).await.unwrap();
+            allowed.send_to(&buffer[..size], peer).await.unwrap();
+        });
+        let allowed_target = Destination::new(
+            Network::Udp,
+            Address::from(allowed_addr.ip()),
+            Port::new(allowed_addr.port()),
+        )
+        .unwrap();
+        let mut frame = Vec::new();
+        encode_udp_packet(&allowed_target, b"allowed", &mut frame).unwrap();
+        client.send_to(&frame, relay).await.unwrap();
+        let (size, from) = timeout(Duration::from_secs(2), client.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from, relay);
+        let (source, payload) = decode_udp_packet(&buffer[..size]).unwrap();
+        assert_eq!(source, allowed_target);
+        assert_eq!(payload, b"allowed");
+        allowed_task.await.unwrap();
+        runtime.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn freedom_firewall_reply_custom_http_and_blackhole_response() {
+    timeout(Duration::from_secs(10), async {
+        const HTTP_403: &[u8] = b"HTTP/1.1 403 Forbidden\r\nCache-Control: max-age=3600, public\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+        for (outbound, expected) in [
+            (
+                json!({"protocol":"freedom","settings":{"firewall":[{
+                    "action":"block","delay":"0-0",
+                    "reply":{"type":"custom","customResponseData":"YmxvY2tlZA=="}
+                }]}}),
+                b"blocked".as_slice(),
+            ),
+            (
+                json!({"protocol":"freedom","settings":{"firewall":[{
+                    "action":"block","delay":"0-0","reply":{"type":"http"}
+                }]}}),
+                HTTP_403,
+            ),
+            (
+                json!({"protocol":"blackhole","settings":{"response":{
+                    "type":"custom","customResponseData":"Y3VzdG9t"
+                }}}),
+                b"custom".as_slice(),
+            ),
+        ] {
+            let runtime = runtime(json!({
+                "inbounds":[{"listen":"127.0.0.1","port":0,"protocol":"socks"}],
+                "outbounds":[outbound]
+            }));
+            runtime.start().await.unwrap();
+            let proxy = runtime.local_addrs()[0].addr;
+            let (mut client, status) = socks(proxy, false, "127.0.0.1:9").await;
+            assert_eq!(status, Socks5ReplyCode::Success);
+            let mut reply = Vec::new();
+            timeout(Duration::from_secs(3), client.read_to_end(&mut reply))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply, expected);
+            drop(client);
+            runtime.close().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn freedom_final_rules_alias_and_firewall_precedence() {
+    timeout(Duration::from_secs(10), async {
+        let blocked = listener().await;
+        let blocked_addr = blocked.local_addr().unwrap();
+        let blocked_runtime = runtime(json!({
+            "inbounds":[{"listen":"127.0.0.1","port":0,"protocol":"socks"}],
+            "outbounds":[{"protocol":"freedom","settings":{
+                "firewall":null,
+                "finalRules":[{"action":"block","port":blocked_addr.port(),"delay":"0-0"}]
+            }}]
+        }));
+        blocked_runtime.start().await.unwrap();
+        let proxy = blocked_runtime.local_addrs()[0].addr;
+        let (mut client, status) = socks(proxy, false, &blocked_addr.to_string()).await;
+        assert_eq!(status, Socks5ReplyCode::Success);
+        let mut byte = [0u8; 1];
+        assert_eq!(
+            timeout(Duration::from_secs(2), client.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert!(
+            timeout(Duration::from_millis(200), blocked.accept())
+                .await
+                .is_err()
+        );
+        drop(client);
+        blocked_runtime.close().await.unwrap();
+
+        let allowed = listener().await;
+        let allowed_addr = allowed.local_addr().unwrap();
+        let allowed_runtime = runtime(json!({
+            "inbounds":[{"listen":"127.0.0.1","port":0,"protocol":"socks"}],
+            "outbounds":[{"protocol":"freedom","settings":{
+                "firewall":[{"action":"allow"}],
+                "finalRules":[{"action":"block","delay":"0-0"}]
+            }}]
+        }));
+        allowed_runtime.start().await.unwrap();
+        let proxy = allowed_runtime.local_addrs()[0].addr;
+        let origin = tokio::spawn(async move {
+            let (mut stream, _) = allowed.accept().await.unwrap();
+            let mut payload = [0u8; 2];
+            stream.read_exact(&mut payload).await.unwrap();
+            stream.write_all(&payload).await.unwrap();
+        });
+        let (mut client, status) = socks(proxy, false, &allowed_addr.to_string()).await;
+        assert_eq!(status, Socks5ReplyCode::Success);
+        client.write_all(b"ok").await.unwrap();
+        let mut payload = [0u8; 2];
+        client.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"ok");
+        origin.await.unwrap();
+        drop(client);
+        allowed_runtime.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn freedom_legacy_fragment_splits_and_rewrites_tls_hello() {
+    timeout(Duration::from_secs(10), async {
+        let first_listener = listener().await;
+        let first_addr = first_listener.local_addr().unwrap();
+        let chunks = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let collected = chunks.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = first_listener.accept().await.unwrap();
+            loop {
+                let mut buffer = [0u8; 64];
+                match timeout(Duration::from_millis(250), stream.read(&mut buffer)).await {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                    Ok(Ok(size)) => collected.lock().unwrap().push(buffer[..size].to_vec()),
+                }
+            }
+        });
+        let first_runtime = runtime(json!({
+            "inbounds":[{"listen":"127.0.0.1","port":0,"protocol":"socks"}],
+            "outbounds":[{"protocol":"freedom","settings":{
+                "fragment":{"packets":"","length":"2-2","interval":"50-50","maxSplit":"0-0"}
+            }}]
+        }));
+        first_runtime.start().await.unwrap();
+        let proxy = first_runtime.local_addrs()[0].addr;
+        let (mut client, status) = socks(proxy, false, &first_addr.to_string()).await;
+        assert_eq!(status, Socks5ReplyCode::Success);
+        client.write_all(b"abcdef").await.unwrap();
+        client.shutdown().await.unwrap();
+        timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            *chunks.lock().unwrap(),
+            [b"ab".to_vec(), b"cd".to_vec(), b"ef".to_vec()]
+        );
+        drop(client);
+        first_runtime.close().await.unwrap();
+
+        let second_listener = listener().await;
+        let second_addr = second_listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = second_listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            stream.read_to_end(&mut received).await.unwrap();
+            received
+        });
+        let second_runtime = runtime(json!({
+            "inbounds":[{"listen":"127.0.0.1","port":0,"protocol":"socks"}],
+            "outbounds":[{"protocol":"freedom","settings":{
+                "fragment":{"packets":"tlshello","length":"2-2","interval":"5-5","maxSplit":"0-0"}
+            }}]
+        }));
+        second_runtime.start().await.unwrap();
+        let proxy = second_runtime.local_addrs()[0].addr;
+        let (mut client, status) = socks(proxy, false, &second_addr.to_string()).await;
+        assert_eq!(status, Socks5ReplyCode::Success);
+        client
+            .write_all(&[22, 3, 1, 0, 6, b'a', b'b', b'c', b'd', b'e', b'f'])
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        let received = timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            received,
+            [
+                22, 3, 1, 0, 2, b'a', b'b', 22, 3, 1, 0, 2, b'c', b'd', 22, 3, 1, 0, 2, b'e', b'f'
+            ]
+        );
+        drop(client);
+        second_runtime.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn freedom_legacy_noises_precede_first_udp_packet_by_apply_to() {
+    timeout(Duration::from_secs(10), async {
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let recorded = seen.clone();
+        let server = tokio::spawn(async move {
+            let mut buffer = [0u8; 2048];
+            loop {
+                let Ok(Ok((size, peer))) =
+                    timeout(Duration::from_secs(2), target.recv_from(&mut buffer)).await
+                else {
+                    break;
+                };
+                let data = buffer[..size].to_vec();
+                recorded.lock().unwrap().push(data.clone());
+                if data == b"payload" {
+                    target.send_to(b"reply", peer).await.unwrap();
+                    break;
+                }
+            }
+        });
+        let runtime = runtime(json!({
+            "inbounds":[{"listen":"127.0.0.1","port":0,"protocol":"socks","settings":{"udp":true}}],
+            "outbounds":[{"protocol":"freedom","settings":{"noises":[
+                {"type":"str","packet":"skip-v6","applyTo":"ipv6"},
+                {"type":"str","packet":"noise-v4","applyTo":"ipv4","delay":"0-0"},
+                {"type":"str","packet":"noise-ip","applyTo":"ip","delay":"0-0"}
+            ]}}]
+        }));
+        runtime.start().await.unwrap();
+        let proxy = runtime.local_addrs()[0].addr;
+        let (_control, relay) = socks_associate(proxy).await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let destination = Destination::new(
+            Network::Udp,
+            Address::from(target_addr.ip()),
+            Port::new(target_addr.port()),
+        )
+        .unwrap();
+        let mut frame = Vec::new();
+        encode_udp_packet(&destination, b"payload", &mut frame).unwrap();
+        client.send_to(&frame, relay).await.unwrap();
+        let mut buffer = [0u8; 2048];
+        let (size, from) = timeout(Duration::from_secs(3), client.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from, relay);
+        let (source, payload) = decode_udp_packet(&buffer[..size]).unwrap();
+        assert_eq!(source, destination);
+        assert_eq!(payload, b"reply");
+        timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                b"noise-v4".to_vec(),
+                b"noise-ip".to_vec(),
+                b"payload".to_vec()
+            ]
+        );
+        runtime.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn freedom_firewall_geoip_assets_and_inversion() {
+    timeout(Duration::from_secs(10), async {
+        let dir = tempfile::tempdir().unwrap();
+        let list = GeoIpList {
+            entry: vec![GeoIp {
+                code: "CN".into(),
+                cidr: vec![Cidr {
+                    ip: vec![127, 0, 0, 1],
+                    prefix: 32,
+                }],
+                reverse_match: false,
+            }],
+        }
+        .encode_to_vec();
+        for file in ["geoip.dat", "office.dat"] {
+            std::fs::write(dir.path().join(file), &list).unwrap();
+        }
+        for (rule, blocked) in [
+            ("geoip:cn", true),
+            ("ext:office.dat:CN", true),
+            ("!geoip:cn", false),
+        ] {
+            let origin = listener().await;
+            let addr = origin.local_addr().unwrap();
+            let firewall = if blocked {
+                json!([{"action":"block","ip":[rule],"delay":"0-0"}])
+            } else {
+                json!([
+                    {"action":"block","ip":[rule],"delay":"0-0"},
+                    {"action":"allow"}
+                ])
+            };
+            let runtime = runtime(json!({
+                "env":{"xray.location.asset":dir.path()},
+                "geodata":{},
+                "inbounds":[{"listen":"127.0.0.1","port":0,"protocol":"socks"}],
+                "outbounds":[{"protocol":"freedom","settings":{"firewall":firewall}}]
+            }));
+            runtime.start().await.unwrap();
+            let proxy = runtime.local_addrs()[0].addr;
+            if blocked {
+                let (mut client, status) = socks(proxy, false, &addr.to_string()).await;
+                assert_eq!(status, Socks5ReplyCode::Success, "{rule}");
+                let mut byte = [0u8; 1];
+                assert_eq!(
+                    timeout(Duration::from_secs(2), client.read(&mut byte))
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    0
+                );
+                assert!(
+                    timeout(Duration::from_millis(200), origin.accept())
+                        .await
+                        .is_err(),
+                    "{rule}"
+                );
+                drop(client);
+            } else {
+                let task = tokio::spawn(async move {
+                    let (mut stream, _) = origin.accept().await.unwrap();
+                    let mut payload = [0u8; 2];
+                    stream.read_exact(&mut payload).await.unwrap();
+                    stream.write_all(&payload).await.unwrap();
+                });
+                let (mut client, status) = socks(proxy, false, &addr.to_string()).await;
+                assert_eq!(status, Socks5ReplyCode::Success, "{rule}");
+                client.write_all(b"ok").await.unwrap();
+                let mut payload = [0u8; 2];
+                client.read_exact(&mut payload).await.unwrap();
+                assert_eq!(&payload, b"ok", "{rule}");
+                task.await.unwrap();
+                drop(client);
+            }
+            runtime.close().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn freedom_proto_validation_rejects_invalid_fragment_noise_reply_and_action() {
+    let cases = [
+        (
+            freedom_proto::Config {
+                fragment: Some(freedom_proto::Fragment {
+                    length_min: 0,
+                    length_max: 16,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            "LengthMin",
+        ),
+        (
+            freedom_proto::Config {
+                noises: vec![freedom_proto::Noise {
+                    packet: b"x".to_vec(),
+                    apply_to: "ipv5".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            "applyTo",
+        ),
+        (
+            freedom_proto::Config {
+                noises: vec![freedom_proto::Noise {
+                    apply_to: "ip".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            "lengthMin",
+        ),
+        (
+            freedom_proto::Config {
+                firewall: vec![freedom_proto::FirewallConfig {
+                    action: RuleAction::Block.into(),
+                    reply: Some(Reply {
+                        r#type: "smtp".into(),
+                        custom_response_data: Vec::new(),
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            "unknown firewall reply",
+        ),
+        (
+            freedom_proto::Config {
+                firewall: vec![freedom_proto::FirewallConfig {
+                    action: 99,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            "unknown firewall action",
+        ),
+    ];
+    for (settings, expected) in cases {
+        let mut config = build_config(&ConfigValue::Json(json!({
+            "outbounds":[{"tag":"direct","protocol":"freedom"}]
+        })))
+        .unwrap();
+        config.outbound[0].proxy_settings = Some(TypedMessage::pack(&settings));
+        let Err(error) = Runtime::from_proto(&config) else {
+            panic!("invalid Freedom settings were accepted");
+        };
+        let error = error.to_string();
+        assert!(error.contains(expected), "{error}");
+    }
 }

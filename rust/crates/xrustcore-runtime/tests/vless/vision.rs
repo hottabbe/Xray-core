@@ -51,7 +51,7 @@ fn vision_outbound(address: SocketAddr, stream: Value, flow: &str) -> Value {
 }
 
 fn server_config(incoming: Value) -> Value {
-    json!({"inbounds": [incoming], "outbounds": [{"protocol": "freedom"}]})
+    json!({"inbounds": [incoming], "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]})
 }
 
 async fn start(config: Value) -> (Runtime, SocketAddr) {
@@ -440,7 +440,7 @@ async fn vision_sniffs_decoded_http_with_fallback_on_the_same_listener() {
             json!({"enabled": true, "destOverride": ["http"], "routeOnly": true});
         let (remote, proxy) = start(json!({
             "inbounds": [incoming],
-            "outbounds": [{"protocol": "blackhole"}, {"protocol": "freedom", "tag": "direct"}],
+            "outbounds": [{"protocol": "blackhole"}, {"protocol": "freedom", "tag": "direct","settings":{"firewall":[{"action":"allow"}]}}],
             "routing": {"rules": [{
                 "domain": ["full:vision.test"], "protocol": ["http"], "outboundTag": "direct"
             }]}
@@ -1052,7 +1052,7 @@ async fn timers_go_server_and_rust_server_policy_interop_smoke() {
         // Rust VLESS inbound policy timers against a Go SOCKS client.
         let config = runtime(json!({
             "inbounds": [inbound("incoming", "vless")],
-            "outbounds": [{"protocol": "freedom"}],
+            "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}],
             "policy": {"levels": {"0": {"connIdle": 1, "uplinkOnly": 1, "downlinkOnly": 1}}}
         }));
         config.start().await.unwrap();

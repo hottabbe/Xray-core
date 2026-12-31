@@ -25,7 +25,7 @@ use super::{
 fn remote(stream: Value) -> Value {
     let mut inbound = encrypted_inbound(&settings("native", "600s", PRIVATE_KEY), stream);
     inbound["port"] = json!(443);
-    json!({"inbounds": [inbound], "outbounds": [{"protocol": "freedom"}]})
+    json!({"inbounds": [inbound], "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]})
 }
 
 fn tunnel(stream: Value) -> Value {
@@ -939,7 +939,7 @@ async fn https_template_carries_socks_and_http_connect_with_routing_and_xudp() {
             });
             let mut config = remote(stream.clone());
             config["inbounds"][0]["port"] = json!(addr.port()); // Already held by the mock.
-            config["outbounds"] = json!([{"tag":"deny","protocol":"blackhole"}, {"tag":"direct","protocol":"freedom"}]);
+            config["outbounds"] = json!([{"tag":"deny","protocol":"blackhole"}, {"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]);
             config["routing"] = json!({"rules":[
                 {"inboundTag":["encrypted"],"outboundTag":"direct"}
             ]});

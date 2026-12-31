@@ -56,7 +56,7 @@ fn config(protocol: &str, tls_settings: Value) -> Value {
                 "security": "tls", "tlsSettings": tls_settings
             }
         }],
-        "outbounds": [{"protocol": "freedom"}]
+        "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]
     })
 }
 

@@ -103,7 +103,7 @@ async fn server(stream: Value, go: bool) -> (Peer, SocketAddr) {
     let mut entry = inbound("xhttp", "vless");
     entry["listen"] = json!("127.0.0.1");
     entry["streamSettings"] = stream;
-    let mut freedom = json!({"protocol":"freedom"});
+    let mut freedom = json!({"protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}});
     if go {
         freedom["settings"] = json!({"firewall":[{"action":"allow", "ip":["127.0.0.1/32"]}]});
     }
@@ -188,7 +188,7 @@ async fn split(mode: &str, tls_on_get: bool, go: Option<bool>) {
         "inbounds":[{"listen":"127.0.0.1","port":0,"protocol":"dokodemo-door",
             "streamSettings":front_tls,
             "settings":{"address":"127.0.0.1","port":addr.port(),"network":"tcp"}}],
-        "outbounds":[{"protocol":"freedom"}]
+        "outbounds":[{"protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]
     }));
     front.start().await.unwrap();
     let edge = front.local_addrs()[0].addr;

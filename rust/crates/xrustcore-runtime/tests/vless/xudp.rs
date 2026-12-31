@@ -22,7 +22,7 @@ async fn tls_inbound_xudp_routes_target_changes_and_transfers_associations() {
             "inbounds":[vless],
             "dns":{"hosts":{"loopback.test":"127.0.0.1"}},
             "outbounds":[{"tag":"deny","protocol":"blackhole"},
-                         {"tag":"direct","protocol":"freedom","settings":{"domainStrategy":"ForceIP"}}],
+                         {"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}],"domainStrategy":"ForceIP"}}],
             "routing":{"domainStrategy":"IPOnDemand","rules":[
                 {"inboundTag":["secure"],"network":"udp","ip":["127.0.0.1","::1"],"outboundTag":"direct"}
             ]}
@@ -89,7 +89,7 @@ async fn oversized_and_malformed_udp_frames_do_not_panic_runtime() {
     timeout(LIMIT, async {
         let config = runtime(json!({
             "inbounds":[inbound("incoming", "vless")],
-            "outbounds":[{"protocol":"freedom"}]
+            "outbounds":[{"protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]
         }));
         config.start().await.unwrap();
         let proxy = config.local_addrs()[0].addr;

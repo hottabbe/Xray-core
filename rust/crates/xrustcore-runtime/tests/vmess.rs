@@ -57,7 +57,7 @@ fn server(stream: Value) -> Value {
     handler["settings"] = json!({"clients":[{"id":ID, "email":"primary"},
                                            {"id":OTHER_ID, "level":1}]});
     handler["streamSettings"] = stream;
-    json!({"inbounds":[handler], "outbounds":[{"protocol":"freedom"}]})
+    json!({"inbounds":[handler], "outbounds":[{"protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]})
 }
 
 fn outbound(addr: SocketAddr, stream: Value, security: &str) -> Value {
@@ -423,7 +423,7 @@ async fn vmess_sniffs_decrypted_http_and_tls() {
         config["inbounds"][0]["sniffing"] =
             json!({"enabled":true, "destOverride":["http","tls"], "routeOnly":true});
         config["outbounds"] =
-            json!([{"protocol":"blackhole"},{"tag":"direct","protocol":"freedom"}]);
+            json!([{"protocol":"blackhole"},{"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]);
         config["routing"] = json!({"rules":[
             {"protocol":["http1"], "domain":["full:echo.test"], "outboundTag":"direct"},
             {"protocol":["tls"], "domain":[format!("full:{NAME}")], "outboundTag":"direct"}
@@ -488,7 +488,7 @@ async fn vmess_mux_routes_and_sniffs_each_tcp_stream() {
         config["inbounds"][0]["sniffing"] =
             json!({"enabled":true, "destOverride":["http"], "routeOnly":true});
         config["outbounds"] =
-            json!([{"protocol":"blackhole"},{"tag":"direct","protocol":"freedom"}]);
+            json!([{"protocol":"blackhole"},{"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]);
         config["routing"] = json!({"rules":[
             {"inboundTag":["vmess"],"port":target.port(),"domain":["full:echo.test"],
              "protocol":["http1"],"outboundTag":"direct"},
@@ -646,7 +646,7 @@ async fn vmess_inbound_udp_and_xudp_use_runtime_dns_and_blackhole() {
         let mut config = server(json!({}));
         config["dns"] = json!({"hosts":{"echo.test":"127.0.0.1"}});
         config["outbounds"] = json!([{"protocol":"blackhole"},
-            {"tag":"direct","protocol":"freedom","settings":{"domainStrategy":"ForceIP"}}]);
+            {"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}],"domainStrategy":"ForceIP"}}]);
         config["routing"] = json!({"rules":[{"inboundTag":["vmess"],"network":"udp",
             "port":addr.port(),"domain":["full:echo.test"],"outboundTag":"direct"}]});
         let proxy = runtime(config);

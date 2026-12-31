@@ -73,7 +73,7 @@ async fn freedom_dialer_proxy_uses_named_outbound() {
     bounded(async {
         let gateway = start_config(json!({
             "inbounds":[inbound("gateway-socks", "socks")],
-            "outbounds":[{"tag":"direct","protocol":"freedom"}]
+            "outbounds":[{"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]
         }))
         .await;
         let gateway_addr = gateway.local_addrs()[0].addr;
@@ -84,7 +84,7 @@ async fn freedom_dialer_proxy_uses_named_outbound() {
                     "tag":"outer",
                     "protocol":"freedom",
                     "streamSettings":{"sockopt":{"dialerProxy":"chain"}}
-                },
+                ,"settings":{"firewall":[{"action":"allow"}]}},
                 {
                     "tag":"chain",
                     "protocol":"socks",
@@ -124,7 +124,7 @@ async fn dialer_proxy_runs_below_websocket_tls_transport() {
     bounded(async {
         let gateway = start_config(json!({
             "inbounds":[inbound("gateway-socks", "socks")],
-            "outbounds":[{"tag":"direct","protocol":"freedom"}]
+            "outbounds":[{"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]
         }))
         .await;
         let gateway_addr = gateway.local_addrs()[0].addr;
@@ -150,7 +150,7 @@ async fn dialer_proxy_runs_below_websocket_tls_transport() {
         });
         let upstream = start_config(json!({
             "inbounds":[upstream_inbound],
-            "outbounds":[{"tag":"direct","protocol":"freedom"}]
+            "outbounds":[{"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]
         }))
         .await;
         let remote = upstream.local_addrs().remove(0).addr;
@@ -210,7 +210,7 @@ async fn dialer_proxy_missing_tag_and_cycle_are_reported() {
                 "tag":"direct",
                 "protocol":"freedom",
                 "streamSettings":{"sockopt":{"dialerProxy":"missing"}}
-            }]
+            ,"settings":{"firewall":[{"action":"allow"}]}}]
         }))
         .await;
         let error = missing
@@ -231,12 +231,12 @@ async fn dialer_proxy_missing_tag_and_cycle_are_reported() {
                     "tag":"a",
                     "protocol":"freedom",
                     "streamSettings":{"sockopt":{"dialerProxy":"b"}}
-                },
+                ,"settings":{"firewall":[{"action":"allow"}]}},
                 {
                     "tag":"b",
                     "protocol":"freedom",
                     "streamSettings":{"sockopt":{"dialerProxy":"a"}}
-                }
+                ,"settings":{"firewall":[{"action":"allow"}]}}
             ]
         }))
         .await;

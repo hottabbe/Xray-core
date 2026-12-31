@@ -49,7 +49,7 @@ fn vless_server(stream: Value) -> Value {
     incoming["streamSettings"] = stream;
     json!({
         "inbounds": [incoming],
-        "outbounds": [{"protocol": "freedom"}],
+        "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}],
         "policy": {"levels": {"0": {"handshake": 2}}}
     })
 }
@@ -168,7 +168,7 @@ async fn freedom_dials_socks_and_http_inbounds_over_mkcp() {
         let mut http = inbound("mkcp-http", "http");
         http["streamSettings"] = transport.clone();
         let remote = runtime(json!({
-            "inbounds": [socks, http], "outbounds": [{"protocol": "freedom"}]
+            "inbounds": [socks, http], "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]
         }));
         remote.start().await.unwrap();
         let proxies = remote.local_addrs();
@@ -178,7 +178,7 @@ async fn freedom_dials_socks_and_http_inbounds_over_mkcp() {
         })).collect();
         let local = runtime(json!({
             "inbounds": forwards,
-            "outbounds": [{"protocol": "freedom", "streamSettings": transport}]
+            "outbounds": [{"protocol": "freedom", "streamSettings": transport,"settings":{"firewall":[{"action":"allow"}]}}]
         }));
         local.start().await.unwrap();
         let addrs = local.local_addrs();

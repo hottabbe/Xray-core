@@ -26,7 +26,7 @@ fn config() -> Value {
     json!({
         "inbounds": [{"tag":"proxy", "listen":"127.0.0.1", "port":0, "protocol":"http"}],
         "outbounds": [
-            {"tag":"direct","protocol":"freedom","settings":{"domainStrategy":"ForceIPv4"}},
+            {"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}],"domainStrategy":"ForceIPv4"}},
             {"tag":"deny","protocol":"blackhole"}
         ],
     })

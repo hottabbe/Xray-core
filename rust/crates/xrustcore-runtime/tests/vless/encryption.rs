@@ -47,7 +47,7 @@ async fn encrypted_inbound_survives_bad_sessions_and_resumes_for_both_users() {
         let decryption = settings("random", "600s", PRIVATE_KEY);
         let runtime = runtime(json!({
             "inbounds": [encrypted_inbound(&decryption, json!({}))],
-            "outbounds": [{"protocol": "freedom"}],
+            "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}],
             "policy": {"levels": {"0": {"handshake": 1}}}
         }));
         runtime.start().await.unwrap();
@@ -117,7 +117,7 @@ async fn encrypted_inbound_accepts_udp_and_tcp_mux() {
         encrypted["sniffing"] = json!({"enabled":true,"routeOnly":true,"destOverride":["http"]});
         let runtime = runtime(json!({
             "inbounds": [encrypted],
-            "outbounds": [{"tag":"direct","protocol": "freedom"},{"tag":"deny","protocol":"blackhole"}],
+            "outbounds": [{"tag":"direct","protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}},{"tag":"deny","protocol":"blackhole"}],
             "routing":{"rules":[
                 {"domain":["full:mux.test"],"protocol":["http1"],"outboundTag":"direct"},
                 {"network":"tcp","outboundTag":"deny"}
@@ -283,7 +283,7 @@ async fn encrypted_transport_round_trip(network: &str, secure: bool, mode: &str,
     let decryption = settings(mode, "600s", PRIVATE_KEY);
     let remote = runtime(json!({
         "inbounds": [encrypted_inbound(&decryption, server_stream)],
-        "outbounds": [{"protocol": "freedom"}]
+        "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]
     }));
     remote.start().await.unwrap();
     let proxy = remote.local_addrs()[0].addr;
