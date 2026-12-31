@@ -285,13 +285,12 @@ jobs:
 
       - name: Show workflow information
         run: |
-          _NAME=${{ matrix.patch-assetname }}
           if [[ ${GOARCH} == 'arm' ]]; then
-            [ -n "$_NAME" ] || _NAME=$(jq ".[\"$GOOS-$GOARCH$GOARM\"].friendlyName" -r < .github/build/friendly-filenames.json)
+            _NAME=$(jq ".[\"$GOOS-$GOARCH$GOARM\"].friendlyName" -r < .github/build/friendly-filenames.json)
             echo "GOOS: $GOOS, GOARCH: $GOARCH, GOARM: $GOARM, RELEASE_NAME: $_NAME"
           else
             echo "GOARM=''" >> $GITHUB_ENV
-            [ -n "$_NAME" ] || _NAME=$(jq ".[\"$GOOS-$GOARCH\"].friendlyName" -r < .github/build/friendly-filenames.json)
+            _NAME=$(jq ".[\"$GOOS-$GOARCH\"].friendlyName" -r < .github/build/friendly-filenames.json)
             echo "GOOS: $GOOS, GOARCH: $GOARCH, RELEASE_NAME: $_NAME"
           fi
           echo "ASSET_NAME=$_NAME" >> $GITHUB_ENV

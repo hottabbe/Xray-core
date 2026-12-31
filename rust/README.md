@@ -1,66 +1,108 @@
-# XRustCore — Rust workspace
+# XRustCore
 
-На этапе M0 собираются шесть библиотек и бинарник `xrustcore`. CLI показывает
-версию Rust-ядра. Загрузка конфигураций, запуск ядра и протоколы — следующие
-этапы [плана](../AGENTS/RUST_REWRITE_PLAN.md).
+XRustCore — реализация ядра Xray с расширениями Hray на Rust. Версия CLI:
+`xrustcore version`. Для исходного кода XRustCore и его лицензии MPL-2.0
+см. [репозиторий Xray-core](https://github.com/hottabbe/Xray-core) и файл
+`LICENSE`. У собранного архива точная ревизия указана в `BUILD-INFO.txt`.
 
-## Сборка и запуск
+## Установка и миграция
 
-Нужны Rust через `rustup` и системный линкер. Из корня репозитория:
+Выберите архив для своей архитектуры: `linux-gnu` требует совместимой
+glibc; `linux-musl` — статически слинкованный ELF. На старых дистрибутивах
+используйте musl, если системная glibc не удовлетворяет требованиям
+`linux-gnu`. Для TLS, использующего системное хранилище, установите системный
+пакет корневых сертификатов. Проверьте и распакуйте архив из каталога, где
+лежат он и его `SHA256SUMS`:
 
 ```sh
-cd rust
-cargo build --locked --release --workspace
-./target/release/xrustcore --version
-./target/release/xrustcore version
+sha256sum --check SHA256SUMS
+tar -xzf xrustcore-0.1.0-x86_64-unknown-linux-musl.tar.gz
+cd xrustcore-0.1.0-x86_64-unknown-linux-musl
+./xrustcore version
+./xrustcore --help
+./xrustcore run -test -config /etc/xray/config.json
+./xrustcore run -config /etc/xray/config.json
 ```
 
-Обе команды выводят `XRustCore 0.1.0`. Во время разработки можно запускать
-`cargo run -p xrustcore-cli -- version`. `rust-toolchain.toml` выбирает stable
-с `rustfmt` и `clippy`; минимальная версия Rust/Cargo — 1.100 (Edition 2024,
-настройка проверок манифеста Cargo). Лицензия — [MPL-2.0](../LICENSE).
+Для запуска через systemd или панель укажите путь к `xrustcore` в настройках
+сервиса. Если интеграция требует имя `xray`, можно создать локальный
+симлинк рядом с `xrustcore` (`ln -s xrustcore xray`) в отдельном каталоге,
+проверив команды этой интеграции. Архив использует имя `xrustcore`.
+
+Поддерживаются конфиги Xray JSON/JSONC, YAML, TOML и protobuf; начните с
+`run -test` на существующем конфиге, затем проверьте реальный трафик и команды
+управления на отдельном экземпляре. `run -dump` выводит объединённый
+текстовый конфиг и может включать учётные данные. Если используются
+GeoIP/GeoSite, передайте свой каталог с `geoip.dat` и `geosite.dat` через
+`XRAY_LOCATION_ASSET`. Архив не включает geodata, настройки сервиса или
+драйверы. Проверка конфигурации не удостоверяет паритет runtime, поддержку
+всех сочетаний transport/security или совместимость с конкретной панелью.
+Мобильный API libXray и выпуск артефактов для ОС кроме Linux пока не входят
+в эту упаковку. Для Linux TUN требуются `/dev/net/tun` и соответствующие
+права на сетевые операции.
+
+## Сборка и упаковка
+
+Для сборки нужен полный checkout (включая `.proto` из Go-дерева), Rust
+через rustup и системный C-компилятор/линкер. Go и `protoc` для сборки
+XRustCore не требуются. `rust/rust-toolchain.toml` выбирает stable;
+CI собирает с Rust 1.101.0 и отдельно проверяет MSRV 1.100.0.
+
+Из корня репозитория:
+
+```sh
+(cd rust && cargo build --locked --release -p xrustcore-cli --bin xrustcore)
+rust/target/release/xrustcore version
+
+# Скрипту упаковки нужны Python 3, Git, readelf (binutils) и GNU coreutils/tar.
+# Каждый вызов создаёт новый каталог с архивом и SHA256SUMS.
+scripts/package-release.sh x86_64-unknown-linux-gnu /tmp/xrustcore-gnu
+
+# Для musl на Debian/Ubuntu: sudo apt-get install musl-tools
+(cd rust && rustup target add x86_64-unknown-linux-musl)
+scripts/package-release.sh x86_64-unknown-linux-musl /tmp/xrustcore-musl
+```
+
+Для нативного ARM64 используйте `aarch64` вместо `x86_64`; ARM64 пока
+не входит в CI-матрицу. Для сборки ARM64 на x86_64 установите Rust target,
+ARM64 C-компилятор/линкер и sysroot соответствующей libc, например:
+
+```sh
+(cd rust && rustup target add aarch64-unknown-linux-gnu)
+CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+  scripts/package-release.sh aarch64-unknown-linux-gnu /tmp/xrustcore-arm64
+```
+
+Для ARM64 musl замените `gnu`/`GNU` на `musl`/`MUSL` и укажите
+ARM64 musl-компилятор для обеих переменных (`aarch64-linux-musl-gcc`
+в типичном кросс-тулчейне). Для проверки запуска используйте ARM64
+машину или эмулятор с соответствующей libc.
+
+В архиве находятся `xrustcore`, `LICENSE`, этот README, `BUILD-INFO.txt`,
+`THIRD_PARTY_NOTICES` и доступные лицензионные тексты зависимостей/тулчейна
+в `licenses/`. Список пакетов строится по фактической release-сборке CLI,
+включая proc macros и build-зависимости. При распространении предоставьте
+доступ к точным исходникам сборки, включая локально изменённые зависимости,
+и проверьте требования нативных компонентов. Go-бинарник и `xnet/` в архив
+не входят; для таблиц из Go `math/rand` в VMess и Sudoku приложена лицензия
+BSD-3-Clause (`licenses/LICENSE-Go`).
 
 ## Проверки
 
-Все команды ниже выполняются в `rust/`. Для теста `xrustcore-proto` нужен файл
-`../core/configpb/config.proto` из этого репозитория. Go и `protoc` для M0
-не требуются.
-
 ```sh
+cd rust
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-cargo test --locked --workspace --all-targets
-cargo test --locked -p xrustcore-net
-
-# Один раз установите cargo-audit. Для обновления базы RustSec нужна сеть.
-cargo install cargo-audit --locked
-cargo audit
-```
-
-Дополнительные проверки [CI](../.github/workflows/rust.yml) на Linux x86_64:
-
-```sh
-rustup target add x86_64-unknown-linux-musl
-cargo build --locked --release --workspace --target x86_64-unknown-linux-musl
-rustup toolchain install 1.100.0 --profile minimal
+cargo test --locked -p xrustcore-cli
 cargo +1.100.0 check --locked --workspace --all-targets --all-features
+cargo audit --file Cargo.lock  # cargo-audit и актуальная база RustSec
 ```
 
-## Границы крейтов
-
-| Каталог в `crates/` | Что есть в M0 |
-|---|---|
-| `xrustcore-proto` | Имя корневого protobuf-сообщения; место для генерации prost |
-| `xrustcore-buf` | Размер обычного буфера и расчёт количества буферов |
-| `xrustcore-net` | Проверяемое преобразование числа в `Port` |
-| `xrustcore-session` | Ненулевой `SessionId` |
-| `xrustcore-config` | Выбор `ConfigFormat` по расширению |
-| `xrustcore-core` | Версия ядра из метаданных Cargo |
-| `xrustcore-cli` | Бинарник `xrustcore` и проверки вывода и кодов возврата |
-
-Пакеты наследуют настройки и линты из `Cargo.toml`. Для подключения общей
-зависимости добавьте `имя.workspace = true` в `[dependencies]` нужного пакета,
-включите только необходимые features и закоммитьте обновлённый `Cargo.lock`.
-Зарезервированные версии M1 пока не входят в граф сборки.
-См. [ADR D-0005–D-0007](../AGENTS/DECISIONS.md) и
-[архитектуру](../AGENTS/RUST_DESIGN.md).
+В [XRustCore CI](../.github/workflows/rust.yml) также запускаются тесты
+workspace и формируются Linux-архивы с проверкой SHA-256 и запуском CLI из
+архива. Ручной запуск с `oracle: true` собирает Go Xray+Hray из того же
+checkout, сверяет golden-файлы и сравнивает release CLI с Go на корпусе
+`run -test` и `run -dump`. См. [Go-оракул](../tools/oracle/README.md) для
+локального воспроизведения. Артефакты CI доступны для скачивания из
+успешного запуска workflow; публикация GitHub Release не автоматизирована.

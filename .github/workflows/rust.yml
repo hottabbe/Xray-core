@@ -6,49 +6,181 @@ on:
       - "rust/**"
       - "**/*.proto"
       - "!xnet/**"
+      - "testdata/**"
+      - "scripts/package-release.sh"
+      - "scripts/release-notices.py"
+      - "LICENSE"
       - ".github/workflows/rust.yml"
   pull_request:
     paths:
       - "rust/**"
       - "**/*.proto"
       - "!xnet/**"
+      - "testdata/**"
+      - "scripts/package-release.sh"
+      - "scripts/release-notices.py"
+      - "LICENSE"
       - ".github/workflows/rust.yml"
+  workflow_dispatch:
+    inputs:
+      oracle:
+        description: "Run Go Xray+Hray golden and live CLI compatibility checks"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+concurrency:
+  group: xrustcore-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  # Override the workspace's rolling stable selection for CI.
+  RUSTUP_TOOLCHAIN: "1.101.0"
+
 defaults:
   run:
+    shell: bash
     working-directory: rust
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.101.0
         with:
           components: rustfmt, clippy
-          targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "rust -> target"
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Lint
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Test
-        run: cargo test --locked --workspace --all-targets
-      - name: Build release (glibc)
-        run: cargo build --locked --release --workspace
-      - name: Build release (musl)
-        run: cargo build --locked --release --workspace --target x86_64-unknown-linux-musl
-      - name: Check minimum supported Rust version
         env:
-          MSRV: "1.100.0"
+          RUST_TEST_THREADS: "2"
+        run: cargo test --locked --workspace --all-targets
+
+  msrv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      RUSTUP_TOOLCHAIN: "1.100.0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - run: cargo check --locked --workspace --all-targets --all-features
+
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit@0.23.0
+      - run: cargo audit --file Cargo.lock
+
+  package:
+    name: Package ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-linux-gnu, x86_64-unknown-linux-musl]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install musl C compiler (ring)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
         run: |
-          rustup toolchain install "$MSRV" --profile minimal --no-self-update
-          cargo +"$MSRV" check --locked --workspace --all-targets --all-features
-      - uses: taiki-e/install-action@cargo-audit
-      - name: Audit Cargo.lock
-        run: cargo audit
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+      - uses: dtolnay/rust-toolchain@1.101.0
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+          workspaces: "rust -> target"
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: Build release archive
+        env:
+          TARGET: ${{ matrix.target }}
+        run: ../scripts/package-release.sh "$TARGET" "$RUNNER_TEMP/package"
+      - name: Verify archive and smoke-test its CLI
+        run: |
+          cd "$RUNNER_TEMP/package"
+          sha256sum --check SHA256SUMS
+          tar -xzf xrustcore-*.tar.gz
+          cli=(xrustcore-*/xrustcore)
+          "./${cli[0]}" version
+          "./${cli[0]}" --help
+          "./${cli[0]}" run -test -config "$GITHUB_WORKSPACE/testdata/configs/local-proxies.yaml"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: xrustcore-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/package/*.tar.gz
+            ${{ runner.temp }}/package/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+
+  oracle:
+    if: github.event_name == 'workflow_dispatch' && inputs.oracle
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CGO_ENABLED: "0"
+      GOFLAGS: -mod=readonly
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.3"
+          cache-dependency-path: |
+            go.sum
+            xnet/go.sum
+            tools/oracle/go.sum
+      - uses: actions/download-artifact@v8
+        with:
+          name: xrustcore-x86_64-unknown-linux-gnu
+          path: ${{ runner.temp }}/package
+      - name: Build Go reference and verify goldens
+        run: |
+          go build -trimpath -buildvcs=false -o "$RUNNER_TEMP/xray-hray" ./main
+          go -C tools/oracle test ./...
+          go -C tools/oracle run ./cmd/xray-oracle verify -xray "$RUNNER_TEMP/xray-hray"
+      - name: Compare release CLI against Go
+        run: |
+          cd "$RUNNER_TEMP/package"
+          sha256sum --check SHA256SUMS
+          tar -xzf xrustcore-*.tar.gz
+          cli=(xrustcore-*/xrustcore)
+          TMPDIR="$RUNNER_TEMP" "$GITHUB_WORKSPACE/scripts/diff-compat.sh" \
+            "$RUNNER_TEMP/xray-hray" "./${cli[0]}"
