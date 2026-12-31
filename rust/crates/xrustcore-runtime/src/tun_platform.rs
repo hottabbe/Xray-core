@@ -359,7 +359,7 @@ pub(crate) fn verify_dns_routing(
 mod tests {
     use std::{
         sync::{
-            Mutex,
+            Arc, Mutex,
             atomic::{AtomicUsize, Ordering},
         },
         time::Duration,
@@ -422,6 +422,8 @@ mod tests {
             outbound("dns", dns_outbound(env)),
             outbound("block", OutboundHandler::Blackhole),
         ];
+        let dns = Arc::new(DnsClient::new(DnsClientConfig::default()).unwrap());
+        let logger = Arc::new(crate::log::RuntimeLogger::new(None).unwrap());
         let routing = RoutingState::new(
             Some(router::Config {
                 rule: rules,
@@ -430,9 +432,10 @@ mod tests {
             outbounds,
             Vec::new(),
             env,
+            dns.clone(),
+            logger,
         )
         .unwrap();
-        let dns = DnsClient::new(DnsClientConfig::default()).unwrap();
         Dispatcher::new(
             Arc::new(routing),
             dns,

@@ -871,16 +871,13 @@ impl RoutingBackend for Routing {
     }
 
     async fn add_rule(&self, config: app::router::Config, append: bool) -> ApiResult<()> {
-        if !config.script.is_empty() {
-            return Err(Status::invalid_argument("unsupported routing script"));
-        }
         self.update_rules(move |current, overrides| {
             if !append {
                 current.rule.clear();
                 current.balancing_rule.clear();
                 overrides.clear();
             }
-            // Go reloads the rules and balancers without changing the domain strategy.
+            // Go reloads rules and balancers without changing the domain strategy or script.
             current.rule.extend(config.rule);
             current.balancing_rule.extend(config.balancing_rule);
         })
@@ -937,27 +934,43 @@ impl RoutingBackend for Routing {
             Address::Domain(context.target_domain.clone()),
             context.target_port,
         );
-        let content = Content {
+        let mut content = Content {
             protocol: context.protocol.clone(),
             ..Default::default()
         };
+        for (key, value) in &context.attributes {
+            content.attributes.insert(key.clone(), value.clone());
+        }
         let no_match = || Status::not_found("no matching route");
         let table = self.dispatcher.routing.snapshot();
+        let route_context = RouteContext {
+            inbound: Some(&inbound),
+            user: Some(&context.user),
+            target: Some(&target),
+            resolved_target_ips: (!ips.is_empty()).then_some(&ips),
+            content: Some(&content),
+            ..Default::default()
+        };
+        if let Some(script) = table.script.as_ref() {
+            let mut input = crate::routing::script_input(&route_context);
+            // Unlike the static matcher, Lua distinguishes NetworkUnknown from NetworkUNIX.
+            input.network = context.network;
+            let router = table.compiled.as_ref().map(|(router, _)| router);
+            let health = self.dispatcher.health();
+            match script.pick_route(input, router, health.as_ref()).await {
+                Ok(Some(route)) => {
+                    context.outbound_tag = route.outbound_tag;
+                    context.outbound_group_tags = Vec::new();
+                    return Ok(context);
+                }
+                Ok(None) => return Err(no_match()),
+                Err(error) => {
+                    return Err(Status::invalid_argument(error.to_string()));
+                }
+            }
+        }
         let router = table.compiled.as_ref().ok_or_else(no_match)?;
-        let route = self
-            .dispatcher
-            .match_route(
-                router,
-                RouteContext {
-                    inbound: Some(&inbound),
-                    user: Some(&context.user),
-                    target: Some(&target),
-                    resolved_target_ips: (!ips.is_empty()).then_some(&ips),
-                    content: Some(&content),
-                    ..Default::default()
-                },
-            )
-            .await;
+        let route = self.dispatcher.match_route(router, route_context).await;
         if route.used_default {
             return Err(no_match());
         }

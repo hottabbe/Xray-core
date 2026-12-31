@@ -27,6 +27,7 @@ members = [
     "crates/xrustcore-bench",
     "crates/xrustcore-libxray",
     "crates/xrustcore-libxray-ffi",
+    "crates/xrustcore-lua",
 ]
 
 [workspace.package]
@@ -45,6 +46,7 @@ xrustcore-core = { path = "crates/xrustcore-core" }
 xrustcore-dns = { path = "crates/xrustcore-dns" }
 xrustcore-geodata = { path = "crates/xrustcore-geodata" }
 xrustcore-libxray = { path = "crates/xrustcore-libxray" }
+xrustcore-lua = { path = "crates/xrustcore-lua" }
 xrustcore-mux = { path = "crates/xrustcore-mux" }
 xrustcore-net = { path = "crates/xrustcore-net" }
 xrustcore-proto = { path = "crates/xrustcore-proto" }
@@ -93,6 +95,7 @@ hyper = { version = "1", default-features = false }
 hyper-util = { version = "0.1", default-features = false }
 idna = "1"
 md-5 = { version = "0.11", default-features = false }
+mlua = { version = "0.11", features = ["lua51", "send", "vendored"] }
 ml-dsa = { version = "=0.1.3", default-features = false, features = ["alloc", "zeroize"] }
 ml-kem = { version = "=0.3.8", features = ["zeroize"] }
 nix = { version = "0.32", default-features = false }

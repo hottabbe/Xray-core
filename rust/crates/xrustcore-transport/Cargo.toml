@@ -55,6 +55,7 @@ x509-parser.workspace = true
 xrustcore-core.workspace = true
 xrustcore-dns.workspace = true
 xrustcore-geodata.workspace = true
+xrustcore-lua.workspace = true
 xrustcore-net.workspace = true
 xrustcore-proto.workspace = true
 xrustcore-session.workspace = true

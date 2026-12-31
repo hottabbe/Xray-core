@@ -1,5 +1,8 @@
 //! Configuration-driven TCP and UDP proxy runtime.
 
+// Proving Send for observatory probes traverses loopback routing and the full DNS stack.
+#![recursion_limit = "256"]
+
 mod config;
 mod dispatch;
 mod dns;
@@ -192,6 +195,7 @@ impl Runtime {
 
     /// Open all configured listeners before starting the proxy accept loops.
     pub async fn start(&self) -> Result<(), RuntimeError> {
+        self.dispatcher.start_scripts()?;
         self.instance.start().await?;
         Ok(())
     }

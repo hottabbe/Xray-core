@@ -26,6 +26,7 @@ toml = { workspace = true, features = ["preserve_order"] }
 url.workspace = true
 webpki-roots.workspace = true
 xrustcore-core.workspace = true
+xrustcore-lua.workspace = true
 xrustcore-proto.workspace = true
 xrustcore-util.workspace = true
 xrustcore-wireguard.workspace = true

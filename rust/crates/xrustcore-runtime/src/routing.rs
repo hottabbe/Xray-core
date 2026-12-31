@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     io,
     net::IpAddr,
     sync::{
@@ -41,8 +41,8 @@ use xrustcore_proto::{
 use xrustcore_proxy::AsyncStream;
 use xrustcore_proxy::{BoxStream, Connector, DirectConnector};
 use xrustcore_router::{
-    BalancerConfig, Conditions, LeastLoadConfig, RouteContext, Router, RouterConfig, RuleConfig,
-    Strategy, StrategyCost,
+    BalancerConfig, Conditions, HealthSnapshot, LeastLoadConfig, RouteContext, Router,
+    RouterConfig, RuleConfig, Strategy, StrategyCost,
 };
 use xrustcore_session::CancellationToken;
 #[cfg(unix)]
@@ -53,10 +53,19 @@ use xrustcore_transport::{
 };
 use xrustcore_util::PlatformEnv;
 
+use xrustcore_dns::DnsClient;
+use xrustcore_lua::{
+    LuaError, Module, NativeError, Pool, Program, StateSetup,
+    geodata::GeodataService,
+    mlua::{self, MetaMethod, MultiValue, UserData, UserDataMethods, Value, Variadic},
+    push_error, push_ip_list, read_error, read_optional_string, wrap_function,
+};
+
 use crate::{
     RuntimeError, SettingsResult,
     config::parse_ip,
     dispatch::Outbound,
+    dns::{LuaCallContext, dns_module},
     geo::{GeoAssets, ip_file, site_file},
     log::RuntimeLogger,
 };
@@ -65,6 +74,7 @@ use crate::{
 pub(crate) struct RouteTable {
     pub(crate) config: Option<router::Config>,
     pub(crate) compiled: Option<(Router, DomainStrategy)>,
+    pub(crate) script: Option<Arc<RouterScriptEngine>>,
     pub(crate) outbounds: Vec<Arc<Outbound>>,
     pub(crate) configs: Vec<OutboundHandlerConfig>,
     pub(crate) default: Option<Arc<Outbound>>,
@@ -139,6 +149,7 @@ impl RouteTable {
         Self {
             config: self.config.clone(),
             outbounds: self.outbounds.clone(),
+            script: self.script.clone(),
             configs: self.configs.clone(),
             default: self.default.clone(),
             overrides: self.overrides.clone(),
@@ -182,7 +193,15 @@ impl RoutingState {
         outbounds: Vec<Outbound>,
         configs: Vec<OutboundHandlerConfig>,
         env: &PlatformEnv,
+        dns: Arc<DnsClient>,
+        logger: Arc<RuntimeLogger>,
     ) -> Result<Self, RuntimeError> {
+        let script = match config.as_ref() {
+            Some(config) if !config.script.is_empty() => {
+                Some(RouterScriptEngine::new(&config.script, env, dns, logger)?)
+            }
+            _ => None,
+        };
         let outbounds: Vec<_> = outbounds.into_iter().map(Arc::new).collect();
         let mut table = RouteTable {
             config,
@@ -191,6 +210,7 @@ impl RoutingState {
             configs,
             tags: HashMap::new(),
             compiled: None,
+            script,
             overrides: HashMap::new(),
             webhooks: Vec::new(),
         };
@@ -208,6 +228,14 @@ impl RoutingState {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    pub(crate) fn start_script(&self) -> Result<(), String> {
+        let table = self.snapshot();
+        if let Some(script) = &table.script {
+            script.start()?;
+        }
+        Ok(())
     }
 
     pub(crate) fn update_rules(
@@ -1214,6 +1242,476 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
+const ROUTER_SCRIPT_TIMEOUT: Duration = Duration::from_secs(6);
+
+fn goos() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        std::env::consts::OS
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ScriptRoute {
+    pub(crate) outbound_tag: String,
+    pub(crate) rule_tag: String,
+}
+
+pub(crate) struct ScriptInput {
+    inbound_tag: String,
+    source_port: u16,
+    target_port: u16,
+    local_port: u16,
+    target_domain: String,
+    pub(crate) network: i32,
+    protocol: String,
+    user: String,
+    vless_route: u16,
+    skip_dns_resolve: bool,
+    source_ips: Option<Vec<IpAddr>>,
+    target_ips: Option<Vec<IpAddr>>,
+    local_ips: Option<Vec<IpAddr>>,
+    attributes: Arc<BTreeMap<String, String>>,
+    original_target: Option<xrustcore_net::Destination>,
+}
+
+fn destination_ips(destination: Option<&xrustcore_net::Destination>) -> Option<Vec<IpAddr>> {
+    let destination = destination?;
+    match &destination.address {
+        xrustcore_net::Address::Ipv4(ip) => Some(vec![(*ip).into()]),
+        xrustcore_net::Address::Ipv6(ip) => Some(vec![(*ip).into()]),
+        _ => None,
+    }
+}
+
+pub(crate) fn script_input(context: &RouteContext<'_>) -> ScriptInput {
+    let inbound = context.inbound;
+    let source_ips = destination_ips(inbound.and_then(|inbound| inbound.source.as_ref()));
+    let local_ips = destination_ips(inbound.and_then(|inbound| inbound.local.as_ref()));
+    let target_ips = context
+        .resolved_target_ips
+        .map(<[IpAddr]>::to_vec)
+        .or_else(|| destination_ips(context.dial_target()));
+    let network = match context.network() {
+        Some(xrustcore_net::Network::Tcp) => 2,
+        Some(xrustcore_net::Network::Udp) => 3,
+        Some(xrustcore_net::Network::Unix) => 4,
+        None => 0,
+    };
+    let attributes = context
+        .content
+        .into_iter()
+        .flat_map(|content| content.attributes.iter::<String>())
+        .map(|(key, value)| (key.to_owned(), value.clone()))
+        .collect();
+    ScriptInput {
+        inbound_tag: inbound.map_or_else(String::new, |inbound| inbound.tag.clone()),
+        source_port: inbound
+            .and_then(|inbound| inbound.source.as_ref())
+            .map_or(0, |source| source.port.get()),
+        target_port: context.dial_target().map_or(0, |target| target.port.get()),
+        local_port: inbound
+            .and_then(|inbound| inbound.local.as_ref())
+            .map_or(0, |local| local.port.get()),
+        target_domain: context.domain().unwrap_or_default().to_lowercase(),
+        network,
+        protocol: context.protocol().unwrap_or_default().to_owned(),
+        user: context.user.unwrap_or_default().to_owned(),
+        vless_route: inbound
+            .and_then(|inbound| inbound.vless_route)
+            .map_or(0, |port| port.get()),
+        skip_dns_resolve: context
+            .content
+            .is_some_and(|content| content.skip_dns_resolve),
+        source_ips,
+        target_ips,
+        local_ips,
+        attributes: Arc::new(attributes),
+        original_target: context
+            .outbound
+            .and_then(|outbound| outbound.original_target.clone()),
+    }
+}
+
+struct AttributesUserData(Arc<BTreeMap<String, String>>);
+
+impl UserData for AttributesUserData {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::Index, |lua, this, key: Value| {
+            let Value::String(key) = key else {
+                return Ok(Value::Nil);
+            };
+            match this.0.get(key.to_str()?.as_ref()) {
+                Some(value) => Ok(Value::String(lua.create_string(value)?)),
+                None => Ok(Value::Nil),
+            }
+        });
+    }
+}
+
+struct RouteContextUserData(Arc<ScriptInput>);
+
+impl UserData for RouteContextUserData {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("GetSourceIPs", |lua, this, _: Variadic<Value>| {
+            push_ip_list(lua, this.0.source_ips.as_deref())
+        });
+        methods.add_method("GetTargetIPs", |lua, this, _: Variadic<Value>| {
+            push_ip_list(lua, this.0.target_ips.as_deref())
+        });
+        methods.add_method("GetLocalIPs", |lua, this, _: Variadic<Value>| {
+            push_ip_list(lua, this.0.local_ips.as_deref())
+        });
+        methods.add_method("GetAttributes", |lua, this, _: Variadic<Value>| {
+            Ok(Value::UserData(lua.create_userdata(AttributesUserData(
+                this.0.attributes.clone(),
+            ))?))
+        });
+        methods.add_meta_method(MetaMethod::Index, |_, _, _: Value| Ok(Value::Nil));
+    }
+}
+
+struct RouterCallData {
+    router: Option<Router>,
+    health: Option<HealthSnapshot>,
+}
+
+fn push_process_error(lua: &mlua::Lua, error: Option<NativeError>) -> mlua::Result<MultiValue> {
+    Ok(MultiValue::from_vec(vec![
+        Value::Integer(0),
+        Value::String(lua.create_string("")?),
+        Value::String(lua.create_string("")?),
+        push_error(lua, error)?,
+    ]))
+}
+
+pub(crate) fn router_module() -> Module {
+    Module::new("xray.router", |lua| {
+        let module = lua.create_table()?;
+        module.set("NetworkUnknown", 0)?;
+        module.set("NetworkTCP", 2)?;
+        module.set("NetworkUDP", 3)?;
+        module.set("NetworkUNIX", 4)?;
+        module.set("LocalOS", goos())?;
+
+        let pick_outbound = wrap_function(
+            lua,
+            lua.create_function(|lua, args: Variadic<Value>| {
+                let tag = match args.first() {
+                    Some(Value::String(tag)) => tag.to_str()?.to_owned(),
+                    _ => {
+                        return Err(mlua::Error::runtime(
+                            "bad argument #1 to 'PickOutbound' (balancer tag must be a string)",
+                        ));
+                    }
+                };
+                enum Picked {
+                    Tag(String),
+                    Missing,
+                    Failed(&'static str),
+                }
+                let picked = {
+                    let data = lua.app_data_ref::<RouterCallData>().ok_or_else(|| {
+                        mlua::Error::runtime("PickOutbound requires an active route lookup")
+                    })?;
+                    match data.router.as_ref() {
+                        None => Picked::Missing,
+                        Some(router) => match router.balancer(&tag) {
+                            None => Picked::Missing,
+                            Some(balancer) => {
+                                if let Some(target) = router
+                                    .override_target(&tag)
+                                    .filter(|target| !target.is_empty())
+                                {
+                                    Picked::Tag(target.to_owned())
+                                } else {
+                                    match balancer.pick(data.health.as_ref()) {
+                                        Some(target) => Picked::Tag(target.to_owned()),
+                                        None => {
+                                            Picked::Failed("balancing strategy returns empty tag")
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    }
+                };
+                match picked {
+                    Picked::Tag(tag) => Ok(MultiValue::from_vec(vec![
+                        Value::String(lua.create_string(&tag)?),
+                        Value::Nil,
+                    ])),
+                    Picked::Missing => {
+                        let error = push_error(
+                            lua,
+                            Some(NativeError::message(format!("balancer {tag} not found"))),
+                        )?;
+                        Ok(MultiValue::from_vec(vec![Value::Nil, error]))
+                    }
+                    Picked::Failed(message) => {
+                        let error = push_error(lua, Some(NativeError::message(message)))?;
+                        Ok(MultiValue::from_vec(vec![
+                            Value::String(lua.create_string("")?),
+                            error,
+                        ]))
+                    }
+                }
+            })?,
+        )?;
+        module.set("PickOutbound", pick_outbound)?;
+
+        let find_process = wrap_function(
+            lua,
+            lua.create_function(|lua, args: Variadic<Value>| {
+                let context = match args.first() {
+                    Some(Value::UserData(userdata)) => {
+                        match userdata.borrow::<RouteContextUserData>() {
+                            Ok(context) => context.0.clone(),
+                            Err(_) => {
+                                return Err(mlua::Error::runtime(
+                                    "bad argument #1 to 'FindProcess' (routing context expected)",
+                                ));
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(mlua::Error::runtime(
+                            "bad argument #1 to 'FindProcess' (routing context expected)",
+                        ));
+                    }
+                };
+                let source_ips = context.source_ips.as_deref().unwrap_or(&[]);
+                if source_ips.is_empty() {
+                    return push_process_error(
+                        lua,
+                        Some(NativeError::message("process lookup requires a source IP")),
+                    );
+                }
+                let network = match context.network {
+                    2 => "tcp",
+                    3 => "udp",
+                    _ => {
+                        return push_process_error(
+                            lua,
+                            Some(NativeError::message("process lookup requires TCP or UDP")),
+                        );
+                    }
+                };
+                let (target_ip, target_port) = match context.original_target.as_ref() {
+                    Some(destination) => match &destination.address {
+                        xrustcore_net::Address::Ipv4(ip) => {
+                            (ip.to_string(), destination.port.get())
+                        }
+                        xrustcore_net::Address::Ipv6(ip) => {
+                            (ip.to_string(), destination.port.get())
+                        }
+                        _ => (String::new(), 0),
+                    },
+                    None => (String::new(), 0),
+                };
+                let source = source_ips[0].to_string();
+                match xrustcore_net::find_process(
+                    network,
+                    &source,
+                    context.source_port,
+                    &target_ip,
+                    target_port,
+                ) {
+                    Ok(info) => Ok(MultiValue::from_vec(vec![
+                        Value::Integer(i64::from(info.pid)),
+                        Value::String(lua.create_string(&info.name)?),
+                        Value::String(lua.create_string(&info.path)?),
+                        Value::Nil,
+                    ])),
+                    Err(error) => push_process_error(lua, Some(NativeError::new(error))),
+                }
+            })?,
+        )?;
+        module.set("FindProcess", find_process)?;
+        Ok(Value::Table(module))
+    })
+}
+
+enum RouteRead {
+    Route(ScriptRoute),
+    NoMatch,
+    Error(NativeError),
+}
+
+fn read_route_result(outbound: &Value, rule: &Value, error: &Value) -> RouteRead {
+    let parsed_error = match read_error(error, "routing script error must be an error or string") {
+        Ok(error) => error,
+        Err(error) => return RouteRead::Error(NativeError::message(error.to_string())),
+    };
+    if let Some(error) = parsed_error {
+        return RouteRead::Error(error);
+    }
+    let outbound = match read_optional_string(
+        outbound,
+        "routing script outboundTag must be a string or nil",
+    ) {
+        Ok(outbound) => outbound,
+        Err(error) => return RouteRead::Error(NativeError::message(error.to_string())),
+    };
+    if outbound.is_empty() {
+        return RouteRead::NoMatch;
+    }
+    let rule = match read_optional_string(rule, "routing script ruleTag must be a string") {
+        Ok(rule) => rule,
+        Err(error) => return RouteRead::Error(NativeError::message(error.to_string())),
+    };
+    RouteRead::Route(ScriptRoute {
+        outbound_tag: outbound,
+        rule_tag: rule,
+    })
+}
+
+pub(crate) struct RouterScriptEngine {
+    program: Program,
+    setup: StateSetup,
+    pool: Mutex<Option<Arc<Pool>>>,
+}
+
+impl RouterScriptEngine {
+    fn new(
+        script: &str,
+        env: &PlatformEnv,
+        dns: Arc<DnsClient>,
+        logger: Arc<RuntimeLogger>,
+    ) -> Result<Arc<Self>, RuntimeError> {
+        let program = Program::compile(script, env).map_err(|error| {
+            RuntimeError::Config(format!(
+                "routing: failed to prepare routing script: {error}"
+            ))
+        })?;
+        let geodata = Arc::new(GeodataService::new(env));
+        let setup = StateSetup::new()
+            .module(xrustcore_lua::geodata::module(geodata))
+            .module(xrustcore_lua::log::module(crate::dns::lua_logger(logger)))
+            .module(dns_module(dns.core(), Some(dns)))
+            .module(router_module())
+            .validate(|lua| {
+                let value: Value = lua.globals().get("HandleRoute")?;
+                if !matches!(value, Value::Function(_)) {
+                    return Err(LuaError::message(
+                        "routing script must define HandleRoute(...)",
+                    ));
+                }
+                Ok(())
+            });
+        Ok(Arc::new(Self {
+            program,
+            setup,
+            pool: Mutex::new(None),
+        }))
+    }
+
+    fn ensure_pool(&self) -> Result<Arc<Pool>, LuaError> {
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pool) = guard.as_ref() {
+            return Ok(pool.clone());
+        }
+        let factory = self
+            .program
+            .new_state_factory(ROUTER_SCRIPT_TIMEOUT * 20, self.setup.clone());
+        let pool = Arc::new(Pool::new(ROUTER_SCRIPT_TIMEOUT, factory)?);
+        *guard = Some(pool.clone());
+        Ok(pool)
+    }
+
+    fn start(&self) -> Result<(), String> {
+        self.ensure_pool()
+            .map(|_| ())
+            .map_err(|error| format!("failed to initialize routing script: {error}"))
+    }
+
+    pub(crate) async fn pick_route(
+        &self,
+        input: ScriptInput,
+        router: Option<&Router>,
+        health: Option<&HealthSnapshot>,
+    ) -> Result<Option<ScriptRoute>, NativeError> {
+        let pool = self
+            .ensure_pool()
+            .map_err(|error| NativeError::message(error.to_string()))?;
+        let handle = tokio::runtime::Handle::try_current()
+            .map_err(|_| NativeError::message("routing script requires a Tokio runtime"))?;
+        let cancel = CancellationToken::new();
+        let guard = CancelScriptOnDrop(cancel.clone());
+        let timeout = pool.timeout();
+        let router = router.cloned();
+        let health = health.cloned();
+        let result = tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + timeout;
+            let call = LuaCallContext {
+                handle,
+                deadline,
+                cancel: cancel.clone(),
+                pool_cancel: pool.pool_cancel(),
+            };
+            let mut outcome: Option<RouteRead> = None;
+            let work = pool.with_state(None, &cancel, |lua| {
+                lua.set_app_data(call.clone());
+                lua.set_app_data(RouterCallData {
+                    router: router.clone(),
+                    health: health.clone(),
+                });
+                let input = Arc::new(input);
+                let context = lua.create_userdata(RouteContextUserData(input.clone()))?;
+                let value: Value = lua.globals().get("HandleRoute")?;
+                let Value::Function(function) = value else {
+                    return Err(LuaError::message(
+                        "routing script must define HandleRoute(...)",
+                    ));
+                };
+                let args = MultiValue::from_vec(vec![
+                    Value::UserData(context),
+                    Value::String(lua.create_string(&input.inbound_tag)?),
+                    Value::Integer(i64::from(input.source_port)),
+                    Value::Integer(i64::from(input.target_port)),
+                    Value::Integer(i64::from(input.local_port)),
+                    Value::String(lua.create_string(&input.target_domain)?),
+                    Value::Integer(i64::from(input.network)),
+                    Value::String(lua.create_string(&input.protocol)?),
+                    Value::String(lua.create_string(&input.user)?),
+                    Value::Integer(i64::from(input.vless_route)),
+                    Value::Boolean(input.skip_dns_resolve),
+                ]);
+                let values: MultiValue = function.call(args)?;
+                let mut values: Vec<Value> = values.into_iter().collect();
+                while values.len() < 3 {
+                    values.push(Value::Nil);
+                }
+                values.truncate(3);
+                outcome = Some(read_route_result(&values[0], &values[1], &values[2]));
+                Ok(())
+            });
+            match work {
+                Err(error) => Err(NativeError::message(error.to_string())),
+                Ok(()) => match outcome {
+                    Some(RouteRead::Route(route)) => Ok(Some(route)),
+                    Some(RouteRead::NoMatch) => Ok(None),
+                    Some(RouteRead::Error(error)) => Err(error),
+                    None => Err(NativeError::message("routing script produced no result")),
+                },
+            }
+        })
+        .await
+        .map_err(|error| NativeError::message(format!("routing script task failed: {error}")))?;
+        drop(guard);
+        result
+    }
+}
+
+struct CancelScriptOnDrop(CancellationToken);
+
+impl Drop for CancelScriptOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 fn compile(
     config: router::Config,
     mut tags: Vec<String>,
@@ -1221,11 +1719,9 @@ fn compile(
     mut geo: GeoAssets<'_>,
 ) -> Result<Option<(Router, DomainStrategy)>, RuntimeError> {
     let result = (|| -> SettingsResult<Option<(Router, DomainStrategy)>> {
-        if !config.script.is_empty() {
-            return Err("unsupported routing script".into());
-        }
+        let scripted = !config.script.is_empty();
         let strategy = DomainStrategy::try_from(config.domain_strategy)?;
-        if config.rule.is_empty() && config.balancing_rule.is_empty() {
+        if config.rule.is_empty() && config.balancing_rule.is_empty() && !scripted {
             return Ok(None);
         }
         let mut rule_tags = std::collections::HashSet::new();

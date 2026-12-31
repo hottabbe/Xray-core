@@ -212,14 +212,16 @@ impl RuntimeConfig {
             });
         }
         let dns_dispatch = Arc::new(dns::DnsDispatch::default());
-        let dns = scoped("application", "xray.app.dns.Config", || {
+        let dns = Arc::new(scoped("application", "xray.app.dns.Config", || {
             dns::build(
                 apps.dns.unwrap_or_default(),
                 &mut geo,
                 apps.fake_dns.as_ref(),
                 dns_dispatch.clone(),
+                env,
+                log.clone(),
             )
-        })?;
+        })?);
         let observatories = apps
             .observatories
             .into_iter()
@@ -230,6 +232,8 @@ impl RuntimeConfig {
             outbounds,
             outbound_configs,
             env,
+            dns.clone(),
+            log.clone(),
         )?);
         let observations = observatories.first().map(|app| app.observations.clone());
         let xudp_base_key = crate::vless_udp::xudp_base_key(env)

@@ -15,7 +15,10 @@ use std::io;
 use thiserror::Error;
 use xrustcore_net::SocketError;
 
-pub use client::{DnsClient, DnsClientConfig, DomainStrategy, HostMapping, HostValue, NameServer};
+pub use client::{
+    DnsClient, DnsClientConfig, DnsCore, DnsScript, DomainStrategy, HostMapping, HostValue,
+    NameServer,
+};
 pub use fakedns::{FakeDnsEngine, FakeDnsError, FakeDnsHolder, FakeDnsPool, FakeDnsPoolConfig};
 pub use routes::check_routes;
 pub use tcp_pool::TcpPoolConfig;
@@ -73,4 +76,6 @@ pub enum DnsError {
     Socket(#[from] SocketError),
     #[error("DNS I/O error: {0}")]
     Io(#[from] io::Error),
+    #[error("{0}")]
+    Script(String),
 }

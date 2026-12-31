@@ -630,6 +630,39 @@ async fn udp_gecko_long_and_short_headers_roundtrip() {
 }
 
 #[tokio::test]
+async fn udp_noise_script_uses_finalmask_platform_env() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("burst.lua"),
+        r#"function HandleNoise(plan) plan:Add("burst") end"#,
+    )
+    .unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mask = TypedMessage::pack(&noise::Config {
+        script: "burst.lua".into(),
+        ..Default::default()
+    });
+    let mut ctx = dial(true, socket.local_addr().unwrap(), vec![mask]);
+    Arc::get_mut(&mut ctx.stream_config)
+        .unwrap()
+        .finalmask
+        .platform_env = Some(PlatformEnv::from_iter([(
+        "XRAY_LOCATION_CONFDIR",
+        dir.path(),
+    )]));
+    let client = raw::dial_udp(ctx).await.unwrap();
+    client.send(b"payload").await.unwrap();
+    let mut buf = [0; 16];
+    for expected in [b"burst".as_slice(), b"payload"] {
+        let (n, _) = timeout(LIMIT, socket.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], expected);
+    }
+}
+
+#[tokio::test]
 async fn udp_filter_geoip_uses_platform_env() {
     use prost::Message as _;
 

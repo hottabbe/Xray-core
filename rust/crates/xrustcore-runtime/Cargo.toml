@@ -20,6 +20,7 @@ socket2 = { workspace = true, features = ["all"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-stream = { workspace = true, features = ["net"] }
+tokio-util.workspace = true
 xrustcore-api.workspace = true
 xrustcore-apps.workspace = true
 xrustcore-buf.workspace = true
@@ -27,6 +28,7 @@ xrustcore-config.workspace = true
 xrustcore-core.workspace = true
 xrustcore-dns.workspace = true
 xrustcore-geodata.workspace = true
+xrustcore-lua.workspace = true
 xrustcore-mux.workspace = true
 xrustcore-net.workspace = true
 xrustcore-proto.workspace = true

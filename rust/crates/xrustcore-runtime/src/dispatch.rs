@@ -72,6 +72,7 @@ use xrustcore_transport::{
 };
 
 use crate::{
+    RuntimeError,
     dns::is_upstream_query,
     dns_outbound::DnsOutbound,
     fakedns::UnmappedFakeUdp,
@@ -1264,7 +1265,7 @@ pub(crate) struct Dispatcher {
     pub(crate) routing: Arc<RoutingState>,
     pub(crate) events: broadcast::Sender<RoutingContext>,
     pub(crate) user_stats: UserStats,
-    pub(crate) dns: DnsClient,
+    pub(crate) dns: Arc<DnsClient>,
     pub(crate) fake_dns: Option<Arc<FakeDnsHolder>>,
     dial_timeout: Duration,
     fast_dial: bool,
@@ -1278,7 +1279,7 @@ pub(crate) struct Dispatcher {
 impl Dispatcher {
     pub(crate) fn new(
         routing: Arc<RoutingState>,
-        dns: DnsClient,
+        dns: Arc<DnsClient>,
         fake_dns: Option<Arc<FakeDnsHolder>>,
         env: &xrustcore_util::PlatformEnv,
         observations: Option<Arc<ObservationStore>>,
@@ -1362,6 +1363,14 @@ impl Dispatcher {
         })
     }
 
+    pub(crate) fn start_scripts(&self) -> Result<(), RuntimeError> {
+        self.dns
+            .start_script()
+            .map_err(|error| RuntimeError::Config(error.to_string()))?;
+        self.routing.start_script().map_err(RuntimeError::Config)?;
+        Ok(())
+    }
+
     async fn select(
         &self,
         mut context: RouteContext<'_>,
@@ -1371,7 +1380,19 @@ impl Dispatcher {
         context.user_level = (user_level & 0xffff) as u16;
         let table = self.routing.snapshot();
         let mut group = None;
-        let outbound = if let Some(router) = &table.compiled {
+        let outbound = if let Some(script) = table.script.as_ref() {
+            // Like Go's PickRoute, a script bypasses static rules and their webhooks.
+            let input = crate::routing::script_input(&context);
+            let router = table.compiled.as_ref().map(|(router, _)| router);
+            let health = self.health();
+            match script.pick_route(input, router, health.as_ref()).await {
+                Ok(Some(route)) => {
+                    let _ = &route.rule_tag;
+                    table.tagged(&route.outbound_tag)
+                }
+                Ok(None) | Err(_) => table.default.as_ref(),
+            }
+        } else if let Some(router) = &table.compiled {
             let route = self.match_route(router, context).await;
             group = route.balancer_tag;
             if route.used_default {

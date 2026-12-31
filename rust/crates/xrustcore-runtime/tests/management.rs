@@ -338,6 +338,114 @@ async fn live_tun_inbound_owns_its_native_device() {
 }
 
 #[tokio::test]
+async fn scripted_routes_survive_rule_reload_and_publish_once_per_loopback_hop() {
+    timeout(LIMIT, async {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let webhook = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("route.lua");
+        std::fs::write(
+            &path,
+            r#"
+            local router = require("xray.router")
+            function HandleRoute(ctx, inbound, _, _, _, _, network)
+                if inbound == "probe" then
+                    assert(network == router.NetworkUnknown)
+                    local attrs = ctx:GetAttributes()
+                    assert(not pcall(function() attrs.tag = "reject" end))
+                    return attrs.tag, "shared"
+                end
+                if inbound == "entry" then return "loop", "shared" end
+                if inbound == "again" then return "direct", "shared" end
+            end
+        "#,
+        )
+        .unwrap();
+        let runtime = runtime(json!({
+            "api":{"tag":"api","listen":"127.0.0.1:0","services":["RoutingService"]},
+            "inbounds":[tunnel("entry", 0, origin.local_addr().unwrap())],
+            "outbounds":[
+                {"tag":"reject","protocol":"blackhole"},
+                {"tag":"loop","protocol":"loopback","settings":{"inboundTag":"again"}},
+                {"tag":"direct","protocol":"freedom"}
+            ],
+            "routing":{"script":path},
+            "stats":{}
+        }))
+        .unwrap();
+        runtime.start().await.unwrap();
+        let mut api = client(runtime.api_addrs()[0]).await;
+        api.routing
+            .add_rule(AddRuleRequest {
+                config: Some(TypedMessage::pack(&Config {
+                    script: "ignored.lua".into(),
+                    rule: vec![RoutingRule {
+                        inbound_tag: vec!["probe".into(), "entry".into(), "again".into()],
+                        rule_tag: "shared".into(),
+                        target_tag: Some(TargetTag::Tag("reject".into())),
+                        webhook: Some(xrustcore_proto::xray::app::router::WebhookConfig {
+                            url: format!("http://{}/hook", webhook.local_addr().unwrap()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })),
+                should_append: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            api.routing
+                .list_rule(ListRuleRequest {})
+                .await
+                .unwrap()
+                .into_inner()
+                .rules[0]
+                .rule_tag,
+            "shared"
+        );
+        let mut events = api
+            .routing
+            .subscribe_routing_stats(SubscribeRoutingStatsRequest::default())
+            .await
+            .unwrap()
+            .into_inner();
+        let probe = api
+            .routing
+            .test_route(TestRouteRequest {
+                routing_context: Some(RoutingContext {
+                    inbound_tag: "probe".into(),
+                    attributes: [("tag".into(), "direct".into())].into(),
+                    ..Default::default()
+                }),
+                publish_result: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(probe.outbound_tag, "direct");
+        assert_eq!(events.message().await.unwrap().unwrap(), probe);
+        traffic(runtime.local_addrs()[0].addr, &origin).await;
+        for (inbound, outbound) in [("entry", "loop"), ("again", "direct")] {
+            let event = events.message().await.unwrap().unwrap();
+            assert_eq!(event.inbound_tag, inbound);
+            assert_eq!(event.outbound_tag, outbound);
+            assert!(event.outbound_group_tags.is_empty());
+        }
+        tokio::select! {
+            _ = webhook.accept() => panic!("a script tag must not trigger a static rule webhook"),
+            _ = events.message() => panic!("duplicate routing event"),
+            _ = sleep(Duration::from_millis(200)) => {}
+        }
+        runtime.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn live_route_edits_are_atomic_and_affect_dispatch() {
     timeout(LIMIT, async {
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();

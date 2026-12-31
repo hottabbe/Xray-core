@@ -247,7 +247,7 @@ async fn vless_datagram_carriers_recover_fake_dns_misses_from_the_first_packet()
             let session = mux.open_udp_session_with_global_id(target.clone(), id).await.unwrap();
             session.send_to(target, &wire).await.unwrap();
             let (_, packet) = session.recv_packet().await.unwrap().unwrap();
-            assert_eq!(packet.as_ref(), wire);
+            assert_eq!(packet.as_slice(), wire.as_slice());
         }
         echo.await.unwrap();
         runtime.shutdown().await.unwrap();

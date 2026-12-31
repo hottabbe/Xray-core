@@ -92,6 +92,8 @@ pub struct NameServer {
     pub avoid_unexpected_ips: bool,
     /// Adjacent candidates with the same policy race during parallel lookup.
     pub policy_id: u32,
+    /// Configured server ID exposed to Lua scripts.
+    pub id: String,
     system: bool,
     fake_dns: Option<Arc<FakeDnsHolder>>,
     transport: Transport,
@@ -121,6 +123,7 @@ impl NameServer {
             prefer_expected_ips: false,
             avoid_unexpected_ips: false,
             policy_id: 0,
+            id: String::new(),
             system: false,
             fake_dns: None,
             transport,
@@ -865,10 +868,9 @@ fn needs_tls(transport: &Transport) -> bool {
     }
 }
 
-/// An asynchronous resolver. Share it to share its DNS cache and connection
-/// pools. Dropping the client closes idle connections.
+/// Shared resolver state: nameservers, hosts, cache, and transports.
 #[derive(Debug)]
-pub struct DnsClient {
+pub struct DnsCore {
     name_servers: Vec<NameServer>,
     runtimes: Vec<ServerRuntime>,
     hosts: HashMap<Name, Vec<IpAddr>>,
@@ -886,7 +888,7 @@ pub struct DnsClient {
 
 type CacheKey = (usize, Name, RecordType);
 
-impl DnsClient {
+impl DnsCore {
     /// Releases the upstream connections after callers have stopped issuing
     /// queries. This also closes the shared HTTP/2 and QUIC connections.
     pub async fn close_connections(&self) {
@@ -1030,48 +1032,88 @@ impl DnsClient {
         })
     }
 
-    pub async fn resolve_ip(&self, name: &str) -> Result<Vec<IpAddr>, DnsError> {
-        self.resolve_ip_with_strategy(name, self.strategy).await
+    pub async fn resolve_ip_with_script(
+        &self,
+        name: &str,
+        script: Option<&dyn DnsScript>,
+    ) -> Result<Vec<IpAddr>, DnsError> {
+        self.resolve_ip_with_strategy_script(name, self.strategy, script)
+            .await
     }
 
     /// Resolves an IP literal or a DNS name. Static entries are authoritative,
     /// including when strategy filtering leaves no addresses. DNS replies with
     /// both families enabled return IPv4 followed by IPv6 and accept partial success.
-    pub async fn resolve_ip_with_strategy(
+    pub async fn resolve_ip_with_strategy_script(
         &self,
         name: &str,
         strategy: DomainStrategy,
+        script: Option<&dyn DnsScript>,
     ) -> Result<Vec<IpAddr>, DnsError> {
         Ok(self
-            .resolve(name, |ip| strategy.allows(ip), false)
+            .resolve(name, |ip| strategy.allows(ip), false, script)
             .await?
             .ips)
     }
 
     /// Apply a caller's family restriction in addition to the configured strategy.
-    pub async fn resolve_ip_restricted(
+    pub async fn resolve_ip_restricted_script(
         &self,
         name: &str,
         strategy: DomainStrategy,
+        script: Option<&dyn DnsScript>,
     ) -> Result<Vec<IpAddr>, DnsError> {
         Ok(self
             .resolve(
                 name,
                 |ip| strategy.allows(ip) && self.strategy.allows(ip),
                 false,
+                script,
             )
             .await?
             .ips)
+    }
+
+    /// Lua/router-facing lookup: caller-selected address families and
+    /// FakeDNS permission, returning the remaining TTL.
+    pub async fn resolve_query_script(
+        &self,
+        name: &str,
+        ipv4: bool,
+        ipv6: bool,
+        fake: bool,
+        script: Option<&dyn DnsScript>,
+    ) -> Result<(Vec<IpAddr>, u32), DnsError> {
+        if !ipv4 && !ipv6 {
+            return Err(DnsError::NoRecords);
+        }
+        let records = self
+            .resolve(
+                name,
+                move |ip| {
+                    let enabled = match ip {
+                        IpAddr::V4(_) => ipv4,
+                        IpAddr::V6(_) => ipv6,
+                    };
+                    enabled && self.strategy.allows(ip)
+                },
+                fake,
+                script,
+            )
+            .await?;
+        let ttl = records.remaining_ttl();
+        Ok((records.ips, ttl))
     }
 
     /// Resolve one address family, respecting the configured query strategy,
     /// and return the remaining TTL in seconds for the address set. This
     /// DNS-facing method can return synthetic addresses from FakeDNS servers;
     /// the IP resolution methods used for routing and dialing skip them.
-    pub async fn resolve_record(
+    pub async fn resolve_record_script(
         &self,
         name: &Name,
         qtype: RecordType,
+        script: Option<&dyn DnsScript>,
     ) -> Result<(Vec<IpAddr>, u32), DnsError> {
         let strategy = match qtype {
             RecordType::A => DomainStrategy::UseIPv4,
@@ -1083,6 +1125,7 @@ impl DnsClient {
                 name.as_str(),
                 |ip| strategy.allows(ip) && self.strategy.allows(ip),
                 true,
+                script,
             )
             .await?;
         let ttl = records.remaining_ttl();
@@ -1094,6 +1137,7 @@ impl DnsClient {
         name: &str,
         allows: impl Fn(IpAddr) -> bool + Copy,
         fake_enabled: bool,
+        script: Option<&dyn DnsScript>,
     ) -> Result<CachedAddresses, DnsError> {
         let routes = if self.use_system_routes {
             check_routes()
@@ -1139,6 +1183,22 @@ impl DnsClient {
                 ips.retain(|&ip| allows(ip) && unique.insert(ip));
                 return CachedAddresses::new(ips, HOSTS_TTL);
             } else {
+                if let Some(script) = script {
+                    let ipv4 = allows(std::net::Ipv4Addr::UNSPECIFIED.into());
+                    let ipv6 = allows(std::net::Ipv6Addr::UNSPECIFIED.into());
+                    if !ipv4 && !ipv6 {
+                        return Err(DnsError::NoRecords);
+                    }
+                    let (ips, ttl) = script
+                        .query(
+                            name.as_str().trim_end_matches('.'),
+                            ipv4,
+                            ipv6,
+                            fake_enabled,
+                        )
+                        .await?;
+                    return CachedAddresses::new(ips, ttl);
+                }
                 return self.lookup(&name, allows, fake_enabled).await;
             }
         }
@@ -1356,6 +1416,70 @@ impl DnsClient {
         Ok(entry)
     }
 
+    /// Resolve against one configured nameserver directly, for Lua
+    /// `xray.dns.Servers[i]:Query`. Hosts, script hooks, and server selection
+    /// are bypassed, mirroring Go's `Client.QueryIP`.
+    pub async fn resolve_server(
+        &self,
+        index: usize,
+        domain: &str,
+        ipv4: bool,
+        ipv6: bool,
+        fake: bool,
+    ) -> Result<(Vec<IpAddr>, u32), DnsError> {
+        let server = self.name_servers.get(index).ok_or(DnsError::NoRecords)?;
+        if server.fake_dns.is_some() && !fake {
+            return Err(DnsError::NoRecords);
+        }
+        let routes = if server.use_system_routes {
+            check_routes()
+        } else {
+            (true, true)
+        };
+        let allows = |ip: IpAddr| {
+            let enabled = match ip {
+                IpAddr::V4(_) => ipv4,
+                IpAddr::V6(_) => ipv6,
+            };
+            enabled && server.strategy.allows(ip) && family_allowed(ip, routes)
+        };
+        let domain = domain.trim_end_matches('.');
+        if let Ok(ip) = domain.parse::<IpAddr>() {
+            let enabled = match ip {
+                IpAddr::V4(_) => ipv4,
+                IpAddr::V6(_) => ipv6,
+            };
+            if enabled
+                && server.fake_dns.is_none()
+                && !server.is_routed()
+                && server.strategy.allows(ip)
+                && family_allowed(ip, routes)
+            {
+                return Ok((vec![ip], 0));
+            }
+        }
+        let name = Name::new(domain)?;
+        let records = self.lookup_server(index, &name, allows).await?;
+        let ttl = records.remaining_ttl();
+        Ok((records.ips, ttl))
+    }
+
+    pub fn server_count(&self) -> usize {
+        self.name_servers.len()
+    }
+
+    pub fn server_id(&self, index: usize) -> Option<&str> {
+        self.name_servers
+            .get(index)
+            .map(|server| server.id.as_str())
+    }
+
+    pub fn server_is_fake_dns(&self, index: usize) -> bool {
+        self.name_servers
+            .get(index)
+            .is_some_and(|server| server.fake_dns.is_some())
+    }
+
     async fn cache_addresses(&self, key: CacheKey, entry: CachedAddresses) {
         let mut cache = self.cache.lock().await;
         if entry.expires_at <= Instant::now() {
@@ -1371,6 +1495,134 @@ impl DnsClient {
             cache.remove(&evicted);
         }
         cache.insert(key, entry);
+    }
+}
+
+/// Hook invoked by a scripted DNS client in place of nameserver selection.
+#[async_trait::async_trait]
+pub trait DnsScript: Send + Sync {
+    async fn query(
+        &self,
+        domain: &str,
+        ipv4: bool,
+        ipv6: bool,
+        fake: bool,
+    ) -> Result<(Vec<IpAddr>, u32), DnsError>;
+
+    fn start(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// An asynchronous resolver. Share it (or its [`DnsCore`]) to share cached
+/// responses and connection pools. Dropping the client closes idle
+/// connections.
+pub struct DnsClient {
+    core: Arc<DnsCore>,
+    script: Option<Arc<dyn DnsScript>>,
+}
+
+impl fmt::Debug for DnsClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DnsClient")
+            .field("core", &self.core)
+            .field("script", &self.script.is_some())
+            .finish()
+    }
+}
+
+impl DnsClient {
+    pub fn new(config: DnsClientConfig) -> Result<Self, DnsError> {
+        Ok(Self {
+            core: Arc::new(DnsCore::new(config)?),
+            script: None,
+        })
+    }
+
+    pub fn with_tcp_pool_config(
+        config: DnsClientConfig,
+        tcp_pool: TcpPoolConfig,
+    ) -> Result<Self, DnsError> {
+        Ok(Self {
+            core: Arc::new(DnsCore::with_tcp_pool_config(config, tcp_pool)?),
+            script: None,
+        })
+    }
+
+    pub fn with_upstream_dispatcher(
+        config: DnsClientConfig,
+        dispatcher: Arc<dyn UpstreamDispatcher>,
+    ) -> Result<Self, DnsError> {
+        Ok(Self {
+            core: Arc::new(DnsCore::with_upstream_dispatcher(config, dispatcher)?),
+            script: None,
+        })
+    }
+
+    pub fn core(&self) -> Arc<DnsCore> {
+        self.core.clone()
+    }
+
+    pub fn set_script(&mut self, script: Arc<dyn DnsScript>) {
+        self.script = Some(script);
+    }
+
+    pub fn start_script(&self) -> Result<(), DnsError> {
+        self.script
+            .as_ref()
+            .map_or(Ok(()), |script| script.start().map_err(DnsError::Script))
+    }
+
+    pub async fn close_connections(&self) {
+        self.core.close_connections().await;
+    }
+
+    pub async fn resolve_ip(&self, name: &str) -> Result<Vec<IpAddr>, DnsError> {
+        self.core
+            .resolve_ip_with_script(name, self.script.as_deref())
+            .await
+    }
+
+    pub async fn resolve_ip_with_strategy(
+        &self,
+        name: &str,
+        strategy: DomainStrategy,
+    ) -> Result<Vec<IpAddr>, DnsError> {
+        self.core
+            .resolve_ip_with_strategy_script(name, strategy, self.script.as_deref())
+            .await
+    }
+
+    pub async fn resolve_ip_restricted(
+        &self,
+        name: &str,
+        strategy: DomainStrategy,
+    ) -> Result<Vec<IpAddr>, DnsError> {
+        self.core
+            .resolve_ip_restricted_script(name, strategy, self.script.as_deref())
+            .await
+    }
+
+    pub async fn resolve_query(
+        &self,
+        name: &str,
+        ipv4: bool,
+        ipv6: bool,
+        fake: bool,
+    ) -> Result<(Vec<IpAddr>, u32), DnsError> {
+        self.core
+            .resolve_query_script(name, ipv4, ipv6, fake, self.script.as_deref())
+            .await
+    }
+
+    pub async fn resolve_record(
+        &self,
+        name: &Name,
+        qtype: RecordType,
+    ) -> Result<(Vec<IpAddr>, u32), DnsError> {
+        self.core
+            .resolve_record_script(name, qtype, self.script.as_deref())
+            .await
     }
 }
 

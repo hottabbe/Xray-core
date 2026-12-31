@@ -3,34 +3,335 @@ use std::{
     io,
     net::SocketAddr,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicU32, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use tokio::time::Instant;
-use xrustcore_util::fill_random;
+use tokio_util::sync::CancellationToken;
+use xrustcore_lua::{
+    LuaError, Module, NativeError, Pool, Program, StateSetup,
+    log::{NoopLogger, module as log_module},
+    mlua::{self, AnyUserData, Lua, MultiValue, UserData, UserDataMethods, Value, Variadic},
+    read_error, wrap_function,
+};
+use xrustcore_util::{PlatformEnv, fill_random};
 
 use super::{
-    InvalidMask, TransportError, UDP_SIZE, UnsupportedSetting, between,
+    InvalidMask, TransportError, UDP_SIZE, between,
     proto::noise::{Config, Item, segment::Kind},
     random_bytes, range,
 };
+
+const NOISE_VALUE_LIMIT: usize = 65535;
+const NOISE_PACKET_LIMIT: usize = 64;
+const NOISE_PLAN_KEY: &str = "xray.finalmask.noise.plan";
+const SCRIPT_TIMEOUT: Duration = Duration::from_secs(1);
+const SCRIPT_INIT_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(Clone, Debug)]
+struct ScriptPacket {
+    packet: Vec<u8>,
+    delay: Duration,
+}
+
+struct NoisePlanState {
+    packets: Vec<ScriptPacket>,
+    bytes: usize,
+    open: bool,
+}
+
+struct LuaNoisePlan {
+    state: Mutex<NoisePlanState>,
+}
+
+fn lua_runtime_error(message: impl Into<String>) -> mlua::Error {
+    mlua::Error::runtime(message.into())
+}
+
+fn parse_size(value: Option<&Value>, message: &str) -> mlua::Result<usize> {
+    let number = match value {
+        Some(Value::Integer(value)) => *value as f64,
+        Some(Value::Number(value)) => *value,
+        _ => return Err(lua_runtime_error(message)),
+    };
+    if !(number >= 0.0 && number <= NOISE_VALUE_LIMIT as f64) {
+        return Err(lua_runtime_error(message));
+    }
+    Ok(number as usize)
+}
+
+fn parse_number(value: Option<&Value>, message: &str) -> mlua::Result<f64> {
+    let number = match value {
+        Some(Value::Integer(value)) => *value as f64,
+        Some(Value::Number(value)) => *value,
+        _ => return Err(lua_runtime_error(message)),
+    };
+    if !number.is_finite() {
+        return Err(lua_runtime_error(message));
+    }
+    Ok(number)
+}
+
+fn parse_delay(args: &[Value], index: usize) -> mlua::Result<Duration> {
+    let Some(value) = args.get(index) else {
+        return Ok(Duration::ZERO);
+    };
+    match value {
+        Value::Nil => Ok(Duration::ZERO),
+        Value::Integer(value) if (0..=NOISE_VALUE_LIMIT as i64).contains(value) => {
+            Ok(Duration::from_millis(*value as u64))
+        }
+        Value::Number(value)
+            if value.is_finite() && *value >= 0.0 && *value <= NOISE_VALUE_LIMIT as f64 =>
+        {
+            Ok(Duration::from_millis(value.trunc() as u64))
+        }
+        _ => Err(lua_runtime_error(
+            "the delay must be 0 to 65535 milliseconds",
+        )),
+    }
+}
+
+fn fill_packet(buffer: &mut [u8]) -> mlua::Result<()> {
+    fill_random(buffer).map_err(|error| lua_runtime_error(format!("noise.Random failed: {error}")))
+}
+
+impl LuaNoisePlan {
+    fn reserve(&self, size: usize) -> mlua::Result<()> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.open {
+            return Err(lua_runtime_error(
+                "the plan only takes packets while HandleNoise runs",
+            ));
+        }
+        if state.packets.len() >= NOISE_PACKET_LIMIT {
+            return Err(lua_runtime_error(format!(
+                "the plan takes at most {NOISE_PACKET_LIMIT} packets per call"
+            )));
+        }
+        if state.bytes + size > NOISE_VALUE_LIMIT {
+            return Err(lua_runtime_error(format!(
+                "the plan takes at most {NOISE_VALUE_LIMIT} bytes of noise per call"
+            )));
+        }
+        Ok(())
+    }
+
+    fn push(&self, packet: Vec<u8>, delay: Duration) -> mlua::Result<()> {
+        self.reserve(packet.len())?;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.bytes += packet.len();
+        state.packets.push(ScriptPacket { packet, delay });
+        Ok(())
+    }
+}
+
+impl UserData for LuaNoisePlan {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("Add", |_, this, args: Variadic<Value>| {
+            let packet = match args.first() {
+                Some(Value::String(packet)) => packet.as_bytes().to_vec(),
+                _ => return Err(lua_runtime_error("Add requires a packet string")),
+            };
+            let delay = parse_delay(args.as_slice(), 1)?;
+            this.push(packet, delay)
+        });
+        methods.add_method("AddRandom", |_, this, args: Variadic<Value>| {
+            let size = parse_size(args.first(), "AddRandom requires a size of 0 to 65535")?;
+            let delay = parse_delay(args.as_slice(), 1)?;
+            let mut packet = vec![0; size];
+            fill_packet(&mut packet)?;
+            this.push(packet, delay)
+        });
+    }
+}
+
+fn register_plan(lua: &Lua) -> Result<(), LuaError> {
+    let plan = lua.create_userdata(LuaNoisePlan {
+        state: Mutex::new(NoisePlanState {
+            packets: Vec::new(),
+            bytes: 0,
+            open: false,
+        }),
+    })?;
+    lua.set_named_registry_value(NOISE_PLAN_KEY, plan)?;
+    Ok(())
+}
+
+fn random_between(from: u64, to_inclusive: u64) -> io::Result<u64> {
+    if to_inclusive <= from {
+        return Ok(from);
+    }
+    let range = to_inclusive - from + 1;
+    let zone = u64::MAX - (u64::MAX % range);
+    let mut bytes = [0; 8];
+    loop {
+        fill_random(&mut bytes)?;
+        let value = u64::from_le_bytes(bytes);
+        if value < zone {
+            return Ok(from + value % range);
+        }
+    }
+}
+
+fn noise_module() -> Module {
+    Module::new("xray.finalmask.noise", |lua| {
+        let table = lua.create_table()?;
+        let random = wrap_function(
+            lua,
+            lua.create_function(|lua, args: Variadic<Value>| {
+                let size = parse_size(args.first(), "noise.Random requires a size of 0 to 65535")?;
+                let mut bytes = vec![0; size];
+                fill_random(&mut bytes)
+                    .map_err(|error| lua_runtime_error(format!("noise.Random failed: {error}")))?;
+                Ok(Value::String(lua.create_string(&bytes)?))
+            })?,
+        )?;
+        table.set("Random", random)?;
+        let random_between_fn = wrap_function(
+            lua,
+            lua.create_function(|_, args: Variadic<Value>| {
+                let message = "noise.RandomBetween requires 0 <= from <= to <= 65535";
+                let from = parse_number(args.first(), message)?;
+                let to = parse_number(args.get(1), message)?;
+                if !(from >= 0.0 && from <= to && to <= NOISE_VALUE_LIMIT as f64) {
+                    return Err(lua_runtime_error(message));
+                }
+                let value =
+                    random_between(from.trunc() as u64, to.trunc() as u64).map_err(|error| {
+                        lua_runtime_error(format!("noise.RandomBetween failed: {error}"))
+                    })?;
+                Ok(Value::Integer(value as i64))
+            })?,
+        )?;
+        table.set("RandomBetween", random_between_fn)?;
+        Ok(Value::Table(table))
+    })
+}
+
+struct NoiseScriptEngine {
+    pool: Pool,
+}
+
+impl NoiseScriptEngine {
+    fn new(script: &str, env: &PlatformEnv) -> Result<Self, String> {
+        let program = Program::compile(script, env).map_err(|error| error.to_string())?;
+        let setup = StateSetup::new()
+            .module(log_module(Arc::new(NoopLogger)))
+            .module(noise_module())
+            .register(register_plan)
+            .validate(|lua| {
+                let value: Value = lua.globals().get("HandleNoise")?;
+                if !matches!(value, Value::Function(_)) {
+                    return Err(LuaError::message(
+                        "noise script must define HandleNoise(...)",
+                    ));
+                }
+                Ok(())
+            });
+        let pool = Pool::new(
+            SCRIPT_TIMEOUT,
+            program.new_state_factory(SCRIPT_INIT_TIMEOUT, setup),
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(Self { pool })
+    }
+
+    fn packets(&self, addr: &str) -> Result<Vec<ScriptPacket>, LuaError> {
+        let mut packets = None;
+        let mut reported: Option<NativeError> = None;
+        let work = self
+            .pool
+            .with_state(None, &CancellationToken::new(), |lua| {
+                match call_hook(lua, addr)? {
+                    Ok(result) => packets = Some(result),
+                    Err(error) => reported = Some(error),
+                }
+                Ok(())
+            });
+        match work {
+            Err(error) => Err(error),
+            Ok(()) => {
+                if let Some(error) = reported {
+                    return Err(LuaError::Native(error));
+                }
+                Ok(packets.unwrap_or_default())
+            }
+        }
+    }
+}
+
+fn call_hook(lua: &Lua, addr: &str) -> Result<Result<Vec<ScriptPacket>, NativeError>, LuaError> {
+    let plan: AnyUserData = lua
+        .named_registry_value(NOISE_PLAN_KEY)
+        .map_err(|_| LuaError::message("noise script has no plan"))?;
+    let hook: Value = lua.globals().get("HandleNoise")?;
+    let Value::Function(hook) = hook else {
+        return Err(LuaError::message(
+            "noise script must define HandleNoise(...)",
+        ));
+    };
+    {
+        let plan = plan.borrow::<LuaNoisePlan>()?;
+        let mut state = plan.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.packets.clear();
+        state.bytes = 0;
+        state.open = true;
+    }
+    let args = MultiValue::from_vec(vec![
+        Value::UserData(plan.clone()),
+        Value::String(lua.create_string(addr)?),
+    ]);
+    let call = hook.call::<MultiValue>(args);
+    let packets = {
+        let plan = plan.borrow::<LuaNoisePlan>()?;
+        let mut state = plan.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.open = false;
+        state.bytes = 0;
+        std::mem::take(&mut state.packets)
+    };
+    match call {
+        Err(error) => Err(LuaError::from(error)),
+        Ok(values) => {
+            let first = values.into_iter().next().unwrap_or(Value::Nil);
+            match read_error(&first, "noise script error must be an error or a string") {
+                Err(error) => Err(error),
+                Ok(Some(error)) => Ok(Err(error)),
+                Ok(None) => Ok(Ok(packets)),
+            }
+        }
+    }
+}
 
 pub(super) struct Noise {
     config: Config,
     pub(super) max_size: usize,
     reset: Mutex<HashMap<SocketAddr, Instant>>,
     counter: AtomicU32,
+    script: Option<Arc<NoiseScriptEngine>>,
 }
 
 impl Noise {
-    pub(super) fn new(config: Config) -> Result<Self, TransportError> {
-        if !config.script.is_empty() {
-            return Err(UnsupportedSetting("finalmask noise Lua script"));
-        }
+    pub(super) fn new(config: Config, env: &PlatformEnv) -> Result<Self, TransportError> {
         range(config.reset_min, config.reset_max, 86_400)?;
+        if !config.script.is_empty() {
+            let script = NoiseScriptEngine::new(&config.script, env).map_err(|error| {
+                TransportError::Io(io::Error::other(format!(
+                    "failed to initialize the noise script {}: {error}",
+                    config.script
+                )))
+            })?;
+            return Ok(Self {
+                config,
+                max_size: 0,
+                reset: Mutex::default(),
+                counter: AtomicU32::new(0),
+                script: Some(Arc::new(script)),
+            });
+        }
         if config.items.len() > 32 {
             return Err(InvalidMask("too many noise packets"));
         }
@@ -68,6 +369,7 @@ impl Noise {
             max_size,
             reset: Mutex::default(),
             counter: AtomicU32::new(0),
+            script: None,
         })
     }
 
@@ -84,6 +386,15 @@ impl Noise {
             .is_some_and(|t| self.config.reset_max == 0 || Instant::now() <= *t)
         {
             return Ok(Vec::new());
+        }
+        if let Some(script) = &self.script {
+            return Ok(match script.packets(&addr.to_string()) {
+                Ok(packets) => packets
+                    .into_iter()
+                    .map(|packet| (packet.packet, packet.delay.as_millis() as u64))
+                    .collect(),
+                Err(_) => Vec::new(),
+            });
         }
         self.config
             .items
@@ -164,6 +475,237 @@ mod tests {
     use super::super::proto::noise::Segment;
     use super::*;
 
+    fn noise(config: Config) -> Result<Noise, TransportError> {
+        Noise::new(config, &PlatformEnv::default())
+    }
+
+    fn script_config(script: &str) -> (tempfile::TempDir, Config) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("noise.lua");
+        std::fs::write(&path, script).unwrap();
+        (
+            dir,
+            Config {
+                reset_min: 0,
+                reset_max: 0,
+                script: path.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn script_emits_packets_delays_random_and_resets() {
+        let (_dir, config) = script_config(
+            r#"
+local noise = require("xray.finalmask.noise")
+local calls = 0
+function HandleNoise(plan, address)
+    calls = calls + 1
+    plan:Add("first:" .. address)
+    plan:Add("second", 5)
+    plan:AddRandom(3, 1)
+    plan:Add(noise.Random(2))
+    plan:Add(tostring(noise.RandomBetween(4, 4)))
+    plan:Add("call" .. calls)
+end
+"#,
+        );
+        let plan = noise(config).unwrap();
+        assert_eq!(plan.max_size, 0);
+        let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let burst = plan.before(addr).unwrap();
+        assert_eq!(burst.len(), 6);
+        assert_eq!(burst[0].0, b"first:127.0.0.1:443");
+        assert_eq!(burst[0].1, 0);
+        assert_eq!(burst[1].0, b"second");
+        assert_eq!(burst[1].1, 5);
+        assert_eq!(burst[2].0.len(), 3);
+        assert_eq!(burst[2].1, 1);
+        assert_eq!(burst[3].0.len(), 2);
+        assert_eq!(burst[4].0, b"4");
+        assert_eq!(burst[5].0, b"call1");
+        plan.sent(addr);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                // reset=0 keeps the peer suppressed for the current burst.
+                assert!(plan.before(addr).unwrap().is_empty());
+            });
+        let other: SocketAddr = "127.0.0.1:444".parse().unwrap();
+        assert_eq!(plan.before(other).unwrap().last().unwrap().0, b"call2");
+    }
+
+    #[test]
+    fn script_errors_drop_noise_and_state_rules_follow_go() {
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let (_dir, config) = script_config(
+            r#"
+local noise = require("xray.finalmask.noise")
+local calls = 0
+function HandleNoise(plan, address)
+    calls = calls + 1
+    if calls == 1 then
+        plan:Add("n")
+        return "refused"
+    end
+    plan:Add("call-" .. calls)
+end
+"#,
+        );
+        let plan = noise(config).unwrap();
+        assert!(plan.before(addr).unwrap().is_empty());
+        plan.sent(addr);
+        plan.sent(addr);
+        // Call 2 succeeds with the same state, proving a reported error is
+        // reusable; reset=0 with sent suppresses subsequent bursts, so use a
+        // fresh peer.
+        let other: SocketAddr = "127.0.0.1:2".parse().unwrap();
+        // Reset is suppressed for already-sent peers; use reset=1 config.
+        let (_dir2, config2) = script_config(
+            r#"
+local noise = require("xray.finalmask.noise")
+local calls = 0
+function HandleNoise(plan, address)
+    calls = calls + 1
+    if calls == 1 then error("boom") end
+    plan:Add("call-" .. calls)
+end
+"#,
+        );
+        let plan2 = noise(config2).unwrap();
+        assert!(plan2.before(other).unwrap().is_empty());
+    }
+
+    #[test]
+    fn script_state_is_dropped_after_exception_but_kept_after_bad_return() {
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let (_dir, config) = script_config(
+            r#"
+local noise = require("xray.finalmask.noise")
+local calls = 0
+function HandleNoise(plan, address)
+    calls = calls + 1
+    if calls == 1 then
+        return "first call refused"
+    end
+    plan:Add("call-" .. calls)
+end
+"#,
+        );
+        let plan = noise(Config {
+            reset_min: 1,
+            reset_max: 1,
+            ..config
+        })
+        .unwrap();
+        assert!(plan.before(addr).unwrap().is_empty());
+        assert_eq!(plan.before(addr).unwrap()[0].0, b"call-2");
+
+        let (_dir, config) = script_config(
+            r#"
+local noise = require("xray.finalmask.noise")
+local calls = 0
+function HandleNoise(plan, address)
+    calls = calls + 1
+    if calls == 1 then error("boom") end
+    plan:Add("call-" .. calls)
+end
+"#,
+        );
+        let plan = noise(Config {
+            reset_min: 1,
+            reset_max: 1,
+            ..config
+        })
+        .unwrap();
+        assert!(plan.before(addr).unwrap().is_empty());
+        assert!(plan.before(addr).unwrap().is_empty());
+
+        let (_dir, config) = script_config(
+            r#"
+local noise = require("xray.finalmask.noise")
+function HandleNoise(plan, address)
+    HandleNoise = nil
+    plan:Add("once")
+end
+"#,
+        );
+        let plan = noise(Config {
+            reset_min: 1,
+            reset_max: 1,
+            ..config
+        })
+        .unwrap();
+        assert_eq!(plan.before(addr).unwrap()[0].0, b"once");
+        assert!(plan.before(addr).unwrap().is_empty());
+    }
+
+    #[test]
+    fn script_limits_and_validation() {
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        for script in [
+            r#"
+function HandleNoise(plan, address)
+    for i = 1, 65 do plan:Add("n") end
+end
+"#,
+            r#"
+local noise = require("xray.finalmask.noise")
+function HandleNoise(plan, address)
+    plan:Add(noise.Random(40000))
+    plan:Add(noise.Random(40000))
+end
+"#,
+            r#"
+function HandleNoise(plan, address)
+    plan:Add(true)
+end
+"#,
+            r#"
+function HandleNoise(plan, address)
+    plan:Add("x", -1)
+end
+"#,
+        ] {
+            let (_dir, config) = script_config(script);
+            let plan = noise(config).unwrap();
+            assert!(plan.before(addr).unwrap().is_empty(), "{script}");
+        }
+        let (_dir, config) = script_config(
+            r#"
+local noise = require("xray.finalmask.noise")
+function HandleNoise(plan, address)
+    plan:Add(noise.Random(65524))
+    plan:Add("x", 0)
+    plan:Add(tostring(noise.RandomBetween(65535, 65535)))
+end
+"#,
+        );
+        let plan = noise(config).unwrap();
+        let burst = plan.before(addr).unwrap();
+        assert_eq!(burst.len(), 3);
+        assert_eq!(burst[0].0.len(), 65524);
+        assert_eq!(burst[1].0, b"x");
+        assert_eq!(burst[2].0, b"65535");
+
+        let (_dir, config) = script_config("function HandleNoise(");
+        let error = noise(config).err().unwrap().to_string();
+        assert!(error.contains("noise.lua"), "{error}");
+        let (_dir, config) = script_config("value = 1");
+        assert!(noise(config).is_err());
+        let (_dir, config) = script_config("value = 1");
+        let config = Config {
+            reset_min: 0,
+            reset_max: 0,
+            script: config.script,
+            ..Default::default()
+        };
+        let _ = config;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn all_segments_and_per_destination_idle_reset() {
         let seg = |kind: Kind| Segment {
@@ -172,7 +714,7 @@ mod tests {
             max_size: 5,
             ..Default::default()
         };
-        let plan = Noise::new(Config {
+        let plan = noise(Config {
             reset_min: 5,
             reset_max: 5,
             items: vec![

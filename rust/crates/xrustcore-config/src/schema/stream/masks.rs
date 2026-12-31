@@ -9,7 +9,7 @@ use std::net::IpAddr;
 use serde::Deserialize;
 use serde_json::Value;
 use xrustcore_proto::xray::transport::internet::finalmask::{fragment, mkcp, noise, udphop};
-use xrustcore_util::base64;
+use xrustcore_util::{PlatformEnv, base64};
 
 use super::{
     Result, TypedMessage,
@@ -194,12 +194,22 @@ fn noise_expression(mut expression: &str) -> Result<Vec<noise::Segment>> {
     Ok(segments)
 }
 
-pub(super) fn noise(settings: &Value) -> Result<TypedMessage> {
+pub(super) fn noise(settings: &Value, platform: &PlatformEnv) -> Result<TypedMessage> {
     let c: Noise = decode(settings)?;
-    if !c.script.is_empty() {
-        return Err(invalid("unsupported finalmask noise script"));
-    }
     let (min, max) = c.reset.bounds();
+    if !c.script.is_empty() {
+        if !c.noise.is_empty() {
+            return Err(invalid("\"script\" and \"noise\" can't be used together"));
+        }
+        xrustcore_lua::Program::compile(&c.script, platform)
+            .map_err(|error| invalid(format!("failed to compile the noise script: {error}")))?;
+        return Ok(TypedMessage::pack(&noise::Config {
+            reset_min: min.into(),
+            reset_max: max.into(),
+            items: Vec::new(),
+            script: c.script,
+        }));
+    }
     Ok(TypedMessage::pack(&noise::Config {
         reset_min: min.into(),
         reset_max: max.into(),

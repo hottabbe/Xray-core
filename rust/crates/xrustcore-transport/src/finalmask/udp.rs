@@ -64,7 +64,7 @@ impl FinalMask {
         self.udp_chain_for_env(0, &env)
     }
 
-    /// Compile UDP masks with an explicit environment for GeoIP asset lookup.
+    /// Compile UDP masks with an explicit environment for GeoIP and Lua file lookup.
     pub fn udp_chain_with_env(&self, env: &PlatformEnv) -> Result<UdpChain, TransportError> {
         self.udp_chain_for_env(0, env)
     }
@@ -136,7 +136,7 @@ impl FinalMask {
                     return Err(UnsupportedSetting("multiple noise masks"));
                 }
                 burst = true;
-                let noise = Noise::new(unpack(m)?)?;
+                let noise = Noise::new(unpack(m)?, env)?;
                 size = size.max(noise.max_size);
                 stages.push(Stage::Noise(noise));
             } else if name == &proto::xdns::Config::full_name()

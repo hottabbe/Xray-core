@@ -173,7 +173,7 @@ impl Mask {
             (true, "fragment") => masks::fragment(settings),
             (true, "header-custom") => masks::custom::tcp(settings),
             (false, "header-custom") => masks::custom::udp(settings),
-            (false, "noise") => masks::noise(settings),
+            (false, "noise") => masks::noise(settings, platform),
             (false, "mkcp-legacy") => masks::mkcp_legacy(settings),
             (false, "udphop") => masks::udp_hop(settings),
             (_, "sudoku") => masks::extra::sudoku(settings),

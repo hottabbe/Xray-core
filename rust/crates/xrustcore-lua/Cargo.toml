@@ -1,0 +1,23 @@
+[package]
+name = "xrustcore-lua"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mlua.workspace = true
+regex.workspace = true
+thiserror.workspace = true
+tokio-util.workspace = true
+xrustcore-geodata.workspace = true
+xrustcore-proto.workspace = true
+xrustcore-util.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true
