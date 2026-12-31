@@ -22,13 +22,15 @@ mod vectors;
 
 pub use config::{DeviceConfig, PeerConfig, UserInfo};
 pub use device::{Datagram, Event, WireGuardDevice};
-pub use ip::{AllowedIps, Prefix};
+pub use ip::{AllowedIps, Prefix, packet_addresses};
 pub use keys::{PresharedKey, PublicKey, SecretKey};
 pub use timers::Time;
 
 /// Errors are local diagnostics only. Never return error text to a peer.
 #[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum Error {
+    #[error("duplicate WireGuard peer key or AllowedIPs prefix")]
+    DuplicatePeer,
     #[error("invalid WireGuard configuration: {0}")]
     Config(&'static str),
     #[error("invalid WireGuard key")]

@@ -683,6 +683,11 @@ impl HandlerBackend for Handlers {
         let tag = tag.to_owned();
         self.edit(move |handlers, _| async move {
             let inbound = handlers.inbound(&tag)?;
+            if let crate::inbound::Protocol::WireGuard(server) =
+                inbound.protocol.snapshot().as_ref()
+            {
+                return server.add_user(user).await;
+            }
             tokio::task::spawn_blocking(move || {
                 inbound.add_user(user, |portals| handlers.attach_portals(portals))
             })
@@ -696,6 +701,11 @@ impl HandlerBackend for Handlers {
         let (tag, email) = (tag.to_owned(), email.to_owned());
         self.edit(move |handlers, _| async move {
             let inbound = handlers.inbound(&tag)?;
+            if let crate::inbound::Protocol::WireGuard(server) =
+                inbound.protocol.snapshot().as_ref()
+            {
+                return server.remove_user(email).await;
+            }
             tokio::task::spawn_blocking(move || {
                 inbound.remove_user(&email, |portals| handlers.detach_portals(portals))
             })

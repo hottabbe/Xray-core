@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
@@ -63,6 +63,7 @@ pub struct WireGuardDevice {
     peers: HashMap<PublicKey, Peer>,
     // At most one entry per peer, including during handshake retries.
     deadlines: BTreeSet<(Duration, PublicKey)>,
+    is_client: bool,
 }
 
 impl WireGuardDevice {
@@ -96,7 +97,58 @@ impl WireGuardDevice {
             checker: Checker::new(public),
             peers,
             deadlines,
+            is_client: cfg.is_client,
         })
+    }
+
+    /// Install a peer without replacing another peer's exact route or state.
+    pub fn add_peer(&mut self, config: PeerConfig) -> Result<()> {
+        let key = config.public_key;
+        if self.peers.contains_key(&key) {
+            return Err(Error::DuplicatePeer);
+        }
+        if key == self.core.public || self.peers.len() >= (1 << 16) {
+            return Err(Error::Config("local peer key or too many peers"));
+        }
+        if self.is_client && config.endpoint.is_none() {
+            return Err(Error::Endpoint);
+        }
+        config.validate_endpoint()?;
+        if config.allowed_ips.is_empty() {
+            return Err(Error::Config("empty allowed IPs"));
+        }
+        let mut seen = HashSet::new();
+        for &prefix in &config.allowed_ips {
+            if !seen.insert(prefix.network()) || self.core.routes.exact(prefix).is_some() {
+                return Err(Error::DuplicatePeer);
+            }
+        }
+        let shared = self.core.secret.dh(key)?;
+        for &prefix in &config.allowed_ips {
+            self.core.routes.insert(prefix, key);
+        }
+        let peer = Peer::new(config, shared);
+        if let Some(deadline) = peer.deadline() {
+            self.deadlines.insert((deadline, key));
+        }
+        self.peers.insert(key, peer);
+        Ok(())
+    }
+
+    /// Revoke the peer, including pending and installed key indices.
+    pub fn remove_peer(&mut self, key: PublicKey) -> bool {
+        let Some(mut peer) = self.peers.remove(&key) else {
+            return false;
+        };
+        if let Some(deadline) = peer.deadline() {
+            self.deadlines.remove(&(deadline, key));
+        }
+        for &prefix in &peer.config.allowed_ips {
+            self.core.routes.remove(prefix, key);
+        }
+        peer.cancel(&mut self.core);
+        peer.sessions.clear(&mut self.core.indices);
+        true
     }
 
     pub fn public_key(&self) -> PublicKey {
@@ -129,9 +181,57 @@ impl WireGuardDevice {
         }
         self.with_peer(key, |peer, _| {
             peer.endpoint = Some(addr);
+            peer.learned_endpoint = false;
             peer.timers.endpoint_ready();
             Ok(())
         })
+    }
+
+    /// Replace the resolved addresses for a logical endpoint without undoing
+    /// authenticated roaming. Only handshakes may use the fallback addresses.
+    pub fn set_endpoint_candidates(
+        &mut self,
+        key: PublicKey,
+        addresses: Vec<SocketAddr>,
+    ) -> Result<()> {
+        let Some(&first) = addresses.first() else {
+            return Err(Error::Endpoint);
+        };
+        if addresses
+            .iter()
+            .any(|addr| addr.ip().is_unspecified() || addr.port() == 0)
+        {
+            return Err(Error::Endpoint);
+        }
+        self.with_peer(key, |peer, _| {
+            if !peer.learned_endpoint {
+                peer.endpoint = Some(first);
+                peer.timers.endpoint_ready();
+            }
+            peer.candidates = addresses;
+            Ok(())
+        })
+    }
+
+    /// Additional destinations for an outgoing initiation, never for IP data.
+    pub fn handshake_fallbacks(&self, packet: &Datagram) -> &[SocketAddr] {
+        if packet.bytes.first() != Some(&1) {
+            return &[];
+        }
+        let Some(index) = packet
+            .bytes
+            .get(4..8)
+            .and_then(|bytes| bytes.try_into().ok())
+        else {
+            return &[];
+        };
+        self.core
+            .indices
+            .lookup(u32::from_le_bytes(index))
+            .ok()
+            .and_then(|key| self.peers.get(&key))
+            .filter(|peer| peer.probe_candidates)
+            .map_or(&[], |peer| &peer.candidates)
     }
 
     /// Require source-bound cookies before performing DH for either handshake
@@ -170,12 +270,34 @@ impl WireGuardDevice {
     /// the first initiation, or `None` if already waiting. `QueueFull` means
     /// the caller retains the packet. Failed exchanges discard staged data.
     pub fn encapsulate_ip(&mut self, packet: &[u8], now: Time) -> Result<Option<Datagram>> {
+        self.encapsulate(packet, now, None)
+    }
+
+    /// Refuse to redirect an existing peer's flow when AllowedIPs change.
+    pub fn encapsulate_for_peer(
+        &mut self,
+        key: PublicKey,
+        packet: &[u8],
+        now: Time,
+    ) -> Result<Option<Datagram>> {
+        self.encapsulate(packet, now, Some(key))
+    }
+
+    fn encapsulate(
+        &mut self,
+        packet: &[u8],
+        now: Time,
+        expected: Option<PublicKey>,
+    ) -> Result<Option<Datagram>> {
         let ip = IpPacket::parse(packet)?;
         if ip.len != packet.len() {
             return Err(Error::Ip);
         }
         padded_len(packet.len(), self.core.mtu)?;
         let key = self.peer_for_ip(ip.destination).ok_or(Error::NotAllowed)?;
+        if expected.is_some_and(|expected| key != expected) {
+            return Err(Error::NotAllowed);
+        }
         self.with_peer(key, |peer, core| {
             peer.end_expired_attempt(core, now.monotonic);
             peer.endpoint.ok_or(Error::Endpoint)?;
@@ -267,6 +389,9 @@ struct Peer {
     config: PeerConfig,
     shared: Secret,
     endpoint: Option<SocketAddr>,
+    learned_endpoint: bool,
+    candidates: Vec<SocketAddr>,
+    probe_candidates: bool,
     pending: Option<Handshake>,
     last_sent: Option<Duration>,
     last_received: Option<(Duration, [u8; 12])>,
@@ -293,6 +418,9 @@ impl Peer {
             config,
             shared,
             endpoint,
+            learned_endpoint: false,
+            candidates: Vec::new(),
+            probe_candidates: false,
             pending: None,
             last_sent: None,
             last_received: None,
@@ -354,6 +482,9 @@ impl Peer {
         )?;
         self.timers.initiated(at)?;
         self.cookies.sign(&mut packet, index, at);
+        // Keep a healthy learned endpoint on rekey. Only bootstrap and
+        // unanswered exchanges fan out to configured DNS candidates.
+        self.probe_candidates = !self.learned_endpoint || self.pending.is_some();
         if let Some(old) = self.pending.replace(pending) {
             core.indices.remove(old.index);
         }
@@ -392,6 +523,7 @@ impl Peer {
         self.cookies.sign(&mut packet, index, at);
         self.last_received = Some((at, timestamp));
         self.endpoint = Some(src);
+        self.learned_endpoint = true;
         self.timers.responded(at);
         core.indices.insert(index, self.config.public_key);
         self.sessions.install(
@@ -421,6 +553,7 @@ impl Peer {
         self.timers.stop_attempt();
         self.timers.received(at, false);
         self.endpoint = Some(src);
+        self.learned_endpoint = true;
         // Confirm even if no IP packets are staged.
         self.flush_one(core, at).map(Event::Transmit)
     }
@@ -437,6 +570,7 @@ impl Peer {
             self.cancel(core);
         }
         self.endpoint = Some(src);
+        self.learned_endpoint = true;
         self.timers.received(at, !packet.is_empty());
         if self
             .sessions
@@ -477,12 +611,14 @@ impl Peer {
     }
 
     fn flush_one(&mut self, core: &Core, at: Duration) -> Result<Datagram> {
-        if let Some(data) = self.staged.pop_front() {
+        while let Some(data) = self.staged.pop_front() {
             self.staged_bytes -= data.len();
-            self.send(core, &data, at)
-        } else {
-            self.send(core, &[], at)
+            let ip = IpPacket::parse(&data)?;
+            if core.routes.lookup(ip.destination) == Some(self.config.public_key) {
+                return self.send(core, &data, at);
+            }
         }
+        self.send(core, &[], at)
     }
 
     fn send_next(&mut self, core: &mut Core, now: Time) -> Result<Option<Datagram>> {

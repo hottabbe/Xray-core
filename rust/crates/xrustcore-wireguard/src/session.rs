@@ -215,6 +215,12 @@ fn discard(slot: &mut Option<Box<Keypair>>, indices: &mut Indices) {
 }
 
 impl Sessions {
+    pub(crate) fn clear(&mut self, indices: &mut Indices) {
+        for slot in [&mut self.previous, &mut self.current, &mut self.next] {
+            discard(slot, indices);
+        }
+    }
+
     pub(crate) fn install(&mut self, key: Box<Keypair>, indices: &mut Indices) {
         discard(&mut self.previous, indices);
         if key.initiator {

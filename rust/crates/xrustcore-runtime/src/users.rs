@@ -5,7 +5,7 @@ use xrustcore_proto::{
     TypedMessage,
     xray::{
         common::protocol::User,
-        proxy::{hysteria, masque, shadowsocks, shadowsocks_2022, trojan, vless, vmess, wireguard},
+        proxy::{hysteria, masque, shadowsocks, shadowsocks_2022, trojan, vless, vmess},
         transport::internet::hysteria as transport_hysteria,
     },
 };
@@ -45,7 +45,6 @@ impl LiveProtocol {
             Protocol::Vmess(_) => Some(settings.unpack::<vmess::inbound::Config>()?.user),
             Protocol::Trojan(_) => Some(settings.unpack::<trojan::ServerConfig>()?.users),
             Protocol::Hysteria(_) => Some(settings.unpack::<hysteria::ServerConfig>()?.users),
-            Protocol::WireGuard(_) => Some(settings.unpack::<wireguard::DeviceConfig>()?.users),
             Protocol::Masque(_) => Some(settings.unpack::<masque::ServerConfig>()?.users),
             Protocol::Shadowsocks(_) => Some(settings.unpack::<shadowsocks::ServerConfig>()?.users),
             Protocol::Shadowsocks2022(config) if config.server.is_multi_user() => Some(
@@ -86,6 +85,9 @@ impl LiveProtocol {
 
     pub(crate) fn users(&self, email: &str) -> Result<Vec<User>, Status> {
         let active = self.current.read().unwrap_or_else(|e| e.into_inner());
+        if let Protocol::WireGuard(server) = active.protocol.as_ref() {
+            return Ok(server.users(email));
+        }
         let users = active.users.as_ref().ok_or_else(unsupported)?;
         if !email.is_empty() {
             return Ok(users
@@ -123,6 +125,9 @@ impl LiveProtocol {
 
     pub(crate) fn count(&self) -> Result<i64, Status> {
         let active = self.current.read().unwrap_or_else(|e| e.into_inner());
+        if let Protocol::WireGuard(server) = active.protocol.as_ref() {
+            return Ok(server.count());
+        }
         let users = active.users.as_ref().ok_or_else(unsupported)?;
         let named_only = matches!(
             active.protocol.as_ref(),
@@ -140,7 +145,7 @@ fn unsupported() -> Status {
 }
 
 fn same_email(protocol: &Protocol, user: &User, email: &str) -> bool {
-    if matches!(protocol, Protocol::Hysteria(_) | Protocol::WireGuard(_)) {
+    if matches!(protocol, Protocol::Hysteria(_)) {
         user.email == email
     } else {
         user.email.to_lowercase() == email.to_lowercase()
@@ -160,11 +165,6 @@ impl InboundConfig {
             .unwrap_or_else(|e| e.into_inner());
         let mut next = active.protocol.as_ref().clone();
         let users = active.users.as_mut().ok_or_else(unsupported)?;
-        if matches!(next, Protocol::WireGuard(_)) {
-            return Err(Status::failed_precondition(
-                "live WireGuard peer changes are unsupported",
-            ));
-        }
         if !matches!(next, Protocol::Shadowsocks(_) | Protocol::Hysteria(_))
             && !user.email.is_empty()
             && users
@@ -274,11 +274,6 @@ impl InboundConfig {
             .unwrap_or_else(|e| e.into_inner());
         let mut next = active.protocol.as_ref().clone();
         let users = active.users.as_mut().ok_or_else(unsupported)?;
-        if matches!(next, Protocol::WireGuard(_)) {
-            return Err(Status::failed_precondition(
-                "live WireGuard peer changes are unsupported",
-            ));
-        }
         let Some(index) = users.iter().position(|user| same_email(&next, user, email)) else {
             return if matches!(next, Protocol::Hysteria(_)) {
                 Ok(())

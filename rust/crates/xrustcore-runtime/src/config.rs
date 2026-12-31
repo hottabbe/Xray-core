@@ -591,9 +591,9 @@ pub(crate) fn parse_inbound(
             }
             Protocol::Hysteria(Box::new(server))
         }
-        "xray.proxy.wireguard.DeviceConfig" => Protocol::WireGuard(Arc::new(
-            wireguard::Server::new(settings.unpack()?, policy)?,
-        )),
+        "xray.proxy.wireguard.DeviceConfig" => {
+            Protocol::WireGuard(Arc::new(wireguard::Server::new(settings.unpack()?)?))
+        }
         "xray.proxy.tun.Config" => Protocol::Tun(Arc::new(crate::tun::config(
             settings.unpack()?,
             policy,

@@ -7,11 +7,19 @@ use tokio::{
     task::JoinSet,
     time::{sleep, timeout},
 };
-use xrustcore_api::{ApiClient, handler::GetInboundUserRequest};
+use xrustcore_api::{
+    ApiClient,
+    handler::{AddUserOperation, AlterInboundRequest, GetInboundUserRequest, RemoveUserOperation},
+    stats::GetStatsRequest,
+    tonic::Code,
+};
 use xrustcore_config::{ConfigValue, build_config};
 use xrustcore_dns::wire::{Header, Message, Record, RecordClass, RecordData, RecordType};
 use xrustcore_net::{Destination, Network};
-use xrustcore_proto::xray::proxy::wireguard;
+use xrustcore_proto::{
+    TypedMessage,
+    xray::{common::protocol::User, proxy::wireguard},
+};
 use xrustcore_proxy::{
     socks::{
         Socks5ClientConfig, Socks5ReplyCode, SocksCommand, SocksRequest, connect_socks5,
@@ -367,6 +375,7 @@ async fn multiple_outbound_endpoints_use_lpm_with_tunnel_dns_and_sniffed_user_ro
         let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dns_tcp = TcpListener::bind(dns.local_addr().unwrap()).await.unwrap();
         let mut dns_out = freedom(dns.local_addr().unwrap().port());
         dns_out["tag"] = json!("dns");
         let mut server_a = server(1, 0, json!([peer(2)]));
@@ -376,8 +385,8 @@ async fn multiple_outbound_endpoints_use_lpm_with_tunnel_dns_and_sniffed_user_ro
             json!([{"tag":"deny","protocol":"blackhole"}, freedom(first.local_addr().unwrap().port()), dns_out]),
         );
         first_config["routing"] = json!({"rules":[
-            {"inboundTag":["wg-in"],"user":["peer2@test"],"network":"udp","ip":["192.0.2.53"],"port":53,"outboundTag":"dns"},
-            {"inboundTag":["wg-in"],"user":["peer2@test"],"sourceIP":["10.7.0.2"],"domain":["full:allowed.wg.test"],"outboundTag":"echo"}
+            {"inboundTag":["wg-in"],"user":["peer2@test"],"ip":["2001:db8::53"],"port":53,"outboundTag":"dns"},
+            {"inboundTag":["wg-in"],"user":["peer2@test"],"sourceIP":["10.7.0.2","fd07::2"],"domain":["full:allowed.wg.test"],"outboundTag":"echo"}
         ]});
         let server_a = start(first_config).await;
         let server_b = start(config(
@@ -385,7 +394,7 @@ async fn multiple_outbound_endpoints_use_lpm_with_tunnel_dns_and_sniffed_user_ro
             json!([freedom(second.local_addr().unwrap().port())]),
         )).await;
         let mut outbound = client(2, 1, server_a.local_addrs()[0].addr);
-        outbound["settings"]["remoteDNS"] = json!(["192.0.2.53"]);
+        outbound["settings"]["remoteDNS"] = json!(["192.0.2.53", "2001:db8::53"]);
         let other = client(2, 4, server_b.local_addrs()[0].addr);
         let mut narrow = other["settings"]["peers"][0].clone();
         narrow["allowedIPs"] = json!(["198.51.100.0/24"]);
@@ -400,18 +409,34 @@ async fn multiple_outbound_endpoints_use_lpm_with_tunnel_dns_and_sniffed_user_ro
                 let question = &answer.questions[0];
                 assert_eq!(question.name, "via-dns.wg.test".parse().unwrap());
                 answer.header.flags |= Header::RESPONSE;
-                if question.qtype == RecordType::A {
-                    answer.answers.push(Record {
-                        class: RecordClass::IN, name: question.name.clone(), ttl: 30,
-                        data: RecordData::A("192.0.2.9".parse().unwrap()),
-                    });
+                if question.qtype == RecordType::AAAA {
+                    answer.header.flags |= Header::TRUNCATED;
                 }
                 dns.send_to(&answer.to_bytes().unwrap(), source).await.unwrap();
             }
         });
+        let dns_fallback = async {
+            let (mut stream, _) = dns_tcp.accept().await.unwrap();
+            let mut query = vec![0; usize::from(stream.read_u16().await.unwrap())];
+            stream.read_exact(&mut query).await.unwrap();
+            let mut answer = Message::parse(&query).unwrap();
+            let question = &answer.questions[0];
+            assert_eq!(question.name, "via-dns.wg.test".parse().unwrap());
+            assert_eq!(question.qtype, RecordType::AAAA);
+            answer.header.flags |= Header::RESPONSE;
+            answer.answers.push(Record {
+                class: RecordClass::IN, name: question.name.clone(), ttl: 30,
+                data: RecordData::Aaaa("2001:db8::9".parse().unwrap()),
+            });
+            let bytes = answer.to_bytes().unwrap();
+            stream.write_u16(bytes.len() as u16).await.unwrap();
+            stream.write_all(&bytes).await.unwrap();
+        };
         let traffic = async {
-            let via_dns: Destination = "via-dns.wg.test:80".parse().unwrap();
-            exchange(via_socks(proxy, via_dns).await, b"GET / HTTP/1.1\r\nHost: allowed.wg.test\r\n\r\n").await;
+            for name in ["via-dns.wg.test:80", "VIA-DNS.WG.TEST.:80"] {
+                let via_dns: Destination = name.parse().unwrap();
+                exchange(via_socks(proxy, via_dns).await, b"GET / HTTP/1.1\r\nHost: allowed.wg.test\r\n\r\n").await;
+            }
             let narrow: Destination = "198.51.100.9:80".parse().unwrap();
             exchange(via_socks(proxy, narrow).await, b"longest prefix selected the second endpoint").await;
             let mut denied = via_socks(proxy, target(false, 80)).await;
@@ -419,7 +444,7 @@ async fn multiple_outbound_endpoints_use_lpm_with_tunnel_dns_and_sniffed_user_ro
             denied.shutdown().await.unwrap();
             assert!(denied.read_u8().await.is_err());
         };
-        tokio::join!(echo(first, 1), echo(second, 1), traffic);
+        tokio::join!(echo(first, 2), echo(second, 1), traffic, dns_fallback);
         dns_task.abort();
         let _ = dns_task.await;
         client.shutdown().await.unwrap();
@@ -484,6 +509,417 @@ async fn inbound_roams_to_authenticated_new_udp_source() {
         remote.shutdown().await.unwrap();
         relay.abort();
         let _ = relay.await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn outbound_falls_back_to_dns_address_and_roams_with_reserved_bytes() {
+    timeout(LIMIT, async {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote = start(config(
+            json!([server(1, 0, json!([peer(2)]))]),
+            json!([freedom(origin.local_addr().unwrap().port())]),
+        ))
+        .await;
+        let server = remote.local_addrs()[0].addr;
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = first.local_addr().unwrap();
+        let blackhole = UdpSocket::bind(("127.0.0.2", addr.port())).await.unwrap();
+        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (switch, mut change) =
+            tokio::sync::mpsc::channel::<(bool, tokio::sync::oneshot::Sender<()>)>(1);
+        let (seen, mut sources) = tokio::sync::mpsc::unbounded_channel();
+        let relay = tokio::spawn(async move {
+            let (mut client, mut roam) = (None, false);
+            let (mut a, mut b, mut reply) = ([0; 65536], [0; 65536], [0; 65536]);
+            loop {
+                let (packet, source, new_socket) = tokio::select! {
+                    Ok((len, src)) = first.recv_from(&mut a) => (&a[..len], src, false),
+                    Ok((len, src)) = second.recv_from(&mut b) => (&b[..len], src, true),
+                    Ok((len, _)) = upstream.recv_from(&mut reply) => {
+                        if let Some(client) = client {
+                            let socket = if roam { &second } else { &first };
+                            socket.send_to(&reply[..len], client).await.unwrap();
+                        }
+                        continue;
+                    }
+                    Some((authenticated, applied)) = change.recv() => {
+                        if authenticated {
+                            roam = true;
+                        } else {
+                            // Same public message type, no valid session tag.
+                            second.send_to(&[4; 32], client.unwrap()).await.unwrap();
+                        }
+                        applied.send(()).unwrap();
+                        continue;
+                    }
+                };
+                assert_eq!(&packet[1..4], &[1, 2, 3]);
+                if packet[0] == 4 && packet.len() > 32 {
+                    let _ = seen.send(new_socket);
+                }
+                client = Some(source);
+                upstream.send_to(packet, server).await.unwrap();
+            }
+        });
+        let mut settings = config(
+            json!([socks(0)]),
+            json!([client(2, 1, format!("remote.wg.test:{}", addr.port()))]),
+        );
+        settings["dns"] = json!({"hosts":{"remote.wg.test":["127.0.0.2","127.0.0.1"]}});
+        let local = start(settings).await;
+        let proxy = local.local_addrs()[0].addr;
+        let traffic = async {
+            let mut initial = [0; 148];
+            assert_eq!(blackhole.recv_from(&mut initial).await.unwrap().0, 148);
+            assert_eq!(&initial[..4], &[1, 1, 2, 3]);
+        };
+        let clients = async {
+            let change_source = async |authenticated| {
+                let (applied, wait) = tokio::sync::oneshot::channel();
+                switch.send((authenticated, applied)).await.unwrap();
+                wait.await.unwrap();
+            };
+            exchange(via_socks(proxy, target(false, 80)).await, b"DNS fallback").await;
+            assert!(!sources.recv().await.unwrap());
+            while sources.try_recv().is_ok() {}
+            change_source(false).await;
+            exchange(
+                via_socks(proxy, target(false, 80)).await,
+                b"unauthenticated packet ignored",
+            )
+            .await;
+            while let Ok(used_second) = sources.try_recv() {
+                assert!(!used_second);
+            }
+            change_source(true).await;
+            exchange(
+                via_socks(proxy, target(false, 80)).await,
+                b"authenticated response moves endpoint",
+            )
+            .await;
+            while sources.try_recv().is_ok() {}
+            exchange(
+                via_socks(proxy, target(false, 80)).await,
+                b"after outbound roaming",
+            )
+            .await;
+            assert!(sources.recv().await.unwrap());
+        };
+        tokio::join!(echo(origin, 4), traffic, clients);
+        local.shutdown().await.unwrap();
+        remote.shutdown().await.unwrap();
+        relay.abort();
+        let _ = relay.await;
+    })
+    .await
+    .unwrap();
+}
+
+fn auth_request(seed: u8, address_seed: u8, email: &str) -> AlterInboundRequest {
+    let account = wireguard::PeerConfig {
+        public_key: key(seed)
+            .public_key()
+            .0
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+        pre_shared_key: "07".repeat(32),
+        allowed_ips: vec![
+            format!("10.7.0.{address_seed}/32"),
+            format!("fd07::{address_seed}/128"),
+        ],
+        ..Default::default()
+    };
+    AlterInboundRequest {
+        tag: "wg-in".into(),
+        operation: Some(TypedMessage::pack(&AddUserOperation {
+            user: Some(User {
+                email: email.into(),
+                level: 2,
+                account: Some(TypedMessage::pack(&account)),
+            }),
+        })),
+    }
+}
+
+async fn check_live_users(
+    api_addr: SocketAddr,
+    endpoint: SocketAddr,
+    listener: TcpListener,
+    rust: bool,
+) {
+    let mut api = ApiClient::connect(&api_addr.to_string(), LIMIT)
+        .await
+        .unwrap();
+    let list = |email: &str| GetInboundUserRequest {
+        tag: "wg-in".into(),
+        email: email.into(),
+    };
+    assert_eq!(
+        api.handler
+            .get_inbound_users_count(list(""))
+            .await
+            .unwrap()
+            .into_inner()
+            .count,
+        0
+    );
+    let add = auth_request(2, 2, "live@test");
+    api.handler.alter_inbound(add.clone()).await.unwrap();
+    if rust {
+        for duplicate in [
+            add,
+            auth_request(2, 3, "other@test"),
+            auth_request(3, 2, "other@test"),
+        ] {
+            assert_eq!(
+                api.handler
+                    .alter_inbound(duplicate)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::AlreadyExists
+            );
+        }
+        assert_eq!(
+            api.handler
+                .alter_inbound(auth_request(1, 3, "invalid@test"))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+    }
+    let user = api
+        .handler
+        .get_inbound_users(list("live@test"))
+        .await
+        .unwrap()
+        .into_inner()
+        .users
+        .remove(0);
+    assert_eq!(user.level, 2);
+
+    let local = start(config(json!([socks(0)]), json!([client(2, 1, endpoint)]))).await;
+    let (mut flow, (mut origin, _)) = tokio::join!(
+        via_socks(local.local_addrs()[0].addr, target(false, 80)),
+        async { listener.accept().await.unwrap() }
+    );
+    flow.write_all(b"hello").await.unwrap();
+    let mut data = [0; 5];
+    origin.read_exact(&mut data).await.unwrap();
+    assert_eq!(&data, b"hello");
+    origin.write_all(b"world").await.unwrap();
+    flow.read_exact(&mut data).await.unwrap();
+    assert_eq!(&data, b"world");
+    let stat = |suffix| GetStatsRequest {
+        name: format!("user>>>live@test>>>{suffix}"),
+        reset: false,
+    };
+    let online = api
+        .stats
+        .get_stats_online_ip_list(stat("online"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(online.ips.contains_key("10.7.0.2"));
+    for direction in ["traffic>>>uplink", "traffic>>>downlink"] {
+        assert_eq!(
+            api.stats
+                .get_stats(stat(direction))
+                .await
+                .unwrap()
+                .into_inner()
+                .stat
+                .unwrap()
+                .value,
+            5
+        );
+    }
+    let datagrams = UdpSocket::bind(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    tokio::join!(
+        via_udp(
+            local.local_addrs()[0].addr,
+            target(false, 53),
+            b"live peer UDP"
+        ),
+        async {
+            let mut buffer = [0; 64];
+            let (n, src) = datagrams.recv_from(&mut buffer).await.unwrap();
+            datagrams.send_to(&buffer[..n], src).await.unwrap();
+        }
+    );
+    let remove = AlterInboundRequest {
+        tag: "wg-in".into(),
+        operation: Some(TypedMessage::pack(&RemoveUserOperation {
+            email: "live@test".into(),
+        })),
+    };
+    api.handler.alter_inbound(remove.clone()).await.unwrap();
+    api.handler.alter_inbound(remove).await.unwrap();
+    assert!(origin.read_u8().await.is_err());
+    assert_eq!(
+        api.handler
+            .get_inbound_users_count(list(""))
+            .await
+            .unwrap()
+            .into_inner()
+            .count,
+        0
+    );
+    loop {
+        let online = api
+            .stats
+            .get_stats_online_ip_list(stat("online"))
+            .await
+            .unwrap()
+            .into_inner();
+        if online.ips.is_empty() {
+            break;
+        }
+        assert!(!rust, "Rust removal waits for peer flow cancellation");
+        // Go cancels the peer context before replying to the operation, and
+        // lets the dispatcher finish each flow asynchronously.
+        sleep(Duration::from_millis(10)).await;
+    }
+
+    // Give the same AllowedIPs and flow routes to a different public key.
+    api.handler
+        .alter_inbound(auth_request(3, 2, "replacement@test"))
+        .await
+        .unwrap();
+    let mut replacement = client(3, 1, endpoint);
+    replacement["settings"]["address"] = json!(["10.7.0.2", "fd07::2"]);
+    let replacement = start(config(json!([socks(0)]), json!([replacement]))).await;
+    let ((mut origin, _), _flow) = tokio::join!(
+        async { listener.accept().await.unwrap() },
+        via_socks(replacement.local_addrs()[0].addr, target(true, 80))
+    );
+    origin.shutdown().await.unwrap();
+    local.shutdown().await.unwrap();
+    replacement.shutdown().await.unwrap();
+}
+
+fn live_server_config(wireguard_port: u16, api_port: u16, origin_port: u16) -> Value {
+    let mut settings = config(
+        json!([server(1, wireguard_port, json!([]))]),
+        json!([{"tag": "deny", "protocol": "blackhole"}, freedom(origin_port)]),
+    );
+    settings["api"] = json!({
+        "tag":"api", "listen":format!("127.0.0.1:{api_port}"), "services":["HandlerService","StatsService"]
+    });
+    settings["stats"] = json!({});
+    settings["policy"] = json!({"levels":{"2":{"statsUserUplink":true,"statsUserDownlink":true,"statsUserOnline":true}}});
+    settings["routing"] = json!({"rules":[{
+        "inboundTag": ["wg-in"], "user": ["live@test", "replacement@test"],
+        "sourceIP": ["10.7.0.2", "fd07::2"], "outboundTag": "echo"
+    }]});
+    settings
+}
+
+#[tokio::test]
+async fn wireguard_live_users_routes_stats_and_revocation() {
+    timeout(LIMIT, async {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let runtime = start(live_server_config(
+            0,
+            0,
+            origin.local_addr().unwrap().port(),
+        ))
+        .await;
+        check_live_users(
+            runtime.api_addrs()[0],
+            runtime.local_addrs()[0].addr,
+            origin,
+            true,
+        )
+        .await;
+        runtime.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires XRUSTCORE_GO_XRAY=/path/to/xray"]
+async fn go_wireguard_live_users() {
+    timeout(LIMIT, async {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let endpoint = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let _go = go_runtime(
+            live_server_config(
+                endpoint.port(),
+                api.port(),
+                origin.local_addr().unwrap().port(),
+            ),
+            api,
+        )
+        .await;
+        check_live_users(api, endpoint, origin, false).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires /dev/net/tun and CAP_NET_ADMIN in an isolated Linux network namespace"]
+async fn kernel_tun_ipv4_ipv6_and_cleanup() {
+    timeout(LIMIT, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let udp_origin = UdpSocket::bind(("127.0.0.1", port)).await.unwrap();
+        let remote = start(config(
+            json!([server(1, 0, json!([peer(2)]))]),
+            json!([freedom(port)]),
+        ))
+        .await;
+        let mut native = client(2, 1, remote.local_addrs()[0].addr);
+        native["settings"]["noKernelTun"] = json!(false);
+        let wg_interfaces = || {
+            std::fs::read_to_string("/proc/net/dev")
+                .unwrap()
+                .lines()
+                .filter_map(|line| line.split_once(':').map(|(name, _)| name.trim().to_owned()))
+                .filter(|name| name.starts_with("wg"))
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let before = wg_interfaces();
+        let runtime = start(config(json!([socks(0)]), json!([native]))).await;
+        assert_eq!(wg_interfaces().difference(&before).count(), 1);
+        let proxy = runtime.local_addrs()[0].addr;
+        let traffic = async {
+            for v6 in [false, true] {
+                exchange(via_socks(proxy, target(v6, 80)).await, &[0xA5; 8192]).await;
+                via_udp(proxy, target(v6, 53), &[0xD5; 5120]).await;
+            }
+        };
+        let udp_echo = async {
+            let mut buffer = [0; 8192];
+            for _ in 0..2 {
+                let (n, src) = udp_origin.recv_from(&mut buffer).await.unwrap();
+                udp_origin.send_to(&buffer[..n], src).await.unwrap();
+            }
+        };
+        tokio::join!(echo(listener, 2), traffic, udp_echo);
+        runtime.shutdown().await.unwrap();
+        assert_eq!(wg_interfaces(), before);
+        remote.shutdown().await.unwrap();
     })
     .await
     .unwrap();

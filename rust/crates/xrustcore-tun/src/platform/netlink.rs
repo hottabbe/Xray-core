@@ -35,6 +35,9 @@ const RTM_GETLINK: u16 = 18;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_DELROUTE: u16 = 25;
 const RTM_GETROUTE: u16 = 26;
+const RTM_NEWRULE: u16 = 32;
+const RTM_DELRULE: u16 = 33;
+const RTM_GETRULE: u16 = 34;
 
 const RTM_F_CLONED: u32 = 0x0200;
 const RT_TABLE_MAIN: u8 = 254;
@@ -47,6 +50,11 @@ const RTA_DST: u16 = 1;
 const RTA_OIF: u16 = 4;
 const RTA_PRIORITY: u16 = 6;
 const RTA_TABLE: u16 = 15;
+const FRA_SRC: u16 = 2;
+const FRA_IIFNAME: u16 = 3;
+const FRA_PRIORITY: u16 = 6;
+const FRA_TABLE: u16 = 15;
+const FRA_OIFNAME: u16 = 17;
 const IFLA_IFNAME: u16 = 3;
 
 const IFF_UP: u32 = 0x1;
@@ -110,18 +118,27 @@ fn push_header(buffer: &mut Vec<u8>, kind: u16, flags: u16, sequence: u32, paylo
 }
 
 fn encode_route_message(route: &SystemRoute, add: bool, sequence: u32) -> Vec<u8> {
+    encode_route_in_table(route, add, sequence, u32::from(RT_TABLE_MAIN))
+}
+
+fn encode_route_in_table(route: &SystemRoute, add: bool, sequence: u32, table: u32) -> Vec<u8> {
     let family_code = match route.prefix.address() {
         IpAddr::V4(_) => AF_INET,
         IpAddr::V6(_) => AF_INET6,
     };
     let mut attributes = Vec::new();
     let masked = route.masked_prefix();
-    match masked.address() {
-        IpAddr::V4(ip) => push_attribute(&mut attributes, RTA_DST, &ip.octets()),
-        IpAddr::V6(ip) => push_attribute(&mut attributes, RTA_DST, &ip.octets()),
+    if masked.bits() != 0 {
+        match masked.address() {
+            IpAddr::V4(ip) => push_attribute(&mut attributes, RTA_DST, &ip.octets()),
+            IpAddr::V6(ip) => push_attribute(&mut attributes, RTA_DST, &ip.octets()),
+        }
     }
     push_u32_attribute(&mut attributes, RTA_PRIORITY, route.priority);
     push_u32_attribute(&mut attributes, RTA_OIF, route.ifindex);
+    if table > u32::from(u8::MAX) {
+        push_u32_attribute(&mut attributes, RTA_TABLE, table);
+    }
 
     let mut message = Vec::with_capacity(NLMSG_HEADER_LEN + RTMSG_LEN + attributes.len());
     let (kind, flags) = if add {
@@ -143,7 +160,7 @@ fn encode_route_message(route: &SystemRoute, add: bool, sequence: u32) -> Vec<u8
     message.push(masked.bits());
     message.push(0); // src_len
     message.push(0); // tos
-    message.push(RT_TABLE_MAIN);
+    message.push(u8::try_from(table).unwrap_or(0));
     message.push(if add { RTPROT_BOOT } else { 0 });
     message.push(if add {
         RT_SCOPE_UNIVERSE
@@ -156,6 +173,165 @@ fn encode_route_message(route: &SystemRoute, add: bool, sequence: u32) -> Vec<u8
     message
 }
 
+#[derive(Clone, Copy)]
+enum BoundRule {
+    Interface(AddressFamily),
+    Source(IpAddr),
+}
+
+fn encode_bound_rule(rule: BoundRule, table: u32, name: &str, add: bool, sequence: u32) -> Vec<u8> {
+    let mut attrs = Vec::new();
+    push_u32_attribute(&mut attrs, FRA_TABLE, table);
+    let (family, src_len) = match rule {
+        BoundRule::Interface(family) => {
+            let mut name = name.as_bytes().to_vec();
+            name.push(0);
+            push_attribute(&mut attrs, FRA_OIFNAME, &name);
+            push_u32_attribute(&mut attrs, FRA_PRIORITY, 32764);
+            (
+                if family == AddressFamily::Ipv4 {
+                    AF_INET
+                } else {
+                    AF_INET6
+                },
+                0,
+            )
+        }
+        BoundRule::Source(ip) => {
+            // Reverse path validation performs a locally scoped lookup from
+            // the packet's destination. Never match forwarded source traffic.
+            push_attribute(&mut attrs, FRA_IIFNAME, b"lo\0");
+            push_u32_attribute(&mut attrs, FRA_PRIORITY, 32765);
+            match ip {
+                IpAddr::V4(ip) => {
+                    push_attribute(&mut attrs, FRA_SRC, &ip.octets());
+                    (AF_INET, 32)
+                }
+                IpAddr::V6(ip) => {
+                    push_attribute(&mut attrs, FRA_SRC, &ip.octets());
+                    (AF_INET6, 128)
+                }
+            }
+        }
+    };
+    let mut message = Vec::new();
+    let (kind, flags) = if add {
+        (
+            RTM_NEWRULE,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
+        )
+    } else {
+        (RTM_DELRULE, NLM_F_REQUEST | NLM_F_ACK)
+    };
+    push_header(&mut message, kind, flags, sequence, RTMSG_LEN + attrs.len());
+    // fib_rule_hdr has the same size as rtmsg. FR_ACT_TO_TBL = 1.
+    message.extend_from_slice(&[family, 0, src_len, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
+    message.extend_from_slice(&attrs);
+    message
+}
+
+/// Private Linux routing table for sockets bound to one interface.
+/// The main table and system DNS are left untouched.
+pub struct BoundRoutes {
+    socket: LinuxSocket,
+    table: u32,
+    name: String,
+    routes: Vec<SystemRoute>,
+    rules: Vec<BoundRule>,
+}
+
+impl BoundRoutes {
+    /// Install one default per address family, an `oif` rule, and local
+    /// source rules for reverse path lookups.
+    /// Use only with a non-persistent interface owned by the caller.
+    pub fn apply(
+        interface: &crate::InterfaceRef,
+        addresses: &[crate::IpPrefix],
+    ) -> io::Result<Self> {
+        let socket = LinuxSocket::open()?;
+        // Distinct live interfaces have distinct indices, including across
+        // processes. Do not reuse a pre-existing table or policy rule.
+        let table = 1_000_000 + interface.index;
+        let mut routes = Self {
+            socket,
+            table,
+            name: interface.name.clone(),
+            routes: Vec::new(),
+            rules: Vec::new(),
+        };
+        for ip in [
+            IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+        ] {
+            if addresses
+                .iter()
+                .any(|addr| addr.address().is_ipv4() == ip.is_ipv4())
+            {
+                let family = AddressFamily::of(ip);
+                for (request_kind, response_kind) in
+                    [(RTM_GETROUTE, RTM_NEWROUTE), (RTM_GETRULE, RTM_NEWRULE)]
+                {
+                    let sequence = next_seq();
+                    let mut request = encode_dump_routes(family, sequence);
+                    request[4..6].copy_from_slice(&request_kind.to_ne_bytes());
+                    routes
+                        .socket
+                        .dump(&request, sequence, response_kind, |payload| {
+                            if let Some(attrs) = payload.get(RTMSG_LEN..)
+                                && parse_attributes(attrs)?.iter().any(|&(kind, bytes)| {
+                                    kind == RTA_TABLE
+                                        && bytes.len() == 4
+                                        && read_u32_native(bytes) == table
+                                })
+                            {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::AlreadyExists,
+                                    "TUN routing table is already in use",
+                                ));
+                            }
+                            Ok(())
+                        })?;
+                }
+                let prefix = crate::IpPrefix::new(ip, 0).map_err(io::Error::other)?;
+                let route = SystemRoute::new(prefix, interface.index);
+                let sequence = next_seq();
+                routes.socket.request(
+                    &encode_route_in_table(&route, true, sequence, table),
+                    sequence,
+                )?;
+                routes.routes.push(route);
+                routes.add_rule(BoundRule::Interface(family))?;
+            }
+        }
+        for addr in addresses {
+            routes.add_rule(BoundRule::Source(addr.address()))?;
+        }
+        Ok(routes)
+    }
+
+    fn add_rule(&mut self, rule: BoundRule) -> io::Result<()> {
+        let sequence = next_seq();
+        let message = encode_bound_rule(rule, self.table, &self.name, true, sequence);
+        self.socket.request(&message, sequence)?;
+        self.rules.push(rule);
+        Ok(())
+    }
+}
+
+impl Drop for BoundRoutes {
+    fn drop(&mut self) {
+        for &rule in self.rules.iter().rev() {
+            let sequence = next_seq();
+            let message = encode_bound_rule(rule, self.table, &self.name, false, sequence);
+            let _ = self.socket.request(&message, sequence);
+        }
+        for route in self.routes.iter().rev() {
+            let sequence = next_seq();
+            let message = encode_route_in_table(route, false, sequence, self.table);
+            let _ = self.socket.request(&message, sequence);
+        }
+    }
+}
 fn encode_dump_links(sequence: u32) -> Vec<u8> {
     let mut message = Vec::with_capacity(NLMSG_HEADER_LEN + IFINFOMSG_LEN);
     push_header(
@@ -574,6 +750,52 @@ mod tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn encodes_device_scoped_routes_without_using_main_table() {
+        let route = route("::/0", 11);
+        let table = 1_000_011;
+        let add = encode_route_in_table(&route, true, 1, table);
+        let (_, payload) = add.split_at(NLMSG_HEADER_LEN);
+        assert_eq!(payload[4], 0);
+        assert_eq!(
+            attribute_payload(&add, RTA_TABLE),
+            Some(table.to_ne_bytes().to_vec())
+        );
+        assert_eq!(
+            attribute_payload(&add, RTA_OIF),
+            Some(11_u32.to_ne_bytes().to_vec())
+        );
+        assert_eq!(attribute_payload(&add, RTA_DST), None);
+        let selector = BoundRule::Interface(AddressFamily::Ipv6);
+        let rule = encode_bound_rule(selector, table, "wg0", true, 2);
+        assert_eq!(read_u16_native(&rule[4..]), RTM_NEWRULE);
+        assert_eq!(
+            &rule[NLMSG_HEADER_LEN..NLMSG_HEADER_LEN + 8],
+            &[AF_INET6, 0, 0, 0, 0, 0, 0, 1]
+        );
+        assert_eq!(
+            attribute_payload(&rule, FRA_OIFNAME).as_deref(),
+            Some(b"wg0\0".as_slice())
+        );
+        assert_eq!(
+            attribute_payload(&rule, FRA_TABLE),
+            Some(table.to_ne_bytes().to_vec())
+        );
+        let delete = encode_bound_rule(selector, table, "wg0", false, 3);
+        assert_eq!(read_u16_native(&delete[4..]), RTM_DELRULE);
+        let selector = BoundRule::Source("10.7.0.2".parse().unwrap());
+        let source = encode_bound_rule(selector, table, "wg0", true, 4);
+        assert_eq!(
+            &source[NLMSG_HEADER_LEN..NLMSG_HEADER_LEN + 3],
+            &[AF_INET, 0, 32]
+        );
+        assert_eq!(attribute_payload(&source, FRA_SRC), Some(vec![10, 7, 0, 2]));
+        assert_eq!(
+            attribute_payload(&source, FRA_IIFNAME).as_deref(),
+            Some(b"lo\0".as_slice())
+        );
     }
 
     #[test]

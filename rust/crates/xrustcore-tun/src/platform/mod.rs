@@ -14,6 +14,8 @@ pub mod routing;
 mod netlink;
 
 pub use dns::{CommandRunner, SystemCommandRunner, SystemDns, resolvectl_args, system_dns_addrs};
+#[cfg(target_os = "linux")]
+pub use netlink::BoundRoutes;
 pub use routing::{
     AddressFamily, AppliedRoutes, DefaultRoute, InterfaceInfo, NetworkControl, ROUTE_PRIORITY,
     RouteInfo, SystemRoute, select_outbound_interface, system_network_control,

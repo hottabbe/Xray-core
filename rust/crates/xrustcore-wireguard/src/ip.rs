@@ -3,7 +3,7 @@ use std::{net::IpAddr, str::FromStr};
 use crate::{Error, PublicKey, Result};
 
 /// Host bits are retained for local interface addresses and ignored in routes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Prefix {
     address: IpAddr,
     bits: u8,
@@ -23,6 +23,23 @@ impl Prefix {
 
     pub fn bits(self) -> u8 {
         self.bits
+    }
+
+    pub(crate) fn network(self) -> Self {
+        let address = match self.address {
+            IpAddr::V4(ip) => IpAddr::V4(
+                (ip.to_bits() & u32::MAX.checked_shl(32 - u32::from(self.bits)).unwrap_or(0))
+                    .into(),
+            ),
+            IpAddr::V6(ip) => IpAddr::V6(
+                (ip.to_bits()
+                    & u128::MAX
+                        .checked_shl(128 - u32::from(self.bits))
+                        .unwrap_or(0))
+                .into(),
+            ),
+        };
+        Self { address, ..self }
     }
 }
 
@@ -68,6 +85,54 @@ fn branch(address: u128, depth: u8) -> usize {
 }
 
 impl AllowedIps {
+    pub(crate) fn exact(&self, prefix: Prefix) -> Option<PublicKey> {
+        let (family, address) = address_bits(prefix.address);
+        let mut current = self.roots[family].as_deref();
+        while let Some(node) = current {
+            if node.bits > prefix.bits
+                || (node.address ^ address).leading_zeros() < u32::from(node.bits)
+            {
+                break;
+            }
+            if node.bits == prefix.bits {
+                return node.peer;
+            }
+            current = node.children[branch(address, node.bits)].as_deref();
+        }
+        None
+    }
+
+    pub(crate) fn remove(&mut self, prefix: Prefix, peer: PublicKey) {
+        fn remove_at(slot: &mut Option<Box<Node>>, address: u128, bits: u8, peer: PublicKey) {
+            let Some(node) = slot else { return };
+            if node.bits > bits || (node.address ^ address).leading_zeros() < u32::from(node.bits) {
+                return;
+            }
+            if node.bits == bits {
+                if node.peer != Some(peer) {
+                    return;
+                }
+                node.peer = None;
+            } else {
+                remove_at(
+                    &mut node.children[branch(address, node.bits)],
+                    address,
+                    bits,
+                    peer,
+                );
+            }
+            if node.peer.is_none() {
+                match &mut node.children {
+                    [None, child] | [child, None] => *slot = child.take(),
+                    _ => {}
+                }
+            }
+        }
+
+        let (family, address) = address_bits(prefix.address);
+        remove_at(&mut self.roots[family], address, prefix.bits, peer);
+    }
+
     pub fn insert(&mut self, prefix: Prefix, peer: PublicKey) {
         let (family, address) = address_bits(prefix.address);
         let mut slot = &mut self.roots[family];
@@ -122,6 +187,15 @@ pub(crate) struct IpPacket {
     pub(crate) source: IpAddr,
     pub(crate) destination: IpAddr,
     pub(crate) len: usize,
+}
+
+/// Read the source and destination of an exact, unpadded IP packet.
+pub fn packet_addresses(data: &[u8]) -> Result<(IpAddr, IpAddr)> {
+    let ip = IpPacket::parse(data)?;
+    if ip.len != data.len() {
+        return Err(Error::Ip);
+    }
+    Ok((ip.source, ip.destination))
 }
 
 impl IpPacket {

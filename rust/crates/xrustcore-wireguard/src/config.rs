@@ -40,7 +40,7 @@ impl PeerConfig {
         }
     }
 
-    fn validate_endpoint(&self) -> Result<()> {
+    pub(crate) fn validate_endpoint(&self) -> Result<()> {
         if let Some(ep) = &self.endpoint {
             let valid = match &ep.address {
                 Address::Domain(name) => {
@@ -102,6 +102,26 @@ impl TryFrom<proto::PeerConfig> for PeerConfig {
             .map(|ip| ip.parse())
             .collect::<Result<_>>()?;
         Ok(cfg)
+    }
+}
+
+impl TryFrom<xrustcore_proto::xray::common::protocol::User> for PeerConfig {
+    type Error = Error;
+
+    fn try_from(user: xrustcore_proto::xray::common::protocol::User) -> Result<Self> {
+        let account = user
+            .account
+            .ok_or(Error::Config("missing peer account"))?
+            .unpack::<proto::PeerConfig>()
+            .map_err(|_| Error::Config("invalid peer account"))?;
+        let mut peer = Self::try_from(account)?;
+        // The inbound learns the UDP endpoint from authenticated traffic.
+        peer.endpoint = None;
+        peer.user = Some(UserInfo {
+            email: user.email,
+            level: user.level,
+        });
+        Ok(peer)
     }
 }
 
@@ -226,19 +246,7 @@ impl TryFrom<proto::DeviceConfig> for DeviceConfig {
                 if !user.email.is_empty() && !emails.insert(user.email.clone()) {
                     return Err(Error::Config("duplicate WireGuard user email"));
                 }
-                let account = user
-                    .account
-                    .ok_or(Error::Config("missing peer account"))?
-                    .unpack::<proto::PeerConfig>()
-                    .map_err(|_| Error::Config("invalid peer account"))?;
-                let mut peer = PeerConfig::try_from(account)?;
-                // Xray's inbound learns the UDP endpoint from authenticated traffic.
-                peer.endpoint = None;
-                peer.user = Some(UserInfo {
-                    email: user.email,
-                    level: user.level,
-                });
-                cfg.peers.push(peer);
+                cfg.peers.push(PeerConfig::try_from(user)?);
             }
         }
         let mut routes = HashSet::new();
@@ -247,14 +255,7 @@ impl TryFrom<proto::DeviceConfig> for DeviceConfig {
                 return Err(Error::Config("empty allowed IPs"));
             }
             for prefix in &peer.allowed_ips {
-                let (address, v4) = match prefix.address() {
-                    IpAddr::V4(ip) => (u128::from(ip.to_bits()) << 96, true),
-                    IpAddr::V6(ip) => (ip.to_bits(), false),
-                };
-                let mask = u128::MAX
-                    .checked_shl(128 - u32::from(prefix.bits()))
-                    .unwrap_or(0);
-                if !routes.insert((v4, address & mask, prefix.bits())) {
+                if !routes.insert(prefix.network()) {
                     return Err(Error::Config("duplicate allowed IP prefix"));
                 }
             }

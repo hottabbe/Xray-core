@@ -73,6 +73,93 @@ fn tx(event: Event) -> Datagram {
     packet
 }
 
+#[test]
+fn live_peer_revocation_removes_keys_timers_and_only_its_prefixes() {
+    let (mut client, mut server) = pair();
+    let mut broad = PeerConfig::new(key(3));
+    broad.allowed_ips.push("10.0.0.0/24".parse().unwrap());
+    broad.allowed_ips.push("fd00::/64".parse().unwrap());
+    server.add_peer(broad).unwrap();
+    assert_eq!(
+        server.peer_for_ip("10.0.0.1".parse().unwrap()),
+        Some(key(1))
+    );
+    connect(&mut client, &mut server, time(0));
+    let stale = client
+        .encapsulate_ip(&ip(1, 2, 1), time(1))
+        .unwrap()
+        .unwrap();
+    assert!(server.remove_peer(key(1)));
+    assert!(!server.remove_peer(key(1)));
+    assert_eq!(server.next_deadline(), None);
+    for source in ["10.0.0.1", "fd00::1"] {
+        assert_eq!(server.peer_for_ip(source.parse().unwrap()), Some(key(3)));
+    }
+    let mut replacement = config(2, 1).peers.remove(0);
+    replacement.allowed_ips.push("10.0.0.9/24".parse().unwrap());
+    assert_eq!(server.add_peer(replacement), Err(Error::DuplicatePeer));
+    assert!(server.peer_config(key(1)).is_none());
+    let init = client.initiate(key(2), time(6)).unwrap();
+    assert_eq!(
+        server.handle_udp_packet(addr(1), &init.bytes, time(6)),
+        Err(Error::UnknownPeer)
+    );
+    server.add_peer(config(2, 1).peers.remove(0)).unwrap();
+    assert_eq!(
+        server.handle_udp_packet(addr(1), &stale.bytes, time(6)),
+        Err(Error::UnknownPeer)
+    );
+    let response = tx(server
+        .handle_udp_packet(addr(1), &init.bytes, time(6))
+        .unwrap());
+    let confirm = tx(client
+        .handle_udp_packet(addr(2), &response.bytes, time(6))
+        .unwrap());
+    assert_eq!(
+        server.handle_udp_packet(addr(1), &confirm.bytes, time(6)),
+        Ok(Event::Keepalive(key(1)))
+    );
+    assert_eq!(
+        server.encapsulate_for_peer(key(3), &ip(2, 1, 42), time(6)),
+        Err(Error::NotAllowed)
+    );
+    assert!(
+        server
+            .encapsulate_for_peer(key(1), &ip(2, 1, 42), time(6))
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn endpoint_refresh_preserves_roaming_and_updates_handshake_fallbacks() {
+    let (mut client, mut server) = pair();
+    client
+        .set_endpoint_candidates(key(2), vec![addr(2), addr(3)])
+        .unwrap();
+    let init = client.initiate(key(2), time(0)).unwrap();
+    assert_eq!(init.dst, addr(2));
+    assert_eq!(client.handshake_fallbacks(&init), &[addr(2), addr(3)]);
+    let response = tx(server
+        .handle_udp_packet(addr(1), &init.bytes, time(0))
+        .unwrap());
+    let confirm = tx(client
+        .handle_udp_packet(addr(4), &response.bytes, time(0))
+        .unwrap());
+    assert_eq!(confirm.dst, addr(4));
+    assert!(client.handshake_fallbacks(&confirm).is_empty());
+    client
+        .set_endpoint_candidates(key(2), vec![addr(3), addr(5)])
+        .unwrap();
+    assert_eq!(client.endpoint(key(2)), Some(addr(4)));
+    let rekey = client.initiate(key(2), time(6)).unwrap();
+    assert_eq!(rekey.dst, addr(4));
+    assert!(client.handshake_fallbacks(&rekey).is_empty());
+    let retry = client.poll_timeout(time(12)).unwrap().unwrap();
+    assert_eq!(retry.dst, addr(4));
+    assert_eq!(client.handshake_fallbacks(&retry), &[addr(3), addr(5)]);
+}
+
 fn connect(a: &mut WireGuardDevice, b: &mut WireGuardDevice, at: Time) {
     let init = a.initiate(b.public_key(), at).unwrap();
     assert_eq!(init.dst, addr(2));
