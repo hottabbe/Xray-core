@@ -268,7 +268,7 @@ mod tests {
             let mut value = vec![0; rng.usize(0..257)];
             rng.fill(&mut value);
             let n = value.len();
-            let _ = good.decode(false, peer, &mut value, n);
+            let _ = good.decode(false, peer, Default::default, &mut value, n);
             let m = TypedMessage {
                 r#type: names[i % names.len()].clone(),
                 value,

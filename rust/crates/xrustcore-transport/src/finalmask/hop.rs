@@ -177,6 +177,8 @@ pub(super) enum Socket {
     Turn(super::turn::Conn),
     Realm(super::realm::Listener),
     Tunnel(super::udp::Tunnel),
+    StandaloneClient(Arc<super::udp::PacketIo>, super::udp::Tunnel),
+    StandaloneServer(Box<super::udp::PacketIo>, super::custom::Standalone),
 }
 
 impl Socket {
@@ -201,6 +203,8 @@ impl Socket {
             Self::Turn(c) => Ok(c.local_addr()),
             Self::Realm(c) => c.socket.local_addr(),
             Self::Tunnel(c) => Ok(c.local),
+            Self::StandaloneClient(io, _) => io.local_addr(),
+            Self::StandaloneServer(io, _) => io.local_addr(),
         }
     }
 
@@ -208,9 +212,11 @@ impl Socket {
         match self {
             Self::Fixed(s) => Ok(s),
             Self::Realm(c) => Ok(&c.socket),
-            Self::Rotating(..) | Self::Tunnel(_) | Self::Turn(_) => {
-                Err(io::ErrorKind::Unsupported.into())
-            }
+            Self::Rotating(..)
+            | Self::Tunnel(_)
+            | Self::Turn(_)
+            | Self::StandaloneClient(..)
+            | Self::StandaloneServer(..) => Err(io::ErrorKind::Unsupported.into()),
         }
     }
 
@@ -220,8 +226,10 @@ impl Socket {
             (Self::Fixed(s), None) => s.send(data).await,
             (Self::Realm(c), Some(addr)) => c.socket.send_to(data, addr).await,
             (Self::Realm(_), None) => Err(io::ErrorKind::NotConnected.into()),
-            (Self::Tunnel(c), _) => c.send(data, peer).await,
+            (Self::Tunnel(c) | Self::StandaloneClient(_, c), _) => c.send(data, peer).await,
             (Self::Turn(c), _) => c.send(data).await,
+            (Self::StandaloneServer(io, _), Some(addr)) => Box::pin(io.send_to(data, addr)).await,
+            (Self::StandaloneServer(..), None) => Err(io::ErrorKind::NotConnected.into()),
             (Self::Rotating(pair, _), _) => {
                 let s = pair.borrow().0.clone();
                 s.send(data).await
@@ -234,7 +242,20 @@ impl Socket {
             Self::Fixed(s) => return s.recv_from(data).await,
             Self::Turn(c) => return std::future::poll_fn(|cx| c.inbox.poll_recv(cx, data)).await,
             Self::Realm(c) => return std::future::poll_fn(|cx| c.inbox.poll_recv(cx, data)).await,
-            Self::Tunnel(c) => return std::future::poll_fn(|cx| c.inbox.poll_recv(cx, data)).await,
+            Self::Tunnel(c) | Self::StandaloneClient(_, c) => {
+                return std::future::poll_fn(|cx| c.inbox.poll_recv(cx, data)).await;
+            }
+            Self::StandaloneServer(io, plan) => loop {
+                let (n, from) = Box::pin(io.recv_from(data)).await?;
+                if let Some(response) = plan
+                    .response(io.endpoints(from), &data[..n])
+                    .map_err(io::Error::other)?
+                {
+                    Box::pin(io.send_to(&response, from)).await?;
+                } else {
+                    return Ok((n, from));
+                }
+            },
             Self::Rotating(pair, _) => pair.subscribe(),
         };
         loop {

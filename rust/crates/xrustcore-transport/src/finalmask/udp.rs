@@ -1,6 +1,7 @@
 use std::{
     io,
     net::SocketAddr,
+    sync::Arc,
     task::{Context, Poll, ready},
 };
 
@@ -12,13 +13,13 @@ use tokio::{
     time::Instant,
 };
 use xrustcore_net::{Address, Destination, ListenOptions, Network};
-use xrustcore_proto::Name;
+use xrustcore_proto::{Name, TypedMessage};
 use xrustcore_util::PlatformEnv;
 
 use super::{
     BaseDialer, FinalMask, InvalidMask, TransportError, UDP_READ_SIZE, UDP_SIZE,
     UnsupportedSetting, check_chain,
-    custom::Prefix,
+    custom::{Endpoints, Prefix, Standalone},
     delay,
     filter::Filter,
     header::Headers,
@@ -48,6 +49,9 @@ pub struct UdpChain {
     turn: Option<turn::Plan>,
     realm: Option<realm::Plan>,
     tunnel: Option<TunnelPlan>,
+    // The standalone handshake is sent through the socket-facing stages
+    // only. Application datagrams also pass through these outer stages.
+    standalone: Option<(Standalone, Box<UdpChain>)>,
     burst: bool,
     limited: bool,
     wide: bool,
@@ -76,6 +80,36 @@ impl FinalMask {
 
     fn udp_chain_for_env(&self, mtu: usize, env: &PlatformEnv) -> Result<UdpChain, TransportError> {
         check_chain(&self.udp)?;
+        let name = proto::header::custom::UdpStandaloneConfig::full_name();
+        let Some(index) = self.udp.iter().position(|m| m.r#type == name) else {
+            return self.compile_udp(&self.udp, mtu, env).map(|(plan, _)| plan);
+        };
+        let (outer, size) = self.compile_udp(&self.udp[..index], mtu, env)?;
+        if outer.hop.is_some()
+            || outer.turn.is_some()
+            || outer.realm.is_some()
+            || outer.tunnel.is_some()
+        {
+            return Err(InvalidMask(
+                "socket-owning masks must follow standalone custom UDP",
+            ));
+        }
+        let standalone = Standalone::new(unpack(&self.udp[index])?)?;
+        let rest = &self.udp[index + 1..];
+        if rest.iter().any(|m| m.r#type == name) {
+            return Err(UnsupportedSetting("nested standalone custom UDP masks"));
+        }
+        let (mut inner, _) = self.compile_udp(rest, size.max(standalone.handshake_size()), env)?;
+        inner.standalone = Some((standalone, Box::new(outer)));
+        Ok(inner)
+    }
+
+    fn compile_udp(
+        &self,
+        mut messages: &[TypedMessage],
+        mtu: usize,
+        env: &PlatformEnv,
+    ) -> Result<(UdpChain, usize), TransportError> {
         let mut stages = Vec::new();
         let mut hop = None;
         let mut turn = None;
@@ -86,7 +120,6 @@ impl FinalMask {
         let mut limited = false;
         let mut wide = false;
         let mut size = mtu;
-        let mut messages = self.udp.as_slice();
         while let Some((m, rest)) = messages.split_first() {
             let name = &m.r#type;
             if Headers::supports(m) {
@@ -180,16 +213,20 @@ impl FinalMask {
         if limited && size > if wide { MAX_WIRE } else { UDP_SIZE } {
             return Err(InvalidMask("masked datagram exceeds wire limit"));
         }
-        Ok(UdpChain {
-            stages,
-            hop,
-            turn,
-            realm,
-            tunnel,
-            burst,
-            limited,
-            wide,
-        })
+        Ok((
+            UdpChain {
+                stages,
+                hop,
+                turn,
+                realm,
+                tunnel,
+                standalone: None,
+                burst,
+                limited,
+                wide,
+            },
+            size,
+        ))
     }
 }
 
@@ -238,6 +275,7 @@ impl UdpChain {
             && self.turn.is_none()
             && self.realm.is_none()
             && self.tunnel.is_none()
+            && self.standalone.is_none()
     }
 
     /// Validate masks that require a client dial before binding a listener.
@@ -252,6 +290,9 @@ impl UdpChain {
     }
 
     pub(crate) fn validate_quic(&self) -> Result<(), TransportError> {
+        if self.standalone.is_some() {
+            return Err(UnsupportedSetting("QUIC standalone custom UDP"));
+        }
         if self.hop.is_some()
             || self
                 .stages
@@ -267,6 +308,7 @@ impl UdpChain {
         &self,
         client: bool,
         peer: SocketAddr,
+        endpoints: impl Fn() -> Endpoints,
         packet: &mut Vec<u8>,
         mut scripted_burst: Option<Burst>,
     ) -> io::Result<Vec<Frame>> {
@@ -326,8 +368,11 @@ impl UdpChain {
                     transform(&mut extra, packet, |data| headers.seal(data))?;
                 }
                 Stage::Custom(prefix) => {
+                    let endpoints = endpoints();
                     transform(&mut extra, packet, |data| {
-                        prefix.prepend(client, peer, data).map_err(io::Error::other)
+                        prefix
+                            .prepend(client, peer, endpoints, data)
+                            .map_err(io::Error::other)
                     })?;
                 }
             }
@@ -353,10 +398,11 @@ impl UdpChain {
         }
     }
 
-    pub(crate) fn decode(
+    pub(super) fn decode(
         &self,
         client: bool,
         peer: SocketAddr,
+        endpoints: impl Fn() -> Endpoints,
         buf: &mut [u8],
         mut n: usize,
     ) -> Option<usize> {
@@ -372,7 +418,7 @@ impl UdpChain {
                     buf.copy_within(h.prefix..h.prefix + n, 0);
                 }
                 Stage::Custom(p) => {
-                    let offset = p.strip(client, peer, &buf[..n])?;
+                    let offset = p.strip(client, peer, endpoints(), &buf[..n])?;
                     buf.copy_within(offset..n, 0);
                     n -= offset;
                 }
@@ -418,7 +464,7 @@ impl UdpChain {
                 TunnelPlan::Icmp(plan) => plan.dial(&dest)?,
             };
             let peer = conn.peer;
-            return Ok(self.attach(Socket::Tunnel(conn), peer));
+            return self.attach(Socket::Tunnel(conn), peer);
         }
         if let Some(plan) = self.realm.take() {
             if ctx.proxy_tag().is_some() {
@@ -428,7 +474,7 @@ impl UdpChain {
             }
             let (socket, peer, meta) = plan.dial(options.socket_options()).await?;
             self.stages.push(Stage::Punch(meta));
-            return Ok(self.attach(Socket::Fixed(socket), Some(peer)));
+            return self.attach(Socket::Fixed(socket), Some(peer));
         }
         if let Some(plan) = self.turn.take() {
             let peer = match &dest.address {
@@ -447,7 +493,7 @@ impl UdpChain {
                 Address::Unix(_) => return Err(InvalidMask("invalid TURN destination")),
             };
             let conn = plan.dial(ctx, peer, &options).await?;
-            return Ok(self.attach(Socket::Turn(conn), Some(peer)));
+            return self.attach(Socket::Turn(conn), Some(peer));
         }
         self.dial_base(&dest, options).await
     }
@@ -460,7 +506,7 @@ impl UdpChain {
         let socket = options.dial_udp(dest).await?;
         let peer = socket.peer_addr()?;
         let socket = Socket::client(socket, self.hop.as_ref(), options);
-        Ok(self.attach(socket, Some(peer)))
+        self.attach(socket, Some(peer))
     }
 
     /// Wrap an existing connected socket. Masks which own dial require
@@ -479,7 +525,7 @@ impl UdpChain {
             return Err(UnsupportedSetting("udphop requires dial_udp"));
         }
         let peer = socket.peer_addr()?;
-        Ok(self.attach(Socket::Fixed(socket), Some(peer)))
+        self.attach(Socket::Fixed(socket), Some(peer))
     }
 
     /// XICMP owns its sockets (Go HandleListen); it has no underlying UDP bind.
@@ -495,7 +541,7 @@ impl UdpChain {
         if let Some(TunnelPlan::Icmp(plan)) =
             self.tunnel.take_if(|p| matches!(p, TunnelPlan::Icmp(_)))
         {
-            return Ok(self.attach(Socket::Tunnel(plan.listen()?), None));
+            return self.attach(Socket::Tunnel(plan.listen()?), None);
         }
         self.wrap_server(options.listen_udp(bind).await?)
     }
@@ -507,16 +553,38 @@ impl UdpChain {
                 TunnelPlan::Dns(plan) => plan.listen(socket)?,
                 TunnelPlan::Icmp(plan) => plan.listen()?,
             };
-            return Ok(self.attach(Socket::Tunnel(conn), None));
+            return self.attach(Socket::Tunnel(conn), None);
         }
         if let Some(plan) = self.realm.take() {
             let listener = plan.listen(socket)?;
-            return Ok(self.attach(Socket::Realm(listener), None));
+            return self.attach(Socket::Realm(listener), None);
         }
-        Ok(self.attach(Socket::Fixed(socket), None))
+        self.attach(Socket::Fixed(socket), None)
     }
 
-    fn attach(self, socket: Socket, peer: Option<SocketAddr>) -> PacketIo {
+    fn attach(
+        mut self,
+        socket: Socket,
+        peer: Option<SocketAddr>,
+    ) -> Result<PacketIo, TransportError> {
+        let standalone = self.standalone.take();
+        let io = self.attach_stages(socket, peer);
+        if let Some((plan, outer)) = standalone {
+            let socket = if let Some(peer) = peer {
+                let local = io.local_addr()?;
+                let io = Arc::new(io);
+                let client = plan.client(Arc::clone(&io), local, peer);
+                Socket::StandaloneClient(io, client)
+            } else {
+                Socket::StandaloneServer(Box::new(io), plan)
+            };
+            Ok(outer.attach_stages(socket, peer))
+        } else {
+            Ok(io)
+        }
+    }
+
+    fn attach_stages(self, socket: Socket, peer: Option<SocketAddr>) -> PacketIo {
         let next = self.hop.as_ref().and_then(Hop::deadline);
         PacketIo {
             socket,
@@ -705,6 +773,13 @@ impl Inbox {
 }
 
 impl PacketIo {
+    pub(super) fn endpoints(&self, remote: SocketAddr) -> Endpoints {
+        Endpoints {
+            local: self.local_addr().ok(),
+            remote: Some(remote),
+        }
+    }
+
     pub(crate) fn unmasked(&self) -> bool {
         self.masks.is_empty() && matches!(self.socket, Socket::Fixed(_))
     }
@@ -722,7 +797,7 @@ impl PacketIo {
 
     pub(crate) async fn writable(&self) -> io::Result<()> {
         match &self.socket {
-            Socket::Tunnel(c) => c.writable().await,
+            Socket::Tunnel(c) | Socket::StandaloneClient(_, c) => c.writable().await,
             Socket::Turn(c) => c.socket().writable().await,
             socket => socket.physical()?.writable().await,
         }
@@ -731,9 +806,13 @@ impl PacketIo {
     // Quinn polls synchronously. validate_quic() excludes delayed stages
     // and rotating sockets, so both carriers can share the same plans.
     pub(crate) fn try_send(&self, peer: SocketAddr, mut data: Vec<u8>) -> io::Result<()> {
-        let extra = self
-            .masks
-            .encode(self.peer.is_some(), peer, &mut data, None)?;
+        let extra = self.masks.encode(
+            self.peer.is_some(),
+            peer,
+            || self.endpoints(peer),
+            &mut data,
+            None,
+        )?;
         let write = |bytes: &[u8], noise| -> io::Result<()> {
             let sent = match &self.socket {
                 Socket::Turn(c) => c.try_send(bytes, noise)?,
@@ -773,7 +852,10 @@ impl PacketIo {
                     (out.filled().len(), addr)
                 }
             };
-            if let Some(n) = self.masks.decode(self.peer.is_some(), addr, buf, n) {
+            if let Some(n) =
+                self.masks
+                    .decode(self.peer.is_some(), addr, || self.endpoints(addr), buf, n)
+            {
                 return Poll::Ready(Ok((n, addr)));
             }
         }
@@ -823,7 +905,13 @@ impl PacketIo {
                 }
             }
         }
-        let extra = self.masks.encode(self.peer.is_some(), peer, data, burst)?;
+        let extra = self.masks.encode(
+            self.peer.is_some(),
+            peer,
+            || self.endpoints(peer),
+            data,
+            burst,
+        )?;
         for frame in extra {
             let result = self.write_packet(&frame.data, peer).await;
             if !frame.noise {
@@ -866,7 +954,9 @@ impl PacketIo {
     pub async fn recv_from(&self, out: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         let punch = matches!(self.masks.stages.last(), Some(Stage::Punch(_)));
         let size = self.masks.read_size();
-        if (self.masks.limited || punch) && out.len() < size {
+        if (self.masks.limited || punch || matches!(self.socket, Socket::StandaloneServer(..)))
+            && out.len() < size
+        {
             let mut scratch = self.scratch.lock().await;
             scratch.resize(size, 0);
             loop {
@@ -887,10 +977,13 @@ impl PacketIo {
     async fn receive(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         loop {
             let (n, peer) = self.socket.recv_from(buf).await?;
-            if let Some(n) =
-                self.masks
-                    .decode(self.peer.is_some(), self.peer.unwrap_or(peer), buf, n)
-            {
+            if let Some(n) = self.masks.decode(
+                self.peer.is_some(),
+                self.peer.unwrap_or(peer),
+                || self.endpoints(peer),
+                buf,
+                n,
+            ) {
                 return Ok((n, peer));
             }
         }
