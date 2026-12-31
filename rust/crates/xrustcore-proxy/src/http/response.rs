@@ -2,6 +2,8 @@ use super::headers::{Headers, encode_header, is_field_value};
 use super::parse::{parse_headers, read_line};
 use super::{HttpError, HttpVersion, MAX_STATUS_LINE_LEN, write_atomic};
 
+type ParsedStatusLine = (HttpVersion, u16, String);
+
 /// Decoded or constructed HTTP proxy response head.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HttpResponse {
@@ -102,7 +104,7 @@ pub(super) fn decode_proxy_response(input: &[u8]) -> Result<HttpResponse, HttpEr
 
 fn decode_response_with(
     input: &[u8],
-    parse_status: fn(&[u8]) -> Result<(HttpVersion, u16, String), HttpError>,
+    parse_status: fn(&[u8]) -> Result<ParsedStatusLine, HttpError>,
 ) -> Result<(HttpResponse, usize), HttpError> {
     let (line, position) = read_line(input, 0, MAX_STATUS_LINE_LEN, HttpError::StatusLineTooLong)?;
     let (version, status, reason) = parse_status(line)?;
@@ -154,7 +156,7 @@ pub(super) fn encode_proxy_response(
     })
 }
 
-fn parse_proxy_status_line(line: &[u8]) -> Result<(HttpVersion, u16, String), HttpError> {
+fn parse_proxy_status_line(line: &[u8]) -> Result<ParsedStatusLine, HttpError> {
     let text = std::str::from_utf8(line).map_err(|_| HttpError::InvalidStatusLine)?;
     let (version, status_text) = text.split_once(' ').ok_or(HttpError::InvalidStatusLine)?;
     let status_text = status_text.trim_start_matches(' ');
@@ -175,7 +177,7 @@ fn parse_proxy_status_line(line: &[u8]) -> Result<(HttpVersion, u16, String), Ht
     Ok((HttpVersion::parse(version)?, code, reason.to_owned()))
 }
 
-fn parse_status_line(line: &[u8]) -> Result<(HttpVersion, u16, String), HttpError> {
+fn parse_status_line(line: &[u8]) -> Result<ParsedStatusLine, HttpError> {
     let text = std::str::from_utf8(line).map_err(|_| HttpError::InvalidStatusLine)?;
     let (version_text, rest) = text.split_once(' ').ok_or(HttpError::InvalidStatusLine)?;
     let version = HttpVersion::parse(version_text)?;
