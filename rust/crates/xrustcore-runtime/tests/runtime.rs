@@ -865,6 +865,54 @@ async fn freedom_firewall_udp_rules_block_and_allow_datagrams() {
 }
 
 #[tokio::test]
+async fn freedom_udp_blackhole_delivers_one_reply_then_closes_xudp() {
+    use xrustcore_proxy::vless::{VlessClientConfig, connect_vless_mux};
+
+    const ID: &str = "11111111-2222-4333-8444-555555555555";
+    timeout(Duration::from_secs(10), async {
+        let rule = json!({
+            "action":"block", "delay":"1-1",
+            "reply":{"type":"custom","customResponseData":"YmxvY2tlZA=="}
+        });
+        let mut resolved_rule = rule.clone();
+        resolved_rule["network"] = json!("udp");
+        resolved_rule["ip"] = json!(["127.0.0.1/32"]);
+        for (rule, targets) in [
+            (rule, ["udp:no-lookup.invalid:9", "udp:192.0.2.1:9"]),
+            (resolved_rule, ["udp:blocked.test:9", "udp:127.0.0.1:9"]),
+        ] {
+            let runtime = runtime(json!({
+                "dns":{"hosts":{"blocked.test":"127.0.0.1"}},
+                "inbounds":[{"listen":"127.0.0.1","port":0,"protocol":"vless",
+                    "settings":{"decryption":"none","clients":[{"id":ID}]}}],
+                "outbounds":[{"protocol":"freedom","settings":{"domainStrategy":"ForceIPv4","firewall":[rule]}}]
+            }));
+            runtime.start().await.unwrap();
+            let wire = TcpStream::connect(runtime.local_addrs()[0].addr).await.unwrap();
+            let mux = connect_vless_mux(wire, &VlessClientConfig::new(ID.parse().unwrap())).await.unwrap();
+            let exchange = async |address: &str, global_id| {
+                let target: Destination = address.parse().unwrap();
+                let flow = mux.open_udp_session_with_global_id(target.clone(), global_id).await.unwrap();
+                flow.send_to(target.clone(), b"request").await.unwrap();
+                let (source, reply) = timeout(Duration::from_millis(750), flow.recv_packet()).await.unwrap().unwrap().unwrap();
+                let expected = if address.contains("blocked.test") {
+                    "udp:127.0.0.1:9".parse().unwrap()
+                } else {
+                    target
+                };
+                assert_eq!(source, expected);
+                assert_eq!(reply, b"blocked");
+                assert!(timeout(Duration::from_millis(1200), flow.recv_packet()).await.is_err());
+                let terminal = timeout(Duration::from_secs(2), flow.recv_packet()).await.unwrap();
+                assert!(matches!(terminal, Ok(None) | Err(_)), "{terminal:?}");
+            };
+            tokio::join!(exchange(targets[0], *b"domain!!"), exchange(targets[1], *b"literal!"));
+            runtime.shutdown().await.unwrap();
+        }
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn freedom_firewall_reply_custom_http_and_blackhole_response() {
     timeout(Duration::from_secs(10), async {
         const HTTP_403: &[u8] = b"HTTP/1.1 403 Forbidden\r\nCache-Control: max-age=3600, public\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";

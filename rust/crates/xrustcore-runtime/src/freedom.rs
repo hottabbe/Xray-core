@@ -18,6 +18,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf},
     sync::Mutex,
     task::JoinHandle,
+    time::Instant,
 };
 use xrustcore_apps::log::Level;
 use xrustcore_core::async_trait;
@@ -38,6 +39,7 @@ use xrustcore_util::{fill_random, random_bytes};
 use crate::{SettingsResult, geo::GeoAssets, log::RuntimeLogger, stats::Traffic};
 
 const HTTP_403_RESPONSE: &[u8] = b"HTTP/1.1 403 Forbidden\r\nCache-Control: max-age=3600, public\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+const REPLY_GRACE: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
@@ -153,13 +155,14 @@ impl FirewallRule {
         Box::new(BlockedStream::new(self.reply.clone(), delay))
     }
 
-    pub(crate) fn log_udp_block(&self, logger: &RuntimeLogger, target: &Destination) {
+    pub(crate) fn blocked_udp(
+        &self,
+        logger: &RuntimeLogger,
+        target: &Destination,
+    ) -> Box<dyn xrustcore_proxy::udp::UdpSession> {
         let delay = self.block_delay();
         self.log_block(logger, target, delay);
-    }
-
-    pub(crate) fn reply(&self) -> &[u8] {
-        &self.reply
+        Box::new(BlockedUdp::new(self.reply.clone(), target.clone(), delay))
     }
 }
 
@@ -773,25 +776,30 @@ impl AsyncStream for FragmentStream {
 struct BlockedStream {
     reply: Vec<u8>,
     offset: usize,
-    closed: bool,
+    uplink_closed: bool,
     read_waker: Option<Waker>,
+    grace: Option<Pin<Box<tokio::time::Sleep>>>,
     deadline: Pin<Box<tokio::time::Sleep>>,
+}
+
+fn reply_grace(reply: &[u8]) -> Duration {
+    if reply.is_empty() {
+        Duration::ZERO
+    } else {
+        REPLY_GRACE
+    }
 }
 
 impl BlockedStream {
     fn new(reply: Vec<u8>, delay: Duration) -> Self {
-        let grace = if reply.is_empty() {
-            Duration::ZERO
-        } else {
-            Duration::from_secs(1)
-        };
-        let deadline = tokio::time::sleep(grace.saturating_add(delay));
+        let grace = reply_grace(&reply);
         Self {
             reply,
             offset: 0,
-            closed: false,
+            uplink_closed: false,
             read_waker: None,
-            deadline: Box::pin(deadline),
+            grace: (grace != Duration::ZERO).then(|| Box::pin(tokio::time::sleep(grace))),
+            deadline: Box::pin(tokio::time::sleep(grace.saturating_add(delay))),
         }
     }
 }
@@ -810,14 +818,17 @@ impl AsyncRead for BlockedStream {
             this.offset += count;
             return Poll::Ready(Ok(()));
         }
-        if this.closed {
-            return Poll::Ready(Ok(()));
+        if this.uplink_closed {
+            return match &mut this.grace {
+                Some(grace) => grace.as_mut().poll(cx).map(Ok),
+                None => Poll::Ready(Ok(())),
+            };
         }
         match this.deadline.as_mut().poll(cx) {
-            Poll::Ready(()) => {
-                this.closed = true;
-                Poll::Ready(Ok(()))
-            }
+            Poll::Ready(()) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Freedom TCP firewall blackhole expired",
+            ))),
             Poll::Pending => {
                 this.read_waker = Some(cx.waker().clone());
                 Poll::Pending
@@ -832,7 +843,14 @@ impl AsyncWrite for BlockedStream {
         _: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Poll::Ready(Ok(buf.len()))
+        if Instant::now() >= self.deadline.deadline() {
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Freedom TCP firewall blackhole expired",
+            )))
+        } else {
+            Poll::Ready(Ok(buf.len()))
+        }
     }
 
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -840,7 +858,7 @@ impl AsyncWrite for BlockedStream {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.closed = true;
+        self.uplink_closed = true;
         if let Some(waker) = self.read_waker.take() {
             waker.wake();
         }
@@ -920,26 +938,21 @@ impl NoiseState {
     }
 }
 
-pub(crate) struct BlockedUdp {
-    reply: Option<(Vec<u8>, SocketAddr)>,
+struct BlockedUdp {
+    reply: Vec<u8>,
+    source: Destination,
     sent: Mutex<bool>,
+    deadline: Instant,
 }
 
 impl BlockedUdp {
-    pub(crate) fn new(rule: &FirewallRule, target: &Destination) -> Self {
-        let source = match &target.address {
-            Address::Ipv4(ip) => Some(SocketAddr::new(IpAddr::V4(*ip), target.port.get())),
-            Address::Ipv6(ip) => Some(SocketAddr::new(IpAddr::V6(*ip), target.port.get())),
-            Address::Domain(_) | Address::Unix(_) => None,
-        };
-        let reply = if !rule.reply().is_empty() {
-            source.map(|source| (rule.reply().to_vec(), source))
-        } else {
-            None
-        };
+    fn new(reply: Vec<u8>, source: Destination, delay: Duration) -> Self {
+        let duration = reply_grace(&reply).saturating_add(delay);
         Self {
             reply,
+            source,
             sent: Mutex::new(false),
+            deadline: tokio::time::sleep(duration).deadline(),
         }
     }
 }
@@ -947,19 +960,34 @@ impl BlockedUdp {
 #[async_trait]
 impl xrustcore_proxy::udp::UdpSession for BlockedUdp {
     async fn send(&self, _: &[u8]) -> Result<(), ProxyError> {
-        Ok(())
+        if Instant::now() >= self.deadline {
+            Err(ProxyError::UdpBlackholeExpired)
+        } else {
+            Ok(())
+        }
     }
 
     async fn recv(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr), ProxyError> {
+        let (size, source) = self.recv_from(buffer).await?;
+        // Callers requiring a logical source use recv_from; do not resolve a
+        // blocked domain just to supply metadata to socket-address consumers.
+        let source = source
+            .socket_addr()
+            .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], source.port.get())));
+        Ok((size, source))
+    }
+
+    async fn recv_from(&self, buffer: &mut [u8]) -> Result<(usize, Destination), ProxyError> {
         let mut sent = self.sent.lock().await;
-        if !*sent && let Some((reply, source)) = &self.reply {
+        if !*sent && !self.reply.is_empty() && Instant::now() < self.deadline {
             *sent = true;
-            let size = reply.len().min(buffer.len());
-            buffer[..size].copy_from_slice(&reply[..size]);
-            return Ok((size, *source));
+            let size = self.reply.len().min(buffer.len());
+            buffer[..size].copy_from_slice(&self.reply[..size]);
+            return Ok((size, self.source.clone()));
         }
         drop(sent);
-        std::future::pending().await
+        tokio::time::sleep_until(self.deadline).await;
+        Err(ProxyError::UdpBlackholeExpired)
     }
 }
 

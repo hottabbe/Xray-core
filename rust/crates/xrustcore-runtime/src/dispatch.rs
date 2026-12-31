@@ -85,9 +85,7 @@ use crate::{
     dns::is_upstream_query,
     dns_outbound::DnsOutbound,
     fakedns::UnmappedFakeUdp,
-    freedom::{
-        BlockedUdp, Firewall, FirewallRule, FragmentConfig, NoiseSpec, NoiseState, wrap_fragment,
-    },
+    freedom::{Firewall, FirewallRule, FragmentConfig, NoiseSpec, NoiseState, wrap_fragment},
     hray::{FlowLog, PreconnectPool, WARM_TIMEOUT, WarmPool, retry_transport},
     log::RuntimeLogger,
     mux_pool::Multiplex,
@@ -3244,10 +3242,7 @@ impl RoutedConnector {
                     let result: Result<Option<Box<dyn UdpSession>>, ProxyError> = async {
                         self.log_from(&inbound, &original, outbound, AccessStatus::Accepted, None);
                         if let Some(rule) = firewall.unconditional_block() {
-                            rule.log_udp_block(&self.logger, &target);
-                            return Ok(Some(
-                                Box::new(BlockedUdp::new(rule, &target)) as Box<dyn UdpSession>
-                            ));
+                            return Ok(Some(rule.blocked_udp(&self.logger, &target)));
                         }
                         // Replies from the resolved socket belong to the requested
                         // synthetic endpoint (e.g. in a SOCKS UDP response header).
@@ -3287,16 +3282,12 @@ impl RoutedConnector {
                                             default_rule,
                                         ) && rule.is_block()
                                         {
-                                            rule.log_udp_block(&self.logger, &target);
                                             let blocked = Destination {
                                                 network: target.network,
                                                 address,
                                                 port: target.port,
                                             };
-                                            return Ok(Some(
-                                                Box::new(BlockedUdp::new(rule, &blocked))
-                                                    as Box<dyn UdpSession>,
-                                            ));
+                                            return Ok(Some(rule.blocked_udp(&self.logger, &blocked)));
                                         }
                                     }
                                 }
@@ -3308,9 +3299,7 @@ impl RoutedConnector {
                                         default_rule,
                                     ) && rule.is_block()
                                     {
-                                        rule.log_udp_block(&self.logger, &target);
-                                        return Ok(Some(Box::new(BlockedUdp::new(rule, &target))
-                                            as Box<dyn UdpSession>));
+                                        return Ok(Some(rule.blocked_udp(&self.logger, &target)));
                                     }
                                 }
                             }
@@ -3341,9 +3330,7 @@ impl RoutedConnector {
                                     address,
                                     port,
                                 };
-                                rule.log_udp_block(&self.logger, &blocked);
-                                return Ok(Some(Box::new(BlockedUdp::new(rule, &blocked))
-                                    as Box<dyn UdpSession>));
+                                return Ok(Some(rule.blocked_udp(&self.logger, &blocked)));
                             }
                         }
                         let remote_is_v6 = socket

@@ -339,7 +339,7 @@ impl xrustcore_mux::UdpConnector for RoutedMuxUdp {
     }
 }
 
-type Reply = (Vec<u8>, Destination);
+type Reply = Result<(Vec<u8>, Destination), MuxSessionError>;
 
 #[derive(Default)]
 struct Targets {
@@ -395,6 +395,12 @@ impl xrustcore_mux::UdpSession for RoutedFlow {
                     () = worker.connector.cancel.clone().cancelled_owned() => {}
                     result = worker.relay() => {
                         if let Err(error) = result {
+                            if matches!(error, ProxyError::UdpBlackholeExpired) {
+                                let _ = worker.replies.send(Err(MuxSessionError::Io(
+                                    io::Error::new(io::ErrorKind::TimedOut, error),
+                                ))).await;
+                                return;
+                            }
                             let _ = worker.connector.logger.log(Level::Debug, format_args!(
                                 "{} UDP target {}: {error}",
                                 worker.connector.inbound.name, worker.target,
@@ -417,9 +423,10 @@ impl xrustcore_mux::UdpSession for RoutedFlow {
                     reply = replies.recv() => reply,
                 }
             };
-            if let Some((payload, source)) = timeout(self.idle, activity).await.map_err(|_| {
+            if let Some(reply) = timeout(self.idle, activity).await.map_err(|_| {
                 MuxSessionError::Io(io::Error::new(io::ErrorKind::TimedOut, "UDP flow idle"))
             })? {
+                let (payload, source) = reply?;
                 let size = payload.len().min(buf.len());
                 buf[..size].copy_from_slice(&payload[..size]);
                 return Ok((size, source));
@@ -459,7 +466,7 @@ impl TargetWorker {
                     result = session.recv_from(&mut reply) => {
                         let (size, source) = result?;
                         if (1..=self.max_payload).contains(&size) && self.replies.capacity() > 0 {
-                            let _ = self.replies.try_send((reply[..size].to_vec(), source));
+                            let _ = self.replies.try_send(Ok((reply[..size].to_vec(), source)));
                         }
                     }
                 }

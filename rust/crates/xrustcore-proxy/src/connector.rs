@@ -160,6 +160,8 @@ pub enum ProxyError {
     MethodNotAllowed,
     #[error("proxy {0} timed out")]
     Timeout(&'static str),
+    #[error("Freedom UDP firewall blackhole expired")]
+    UdpBlackholeExpired,
     #[error(transparent)]
     Socket(#[from] SocketError),
     #[error(transparent)]
