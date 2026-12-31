@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use xrustcore_api::{ApiClient, handler::*, routing::*};
 use xrustcore_config::{
     ConfigError, ConfigFormat, ConfigSource, ConfigValue, LoadOptions, STDIN_SOURCE, build_config,
-    load_sources,
+    fetch_remote_config, load_sources,
 };
 use xrustcore_proto::{
     Name, TypedMessage,
@@ -86,13 +86,13 @@ pub(super) fn load(opts: &Options<'_>) -> Result<Inputs, CliError> {
     };
     let remove = matches!(opts.command, "rmi" | "rmo");
     for arg in &opts.args {
-        if arg.starts_with("http://") || arg.starts_with("https://") {
-            return Err(CliError::Failure(
-                "remote API config sources are unsupported".into(),
-            ));
-        }
-        let bytes = if arg == STDIN_SOURCE {
-            read_limited(io::stdin().lock(), CONFIG_LIMIT)
+        let bytes = if arg.starts_with("http://") || arg.starts_with("https://") {
+            fetch_remote_config(arg)
+                .map_err(|error| CliError::Failure(format!("failed to load {arg}: {error}")))?
+        } else if arg == STDIN_SOURCE {
+            read_limited(io::stdin().lock(), CONFIG_LIMIT).map_err(|e| {
+                CliError::Failure(format!("failed to load {arg}: {}", read_error(arg, &e)))
+            })?
         } else {
             match open_limited_file(arg, CONFIG_LIMIT) {
                 Ok((file, _)) => read_limited(file, CONFIG_LIMIT),
@@ -102,8 +102,10 @@ pub(super) fn load(opts: &Options<'_>) -> Result<Inputs, CliError> {
                 }
                 Err(e) => Err(e),
             }
-        }
-        .map_err(|e| CliError::Failure(format!("failed to load {arg}: {}", read_error(arg, &e))))?;
+            .map_err(|e| {
+                CliError::Failure(format!("failed to load {arg}: {}", read_error(arg, &e)))
+            })?
+        };
         let mut doc = decode(&bytes)
             .map_err(|e| CliError::Failure(format!("failed to decode {arg}: {e}")))?;
         let value = doc

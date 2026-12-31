@@ -263,6 +263,8 @@ fn http_source_follows_redirects_and_decodes_auto_format() {
         requests[1]
     );
     assert!(requests[0].contains("Connection: close\r\n"));
+    assert!(!requests[1].contains("Connection: close\r\n"));
+    assert!(requests[1].contains(&format!("Referer: {url}\r\n")));
 }
 
 #[test]
@@ -329,7 +331,8 @@ fn http_oversized_responses_are_bounded_by_config_limit() {
         } else {
             let mut bytes = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
             bytes.extend_from_slice(format!("{:x}\r\n", CONFIG_LIMIT + 1).as_bytes());
-            bytes.extend_from_slice(b"\r\n");
+            bytes.resize(bytes.len() + CONFIG_LIMIT + 1, b' ');
+            bytes.extend_from_slice(b"\r\n0\r\n\r\n");
             bytes
         }
     });

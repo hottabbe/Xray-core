@@ -237,7 +237,7 @@ async fn subscribers_that_overrun_the_bounded_channel_are_disconnected() {
 }
 
 #[tokio::test]
-async fn disabled_stream_invalid_ips_ports_and_typed_rule_errors() {
+async fn disabled_stream_missing_probe_and_typed_rule_errors() {
     let mut running = Running::start(Arc::new(MemoryBackend::default()).server()).await;
     let client = &mut running.api.routing;
     let error = client
@@ -245,34 +245,15 @@ async fn disabled_stream_invalid_ips_ports_and_typed_rule_errors() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), Code::Unimplemented);
-    for routing_context in [
-        None,
-        Some(RoutingContext {
-            source_i_ps: vec![vec![1, 2, 3]],
-            ..Default::default()
-        }),
-        Some(RoutingContext {
-            target_port: 65536,
-            ..Default::default()
-        }),
-        Some(RoutingContext {
-            network: -1,
-            ..Default::default()
-        }),
-        Some(RoutingContext {
-            user_level: u32::MAX,
-            ..Default::default()
-        }),
-    ] {
-        let error = client
-            .test_route(TestRouteRequest {
-                routing_context,
-                ..Default::default()
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(error.code(), Code::InvalidArgument);
-    }
+    let error = client
+        .test_route(TestRouteRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::Unknown);
+    assert_eq!(
+        error.message(),
+        "app/router/command: Invalid routing request."
+    );
     for config in [
         None,
         Some(TypedMessage::pack(&RoutingContext::default())),
@@ -304,7 +285,7 @@ async fn disabled_stream_invalid_ips_ports_and_typed_rule_errors() {
             .await
             .unwrap_err()
             .code(),
-        Code::InvalidArgument
+        Code::NotFound
     );
     running.shutdown().await;
 }

@@ -369,6 +369,110 @@ fn run_fetches_remote_http_config_sources() {
     );
 }
 
+#[test]
+fn remote_config_uses_http_proxy_and_honors_no_proxy() {
+    check_remote_config_proxy(false);
+}
+
+#[test]
+#[ignore = "requires XRUSTCORE_GO_XRAY pointing to the Go reference binary"]
+fn remote_config_proxy_matches_go() {
+    check_remote_config_proxy(true);
+}
+
+fn check_remote_config_proxy(go: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let invoke = |url: &str, proxy: &str, no_proxy: &str| {
+        let mut command = if go {
+            let mut command =
+                Command::new(std::env::var_os("XRUSTCORE_GO_XRAY").expect("Go binary"));
+            command.current_dir(dir.path()).env_clear();
+            command
+        } else {
+            cli(dir.path())
+        };
+        let output = command
+            .args(["run", "-dump", "-c", url])
+            .env("HTTP_PROXY", proxy)
+            .env("NO_PROXY", no_proxy)
+            .output()
+            .unwrap();
+        dump(output)
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = format!("http://proxy:secret@{}", listener.local_addr().unwrap());
+    // The proxy must be able to handle an origin which cannot resolve locally.
+    let url = "http://origin.invalid/config.json";
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            socket.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+        assert!(
+            head.starts_with("get http://origin.invalid/config.json http/1.1\r\n"),
+            "{head}"
+        );
+        assert!(
+            head.contains("\r\nproxy-authorization: basic chjvehk6c2vjcmv0\r\n"),
+            "{head}"
+        );
+        assert!(
+            head.contains("\r\nuser-agent: go-http-client/1.1\r\n"),
+            "{head}"
+        );
+        assert!(head.contains("\r\naccept-encoding: gzip\r\n"), "{head}");
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n{\"stats\":{}}")
+            .unwrap();
+    });
+    assert_eq!(invoke(url, &proxy, ""), json!({"stats": {}}));
+    server.join().unwrap();
+
+    let (url, server) = serve_http_once(200, r#"{"stats":{}}"#);
+    // Use localhost with a trailing dot, which Go does not automatically
+    // exempt, to prove that NO_PROXY rather than loopback bypasses the proxy.
+    let url = url.replace("127.0.0.1", "localhost.");
+    let host_port = url.trim_start_matches("http://").split('/').next().unwrap();
+    assert_eq!(invoke(&url, &proxy, host_port), json!({"stats": {}}));
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn deprecated_unix_config_warns_without_polluting_dump_stdout() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = format!(
+        "http+unix://{}/absent.sock/config.json",
+        dir.path().display()
+    );
+    for mode in ["-test", "-dump"] {
+        let output = cli(dir.path())
+            .args(["run", mode, "-c", &source])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(23));
+        let warning_stream = if mode == "-dump" {
+            assert!(output.stdout.is_empty());
+            output.stderr
+        } else {
+            assert!(output.stderr.is_empty());
+            output.stdout
+        };
+        assert!(
+            String::from_utf8_lossy(&warning_stream)
+                .contains("\"http+unix://\" prefix is deprecated")
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn run_fetches_unix_socket_config_sources() {

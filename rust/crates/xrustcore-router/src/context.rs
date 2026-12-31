@@ -13,6 +13,9 @@ pub struct RouteContext<'a> {
     pub user: Option<&'a str>,
     /// Explicit dial target, when it has not yet been written to the outbound hop.
     pub target: Option<&'a Destination>,
+    /// Explicit lists from an API probe; live sessions use their inbound endpoints.
+    pub source_ips: Option<&'a [IpAddr]>,
+    pub local_ips: Option<&'a [IpAddr]>,
     /// Target IPs supplied by the caller, replacing the IP from the dial target.
     pub resolved_target_ips: Option<&'a [IpAddr]>,
     /// Authenticated user level (Go `Context.UserLevel`, truncated to u16).
@@ -87,15 +90,34 @@ impl<'a> RouteContext<'a> {
         .filter(|protocol| !protocol.is_empty())
     }
 
-    pub(crate) fn target_ips(&self) -> impl Iterator<Item = IpAddr> + use<'a> {
-        let explicit = self.resolved_target_ips;
-        let literal = if explicit.is_none() {
-            self.dial_target().and_then(destination_ip)
-        } else {
-            None
-        };
-        explicit.unwrap_or_default().iter().copied().chain(literal)
+    pub fn source_ips(&self) -> impl Iterator<Item = IpAddr> + use<'a> {
+        endpoint_ips(
+            self.source_ips,
+            self.inbound.and_then(|inbound| inbound.source.as_ref()),
+        )
     }
+
+    pub fn local_ips(&self) -> impl Iterator<Item = IpAddr> + use<'a> {
+        endpoint_ips(
+            self.local_ips,
+            self.inbound.and_then(|inbound| inbound.local.as_ref()),
+        )
+    }
+
+    pub fn target_ips(&self) -> impl Iterator<Item = IpAddr> + use<'a> {
+        endpoint_ips(self.resolved_target_ips, self.dial_target())
+    }
+}
+
+fn endpoint_ips<'a>(
+    explicit: Option<&'a [IpAddr]>,
+    endpoint: Option<&Destination>,
+) -> impl Iterator<Item = IpAddr> + use<'a> {
+    let literal = explicit
+        .is_none()
+        .then(|| endpoint.and_then(destination_ip))
+        .flatten();
+    explicit.unwrap_or_default().iter().copied().chain(literal)
 }
 
 fn destination_domain(destination: &Destination) -> Option<&str> {

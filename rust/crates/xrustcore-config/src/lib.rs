@@ -39,6 +39,7 @@ pub use platform::{
     CONFDIR_LOCATION, CONFIG_LOCATION, USE_STRICT_JSON, configuration_path, env_conf_dir_path,
     env_flag_value, executable_dir, normalize_env_name, strict_json_from_env,
 };
+pub use remote::fetch_remote_config;
 pub use schema::{
     BuiltConfig, CoreDecoder, build_config, build_config_with_env, dump_config, geodata,
 };

@@ -5,7 +5,7 @@ use tokio::sync::broadcast;
 use tokio_stream::{Stream, wrappers::BroadcastStream};
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status, async_trait};
-use xrustcore_proto::xray::{app::router, common::net::Network};
+use xrustcore_proto::xray::app::router;
 
 use crate::{ApiResult, routing::routing_service_server::RoutingService, routing::*};
 
@@ -15,6 +15,16 @@ use crate::{ApiResult, routing::routing_service_server::RoutingService, routing:
 pub trait RoutingBackend: Send + Sync {
     async fn test_route(&self, _context: RoutingContext) -> ApiResult<RoutingContext> {
         Err(Status::unimplemented("TestRoute not enabled"))
+    }
+
+    /// `target_ips` indicates whether DNS-backed target addresses will be read
+    /// from the result, independently of any lookups needed to match a rule.
+    async fn test_route_with_projection(
+        &self,
+        context: RoutingContext,
+        _target_ips: bool,
+    ) -> ApiResult<RoutingContext> {
+        self.test_route(context).await
     }
 
     async fn get_balancer_info(&self, _tag: &str) -> ApiResult<BalancerMsg> {
@@ -48,11 +58,9 @@ pub(crate) struct Routes {
 // app/router/command/config.go matches prefixes, including "user" for
 // user_level. Compile only once per subscription, without retaining its input.
 fn projection(selectors: &[String]) -> impl Fn(RoutingContext) -> RoutingContext + use<> {
-    let selected =
-        |name: &str| selectors.is_empty() || selectors.iter().any(|s| name.starts_with(s));
     macro_rules! fields {
         ($($field:ident => $name:literal),+ $(,)?) => {{
-            $(let $field = selected($name);)+
+            $(let $field = selected(selectors, $name);)+
             move |mut route: RoutingContext| {
                 $(if !$field { route.$field = Default::default(); })+
                 // VlessRoute is an input field, absent from the Go output map.
@@ -71,36 +79,8 @@ fn projection(selectors: &[String]) -> impl Fn(RoutingContext) -> RoutingContext
     }
 }
 
-fn validate(context: &RoutingContext) -> ApiResult<()> {
-    if Network::try_from(context.network).is_err() {
-        return Err(Status::invalid_argument("unknown network"));
-    }
-    if [
-        context.source_port,
-        context.target_port,
-        context.local_port,
-        context.vless_route,
-        context.user_level,
-    ]
-    .into_iter()
-    .any(|v| v > u16::MAX as u32)
-    {
-        return Err(Status::invalid_argument(
-            "routing port, route or user level out of range",
-        ));
-    }
-    if context
-        .source_i_ps
-        .iter()
-        .chain(&context.target_i_ps)
-        .chain(&context.local_i_ps)
-        .any(|ip| !matches!(ip.len(), 4 | 16))
-    {
-        return Err(Status::invalid_argument(
-            "expected 4- or 16-byte IP address",
-        ));
-    }
-    Ok(())
+fn selected(selectors: &[String], name: &str) -> bool {
+    selectors.is_empty() || selectors.iter().any(|selector| name.starts_with(selector))
 }
 
 // tonic enforces grpc-timeout only up to the response headers. A subscription
@@ -165,11 +145,22 @@ impl RoutingService for Routes {
         let req = request.into_inner();
         let mut context = req
             .routing_context
-            .ok_or_else(|| Status::invalid_argument("Invalid routing request."))?;
-        validate(&context)?;
+            .ok_or_else(|| Status::unknown("app/router/command: Invalid routing request."))?;
+        // Go casts these API fields to uint16 in AsRoutingContext. IP byte
+        // strings survive projection even when they cannot match a CIDR.
+        context.source_port = u32::from(context.source_port as u16);
+        context.target_port = u32::from(context.target_port as u16);
+        context.local_port = u32::from(context.local_port as u16);
+        context.user_level = u32::from(context.user_level as u16);
+        context.vless_route = u32::from(context.vless_route as u16);
         context.outbound_tag.clear();
         context.outbound_group_tags.clear();
-        let route = self.backend.test_route(context).await?;
+        let target_ips = selected(&req.field_selectors, "ip_target")
+            || req.publish_result && self.events.is_some();
+        let route = self
+            .backend
+            .test_route_with_projection(context, target_ips)
+            .await?;
         if req.publish_result
             && let Some(events) = &self.events
         {
@@ -197,9 +188,6 @@ impl RoutingService for Routes {
         request: Request<OverrideBalancerTargetRequest>,
     ) -> ApiResult<Response<OverrideBalancerTargetResponse>> {
         let req = request.into_inner();
-        if req.balancer_tag.is_empty() {
-            return Err(Status::invalid_argument("missing balancer tag"));
-        }
         self.backend
             .override_balancer_target(&req.balancer_tag, &req.target)
             .await?;

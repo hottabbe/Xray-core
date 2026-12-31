@@ -353,6 +353,7 @@ async fn scripted_routes_survive_rule_reload_and_publish_once_per_loopback_hop()
                     assert(network == router.NetworkUnknown)
                     assert(ctx:GetSourceIPs()[2]:String() == "192.0.2.2")
                     assert(ctx:GetLocalIPs()[2]:String() == "192.0.2.4")
+                    assert(ctx:GetTargetIPs()[2]:String() == "2001:db8::1")
                     local attrs = ctx:GetAttributes()
                     assert(not pcall(function() attrs.tag = "reject" end))
                     return attrs.tag, "shared"
@@ -420,6 +421,14 @@ async fn scripted_routes_survive_rule_reload_and_publish_once_per_loopback_hop()
                     inbound_tag: "probe".into(),
                     source_i_ps: vec![vec![192, 0, 2, 1], vec![192, 0, 2, 2]],
                     local_i_ps: vec![vec![192, 0, 2, 3], vec![192, 0, 2, 4]],
+                    target_i_ps: vec![
+                        vec![192, 0, 2, 5],
+                        "2001:db8::1"
+                            .parse::<std::net::Ipv6Addr>()
+                            .unwrap()
+                            .octets()
+                            .to_vec(),
+                    ],
                     attributes: [("tag".into(), "direct".into())].into(),
                     ..Default::default()
                 }),
@@ -500,11 +509,127 @@ async fn live_route_edits_are_atomic_and_affect_dispatch() {
         };
         assert_eq!(api.routing.test_route(route.clone()).await.unwrap().into_inner().outbound_tag, "reject");
         api.routing.remove_rule(RemoveRuleRequest { rule_tag:"block-tunnel".into() }).await.unwrap();
-        assert_eq!(api.routing.test_route(route).await.unwrap_err().code(), Code::NotFound);
+        assert_eq!(api.routing.test_route(route).await.unwrap_err().code(), Code::Unknown);
         traffic(proxy, &origin).await;
         api.routing.add_rule(add("direct", false)).await.unwrap();
         assert_eq!(api.routing.list_rule(ListRuleRequest {}).await.unwrap().into_inner().rules.len(), 1);
         runtime.shutdown().await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_route_matches_each_address_group_and_projects_full_lists() {
+    timeout(LIMIT, async {
+        let runtime = runtime(json!({
+            "api":{"tag":"api","listen":"127.0.0.1:0","services":["RoutingService"]},
+            "outbounds":[{"tag":"candidate-a","protocol":"freedom"},{"tag":"candidate-b","protocol":"freedom"}],
+            "routing":{
+                "balancers":[{"tag":"pool","selector":["candidate"]},{"tag":"empty","selector":["missing"]}],
+                "rules":[
+                    {"sourceIP":["192.0.2.0/24"],"localIP":["2001:db8:1::/48"],"ip":["2001:db8:2::/48"],
+                     "port":"443","sourcePort":"1234","localPort":"8080","userLevel":"7",
+                     "attrs":{"k1":"^one$","k2":"^two$"}, "ruleTag":"all","balancerTag":"pool"},
+                    {"inboundTag":["empty"],"balancerTag":"empty"}
+                ]
+            }
+        })).unwrap();
+        runtime.start().await.unwrap();
+        let mut api = client(runtime.api_addrs()[0]).await.routing;
+        api.override_balancer_target(OverrideBalancerTargetRequest {
+            balancer_tag: "pool".into(), target: "candidate-b".into(),
+        }).await.unwrap();
+        let info = api.get_balancer_info(GetBalancerInfoRequest { tag: "pool".into() })
+            .await.unwrap().into_inner().balancer.unwrap();
+        assert_eq!(info.r#override.unwrap().target, "candidate-b");
+        assert_eq!(info.principle_target.unwrap().tag, ["candidate-a", "candidate-b"]);
+        let mut events = api.subscribe_routing_stats(SubscribeRoutingStatsRequest {
+            field_selectors: vec!["port".into(), "user".into(), "outbound".into()],
+        }).await.unwrap().into_inner();
+        let v6 = |ip: &str| ip.parse::<std::net::Ipv6Addr>().unwrap().octets().to_vec();
+        let probe = RoutingContext {
+            source_i_ps: vec![v6("2001:db8:9::1"), vec![1, 2, 3], vec![192, 0, 2, 8]],
+            local_i_ps: vec![vec![10, 0, 0, 1], v6("2001:db8:1::1")],
+            target_i_ps: vec![vec![10, 0, 0, 2], v6("2001:db8:2::1")],
+            source_port: 65536 + 1234,
+            local_port: 8080,
+            target_port: 443,
+            user_level: 65536 + 7,
+            vless_route: 17,
+            attributes: [("K1".into(), "one".into()), ("k2".into(), "two".into())].into(),
+            outbound_tag: "forged".into(),
+            outbound_group_tags: vec!["forged-group".into()],
+            ..Default::default()
+        };
+        let request = |context, publish_result| TestRouteRequest {
+            routing_context: Some(context),
+            publish_result,
+            field_selectors: vec!["ip_".into(), "outbound".into(), "vless_route".into()],
+        };
+        let route = api.test_route(request(probe.clone(), true)).await.unwrap().into_inner();
+        assert_eq!(route, RoutingContext {
+            source_i_ps: probe.source_i_ps.clone(),
+            local_i_ps: probe.local_i_ps.clone(),
+            target_i_ps: probe.target_i_ps.clone(),
+            outbound_tag: "candidate-b".into(),
+            ..Default::default()
+        });
+        assert_eq!(events.message().await.unwrap().unwrap(), RoutingContext {
+            source_port: 1234, local_port: 8080, target_port: 443, user_level: 7,
+            outbound_tag: "candidate-b".into(), ..Default::default()
+        });
+        for field in 0..5 {
+            let mut probe = probe.clone();
+            match field {
+                0 => { probe.source_i_ps.pop(); }
+                1 => { probe.local_i_ps.pop(); }
+                2 => { probe.target_i_ps.clear(); }
+                3 => { probe.attributes.remove("k2"); }
+                _ => { probe.attributes.insert("K1".into(), "no match".into()); }
+            }
+            let error = api.test_route(request(probe, true)).await.unwrap_err();
+            assert_eq!(error.code(), Code::Unknown);
+            assert_eq!(error.message(), "common: not enough information for making a decision");
+        }
+        let empty = api.test_route(request(RoutingContext { inbound_tag: "empty".into(), ..Default::default() }, true))
+            .await.unwrap_err();
+        assert_eq!(empty.message(), "app/router: balancing strategy returns empty tag");
+        api.test_route(request(probe, false)).await.unwrap();
+        assert!(timeout(Duration::from_millis(100), events.message()).await.is_err());
+        runtime.shutdown().await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_route_dns_strategies_replace_or_preserve_explicit_target_ips() {
+    timeout(LIMIT, async {
+        for (strategy, outbound, projected_ip) in [
+            ("IPOnDemand", "resolved", vec![192, 0, 2, 8]),
+            ("IPIfNonMatch", "explicit", vec![198, 51, 100, 8]),
+        ] {
+            let runtime = runtime(json!({
+                "api":{"tag":"api","listen":"127.0.0.1:0","services":["RoutingService"]},
+                "dns":{"hosts":{"resolve.test":"192.0.2.8"}},
+                "outbounds":[{"tag":"explicit","protocol":"freedom"},{"tag":"resolved","protocol":"freedom"}],
+                "routing":{"domainStrategy": strategy, "rules":[
+                    {"ip":["198.51.100.0/24"],"outboundTag":"explicit"},
+                    {"ip":["192.0.2.0/24"],"outboundTag":"resolved"}
+                ]}
+            })).unwrap();
+            runtime.start().await.unwrap();
+            let mut routing = client(runtime.api_addrs()[0]).await.routing;
+            let result = routing.test_route(TestRouteRequest {
+                routing_context: Some(RoutingContext {
+                    target_domain: "resolve.test".into(),
+                    target_i_ps: vec![vec![198, 51, 100, 8]],
+                    ..Default::default()
+                }),
+                field_selectors: vec!["outbound".into(), "ip_target".into()],
+                ..Default::default()
+            }).await.unwrap().into_inner();
+            assert_eq!(result.outbound_tag, outbound, "{strategy}");
+            assert_eq!(result.target_i_ps, [projected_ip], "{strategy}");
+            runtime.shutdown().await.unwrap();
+        }
     }).await.unwrap();
 }
 

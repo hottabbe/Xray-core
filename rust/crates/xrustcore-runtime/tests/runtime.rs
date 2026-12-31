@@ -1804,6 +1804,44 @@ async fn routing_webhook_abstract_unix_socket_supports_padded_at() {
 }
 
 #[tokio::test]
+async fn routing_webhook_reuses_a_connection_after_draining_the_response() {
+    timeout(LIMIT, async {
+        let origin = listener().await;
+        let origin_addr = origin.local_addr().unwrap();
+        let webhook = listener().await;
+        let runtime = webhook_socks_runtime(json!({
+            "inboundTag":["socks"],"outboundTag":"direct",
+            "webhook":{"url":format!("http://{}/hook", webhook.local_addr().unwrap())}
+        }));
+        runtime.start().await.unwrap();
+        let proxy = runtime.local_addrs()[0].addr;
+        let (client, status) = socks(proxy, true, &origin_addr.to_string()).await;
+        assert_eq!(status, Socks5ReplyCode::Success);
+        drop(client);
+        let (mut stream, _) = webhook.accept().await.unwrap();
+        let (head, _) = read_webhook_request(&mut stream).await;
+        assert!(head.starts_with("POST /hook HTTP/1.1\r\n"), "{head}");
+        assert!(
+            head.contains("\r\nUser-Agent: Go-http-client/1.1\r\n"),
+            "{head}"
+        );
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+        let (client, status) = socks(proxy, true, &origin_addr.to_string()).await;
+        assert_eq!(status, Socks5ReplyCode::Success);
+        drop(client);
+        let (head, _) = read_webhook_request(&mut stream).await;
+        assert!(head.starts_with("POST /hook HTTP/1.1\r\n"), "{head}");
+        respond_webhook(&mut stream, 200, "ok").await;
+        runtime.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn routing_webhook_follows_redirects_with_go_method_rules() {
     timeout(LIMIT, async {
         let origin = listener().await;

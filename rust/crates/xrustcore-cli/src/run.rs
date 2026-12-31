@@ -47,6 +47,14 @@ pub(super) fn execute(mut args: &[OsString]) -> CliResult {
         config_error(err, &paths, &sources, dump)
     };
     for source in &sources {
+        if source.name.starts_with("http+unix://") {
+            let warning = "[Warning] common/errors: This feature \"http+unix://\" prefix is deprecated, will be removed soon and being migrated to direct Unix socket path (e.g. /path/socket.sock:/api or @abstract:/api). Please update your config(s) according to release note and documentation before removal.";
+            if dump {
+                eprintln!("{warning}");
+            } else {
+                write_line(warning)?;
+            }
+        }
         let path = Path::new(&source.name);
         if source.name != STDIN_SOURCE && path.is_file() {
             validate_run_file_extension(path).map_err(fail)?;

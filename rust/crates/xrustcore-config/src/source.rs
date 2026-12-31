@@ -212,3 +212,23 @@ pub fn validate_run_file_extension(path: &Path) -> Result<(), ConfigError> {
         })
     }
 }
+
+/// Reports whether Go's confloader opens a URL or Unix socket instead of a file.
+pub(crate) fn is_remote_source(source: &str) -> bool {
+    if source.starts_with("http://") || source.starts_with("https://") || source.starts_with('@') {
+        return true;
+    }
+    source.starts_with('/') && (source.contains(":/") || is_socket_path(Path::new(source)))
+}
+
+#[cfg(unix)]
+fn is_socket_path(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+
+    fs::metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
+}
+
+#[cfg(not(unix))]
+fn is_socket_path(_: &Path) -> bool {
+    false
+}

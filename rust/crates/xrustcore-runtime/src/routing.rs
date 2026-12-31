@@ -1,6 +1,6 @@
+use http::{HeaderMap, HeaderName, HeaderValue, Method, header};
 use std::{
     collections::{BTreeMap, HashMap},
-    io,
     net::IpAddr,
     sync::{
         Arc, Mutex, RwLock,
@@ -8,50 +8,27 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-#[cfg(unix)]
-use std::{
-    path::PathBuf,
-    pin::Pin,
-    task::{Context as TaskContext, Poll},
-};
-
-use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Uri, header};
-use http_body_util::{BodyExt, Full};
-use hyper::{body::Bytes, client::conn::http1};
-use hyper_util::rt::TokioIo;
-#[cfg(unix)]
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::{task::JoinHandle, time::timeout};
+use tokio::task::JoinHandle;
 use xrustcore_api::tonic::Status;
 use xrustcore_apps::log::Level;
-use xrustcore_net::{Address, Destination, Network as NetNetwork, Port};
-use xrustcore_proto::{
-    TypedMessage,
-    xray::{
-        app::router::{self, config::DomainStrategy, routing_rule::TargetTag},
-        common::{
-            geodata::{DomainRule, IpRule, domain::Type, domain_rule, ip_rule},
-            net::{Network, PortList},
-        },
-        core::OutboundHandlerConfig,
-        transport::internet::tls,
+use xrustcore_net::{Address, Destination};
+use xrustcore_proto::xray::{
+    app::router::{self, config::DomainStrategy, routing_rule::TargetTag},
+    common::{
+        geodata::{DomainRule, IpRule, domain::Type, domain_rule, ip_rule},
+        net::{Network, PortList},
     },
+    core::OutboundHandlerConfig,
 };
-#[cfg(unix)]
-use xrustcore_proxy::AsyncStream;
-use xrustcore_proxy::{BoxStream, Connector, DirectConnector};
 use xrustcore_router::{
     BalancerConfig, Conditions, HealthSnapshot, LeastLoadConfig, RouteContext, Router,
     RouterConfig, RuleConfig, Strategy, StrategyCost,
 };
 use xrustcore_session::CancellationToken;
-#[cfg(unix)]
-use xrustcore_transport::StreamAddr;
-use xrustcore_transport::{
-    DialContext, MemoryStreamConfig, SecurityType,
-    tls::{SecurityLayer, TlsSecurity},
+use xrustcore_util::{
+    PlatformEnv,
+    http::{BodyLimit, HttpClient, parse_url, split_unix_url},
 };
-use xrustcore_util::PlatformEnv;
 
 use xrustcore_dns::DnsClient;
 use xrustcore_lua::{
@@ -253,6 +230,7 @@ impl RoutingState {
 
     pub(crate) fn update_rules(
         &self,
+        retain_webhooks: bool,
         edit: impl FnOnce(&mut router::Config, &mut HashMap<String, String>),
     ) -> Result<(), Status> {
         let _update = self.updates.lock().unwrap_or_else(|e| e.into_inner());
@@ -263,10 +241,41 @@ impl RoutingState {
             .as_mut()
             .ok_or_else(|| Status::failed_precondition("routing app is not configured"))?;
         edit(config, &mut next.overrides);
-        if next.config == current.config && next.overrides == current.overrides {
+        if retain_webhooks && next.config == current.config && next.overrides == current.overrides {
             return Ok(());
         }
-        self.publish(next, &current.deferred_tags())?;
+        next.rebuild(&current.deferred_tags(), &self.env)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let mut removed = current.webhooks.clone();
+        if retain_webhooks {
+            // Append and remove keep the existing rule order and their notifier
+            // state. Replacement creates a fresh notifier even for identical rules.
+            let old = &current.config.as_ref().expect("existing config").rule;
+            let mut first = 0;
+            next.webhooks = next
+                .config
+                .as_ref()
+                .expect("edited config")
+                .rule
+                .iter()
+                .map(|rule| {
+                    if let Some(offset) = old[first..].iter().position(|previous| previous == rule)
+                    {
+                        let index = first + offset;
+                        first = index + 1;
+                        removed[index].take()
+                    } else {
+                        rule.webhook.as_ref().and_then(WebhookNotifier::new)
+                    }
+                })
+                .collect();
+        } else {
+            next.webhooks = compile_webhooks(next.config.as_ref());
+        }
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
+        for notifier in removed.into_iter().flatten() {
+            notifier.cancel();
+        }
         Ok(())
     }
 
@@ -274,7 +283,9 @@ impl RoutingState {
         let _update = self.updates.lock().unwrap_or_else(|e| e.into_inner());
         let current = self.snapshot();
         if current.config.is_none() {
-            return Err(Status::failed_precondition("routing app is not configured"));
+            return Err(Status::unknown(
+                "app/router/command: unsupported router implementation",
+            ));
         }
         let mut next = current.as_ref().clone();
         let Some((router, _)) = next
@@ -282,7 +293,7 @@ impl RoutingState {
             .as_mut()
             .filter(|(router, _)| router.balancer(tag).is_some())
         else {
-            return Err(Status::not_found("unknown balancer tag"));
+            return Err(Status::unknown("app/router: cannot find tag"));
         };
         router.set_override(tag, target.to_owned());
         if target.is_empty() {
@@ -377,14 +388,6 @@ impl RoutingState {
         }
     }
 
-    fn publish(&self, mut next: RouteTable, deferred: &[String]) -> Result<(), Status> {
-        next.rebuild(deferred, &self.env)
-            .map_err(|error| Status::invalid_argument(error.to_string()))?;
-        next.webhooks = compile_webhooks(next.config.as_ref());
-        *self.current.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
-        Ok(())
-    }
-
     pub(crate) async fn close(&self) {
         let table = self.snapshot();
         let mut notifiers = Vec::new();
@@ -398,9 +401,6 @@ impl RoutingState {
 }
 
 const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(5);
-const WEBHOOK_MAX_REDIRECTS: usize = 10;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const ABSTRACT_SOCKET_MAX: usize = 107;
 
 fn compile_webhooks(config: Option<&router::Config>) -> Vec<Option<Arc<WebhookNotifier>>> {
     let Some(config) = config else {
@@ -415,7 +415,7 @@ fn compile_webhooks(config: Option<&router::Config>) -> Vec<Option<Arc<WebhookNo
 
 struct WebhookSender {
     url: String,
-    socket_path: Option<String>,
+    client: Mutex<Option<Arc<HttpClient>>>,
     headers: HashMap<String, String>,
     cancel: CancellationToken,
 }
@@ -457,11 +457,14 @@ impl WebhookNotifier {
         if config.url.is_empty() {
             return None;
         }
-        let (url, socket_path) = split_http_unix_url(&config.url);
+        let (url, socket_path) = split_unix_url(&config.url);
         Some(Arc::new(Self {
             sender: Arc::new(WebhookSender {
                 url,
-                socket_path,
+                client: Mutex::new(Some(Arc::new(HttpClient::new(
+                    WEBHOOK_TIMEOUT,
+                    socket_path,
+                )))),
                 headers: config.headers.clone(),
                 cancel: CancellationToken::new(),
             }),
@@ -545,8 +548,7 @@ impl WebhookNotifier {
 
     async fn close(&self) {
         let _guard = self.close_lock.lock().await;
-        self.closed.store(true, Ordering::Release);
-        self.sender.cancel.cancel();
+        self.cancel();
         let handles = {
             let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *tasks)
@@ -554,6 +556,16 @@ impl WebhookNotifier {
         for handle in handles {
             let _ = handle.await;
         }
+    }
+
+    fn cancel(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.sender.cancel.cancel();
+        self.sender
+            .client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
     }
 }
 
@@ -569,69 +581,55 @@ impl WebhookSender {
                 return;
             }
         };
-        let cancel = self.cancel.clone();
         let result = tokio::select! {
             biased;
-            () = cancel.cancelled() => return,
-            result = timeout(WEBHOOK_TIMEOUT, self.deliver(body)) => result,
+            () = self.cancel.cancelled() => return,
+            result = self.deliver(body) => result,
         };
         match result {
-            Err(_) => {
-                let _ = logger.log(Level::Info, "webhook: POST failed: request timed out");
-            }
-            Ok(Err(PostError::Build(message))) => {
+            Err(PostError::Build(message)) => {
                 let _ = logger.log(
                     Level::Warning,
                     format_args!("webhook: request build failed: {message}"),
                 );
             }
-            Ok(Err(PostError::Failed(message))) => {
+            Err(PostError::Failed(message)) => {
                 let _ = logger.log(Level::Info, format_args!("webhook: POST failed: {message}"));
             }
-            Ok(Ok(status)) => {
+            Ok(response) => {
+                let status = response.status().as_u16();
                 if status >= 400 {
                     let _ = logger.log(
                         Level::Warning,
                         format_args!("webhook: POST returned status {status}"),
                     );
                 }
+                tokio::select! {
+                    biased;
+                    () = self.cancel.cancelled() => {},
+                    _ = response.read(BodyLimit::Discard) => {},
+                }
             }
         }
     }
 
-    async fn deliver(&self, body: Vec<u8>) -> Result<u16, PostError> {
-        let mut target = ParsedUrl::parse(&self.url)?;
-        let base_headers = self.request_headers()?;
-        let mut method = Method::POST;
-        let mut body = Some(Bytes::from(body));
-        let mut redirects = 0usize;
-        loop {
-            let response = self
-                .send_request(&target, &method, body.clone(), &base_headers)
-                .await?;
-            if matches!(response.status, 301 | 302 | 303 | 307 | 308)
-                && let Some(location) = response
-                    .location
-                    .as_deref()
-                    .filter(|value| !value.is_empty())
-            {
-                if redirects >= WEBHOOK_MAX_REDIRECTS {
-                    return Err(PostError::Failed("stopped after 10 redirects".into()));
-                }
-                redirects += 1;
-                let next = target.resolve_reference(location)?;
-                if matches!(response.status, 301..=303)
-                    && method != Method::GET
-                    && method != Method::HEAD
-                {
-                    method = Method::GET;
-                    body = None;
-                }
-                target = next;
-                continue;
-            }
-            return Ok(response.status);
-        }
+    async fn deliver(
+        &self,
+        body: Vec<u8>,
+    ) -> Result<xrustcore_util::http::HttpResponse, PostError> {
+        let target = parse_url(&self.url)
+            .map_err(|error| PostError::Build(format!("invalid URL: {error}")))?;
+        let headers = self.request_headers()?;
+        let client = self
+            .client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| PostError::Failed("notifier closed".into()))?;
+        client
+            .send(target, Method::POST, headers, Some(body.into()), false)
+            .await
+            .map_err(|error| PostError::Failed(error.to_string()))
     }
 
     fn request_headers(&self) -> Result<HeaderMap, PostError> {
@@ -642,98 +640,20 @@ impl WebhookSender {
         );
         for (key, value) in &self.headers {
             let name = HeaderName::from_bytes(key.as_bytes()).map_err(|error| {
-                PostError::Build(format!("invalid header name {key:?}: {error}"))
+                PostError::Failed(format!("invalid header name {key:?}: {error}"))
             })?;
             let value = HeaderValue::from_str(value).map_err(|error| {
-                PostError::Build(format!("invalid header value for {key:?}: {error}"))
+                PostError::Failed(format!("invalid header value for {key:?}: {error}"))
             })?;
             headers.insert(name, value);
         }
         Ok(headers)
     }
-
-    async fn send_request(
-        &self,
-        target: &ParsedUrl,
-        method: &Method,
-        body: Option<Bytes>,
-        base_headers: &HeaderMap,
-    ) -> Result<WebhookResponse, PostError> {
-        let stream = open_webhook_stream(target, self.socket_path.as_deref(), &self.cancel)
-            .await
-            .map_err(PostError::Failed)?;
-        let (mut sender, connection) = http1::Builder::new()
-            .handshake(TokioIo::new(stream))
-            .await
-            .map_err(|error| PostError::Failed(error.to_string()))?;
-        let mut headers = base_headers.clone();
-        if !headers.contains_key(header::HOST) {
-            headers.insert(
-                header::HOST,
-                HeaderValue::from_str(&target.host_header)
-                    .map_err(|error| PostError::Build(format!("invalid Host header: {error}")))?,
-            );
-        }
-        if !headers.contains_key(header::USER_AGENT) {
-            headers.insert(
-                header::USER_AGENT,
-                HeaderValue::from_static("Go-http-client/1.1"),
-            );
-        }
-        if !headers.contains_key(header::ACCEPT_ENCODING) {
-            headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
-        }
-        if let Some(userinfo) = &target.userinfo
-            && !headers.contains_key(header::AUTHORIZATION)
-        {
-            let credentials = basic_authorization(userinfo);
-            headers.insert(
-                header::AUTHORIZATION,
-                HeaderValue::from_str(&credentials).map_err(|error| {
-                    PostError::Build(format!("invalid Authorization header: {error}"))
-                })?,
-            );
-        }
-        let request = Request::builder()
-            .method(method.clone())
-            .uri(target.path_and_query.as_str())
-            .body(Full::new(body.unwrap_or_default()))
-            .map_err(|error| PostError::Build(error.to_string()))?;
-        let mut request = request;
-        *request.headers_mut() = headers;
-        let exchange = async {
-            let mut response = sender
-                .send_request(request)
-                .await
-                .map_err(|error| PostError::Failed(error.to_string()))?;
-            let status = response.status().as_u16();
-            let location = response
-                .headers()
-                .get(header::LOCATION)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned);
-            while let Some(frame) = response.body_mut().frame().await {
-                if frame.is_err() {
-                    break;
-                }
-            }
-            Ok::<_, PostError>((status, location))
-        };
-        tokio::pin!(exchange);
-        tokio::pin!(connection);
-        let result = tokio::select! {
-            biased;
-            result = &mut exchange => result,
-            _ = &mut connection => exchange.await,
-        };
-        result.map(|(status, location)| WebhookResponse { status, location })
-    }
 }
 
 impl Drop for WebhookNotifier {
     fn drop(&mut self) {
-        self.closed.store(true, Ordering::Release);
-        self.sender.cancel.cancel();
+        self.cancel();
         let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         for task in tasks.drain(..) {
             task.abort();
@@ -741,288 +661,9 @@ impl Drop for WebhookNotifier {
     }
 }
 
-struct WebhookResponse {
-    status: u16,
-    location: Option<String>,
-}
-
 enum PostError {
     Build(String),
     Failed(String),
-}
-
-struct ParsedUrl {
-    scheme: String,
-    authority: String,
-    host_header: String,
-    address: Address,
-    port: u16,
-    path_and_query: String,
-    userinfo: Option<String>,
-    https: bool,
-}
-
-impl ParsedUrl {
-    fn parse(raw: &str) -> Result<Self, PostError> {
-        let uri: Uri = raw
-            .parse()
-            .map_err(|error| PostError::Build(format!("invalid URL {raw:?}: {error}")))?;
-        let scheme = uri
-            .scheme_str()
-            .ok_or_else(|| PostError::Build(format!("missing protocol scheme in {raw:?}")))?;
-        let https = match scheme {
-            "http" => false,
-            "https" => true,
-            other => {
-                return Err(PostError::Failed(format!(
-                    "unsupported protocol scheme {other:?}"
-                )));
-            }
-        };
-        let authority = uri
-            .authority()
-            .ok_or_else(|| PostError::Build("http: no Host in request URL".into()))?;
-        let full_authority = authority.as_str();
-        let (userinfo, host_port) = match full_authority.rsplit_once('@') {
-            Some((userinfo, host_port)) => (Some(userinfo.to_owned()), host_port),
-            None => (None, full_authority),
-        };
-        if host_port.is_empty() {
-            return Err(PostError::Build("http: no Host in request URL".into()));
-        }
-        let host = authority.host();
-        let port = match authority.port_u16() {
-            Some(port) => port,
-            None => {
-                let rest = host_port.strip_prefix(host).unwrap_or_default();
-                let explicit = rest.strip_prefix(':').unwrap_or_default();
-                if explicit.is_empty() {
-                    if https { 443 } else { 80 }
-                } else {
-                    return Err(PostError::Build(format!("invalid port in URL {raw:?}")));
-                }
-            }
-        };
-        let address = Address::parse_host(host)
-            .map_err(|_| PostError::Build(format!("invalid URL host {host:?}")))?;
-        let mut path_and_query = uri
-            .path_and_query()
-            .map(|value| value.as_str().to_owned())
-            .unwrap_or_default();
-        if path_and_query.is_empty() {
-            path_and_query.push('/');
-        } else if !path_and_query.starts_with('/') {
-            path_and_query.insert(0, '/');
-        }
-        Ok(Self {
-            scheme: scheme.to_owned(),
-            authority: full_authority.to_owned(),
-            host_header: host_port.to_owned(),
-            address,
-            port,
-            path_and_query,
-            userinfo,
-            https,
-        })
-    }
-
-    fn resolve_reference(&self, location: &str) -> Result<Self, PostError> {
-        let location = location.trim();
-        let joined = if location.starts_with("http://")
-            || location.starts_with("https://")
-            || location.contains("://")
-        {
-            location.to_owned()
-        } else if location.starts_with("//") {
-            format!("{}:{}", self.scheme, location)
-        } else if location.starts_with('/') {
-            format!("{}://{}{}", self.scheme, self.authority, location)
-        } else if location.starts_with('?') {
-            let path = self.path_and_query.split('?').next().unwrap_or("/");
-            format!("{}://{}{}{}", self.scheme, self.authority, path, location)
-        } else if location.starts_with('#') {
-            format!(
-                "{}://{}{}",
-                self.scheme, self.authority, self.path_and_query
-            )
-        } else {
-            let path = self.path_and_query.split('?').next().unwrap_or("/");
-            let directory = match path.rfind('/') {
-                Some(index) => &path[..=index],
-                None => "/",
-            };
-            format!(
-                "{}://{}{}{}",
-                self.scheme, self.authority, directory, location
-            )
-        };
-        Self::parse(&joined).map_err(|error| {
-            let message = match error {
-                PostError::Build(message) | PostError::Failed(message) => message,
-            };
-            PostError::Failed(format!(
-                "failed to parse Location header {location:?}: {message}"
-            ))
-        })
-    }
-}
-
-fn split_http_unix_url(raw: &str) -> (String, Option<String>) {
-    if raw.is_empty() || (!raw.starts_with('/') && !raw.starts_with('@')) {
-        return (raw.to_owned(), None);
-    }
-    if let Some(index) = raw.find(":/") {
-        return (
-            format!("http://localhost{}", &raw[index + 1..]),
-            Some(raw[..index].to_owned()),
-        );
-    }
-    ("http://localhost/".into(), Some(raw.to_owned()))
-}
-
-async fn open_webhook_stream(
-    target: &ParsedUrl,
-    socket_path: Option<&str>,
-    cancel: &CancellationToken,
-) -> Result<BoxStream, String> {
-    let stream = if let Some(path) = socket_path {
-        open_unix_box_stream(path)
-            .await
-            .map_err(|error| format!("dial unix {path}: {error}"))?
-    } else {
-        let destination = Destination::new(
-            NetNetwork::Tcp,
-            target.address.clone(),
-            Port::new(target.port),
-        )
-        .map_err(|error| error.to_string())?;
-        DirectConnector {
-            connect_timeout: WEBHOOK_TIMEOUT,
-        }
-        .connect(destination)
-        .await
-        .map_err(|error| error.to_string())?
-    };
-    if target.https {
-        let config = Arc::new(MemoryStreamConfig {
-            security_type: SecurityType::Tls,
-            security_settings: Some(TypedMessage::pack(&tls::Config {
-                next_protocol: vec!["http/1.1".into()],
-                ..tls::Config::default()
-            })),
-            ..MemoryStreamConfig::default()
-        });
-        let destination = Destination::new(
-            NetNetwork::Tcp,
-            target.address.clone(),
-            Port::new(target.port),
-        )
-        .map_err(|error| error.to_string())?;
-        let mut context = DialContext::new(destination, config, cancel.clone());
-        context.timeout = WEBHOOK_TIMEOUT;
-        return TlsSecurity
-            .connect(stream, &context)
-            .await
-            .map_err(|error| error.to_string());
-    }
-    Ok(stream)
-}
-
-#[cfg(unix)]
-struct WebhookUnixStream(tokio::net::UnixStream);
-
-#[cfg(unix)]
-impl AsyncRead for WebhookUnixStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, buf)
-    }
-}
-
-#[cfg(unix)]
-impl AsyncWrite for WebhookUnixStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
-    }
-}
-
-#[cfg(unix)]
-impl AsyncStream for WebhookUnixStream {
-    fn peer_addr(&self) -> io::Result<Option<StreamAddr>> {
-        Ok(None)
-    }
-
-    fn local_addr(&self) -> io::Result<Option<StreamAddr>> {
-        Ok(None)
-    }
-}
-
-#[cfg(unix)]
-async fn open_unix_box_stream(path: &str) -> io::Result<BoxStream> {
-    if path.contains('\0') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid Unix socket path",
-        ));
-    }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    if let Some(rest) = path.strip_prefix('@') {
-        use std::ffi::OsString;
-        use std::os::unix::ffi::OsStringExt;
-
-        let name = if let Some(padded) = rest.strip_prefix('@') {
-            let mut bytes = vec![0u8; ABSTRACT_SOCKET_MAX];
-            let source = padded.as_bytes();
-            let count = source.len().min(bytes.len());
-            bytes[..count].copy_from_slice(&source[..count]);
-            bytes
-        } else {
-            rest.as_bytes().to_vec()
-        };
-        if name.len() > ABSTRACT_SOCKET_MAX {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "abstract socket name too long",
-            ));
-        }
-        let mut raw = Vec::with_capacity(name.len() + 1);
-        raw.push(0);
-        raw.extend_from_slice(&name);
-        let path = PathBuf::from(OsString::from_vec(raw));
-        let stream = tokio::net::UnixStream::connect(path).await?;
-        return Ok(Box::new(WebhookUnixStream(stream)));
-    }
-    if path.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "empty Unix socket path",
-        ));
-    }
-    let stream = tokio::net::UnixStream::connect(path).await?;
-    Ok(Box::new(WebhookUnixStream(stream)))
-}
-
-#[cfg(not(unix))]
-async fn open_unix_box_stream(path: &str) -> io::Result<BoxStream> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        format!("Unix socket webhooks are not supported on this platform: {path}"),
-    ))
 }
 
 fn build_event(context: &RouteContext<'_>, outbound_tag: &str, user_level: u32) -> WebhookEvent {
@@ -1088,7 +729,7 @@ fn build_test_route_event(
     outbound_tag: &str,
 ) -> WebhookEvent {
     let source = first_test_ip(&context.source_i_ps)
-        .map(|ip| join_host_port(&ip.to_string(), context.source_port as u16));
+        .map(|ip| join_host_port(&ip, context.source_port as u16));
     let destination = if !context.target_domain.is_empty() {
         Some(join_host_port(
             &context.target_domain,
@@ -1096,10 +737,10 @@ fn build_test_route_event(
         ))
     } else {
         first_test_ip(&context.target_i_ps)
-            .map(|ip| join_host_port(&ip.to_string(), context.target_port as u16))
+            .map(|ip| join_host_port(&ip, context.target_port as u16))
     };
-    let inbound_local = first_test_ip(&context.local_i_ps)
-        .map(|ip| join_host_port(&ip.to_string(), context.local_port as u16));
+    let inbound_local =
+        first_test_ip(&context.local_i_ps).map(|ip| join_host_port(&ip, context.local_port as u16));
     let network = match Network::try_from(context.network) {
         Ok(Network::Tcp) => "tcp",
         Ok(Network::Udp) => "udp",
@@ -1123,19 +764,22 @@ fn build_test_route_event(
     }
 }
 
-fn first_test_ip(ips: &[Vec<u8>]) -> Option<IpAddr> {
+fn first_test_ip(ips: &[Vec<u8>]) -> Option<String> {
+    use std::fmt::Write;
+
     let bytes = ips.first()?;
-    match bytes.len() {
-        4 => Some(IpAddr::V4(std::net::Ipv4Addr::new(
-            bytes[0], bytes[1], bytes[2], bytes[3],
-        ))),
-        16 => {
-            let mut octets = [0u8; 16];
-            octets.copy_from_slice(bytes);
-            Some(IpAddr::V6(std::net::Ipv6Addr::from(octets)))
-        }
-        _ => None,
+    if let Ok(ip) = parse_ip(bytes) {
+        return Some(ip.to_canonical().to_string());
     }
+    if bytes.is_empty() {
+        return Some("<nil>".to_owned());
+    }
+    // net.IP.String formats malformed byte strings as '?' followed by hex.
+    let mut invalid = String::from("?");
+    for byte in bytes {
+        let _ = write!(invalid, "{byte:02x}");
+    }
+    Some(invalid)
 }
 
 fn webhook_destination_ip(destination: &Destination) -> Option<IpAddr> {
@@ -1214,47 +858,6 @@ fn push_optional_string(output: &mut String, value: Option<&str>) -> Result<(), 
     Ok(())
 }
 
-fn basic_authorization(userinfo: &str) -> String {
-    let (username, password) = match userinfo.split_once(':') {
-        Some((username, password)) => (username, password),
-        None => (userinfo, ""),
-    };
-    let credentials = format!("{}:{}", percent_decode(username), percent_decode(password));
-    format!(
-        "Basic {}",
-        xrustcore_util::base64::STANDARD.encode(credentials.as_bytes())
-    )
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut output = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%'
-            && index + 2 < bytes.len()
-            && let (Some(high), Some(low)) =
-                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
-        {
-            output.push((high << 4) | low);
-            index += 3;
-            continue;
-        }
-        output.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8_lossy(&output).into_owned()
-}
-
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
 const ROUTER_SCRIPT_TIMEOUT: Duration = Duration::from_secs(6);
 
 fn goos() -> &'static str {
@@ -1282,30 +885,19 @@ pub(crate) struct ScriptInput {
     user: String,
     vless_route: u16,
     skip_dns_resolve: bool,
-    pub(crate) source_ips: Option<Vec<IpAddr>>,
+    source_ips: Option<Vec<IpAddr>>,
     target_ips: Option<Vec<IpAddr>>,
-    pub(crate) local_ips: Option<Vec<IpAddr>>,
+    local_ips: Option<Vec<IpAddr>>,
     attributes: Arc<BTreeMap<String, String>>,
     original_target: Option<xrustcore_net::Destination>,
 }
 
-fn destination_ips(destination: Option<&xrustcore_net::Destination>) -> Option<Vec<IpAddr>> {
-    let destination = destination?;
-    match &destination.address {
-        xrustcore_net::Address::Ipv4(ip) => Some(vec![(*ip).into()]),
-        xrustcore_net::Address::Ipv6(ip) => Some(vec![(*ip).into()]),
-        _ => None,
-    }
-}
-
 pub(crate) fn script_input(context: &RouteContext<'_>) -> ScriptInput {
     let inbound = context.inbound;
-    let source_ips = destination_ips(inbound.and_then(|inbound| inbound.source.as_ref()));
-    let local_ips = destination_ips(inbound.and_then(|inbound| inbound.local.as_ref()));
-    let target_ips = context
-        .resolved_target_ips
-        .map(<[IpAddr]>::to_vec)
-        .or_else(|| destination_ips(context.dial_target()));
+    let non_empty = |ips: Vec<IpAddr>| (!ips.is_empty()).then_some(ips);
+    let source_ips = non_empty(context.source_ips().collect());
+    let local_ips = non_empty(context.local_ips().collect());
+    let target_ips = non_empty(context.target_ips().collect());
     let network = match context.network() {
         Some(xrustcore_net::Network::Tcp) => 2,
         Some(xrustcore_net::Network::Udp) => 3,

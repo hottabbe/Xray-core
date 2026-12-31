@@ -193,9 +193,7 @@ impl Condition {
             Self::TargetIp(ips) => context.target_ips().any(|ip| ips.matches(ip)),
             Self::TargetPort(ports) => ports.matches(endpoint_port(context.dial_target())),
             Self::Network(networks) => context.network().is_some_and(|n| networks.contains(&n)),
-            Self::SourceIp(ips) => source
-                .and_then(destination_ip)
-                .is_some_and(|ip| ips.matches(ip)),
+            Self::SourceIp(ips) => context.source_ips().any(|ip| ips.matches(ip)),
             Self::SourcePort(ports) => ports.matches(endpoint_port(source)),
             Self::User(users) => context
                 .user
@@ -223,9 +221,7 @@ impl Condition {
                     .and_then(|inbound| inbound.vless_route)
                     .unwrap_or_default(),
             ),
-            Self::LocalIp(ips) => local
-                .and_then(destination_ip)
-                .is_some_and(|ip| ips.matches(ip)),
+            Self::LocalIp(ips) => context.local_ips().any(|ip| ips.matches(ip)),
             Self::LocalPort(ports) => ports.matches(endpoint_port(local)),
             Self::Process(matcher) => matcher.matches(context),
             Self::LocalOs(matched) => *matched,

@@ -247,8 +247,8 @@ fn read_source_bytes(source: &str, stdin: &mut dyn Read) -> Result<Vec<u8>, Conf
     if source == STDIN_SOURCE {
         return read_all(stdin, STDIN_SOURCE);
     }
-    if let Some(target) = crate::remote::remote_target(source) {
-        return crate::remote::fetch(source, &target);
+    if crate::remote::remote_source(source) {
+        return crate::remote::fetch_remote_config(source);
     }
     read_limited_file(source, CONFIG_LIMIT).map_err(|error| ConfigError::Read {
         path: source.to_string(),

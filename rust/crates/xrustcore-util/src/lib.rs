@@ -2,6 +2,7 @@
 
 pub mod base64;
 pub mod browser;
+pub mod http;
 pub mod input;
 pub mod padding;
 pub mod platform;

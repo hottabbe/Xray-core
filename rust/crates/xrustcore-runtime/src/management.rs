@@ -13,7 +13,10 @@ use std::{
 };
 
 use futures_util::StreamExt;
-use tokio::{net::TcpListener, sync::mpsc};
+use tokio::{
+    net::TcpListener,
+    sync::{OnceCell, mpsc},
+};
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use xrustcore_api::{
     ApiResult, ApiServer, HandlerBackend, RoutingBackend,
@@ -819,12 +822,13 @@ struct Routing {
 impl Routing {
     async fn update_rules(
         &self,
+        retain_webhooks: bool,
         edit: impl FnOnce(&mut app::router::Config, &mut std::collections::HashMap<String, String>)
         + Send
         + 'static,
     ) -> ApiResult<()> {
         let routing = self.dispatcher.routing.clone();
-        tokio::task::spawn_blocking(move || routing.update_rules(edit))
+        tokio::task::spawn_blocking(move || routing.update_rules(retain_webhooks, edit))
             .await
             .map_err(|_| Status::internal("routing update task failed"))?
     }
@@ -856,7 +860,7 @@ impl RoutingBackend for Routing {
         if table.config.is_none() {
             return Ok(BalancerMsg::default());
         }
-        let unknown = || Status::not_found("unknown balancer tag");
+        let unknown = || Status::unknown("app/router: cannot find tag");
         let (router, _) = table.compiled.as_ref().ok_or_else(unknown)?;
         let balancer = router.balancer(tag).ok_or_else(unknown)?;
         Ok(BalancerMsg {
@@ -878,7 +882,7 @@ impl RoutingBackend for Routing {
     }
 
     async fn add_rule(&self, config: app::router::Config, append: bool) -> ApiResult<()> {
-        self.update_rules(move |current, overrides| {
+        self.update_rules(append, move |current, overrides| {
             if !append {
                 current.rule.clear();
                 current.balancing_rule.clear();
@@ -893,38 +897,44 @@ impl RoutingBackend for Routing {
 
     async fn remove_rule(&self, tag: &str) -> ApiResult<()> {
         let tag = tag.to_owned();
-        self.update_rules(move |config, _| config.rule.retain(|rule| rule.rule_tag != tag))
-            .await
+        self.update_rules(true, move |config, _| {
+            config.rule.retain(|rule| rule.rule_tag != tag)
+        })
+        .await
     }
 
-    async fn test_route(&self, mut context: RoutingContext) -> ApiResult<RoutingContext> {
+    async fn test_route(&self, context: RoutingContext) -> ApiResult<RoutingContext> {
+        self.test_route_with_projection(context, true).await
+    }
+
+    async fn test_route_with_projection(
+        &self,
+        mut context: RoutingContext,
+        target_ips: bool,
+    ) -> ApiResult<RoutingContext> {
+        use app::router::config::DomainStrategy;
+
         let table = self.dispatcher.routing.snapshot();
-        if table.script.is_none() && (context.source_i_ps.len() > 1 || context.local_i_ps.len() > 1)
-        {
-            return Err(Status::unimplemented(
-                "TestRoute supports one source and local IP each",
-            ));
-        }
         let network = match ProtoNetwork::try_from(context.network) {
             Ok(ProtoNetwork::Tcp) => Network::Tcp,
             Ok(ProtoNetwork::Udp) => Network::Udp,
             // The runtime's network conditions can only match TCP or UDP.
-            Ok(ProtoNetwork::Unix | ProtoNetwork::Unknown) => Network::Unix,
-            Err(_) => return Err(Status::invalid_argument("invalid routing network")),
-        };
-        let parse = |bytes: &Vec<u8>| {
-            parse_ip(bytes).map_err(|_| Status::invalid_argument("invalid routing IP address"))
+            _ => Network::Unix,
         };
         let endpoint = |address, port| Destination {
             network,
             address,
             port: Port::new(port as u16),
         };
-        let addresses = |ips: &[Vec<u8>]| ips.iter().map(parse).collect::<ApiResult<Vec<_>>>();
-        let source_ips = addresses(&context.source_i_ps)?;
-        let local_ips = addresses(&context.local_i_ps)?;
-        let origin = |ips: &[std::net::IpAddr], port| {
-            let ip = ips.first().copied();
+        let addresses = |ips: &[Vec<u8>]| {
+            ips.iter()
+                .filter_map(|bytes| parse_ip(bytes).ok())
+                .collect::<Vec<_>>()
+        };
+        let source_ips = addresses(&context.source_i_ps);
+        let local_ips = addresses(&context.local_i_ps);
+        let origin = |ips: &[Vec<u8>], port| {
+            let ip = ips.first().and_then(|bytes| parse_ip(bytes).ok());
             Some(endpoint(
                 ip.map_or_else(|| Address::Domain(String::new()), Address::from),
                 port,
@@ -932,12 +942,12 @@ impl RoutingBackend for Routing {
         };
         let inbound = Inbound {
             tag: context.inbound_tag.clone(),
-            source: origin(&source_ips, context.source_port),
-            local: origin(&local_ips, context.local_port),
+            source: origin(&context.source_i_ps, context.source_port),
+            local: origin(&context.local_i_ps, context.local_port),
             vless_route: Some(Port::new(context.vless_route as u16)),
             ..Default::default()
         };
-        let ips = addresses(&context.target_i_ps)?;
+        let ips = addresses(&context.target_i_ps);
         let target = endpoint(
             Address::Domain(context.target_domain.clone()),
             context.target_port,
@@ -949,11 +959,14 @@ impl RoutingBackend for Routing {
         for (key, value) in &context.attributes {
             content.attributes.insert(key.clone(), value.clone());
         }
-        let no_match = || Status::not_found("no matching route");
+        let no_match = || Status::unknown("common: not enough information for making a decision");
         let route_context = RouteContext {
             inbound: Some(&inbound),
             user: Some(&context.user),
+            user_level: context.user_level as u16,
             target: Some(&target),
+            source_ips: Some(&source_ips),
+            local_ips: Some(&local_ips),
             resolved_target_ips: (!ips.is_empty()).then_some(&ips),
             content: Some(&content),
             ..Default::default()
@@ -962,8 +975,6 @@ impl RoutingBackend for Routing {
             let mut input = crate::routing::script_input(&route_context);
             // Unlike the static matcher, Lua distinguishes NetworkUnknown from NetworkUNIX.
             input.network = context.network;
-            input.source_ips = (!source_ips.is_empty()).then_some(source_ips);
-            input.local_ips = (!local_ips.is_empty()).then_some(local_ips);
             let router = table.compiled.as_ref().map(|(router, _)| router);
             let health = self.dispatcher.health();
             match script.pick_route(input, router, health.as_ref()).await {
@@ -974,20 +985,74 @@ impl RoutingBackend for Routing {
                 }
                 Ok(None) => return Err(no_match()),
                 Err(error) => {
-                    return Err(Status::invalid_argument(error.to_string()));
+                    return Err(Status::unknown(error.to_string()));
                 }
             }
         }
-        let router = table.compiled.as_ref().ok_or_else(no_match)?;
-        let route = self.dispatcher.match_route(router, route_context).await;
+        let (router, strategy) = table.compiled.as_ref().ok_or_else(no_match)?;
+        let health = || self.dispatcher.health();
+        let resolved = OnceCell::new();
+        let lookup = || {
+            resolved.get_or_init(|| async {
+                self.dispatcher
+                    .dns
+                    .resolve_ip(&context.target_domain)
+                    .await
+                    .ok()
+            })
+        };
+        let match_original = || router.match_route_with_health_provider(&route_context, health);
+        let match_with_lookup = || async {
+            router
+                .match_route_on_demand_with_health(
+                    RouteContext {
+                        resolved_target_ips: None,
+                        ..route_context
+                    },
+                    || async { Some(lookup().await.clone().unwrap_or_else(|| ips.clone())) },
+                    health,
+                )
+                .await
+        };
+        let (route, resolve) = match (strategy, route_context.domain()) {
+            (DomainStrategy::IpOnDemand, Some(_)) => (match_with_lookup().await, true),
+            (DomainStrategy::IpIfNonMatch, Some(_)) => {
+                let route = match_original();
+                if route.rule_index.is_none() {
+                    (match_with_lookup().await, true)
+                } else {
+                    (route, false)
+                }
+            }
+            _ => (match_original(), false),
+        };
         if route.used_default {
+            if route.balancer_tag.is_some() {
+                return Err(Status::unknown(
+                    "app/router: balancing strategy returns empty tag",
+                ));
+            }
             return Err(no_match());
         }
         if let Some(index) = route.rule_index {
             table.fire_test_route(index, &context, route.outbound_tag, &self.logger);
         }
+        if resolve
+            && target_ips
+            && let Some(resolved) = lookup().await
+        {
+            context.target_i_ps = resolved
+                .iter()
+                .map(|ip| match ip {
+                    std::net::IpAddr::V4(ip) => ip.octets().to_vec(),
+                    std::net::IpAddr::V6(ip) => ip.octets().to_vec(),
+                })
+                .collect();
+        }
         context.outbound_tag = route.outbound_tag.to_owned();
-        context.outbound_group_tags = route.balancer_tag.into_iter().map(str::to_owned).collect();
+        // Go's static Router.PickRoute reports the picked outbound, even for
+        // balancers, and does not populate OutboundGroupTags.
+        context.outbound_group_tags.clear();
         Ok(context)
     }
 }

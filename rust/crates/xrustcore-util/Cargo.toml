@@ -10,13 +10,26 @@ publish.workspace = true
 base64.workspace = true
 flate2.workspace = true
 getrandom.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1", "http2"] }
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2", "tokio"] }
+percent-encoding.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
 sha1.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"] }
+tokio-rustls.workspace = true
+tower-service = "0.3"
+url.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
+hyper = { workspace = true, features = ["server"] }
+rcgen.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 

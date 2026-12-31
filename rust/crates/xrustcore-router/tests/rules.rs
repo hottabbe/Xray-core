@@ -115,6 +115,56 @@ fn target_ips_support_exact_ips_cidrs_and_mapped_ipv4() {
     assert_eq!(router.match_route(&context).outbound_tag, "chosen");
 }
 
+#[test]
+fn address_lists_match_any_per_field_and_all_fields_together() {
+    let router = router(Conditions {
+        source: strings(&["192.0.2.0/24", "203.0.113.0/24"]),
+        local_ip: strings(&["2001:db8:1::/48"]),
+        ip: strings(&["2001:db8:2::/48"]),
+        ..Default::default()
+    });
+    let session_source = Inbound {
+        source: Some("tcp:192.0.2.12:2".parse().unwrap()),
+        local: Some("tcp:[2001:db8:1::1]:3".parse().unwrap()),
+        ..Default::default()
+    };
+    let target: Destination = "tcp:[2001:db8:2::1]:4".parse().unwrap();
+    let session = RouteContext {
+        inbound: Some(&session_source),
+        target: Some(&target),
+        ..Default::default()
+    };
+    assert_eq!(router.match_route(&session).outbound_tag, "chosen");
+
+    let parse = |ip: &str| ip.parse().unwrap();
+    let source = [parse("2001:db8:9::1"), parse("::ffff:203.0.113.4")];
+    let local = [parse("192.0.2.1"), parse("2001:db8:1::9")];
+    let target = [parse("10.0.0.1"), parse("2001:db8:2::9")];
+    let probe = RouteContext {
+        source_ips: Some(&source),
+        local_ips: Some(&local),
+        resolved_target_ips: Some(&target),
+        ..session
+    };
+    assert_eq!(router.match_route(&probe).outbound_tag, "chosen");
+    for probe in [
+        RouteContext {
+            source_ips: Some(&source[..1]),
+            ..probe
+        },
+        RouteContext {
+            local_ips: Some(&local[..1]),
+            ..probe
+        },
+        RouteContext {
+            resolved_target_ips: Some(&[]),
+            ..probe
+        },
+    ] {
+        assert!(router.match_route(&probe).used_default);
+    }
+}
+
 fn geodata() -> Arc<GeoData> {
     let cidr = Cidr {
         ip: vec![192, 0, 2, 0],

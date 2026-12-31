@@ -12,25 +12,17 @@ use std::{
     time::Duration,
 };
 
-use bytes::Bytes;
-use http::{Method, Request, StatusCode, Uri, header};
-use http_body_util::{BodyExt, Full};
-use hyper::client::conn::http1;
-use hyper_util::rt::TokioIo;
+use http::{HeaderMap, HeaderValue, Method, Uri, header};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use rsa::{Pkcs1v15Sign, PublicKey, pkcs8::DecodePublicKey};
 use serde::{Deserialize, Serialize};
-use tokio::{
-    task::JoinHandle,
-    time::{Instant, sleep, timeout, timeout_at},
+use tokio::time::{Instant, sleep, timeout, timeout_at};
+use xrustcore_util::{
+    Uuid, base64,
+    http::{BodyLimit, parse_url},
 };
-use xrustcore_net::{Address, Destination, Network, Port, dial_tcp};
-use xrustcore_proto::{TypedMessage, xray::transport::internet::tls};
-use xrustcore_session::CancellationToken;
-use xrustcore_util::{Uuid, base64};
 
 use super::{InvalidMask, TransportError, XmcConfig};
-use crate::{BoxStream, DialContext, MemoryStreamConfig, SecurityType, tls as tls_transport};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_BODY_SIZE: usize = 1 << 20;
@@ -281,7 +273,11 @@ impl Config {
         if authority.host().is_empty() {
             return Err(Error::other("invalid yggdrasil api: missing host"));
         }
-        if uri.query().is_some_and(|query| !query.is_empty()) || trimmed.contains('#') {
+        if uri.query().is_some_and(|query| !query.is_empty())
+            || trimmed
+                .split_once('#')
+                .is_some_and(|(_, fragment)| !fragment.is_empty())
+        {
             return Err(Error::other(
                 "invalid yggdrasil api: query and fragment are not allowed",
             ));
@@ -497,30 +493,15 @@ fn query_escape(value: &str) -> String {
         .replace("%20", "+")
 }
 
-struct Driver(JoinHandle<()>);
-
-impl Drop for Driver {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-struct HttpClient {
-    plain: Arc<MemoryStreamConfig>,
-    secure: Arc<MemoryStreamConfig>,
-}
+struct HttpClient(&'static xrustcore_util::http::HttpClient);
 
 impl HttpClient {
     fn new() -> Self {
-        let secure = MemoryStreamConfig {
-            security_type: SecurityType::Tls,
-            security_settings: Some(TypedMessage::pack(&tls::Config::default())),
-            ..MemoryStreamConfig::default()
-        };
-        Self {
-            plain: Arc::new(MemoryStreamConfig::default()),
-            secure: Arc::new(secure),
-        }
+        // Go's clients all use http.DefaultTransport, including across
+        // authenticator and verifier instances for the same API.
+        static CLIENT: LazyLock<xrustcore_util::http::HttpClient> =
+            LazyLock::new(|| xrustcore_util::http::HttpClient::new(REQUEST_TIMEOUT, None));
+        Self(&CLIENT)
     }
 
     async fn json<T: for<'de> Deserialize<'de>>(
@@ -544,138 +525,42 @@ impl HttpClient {
         endpoint: &str,
         body: Option<Vec<u8>>,
     ) -> Result<Vec<u8>, Error> {
-        let (status, content) = self.send(method, endpoint, body).await?;
-        if !(200..300).contains(&status.as_u16()) {
-            let document = if content.is_empty() {
-                ErrorDocument::default()
-            } else {
-                serde_json::from_slice(&content).unwrap_or_default()
-            };
+        let url = parse_url(endpoint)
+            .map_err(|e| Error::other(format!("create yggdrasil request: {e}")))?;
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+        if body.is_some() {
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+        }
+        let response = self
+            .0
+            .send(url, method, headers, body.map(Into::into), false)
+            .await
+            .map_err(|e| Error::other(format!("yggdrasil request: {e}")))?;
+        let status = response.status();
+        let status_line = (!status.is_success()).then(|| {
+            let reason = response.reason().unwrap_or_default();
+            format!("{} {reason}", status.as_u16())
+                .trim_end()
+                .to_owned()
+        });
+        let content = response
+            .read(BodyLimit::Truncate(MAX_BODY_SIZE))
+            .await
+            .map_err(|e| Error::other(format!("read yggdrasil response: {e}")))?;
+        if let Some(status_line) = status_line {
+            let document: ErrorDocument = serde_json::from_slice(&content).unwrap_or_default();
             let code = if document.error.is_empty() {
-                status_line(status)
+                status_line
             } else {
                 document.error
             };
             return Err(Error::api(status.as_u16(), code, document.error_message));
         }
         Ok(content)
-    }
-
-    async fn send(
-        &self,
-        method: Method,
-        endpoint: &str,
-        body: Option<Vec<u8>>,
-    ) -> Result<(StatusCode, Vec<u8>), Error> {
-        timeout(REQUEST_TIMEOUT, self.send_inner(method, endpoint, body))
-            .await
-            .map_err(|_| Error::other("yggdrasil request: context deadline exceeded"))?
-    }
-
-    async fn send_inner(
-        &self,
-        method: Method,
-        endpoint: &str,
-        body: Option<Vec<u8>>,
-    ) -> Result<(StatusCode, Vec<u8>), Error> {
-        let uri: Uri = endpoint
-            .parse()
-            .map_err(|e| Error::other(format!("create yggdrasil request: {e}")))?;
-        let secure = match uri.scheme_str() {
-            Some("http") => false,
-            Some("https") => true,
-            _ => return Err(Error::other("invalid yggdrasil endpoint scheme")),
-        };
-        let authority = uri
-            .authority()
-            .ok_or_else(|| Error::other("yggdrasil endpoint has no host"))?;
-        let host = authority.host();
-        let host = host
-            .strip_prefix('[')
-            .and_then(|value| value.strip_suffix(']'))
-            .unwrap_or(host);
-        let address = Address::parse_host(host)
-            .map_err(|e| Error::other(format!("invalid yggdrasil endpoint host: {e}")))?;
-        let port = authority
-            .port_u16()
-            .unwrap_or(if secure { 443 } else { 80 });
-        let destination = Destination::new(Network::Tcp, address, Port::new(port))
-            .map_err(|e| Error::other(format!("invalid yggdrasil endpoint: {e}")))?;
-        let memory = if secure {
-            self.secure.clone()
-        } else {
-            self.plain.clone()
-        };
-        let ctx = DialContext::new(destination, memory, CancellationToken::new());
-        let socket = dial_tcp(&ctx.destination, REQUEST_TIMEOUT)
-            .await
-            .map_err(|e| Error::other(format!("yggdrasil request: {e}")))?;
-        let mut stream: BoxStream = Box::new(socket);
-        if secure {
-            stream = tls_transport::Client::prepare(&ctx)
-                .await
-                .map_err(|e| Error::other(format!("yggdrasil request: {e}")))?
-                .connect_alpn(stream, b"http/1.1")
-                .await
-                .map_err(|e| Error::other(format!("yggdrasil request: {e}")))?;
-        }
-        let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
-            .await
-            .map_err(|e| Error::other(format!("yggdrasil request: {e}")))?;
-        let _driver = Driver(tokio::spawn(async move {
-            let _ = connection.await;
-        }));
-        let target = uri
-            .path_and_query()
-            .map(|value| value.as_str())
-            .unwrap_or("/");
-        let target = if target.is_empty() { "/" } else { target };
-        let host_header = authority
-            .as_str()
-            .rsplit('@')
-            .next()
-            .unwrap_or(authority.as_str());
-        let mut builder = Request::builder()
-            .method(method)
-            .uri(target)
-            .header(header::HOST, host_header)
-            .header(header::ACCEPT, "application/json");
-        if body.is_some() {
-            builder = builder.header(header::CONTENT_TYPE, "application/json");
-        }
-        let request = builder
-            .body(Full::new(Bytes::from(body.unwrap_or_default())))
-            .map_err(|e| Error::other(format!("create yggdrasil request: {e}")))?;
-        let response = sender
-            .send_request(request)
-            .await
-            .map_err(|e| Error::other(format!("yggdrasil request: {e}")))?;
-        let status = response.status();
-        let mut body = response.into_body();
-        let mut content = Vec::new();
-        while content.len() < MAX_BODY_SIZE {
-            let Some(frame) = body.frame().await else {
-                break;
-            };
-            let frame = frame.map_err(|e| Error::other(format!("read yggdrasil response: {e}")))?;
-            let Ok(data) = frame.into_data() else {
-                continue;
-            };
-            let remaining = MAX_BODY_SIZE - content.len();
-            let take = remaining.min(data.len());
-            content.extend_from_slice(&data[..take]);
-            if take < data.len() {
-                break;
-            }
-        }
-        Ok((status, content))
-    }
-}
-
-fn status_line(status: StatusCode) -> String {
-    match status.canonical_reason() {
-        Some(reason) => format!("{} {reason}", status.as_u16()),
-        None => status.as_u16().to_string(),
     }
 }
 
@@ -1199,15 +1084,19 @@ mod tests {
         sync::atomic::{AtomicUsize, Ordering},
     };
 
-    use http::{HeaderValue, Response};
+    use bytes::Bytes;
+    use http::{Response, StatusCode};
+    use http_body_util::{BodyExt, Full};
     use hyper::{
         Request, body::Incoming, server::conn::http1 as server_http1, service::service_fn,
     };
+    use hyper_util::rt::TokioIo;
     use rsa::{PrivateKey, pkcs1::EncodeRsaPrivateKey, pkcs8::EncodePublicKey};
     use serde_json::json;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
+        task::JoinHandle,
         time::sleep,
     };
     use xrustcore_proto::xray::transport::internet::finalmask::xmc;
@@ -1218,7 +1107,7 @@ mod tests {
     type ApiFuture = Pin<Box<dyn Future<Output = Response<Full<Bytes>>> + Send>>;
     type ApiHandler = Arc<dyn Fn(Request<Incoming>) -> ApiFuture + Send + Sync>;
 
-    struct ApiServer(JoinHandle<()>);
+    struct ApiServer(JoinHandle<()>, Arc<AtomicUsize>);
 
     impl Drop for ApiServer {
         fn drop(&mut self) {
@@ -1234,11 +1123,14 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handler: ApiHandler = Arc::new(move |request| Box::pin(handler(request)));
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = connections.clone();
         let task = tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
+                accepted.fetch_add(1, Ordering::SeqCst);
                 let handler = handler.clone();
                 tokio::spawn(async move {
                     let service = service_fn(move |request| {
@@ -1251,7 +1143,10 @@ mod tests {
                 });
             }
         });
-        (format!("http://{addr}/api/yggdrasil"), ApiServer(task))
+        (
+            format!("http://{addr}/api/yggdrasil"),
+            ApiServer(task, connections),
+        )
     }
 
     fn response(status: u16, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
@@ -1268,6 +1163,42 @@ mod tests {
         let mut response = Response::new(Full::new(Bytes::new()));
         *response.status_mut() = StatusCode::from_u16(status).unwrap();
         response
+    }
+
+    #[tokio::test]
+    async fn yggdrasil_follows_redirects_and_reuses_authenticated_api_connection() {
+        let (base, server) = start_api(|request| async move {
+            assert_eq!(request.headers()[header::ACCEPT], "application/json");
+            assert_eq!(request.headers()[header::USER_AGENT], "Go-http-client/1.1");
+            assert_eq!(request.headers()[header::ACCEPT_ENCODING], "gzip");
+            match request.uri().path() {
+                "/api/yggdrasil/authserver/authenticate" => {
+                    let mut redirect = empty_response(307);
+                    redirect.headers_mut().insert(header::LOCATION, HeaderValue::from_static("../login"));
+                    redirect
+                }
+                "/api/yggdrasil/login" => {
+                    assert_eq!(*request.method(), Method::POST);
+                    assert_eq!(request.headers()[header::CONTENT_TYPE], "application/json");
+                    assert!(request.headers()[header::REFERER].to_str().unwrap().ends_with("/authserver/authenticate"));
+                    let body = request.into_body().collect().await.unwrap().to_bytes();
+                    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(body["agent"]["name"], "Minecraft");
+                    response(200, r#"{"accessToken":"token","selectedProfile":{"id":"0123456789abcdef0123456789abcdef","name":"SkinUser"}}"#)
+                }
+                "/api/yggdrasil/sessionserver/session/minecraft/join" => {
+                    assert_eq!(*request.method(), Method::POST);
+                    let body = request.into_body().collect().await.unwrap().to_bytes();
+                    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(body["accessToken"], "token");
+                    empty_response(204)
+                }
+                other => panic!("unexpected endpoint {other}"),
+            }
+        }).await;
+        let auth = test_auth(&base, "");
+        assert_eq!(auth.join("probe").await.unwrap().profile.name, "SkinUser");
+        assert_eq!(server.1.load(Ordering::SeqCst), 1);
     }
 
     async fn body_json<T: for<'de> Deserialize<'de>>(request: Request<Incoming>) -> T {
