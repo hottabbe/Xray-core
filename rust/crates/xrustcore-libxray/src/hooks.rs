@@ -5,11 +5,13 @@
 //! `xrustcore-dns` and the runtime TUN attachment path.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    fs::File,
     future::Future,
-    io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    io::{self, Read},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
     os::fd::OwnedFd,
+    path::Path,
     pin::Pin,
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
@@ -143,8 +145,15 @@ pub fn reset_dns() {
     }
 }
 
+struct ServerZone {
+    ip: Ipv6Addr,
+    port: u16,
+    zone: String,
+}
+
 struct ProtectedDnsDispatcher {
     protect: ProtectFd,
+    server_zone: Option<ServerZone>,
 }
 
 #[cfg(unix)]
@@ -164,18 +173,39 @@ fn protect_socket<S>(_socket: &S, _protect: &ProtectFd) -> io::Result<()> {
     Ok(())
 }
 
-fn destination_socket_addr(target: &Destination) -> io::Result<SocketAddr> {
-    let ip = match target.address {
-        Address::Ipv4(ip) => IpAddr::V4(ip),
-        Address::Ipv6(ip) => IpAddr::V6(ip),
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "DNS upstream must use an IP endpoint",
-            ));
+impl ProtectedDnsDispatcher {
+    fn destination_socket_addr(&self, target: &Destination) -> io::Result<SocketAddr> {
+        let ip = match target.address {
+            Address::Ipv4(ip) => IpAddr::V4(ip),
+            Address::Ipv6(ip) => IpAddr::V6(ip),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "DNS upstream must use an IP endpoint",
+                ));
+            }
+        };
+        let port = target.port.get();
+        if let (IpAddr::V6(ip), Some(server)) = (ip, self.server_zone.as_ref())
+            && server.ip == ip
+            && server.port == port
+        {
+            // Zones are resolved lazily so set_dns accepts the same server
+            // strings as Go's validation; an unknown interface fails the
+            // lookup with a descriptive I/O error instead of registration.
+            let scope_id = resolve_ipv6_zone(&server.zone).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "DNS server [{}%{}]:{}: {error}",
+                        server.ip, server.zone, server.port
+                    ),
+                )
+            })?;
+            return Ok(SocketAddr::V6(SocketAddrV6::new(ip, port, 0, scope_id)));
         }
-    };
-    Ok(SocketAddr::new(ip, target.port.get()))
+        Ok(SocketAddr::new(ip, port))
+    }
 }
 
 #[async_trait]
@@ -186,7 +216,7 @@ impl UpstreamDispatcher for ProtectedDnsDispatcher {
         _protocol: &str,
         target: Destination,
     ) -> io::Result<Box<dyn DnsStream>> {
-        let peer = destination_socket_addr(&target)?;
+        let peer = self.destination_socket_addr(&target)?;
         let socket = match peer {
             SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
             SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
@@ -198,7 +228,7 @@ impl UpstreamDispatcher for ProtectedDnsDispatcher {
     }
 
     async fn udp(&self, _tag: &str, target: Destination) -> io::Result<Box<dyn DnsDatagram>> {
-        let peer = destination_socket_addr(&target)?;
+        let peer = self.destination_socket_addr(&target)?;
         let socket = Socket::new(Domain::for_address(peer), Type::DGRAM, Some(Protocol::UDP))?;
         socket.set_nonblocking(true)?;
         protect_socket(&socket, &self.protect)?;
@@ -247,29 +277,27 @@ impl SystemResolver for DnsSystemResolver {
 }
 
 fn build_dns_resolver(server: &str, protect: ProtectFd) -> Result<Arc<dyn SystemResolver>, String> {
-    let (host, port_text) = split_host_port(server)
-        .map_err(|reason| format!("invalid DNS server {server:?}: {reason}"))?;
-    let host_without_zone = host.rsplit_once('%').map_or(host, |(host, _)| host);
-    let ip = host_without_zone
-        .parse::<IpAddr>()
-        .map_err(|_| format!("invalid DNS server IP {host_without_zone:?}"))?;
-    let port = port_text
-        .parse::<u16>()
-        .ok()
-        .filter(|port| *port != 0)
-        .ok_or_else(|| format!("invalid DNS server port {port_text:?}"))?;
-    let destination = Destination::new(Network::Udp, Address::from(ip), Port::new(port))
+    build_dns_resolver_with_hosts(server, protect, load_system_hosts())
+}
+
+fn build_dns_resolver_with_hosts(
+    server: &str,
+    protect: ProtectFd,
+    hosts: HashMap<String, Vec<IpAddr>>,
+) -> Result<Arc<dyn SystemResolver>, String> {
+    let spec = parse_dns_server(server)?;
+    let destination = Destination::new(Network::Udp, Address::from(spec.ip), Port::new(spec.port))
         .map_err(|error| format!("invalid DNS server {server:?}: {error}"))?;
-    let mut nameserver = NameServer::new(destination);
+    let mut nameserver = NameServer::new(destination.clone());
     nameserver.timeout = Duration::from_secs(5);
-    let mut hosts = HashMap::new();
-    hosts.insert(
-        "localhost".to_owned(),
-        vec![
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            IpAddr::V6(Ipv6Addr::LOCALHOST),
-        ],
-    );
+    let server_zone = match (&destination.address, spec.zone) {
+        (Address::Ipv6(ip), Some(zone)) => Some(ServerZone {
+            ip: *ip,
+            port: spec.port,
+            zone,
+        }),
+        _ => None,
+    };
     let client = DnsClient::with_upstream_dispatcher(
         DnsClientConfig {
             name_servers: vec![nameserver],
@@ -277,7 +305,10 @@ fn build_dns_resolver(server: &str, protect: ProtectFd) -> Result<Arc<dyn System
             strategy: DomainStrategy::UseIP,
             ..DnsClientConfig::default()
         },
-        Arc::new(ProtectedDnsDispatcher { protect }),
+        Arc::new(ProtectedDnsDispatcher {
+            protect,
+            server_zone,
+        }),
     )
     .map_err(|error| error.to_string())?;
     Ok(Arc::new(DnsSystemResolver {
@@ -350,21 +381,52 @@ pub fn probe_hray_route12(address: &str, port: i32, stream_json: &str) -> bool {
     .unwrap_or(false)
 }
 
-fn validate_dns_server(server: &str) -> Result<(), String> {
+const MAX_HOSTS_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const HOSTS_FILE_CANDIDATES: [&str; 2] = ["/etc/hosts", "/system/etc/hosts"];
+const MAX_IFINDEX_BYTES: u64 = 64;
+
+struct DnsServerSpec {
+    ip: IpAddr,
+    port: u16,
+    zone: Option<String>,
+}
+
+fn parse_dns_server(server: &str) -> Result<DnsServerSpec, String> {
     let (host, port_text) = split_host_port(server)
-        .map_err(|reason| format!("invalid DNS server {:?}: {reason}", server))?;
-    let host_without_zone = match host.rfind('%') {
-        Some(index) => &host[..index],
-        None => host,
+        .map_err(|reason| format!("invalid DNS server {server:?}: {reason}"))?;
+    let (host_without_zone, zone) = match host.rsplit_once('%') {
+        Some((host, zone)) => (host, Some(zone)),
+        None => (host, None),
     };
-    if host_without_zone.parse::<std::net::IpAddr>().is_err() {
-        return Err(format!("invalid DNS server IP {:?}", host_without_zone));
+    let ip = host_without_zone
+        .parse::<IpAddr>()
+        .map_err(|_| format!("invalid DNS server IP {host_without_zone:?}"))?;
+    let port = port_text
+        .parse::<u16>()
+        .ok()
+        .filter(|port| *port != 0)
+        .ok_or_else(|| format!("invalid DNS server port {port_text:?}"))?;
+    if let Some(zone) = zone {
+        let valid_ipv6_zone =
+            matches!(ip, IpAddr::V6(address) if address.to_ipv4_mapped().is_none());
+        if !valid_ipv6_zone {
+            return Err(format!(
+                "invalid IPv6 zone {zone:?} for non-IPv6 DNS server"
+            ));
+        }
+        if zone.is_empty() {
+            return Err("empty IPv6 zone identifier in DNS server".to_owned());
+        }
     }
-    let port = port_text.parse::<i64>().ok();
-    if !matches!(port, Some(1..=65535)) {
-        return Err(format!("invalid DNS server port {:?}", port_text));
-    }
-    Ok(())
+    Ok(DnsServerSpec {
+        ip,
+        port,
+        zone: zone.map(str::to_owned),
+    })
+}
+
+fn validate_dns_server(server: &str) -> Result<(), String> {
+    parse_dns_server(server).map(|_| ())
 }
 
 fn split_host_port(input: &str) -> Result<(&str, &str), &'static str> {
@@ -387,6 +449,158 @@ fn split_host_port(input: &str) -> Result<(&str, &str), &'static str> {
         return Err("too many colons in address");
     }
     Ok((host, port))
+}
+
+fn resolve_ipv6_zone(zone: &str) -> io::Result<u32> {
+    if zone.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty IPv6 zone identifier",
+        ));
+    }
+    if let Ok(scope_id) = zone.parse::<u32>() {
+        return Ok(scope_id);
+    }
+    if zone == "."
+        || zone == ".."
+        || zone
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || matches!(byte, b'/' | b'\\' | b' '))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid IPv6 zone identifier {zone:?}"),
+        ));
+    }
+    let path = format!("/sys/class/net/{zone}/ifindex");
+    let file = File::open(&path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("cannot resolve IPv6 zone {zone:?}: {error}"),
+        )
+    })?;
+    let mut bytes = Vec::new();
+    file.take(MAX_IFINDEX_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("cannot read IPv6 zone {zone:?} from {path}: {error}"),
+            )
+        })?;
+    if bytes.len() as u64 > MAX_IFINDEX_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("IPv6 zone {zone:?} ifindex file is too large"),
+        ));
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid ifindex for IPv6 zone {zone:?} in {path}"),
+        )
+    })?;
+    text.trim().parse::<u32>().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid ifindex for IPv6 zone {zone:?} in {path}"),
+        )
+    })
+}
+
+fn default_hosts() -> HashMap<String, Vec<IpAddr>> {
+    let mut hosts = HashMap::new();
+    hosts.insert(
+        "localhost".to_owned(),
+        vec![
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ],
+    );
+    hosts
+}
+
+fn normalize_host_name(name: &str) -> Option<String> {
+    let trimmed = name.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    if !normalized
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    // Keep exactly the names accepted by DnsClient so registration cannot
+    // fail because of a malformed hosts alias.
+    xrustcore_dns::wire::Name::new(&normalized).ok()?;
+    Some(normalized)
+}
+
+fn insert_host_address(hosts: &mut HashMap<String, Vec<IpAddr>>, name: String, ip: IpAddr) {
+    let addresses = hosts.entry(name).or_default();
+    if !addresses.contains(&ip) {
+        addresses.push(ip);
+    }
+}
+
+fn parse_hosts_text(text: &str, hosts: &mut HashMap<String, Vec<IpAddr>>) {
+    for line in text.lines() {
+        let line = line
+            .split_once('#')
+            .map_or(line, |(before, _)| before)
+            .trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let Some(ip_text) = fields.next() else {
+            continue;
+        };
+        let Ok(ip) = ip_text.parse::<IpAddr>() else {
+            continue;
+        };
+        for alias in fields {
+            if let Some(name) = normalize_host_name(alias) {
+                insert_host_address(hosts, name, ip);
+            }
+        }
+    }
+}
+
+fn read_hosts_file(path: &Path, max_bytes: u64) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn load_hosts_from_paths<P: AsRef<Path>>(
+    paths: &[P],
+    max_bytes: u64,
+) -> HashMap<String, Vec<IpAddr>> {
+    let mut hosts = default_hosts();
+    let mut seen = HashSet::new();
+    for path in paths {
+        let path = path.as_ref();
+        if !seen.insert(path.to_path_buf()) {
+            continue;
+        }
+        if let Some(text) = read_hosts_file(path, max_bytes) {
+            parse_hosts_text(&text, &mut hosts);
+        }
+    }
+    hosts
+}
+
+fn load_system_hosts() -> HashMap<String, Vec<IpAddr>> {
+    load_hosts_from_paths(&HOSTS_FILE_CANDIDATES, MAX_HOSTS_FILE_BYTES)
 }
 
 #[cfg(test)]
@@ -655,5 +869,270 @@ mod tests {
         assert!(!probe_hray_route12("example.com", 0, "{}"));
         assert!(!probe_hray_route12("example.com", 443, "not json"));
         assert!(!probe_hray_route12("example.com", 443, "{}"));
+    }
+
+    #[test]
+    fn hosts_parser_handles_comments_aliases_ipv6_dedup_and_malformed_lines() {
+        let long_name = format!("{}.test", "a".repeat(64));
+        let text = format!(
+            "\
+# full-line comment
+127.0.0.1   localhost   LOOPBACK.TEST.   # trailing comment
+10.0.0.1 LOCALHOST.TEST. loopback.test
+2001:db8::1 v6host.test v6host.test
+203.0.113.2 myhost.test MYHOST.TEST.
+not-an-ip bad.test
+203.0.113.3
+203.0.113.4 bad..name good-name.test
+203.0.113.5 invalid/name also-ok.test
+203.0.113.6 {long_name}
+"
+        );
+        let mut hosts = default_hosts();
+        parse_hosts_text(&text, &mut hosts);
+
+        assert_eq!(
+            hosts.get("localhost").unwrap(),
+            &vec![
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(Ipv6Addr::LOCALHOST)
+            ]
+        );
+        assert_eq!(
+            hosts.get("loopback.test").unwrap(),
+            &vec![
+                IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))
+            ]
+        );
+        assert_eq!(
+            hosts.get("v6host.test").unwrap(),
+            &vec![IpAddr::V6("2001:db8::1".parse().unwrap())]
+        );
+        assert_eq!(
+            hosts.get("myhost.test").unwrap(),
+            &vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2))]
+        );
+        assert_eq!(
+            hosts.get("good-name.test").unwrap(),
+            &vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 4))]
+        );
+        assert_eq!(
+            hosts.get("also-ok.test").unwrap(),
+            &vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5))]
+        );
+        assert!(!hosts.contains_key("bad.test"));
+        assert!(!hosts.contains_key("bad..name"));
+        assert!(!hosts.contains_key("invalid/name"));
+        assert!(!hosts.contains_key(&long_name));
+    }
+
+    #[test]
+    fn hosts_loader_merges_candidates_dedups_and_falls_back_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.hosts");
+        let first = dir.path().join("first.hosts");
+        std::fs::write(&first, "192.0.2.1 dual.test\n192.0.2.1 myhost.test\n").unwrap();
+        let second = dir.path().join("second.hosts");
+        std::fs::write(&second, "192.0.2.1 dual.test\n2001:db8::7 dual.test\n").unwrap();
+        let oversized = dir.path().join("oversized.hosts");
+        std::fs::write(
+            &oversized,
+            format!("192.0.2.99 too-big.test\n{}\n", "#".repeat(128)),
+        )
+        .unwrap();
+
+        let fallback = load_hosts_from_paths(std::slice::from_ref(&missing), 1024);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(
+            fallback.get("localhost").unwrap(),
+            &vec![
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(Ipv6Addr::LOCALHOST)
+            ]
+        );
+
+        // A directory is unreadable as a hosts file and is skipped silently.
+        let fallback = load_hosts_from_paths(&[dir.path().to_path_buf()], 1024);
+        assert_eq!(fallback.len(), 1);
+        assert!(fallback.contains_key("localhost"));
+
+        let merged = load_hosts_from_paths(&[missing, first.clone(), first, second, oversized], 64);
+        assert_eq!(
+            merged.get("dual.test").unwrap(),
+            &vec![
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+                IpAddr::V6("2001:db8::7".parse().unwrap())
+            ]
+        );
+        assert_eq!(
+            merged.get("myhost.test").unwrap(),
+            &vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))]
+        );
+        assert!(!merged.contains_key("too-big.test"));
+    }
+
+    #[test]
+    fn resolver_uses_hosts_entry_without_network() {
+        let called = Arc::new(AtomicBool::new(false));
+        let called_sink = called.clone();
+        let controller: ProtectFd = Arc::new(move |_| {
+            called_sink.store(true, Ordering::SeqCst);
+            true
+        });
+        let mut hosts = default_hosts();
+        parse_hosts_text(
+            "203.0.113.7 myhost.test\n2001:db8::7 myhost.test\n",
+            &mut hosts,
+        );
+        let resolver = build_dns_resolver_with_hosts("127.0.0.1:53", controller, hosts).unwrap();
+        let addresses = crate::executor::block_on(resolver.lookup("myhost.test".to_owned(), 443))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            addresses,
+            vec![
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)), 443),
+                SocketAddr::new(IpAddr::V6("2001:db8::7".parse().unwrap()), 443),
+            ]
+        );
+        assert!(!called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn set_dns_uses_hosts_without_network_and_reset_restores_previous_resolver() {
+        let _lock = crate::xray::test_lock();
+        reset_dns();
+
+        struct PreviousResolver;
+
+        impl SystemResolver for PreviousResolver {
+            fn lookup(
+                &self,
+                host: String,
+                port: u16,
+            ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>> {
+                Box::pin(async move {
+                    if host == "previous.test" {
+                        Ok(vec![SocketAddr::new(
+                            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)),
+                            port,
+                        )])
+                    } else {
+                        Err(io::Error::new(io::ErrorKind::NotFound, "not found"))
+                    }
+                })
+            }
+        }
+
+        xrustcore_net::set_system_resolver(Some(Arc::new(PreviousResolver)));
+
+        let called = Arc::new(AtomicBool::new(false));
+        let called_sink = called.clone();
+        let controller: ProtectFd = Arc::new(move |_| {
+            called_sink.store(true, Ordering::SeqCst);
+            true
+        });
+        set_dns(controller, "127.0.0.1:53").unwrap();
+        let localhost = crate::executor::block_on(xrustcore_net::system_lookup("localhost", 80))
+            .unwrap()
+            .unwrap();
+        assert!(localhost.contains(&SocketAddr::from(([127, 0, 0, 1], 80))));
+        assert!(localhost.contains(&SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 80)));
+        assert!(!called.load(Ordering::SeqCst));
+
+        reset_dns();
+        let previous =
+            crate::executor::block_on(xrustcore_net::system_lookup("previous.test", 443))
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            previous,
+            vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)),
+                443
+            )]
+        );
+        xrustcore_net::set_system_resolver(None);
+    }
+
+    #[test]
+    fn ipv6_zone_resolution_handles_numeric_and_interface_zones() {
+        assert_eq!(resolve_ipv6_zone("7").unwrap(), 7);
+        assert_eq!(resolve_ipv6_zone("0").unwrap(), 0);
+
+        if let Ok(text) = std::fs::read_to_string("/sys/class/net/lo/ifindex")
+            && let Ok(expected) = text.trim().parse::<u32>()
+        {
+            assert_eq!(resolve_ipv6_zone("lo").unwrap(), expected);
+        }
+
+        assert!(resolve_ipv6_zone("").is_err());
+        assert!(resolve_ipv6_zone("../etc").is_err());
+        assert!(resolve_ipv6_zone("xrustcore-missing-zone").is_err());
+    }
+
+    #[test]
+    fn dispatcher_peer_address_applies_scope_to_matching_ipv6_server() {
+        let protect: ProtectFd = Arc::new(|_| true);
+        let dispatcher = ProtectedDnsDispatcher {
+            protect: protect.clone(),
+            server_zone: Some(ServerZone {
+                ip: "fe80::1".parse().unwrap(),
+                port: 53,
+                zone: "7".to_owned(),
+            }),
+        };
+        let target: Destination = "udp:[fe80::1]:53".parse().unwrap();
+        match dispatcher.destination_socket_addr(&target).unwrap() {
+            SocketAddr::V6(peer) => {
+                assert_eq!(peer.ip(), &"fe80::1".parse::<Ipv6Addr>().unwrap());
+                assert_eq!(peer.port(), 53);
+                assert_eq!(peer.scope_id(), 7);
+            }
+            other => panic!("expected IPv6 peer, got {other:?}"),
+        }
+
+        let target: Destination = "udp:127.0.0.1:53".parse().unwrap();
+        assert_eq!(
+            dispatcher.destination_socket_addr(&target).unwrap(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53)
+        );
+
+        let target: Destination = "udp:[2001:db8::1]:53".parse().unwrap();
+        match dispatcher.destination_socket_addr(&target).unwrap() {
+            SocketAddr::V6(peer) => assert_eq!(peer.scope_id(), 0),
+            other => panic!("expected IPv6 peer, got {other:?}"),
+        }
+
+        let broken = ProtectedDnsDispatcher {
+            protect,
+            server_zone: Some(ServerZone {
+                ip: "fe80::1".parse().unwrap(),
+                port: 53,
+                zone: "xrustcore-missing-zone".to_owned(),
+            }),
+        };
+        let target: Destination = "udp:[fe80::1]:53".parse().unwrap();
+        let error = broken.destination_socket_addr(&target).unwrap_err();
+        assert!(error.to_string().contains("cannot resolve IPv6 zone"));
+    }
+
+    #[test]
+    fn set_dns_accepts_unresolvable_zone_and_fails_lookup_clearly() {
+        let _lock = crate::xray::test_lock();
+        reset_dns();
+        let controller: ProtectFd = Arc::new(|_| true);
+        set_dns(controller, "[fe80::1%xrustcore-missing-zone]:53").unwrap();
+        let error =
+            crate::executor::block_on(xrustcore_net::system_lookup("zone-failure.test", 80))
+                .unwrap()
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("cannot resolve IPv6 zone"),
+            "{error}"
+        );
+        reset_dns();
+        xrustcore_net::set_system_resolver(None);
     }
 }
