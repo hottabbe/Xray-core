@@ -1,6 +1,6 @@
 {
   "outbounds": [
     {"tag": "same", "protocol": "freedom"},
-    {"tag": "same", "protocol": "blackhole"}
+    {"tag": "same", "protocol": "freedom"}
   ]
 }
