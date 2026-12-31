@@ -191,38 +191,42 @@ where
         .get(user_index)
         .ok_or(ProxyError::Authentication)?;
 
-    connector.authenticated(user.email.as_deref(), user.level, None);
+    user.lifecycle
+        .relay(async move {
+            connector.authenticated(user.email.as_deref(), user.level, None);
 
-    match header.command {
-        TrojanCommand::Tcp => {}
-        TrojanCommand::Udp => {
-            let Some((udp_connector, udp_source)) = udp else {
-                return Err(ProxyError::Unsupported("Trojan UDP"));
-            };
-            return handle_udp_payload(
-                PrefixedStream::new(early_data, stream),
-                header.destination,
-                udp_connector,
-                udp_source,
-                config.relay_timeout,
+            match header.command {
+                TrojanCommand::Tcp => {}
+                TrojanCommand::Udp => {
+                    let Some((udp_connector, udp_source)) = udp else {
+                        return Err(ProxyError::Unsupported("Trojan UDP"));
+                    };
+                    return handle_udp_payload(
+                        PrefixedStream::new(early_data, stream),
+                        header.destination,
+                        udp_connector,
+                        udp_source,
+                        config.relay_timeout,
+                    )
+                    .await;
+                }
+            }
+
+            let mut target = timed(
+                config.handshake_timeout,
+                "dial",
+                connector.connect_with_payload(header.destination, &mut stream, &mut early_data),
             )
-            .await;
-        }
-    }
+            .await?;
 
-    let mut target = timed(
-        config.handshake_timeout,
-        "dial",
-        connector.connect_with_payload(header.destination, &mut stream, &mut early_data),
-    )
-    .await?;
-
-    let mut stream = PrefixedStream::new(early_data, stream);
-    timed(config.relay_timeout, "relay", async {
-        copy_bidirectional(&mut stream, &mut target).await?;
-        Ok::<(), ProxyError>(())
-    })
-    .await
+            let mut stream = PrefixedStream::new(early_data, stream);
+            timed(config.relay_timeout, "relay", async {
+                copy_bidirectional(&mut stream, &mut target).await?;
+                Ok::<(), ProxyError>(())
+            })
+            .await
+        })
+        .await
 }
 
 async fn handle_udp_payload<S>(
@@ -420,7 +424,8 @@ fn find_user_index(users: &[TrojanUser], candidate: &[u8; PASSWORD_HASH_LEN]) ->
     let mut found = Choice::from(0u8);
     let mut matched_index = 0u32;
     for (index, user) in users.iter().enumerate() {
-        let matches = candidate[..].ct_eq(&user.hash[..]);
+        let matches = candidate[..].ct_eq(&user.hash[..])
+            & Choice::from(u8::from(user.lifecycle.accepts_authentication()));
         let index = u32::try_from(index).unwrap_or(u32::MAX);
         matched_index = u32::conditional_select(&matched_index, &index, matches);
         found |= matches;

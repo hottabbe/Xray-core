@@ -5,7 +5,10 @@ use xrustcore_api::{
     stats::GetStatsRequest,
 };
 use xrustcore_net::Port;
-use xrustcore_proto::xray::{common::protocol::User, proxy::shadowsocks_2022};
+use xrustcore_proto::xray::{
+    common::protocol::User,
+    proxy::{shadowsocks, shadowsocks_2022},
+};
 use xrustcore_proxy::{
     shadowsocks::{ShadowsocksUdpClient, ShadowsocksUser, encode_shadowsocks_udp_response},
     shadowsocks_2022::{
@@ -203,7 +206,7 @@ async fn modern_single_user_all_methods_and_multi_user_eih() {
 }
 
 #[tokio::test]
-async fn modern_udp_retains_active_sessions_across_user_removal() {
+async fn modern_udp_revokes_active_sessions_and_reauthenticates_after_add() {
     timeout(WAIT, async {
         let echo = socket().await;
         let target = destination(&echo);
@@ -217,21 +220,26 @@ async fn modern_udp_retains_active_sessions_across_user_removal() {
         proxy.start().await.unwrap();
         let peer = proxy.local_addrs()[0].addr;
         let mut api = ApiClient::connect(&proxy.api_addrs()[0].to_string(), WAIT).await.unwrap();
-        let new_client = async || {
+        let new_client = async |key| {
             let socket = UdpSocket::bind("127.0.0.2:0").await.unwrap();
             socket.connect(peer).await.unwrap();
-            Shadowsocks2022UdpClient::from_key(socket, CipherMethod::parse(AES128).unwrap(), &format!("{KEY16}:{THIRD16}")).unwrap()
+            Shadowsocks2022UdpClient::from_key(socket, CipherMethod::parse(AES128).unwrap(), &format!("{KEY16}:{key}")).unwrap()
         };
-        let live = new_client().await;
+        let live = new_client(THIRD16).await;
+        let base = new_client(OTHER16).await;
+        base.send_to(&target, b"base").await.unwrap();
+        let base_peer = serve_echo(&echo, b"base").await;
+        assert_eq!(base.recv_packet_vec().await.unwrap().0, b"base");
         live.send_to(&target, b"before").await.unwrap();
         no_packet(&echo).await;
-        api.handler.alter_inbound(AlterInboundRequest {
+        let add = AlterInboundRequest {
             tag:"ss".into(),
             operation:Some(TypedMessage::pack(&AddUserOperation { user:Some(User {
                 email:"added".into(), level:4,
                 account:Some(TypedMessage::pack(&shadowsocks_2022::Account { key:THIRD16.into() })),
             }) })),
-        }).await.unwrap();
+        };
+        api.handler.alter_inbound(add.clone()).await.unwrap();
         live.send_to(&target, b"first").await.unwrap();
         let upstream = serve_echo(&echo, b"first").await;
         assert_eq!(live.recv_packet_vec().await.unwrap().0, b"first");
@@ -242,15 +250,91 @@ async fn modern_udp_retains_active_sessions_across_user_removal() {
             tag:"ss".into(),
             operation:Some(TypedMessage::pack(&RemoveUserOperation { email:"added".into() })),
         }).await.unwrap();
-        new_client().await.send_to(&target,b"rejected").await.unwrap();
+        new_client(THIRD16).await.send_to(&target,b"rejected").await.unwrap();
+        live.send_to(&target,b"old session").await.unwrap();
+        echo.send_to(b"late downlink", upstream).await.unwrap();
         no_packet(&echo).await;
-        live.send_to(&target,b"second").await.unwrap();
-        assert_eq!(serve_echo(&echo,b"second").await, upstream);
-        assert_eq!(live.recv_packet_vec().await.unwrap().0, b"second");
-        assert_eq!(proxy.stats().unwrap().get("user>>>added>>>traffic>>>uplink").unwrap().value(), 11);
+        assert!(timeout(NO_PACKET, live.recv_packet_vec()).await.is_err());
+        assert!(proxy.stats().unwrap().online_snapshot(None).is_empty());
+        assert_eq!(proxy.stats().unwrap().get("user>>>added>>>traffic>>>uplink").unwrap().value(), 5);
+        base.send_to(&target,b"base still open").await.unwrap();
+        assert_eq!(serve_echo(&echo,b"base still open").await, base_peer);
+        assert_eq!(base.recv_packet_vec().await.unwrap().0, b"base still open");
+        api.handler.alter_inbound(add).await.unwrap();
+        live.send_to(&target,b"fresh generation").await.unwrap();
+        serve_echo(&echo,b"fresh generation").await;
+        assert_eq!(live.recv_packet_vec().await.unwrap().0, b"fresh generation");
         proxy.shutdown().await.unwrap();
         assert!(proxy.stats().unwrap().online_snapshot(Some("added")).is_empty());
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_udp_removes_only_the_first_matching_email() {
+    timeout(WAIT, async {
+        let echo = socket().await;
+        let target = destination(&echo);
+        let mut cfg = server(
+            json!({"network":"udp","clients":[
+                {"method":LEGACY.0,"password":LEGACY.1,"email":"added"}
+            ]}),
+            json!({}),
+        );
+        cfg["api"] = json!({"tag":"api","listen":"127.0.0.1:0","services":["HandlerService"]});
+        let proxy = runtime(cfg);
+        proxy.start().await.unwrap();
+        let peer = proxy.local_addrs()[0].addr;
+        let mut api = ApiClient::connect(&proxy.api_addrs()[0].to_string(), WAIT)
+            .await
+            .unwrap();
+        let add = |password: &str| AlterInboundRequest {
+            tag: "ss".into(),
+            operation: Some(TypedMessage::pack(&AddUserOperation {
+                user: Some(User {
+                    email: "added".into(),
+                    level: 0,
+                    account: Some(TypedMessage::pack(&shadowsocks::Account {
+                        password: password.into(),
+                        cipher_type: shadowsocks::CipherType::Aes128Gcm as i32,
+                        ..Default::default()
+                    })),
+                }),
+            })),
+        };
+        api.handler.alter_inbound(add("other")).await.unwrap();
+        let method = LegacyMethod::parse(LEGACY.0).unwrap();
+        let first = ShadowsocksUdpClient::from_password(connected(peer).await, method, LEGACY.1);
+        let second = ShadowsocksUdpClient::from_password(connected(peer).await, method, "other");
+        first.send_to(&target, b"first").await.unwrap();
+        let first_peer = serve_echo(&echo, b"first").await;
+        assert_eq!(first.recv_packet_vec().await.unwrap().0, b"first");
+        second.send_to(&target, b"second").await.unwrap();
+        let second_peer = serve_echo(&echo, b"second").await;
+        assert_eq!(second.recv_packet_vec().await.unwrap().0, b"second");
+        api.handler
+            .alter_inbound(AlterInboundRequest {
+                tag: "ss".into(),
+                operation: Some(TypedMessage::pack(&RemoveUserOperation {
+                    email: "ADDED".into(),
+                })),
+            })
+            .await
+            .unwrap();
+        first.send_to(&target, b"revoked").await.unwrap();
+        echo.send_to(b"late downlink", first_peer).await.unwrap();
+        no_packet(&echo).await;
+        assert!(timeout(NO_PACKET, first.recv_packet_vec()).await.is_err());
+        second.send_to(&target, b"still open").await.unwrap();
+        assert_eq!(serve_echo(&echo, b"still open").await, second_peer);
+        assert_eq!(second.recv_packet_vec().await.unwrap().0, b"still open");
+        api.handler.alter_inbound(add(LEGACY.1)).await.unwrap();
+        first.send_to(&target, b"readded").await.unwrap();
+        serve_echo(&echo, b"readded").await;
+        assert_eq!(first.recv_packet_vec().await.unwrap().0, b"readded");
+        proxy.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

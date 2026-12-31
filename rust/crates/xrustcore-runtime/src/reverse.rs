@@ -42,13 +42,15 @@ use crate::{
 pub(crate) fn account_portal(
     user: &mut VlessUser,
     account: &Account,
-) -> crate::SettingsResult<Option<Arc<PublicPortal>>> {
+) -> crate::SettingsResult<Option<(String, Arc<PublicPortal>)>> {
     let Some(reverse) = &account.reverse else {
         return Ok(None);
     };
     let portal = Arc::new(PublicPortal::from_proto(reverse)?);
-    user.reverse_tag = Some(user.id.to_string());
-    Ok(Some(portal))
+    // Distinct management accounts can share the same wire UUID.
+    let key = xrustcore_util::Uuid::new_v4()?.to_string();
+    user.reverse_tag = Some(key.clone());
+    Ok(Some((key, portal)))
 }
 
 /// One routed outbound tag can have carriers owned by several users. Each

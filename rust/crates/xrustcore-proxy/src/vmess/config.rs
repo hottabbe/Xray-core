@@ -36,7 +36,7 @@ use crate::{DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_RELAY_TIMEOUT, vless::policy::Pol
 ///
 /// VMess identifies users by a 16-byte UUID; `alterId` belongs to the removed
 /// legacy MD5 authentication and is intentionally absent.
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Eq)]
 pub struct VmessUser {
     /// Raw 16-byte user UUID.
     pub id: [u8; 16],
@@ -44,6 +44,14 @@ pub struct VmessUser {
     pub email: Option<String>,
     /// User policy level.
     pub level: u32,
+    /// Runtime lifecycle shared with authentication snapshots of this account.
+    pub lifecycle: crate::account::AccountLifecycle,
+}
+
+impl PartialEq for VmessUser {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.email == other.email && self.level == other.level
+    }
 }
 
 impl std::fmt::Debug for VmessUser {
@@ -63,6 +71,7 @@ impl VmessUser {
             id: id.into(),
             email: None,
             level: 0,
+            lifecycle: Default::default(),
         }
     }
 

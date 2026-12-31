@@ -42,6 +42,8 @@ pub struct Shadowsocks2022User {
     pub email: Option<String>,
     /// User policy level.
     pub level: u32,
+    /// Runtime lifecycle shared with authentication snapshots of this account.
+    pub lifecycle: crate::account::AccountLifecycle,
 }
 
 impl Shadowsocks2022User {
@@ -65,6 +67,7 @@ impl Shadowsocks2022User {
             psk_hash,
             email: None,
             level: 0,
+            lifecycle: Default::default(),
         })
     }
 
@@ -136,11 +139,27 @@ impl Shadowsocks2022ServerConfig {
         Ok(())
     }
 
+    /// Assign a management name to a configured multi-user account.
+    pub fn set_user_email(&mut self, index: usize, email: String) {
+        if let ServerMode::MultiUser { users, .. } = &mut self.mode
+            && let Some(user) = users.get_mut(index)
+        {
+            user.email = Some(email);
+        }
+    }
+
     pub fn remove_user(&mut self, index: usize) {
         if let ServerMode::MultiUser { users, .. } = &mut self.mode
             && index < users.len()
         {
-            users.remove(index);
+            let removed = users.remove(index);
+            for user in users
+                .iter()
+                .filter(|user| user.psk_hash == removed.psk_hash)
+            {
+                user.lifecycle.disable_authentication();
+            }
+            removed.lifecycle.revoke();
         }
     }
 
@@ -300,7 +319,8 @@ impl Shadowsocks2022ServerConfig {
         let mut found = Choice::from(0u8);
         let mut matched_index = 0u32;
         for (index, user) in users.iter().enumerate() {
-            let matches = user.psk_hash[..].ct_eq(&hash[..]);
+            let matches = user.psk_hash[..].ct_eq(&hash[..])
+                & Choice::from(u8::from(user.lifecycle.accepts_authentication()));
             let candidate = u32::try_from(index).unwrap_or(u32::MAX);
             matched_index = u32::conditional_select(&matched_index, &candidate, matches);
             found |= matches;

@@ -114,122 +114,129 @@ where
     let decoder = VmessBodyReader::new(security, option, &request_keys)?;
     let writer = VmessBodyWriter::new(security, option, &response_keys)?;
     let user = &config.users[parsed.user_index];
-    connector.authenticated(user.email.as_deref(), user.level, None);
+    user.lifecycle
+        .relay(async move {
+            connector.authenticated(user.email.as_deref(), user.level, None);
 
-    match command {
-        RequestCommand::Tcp => {
-            let response = ResponseHeader {
-                response_header,
-                option: ResponseOption::NONE,
-            };
-            let mut response_wire = Vec::with_capacity(AEAD_LENGTH_CIPHERTEXT_LEN + 4 + 16);
-            encode_response_header(
-                &response,
-                response_keys.payload_key(),
-                response_keys.payload_iv(),
-                &mut response_wire,
-            )?;
-            let (read_inner, mut write_inner) = split(stream);
-            let mut reader = VmessReadHalf::new(read_inner, decoder);
-            let mut prefix = Vec::new();
-            let early_response = connector.inspects_payload();
-            if early_response {
-                write_response(&mut write_inner, &response_wire, config).await?;
-            }
-
-            let target = timed(
-                config.handshake_timeout,
-                "dial",
-                connector.connect_with_payload(destination, &mut reader, &mut prefix),
-            )
-            .await?;
-            if !early_response {
-                write_response(&mut write_inner, &response_wire, config).await?;
-            }
-            let writer = VmessWriteHalf::new(write_inner, writer, true);
-            let vmess = PrefixedStream::new(prefix, join(reader, writer));
-
-            relay_tcp_policy(vmess, target, config.policy_timeouts(), "relay").await
-        }
-        RequestCommand::Udp => {
-            if destination.network != Network::Udp {
-                return Err(ProxyError::Unsupported("VMess UDP destination"));
-            }
-            let target = timed(config.handshake_timeout, "dial", async {
-                match &config.udp_connector {
-                    Some(connector) => Ok(UdpTarget::Routed(
-                        connector.connect_udp(destination.clone()).await?,
-                    )),
-                    None => {
-                        let (socket, peer) = open_udp_socket(&destination).await?;
-                        Ok(UdpTarget::Direct(socket, peer))
+            match command {
+                RequestCommand::Tcp => {
+                    let response = ResponseHeader {
+                        response_header,
+                        option: ResponseOption::NONE,
+                    };
+                    let mut response_wire = Vec::with_capacity(AEAD_LENGTH_CIPHERTEXT_LEN + 4 + 16);
+                    encode_response_header(
+                        &response,
+                        response_keys.payload_key(),
+                        response_keys.payload_iv(),
+                        &mut response_wire,
+                    )?;
+                    let (read_inner, mut write_inner) = split(stream);
+                    let mut reader = VmessReadHalf::new(read_inner, decoder);
+                    let mut prefix = Vec::new();
+                    let early_response = connector.inspects_payload();
+                    if early_response {
+                        write_response(&mut write_inner, &response_wire, config).await?;
                     }
-                }
-            })
-            .await?;
 
-            write_response_header(
-                &mut stream,
-                config.handshake_timeout,
-                &response_keys,
-                response_header,
-            )
-            .await?;
-
-            let (read_inner, write_inner) = split(stream);
-            let packet_reader = VmessPacketReader::new(read_inner, decoder);
-            let packet_writer = VmessPacketWriter::new(write_inner, writer, true);
-            relay_udp(
-                packet_reader,
-                packet_writer,
-                target,
-                destination,
-                config.policy_timeouts(),
-            )
-            .await
-        }
-        RequestCommand::Mux => {
-            write_response_header(
-                &mut stream,
-                config.handshake_timeout,
-                &response_keys,
-                response_header,
-            )
-            .await?;
-
-            let (read_inner, write_inner) = split(stream);
-            let vmess = VmessStream::from_halves(
-                VmessReadHalf::new(read_inner, decoder),
-                VmessWriteHalf::new(write_inner, writer, true),
-            );
-            let mux_connector = Arc::new(ProxyMuxConnector::new(Arc::clone(&connector)));
-            match (&config.udp_connector, &config.xudp) {
-                (Some(udp_connector), Some(xudp)) => {
-                    MuxServer::new_with_udp_and_manager(
-                        mux_connector,
-                        Arc::clone(udp_connector),
-                        config.mux.clone(),
-                        Arc::clone(xudp),
+                    let target = timed(
+                        config.handshake_timeout,
+                        "dial",
+                        connector.connect_with_payload(destination, &mut reader, &mut prefix),
                     )
-                    .serve(vmess)
                     .await?;
+                    if !early_response {
+                        write_response(&mut write_inner, &response_wire, config).await?;
+                    }
+                    let writer = VmessWriteHalf::new(write_inner, writer, true);
+                    let vmess = PrefixedStream::new(prefix, join(reader, writer));
+
+                    relay_tcp_policy(vmess, target, config.policy_timeouts(), "relay").await
                 }
-                (Some(udp_connector), None) => {
-                    MuxServer::new_with_udp(
-                        mux_connector,
-                        Arc::clone(udp_connector),
-                        config.mux.clone(),
+                RequestCommand::Udp => {
+                    if destination.network != Network::Udp {
+                        return Err(ProxyError::Unsupported("VMess UDP destination"));
+                    }
+                    let target = timed(config.handshake_timeout, "dial", async {
+                        match &config.udp_connector {
+                            Some(connector) => Ok(UdpTarget::Routed(
+                                connector.connect_udp(destination.clone()).await?,
+                            )),
+                            None => {
+                                let (socket, peer) = open_udp_socket(&destination).await?;
+                                Ok(UdpTarget::Direct(socket, peer))
+                            }
+                        }
+                    })
+                    .await?;
+
+                    write_response_header(
+                        &mut stream,
+                        config.handshake_timeout,
+                        &response_keys,
+                        response_header,
                     )
-                    .serve(vmess)
                     .await?;
+
+                    let (read_inner, write_inner) = split(stream);
+                    let packet_reader = VmessPacketReader::new(read_inner, decoder);
+                    let packet_writer = VmessPacketWriter::new(write_inner, writer, true);
+                    relay_udp(
+                        packet_reader,
+                        packet_writer,
+                        target,
+                        destination,
+                        config.policy_timeouts(),
+                    )
+                    .await
                 }
-                (None, _) => {
-                    serve_mux(vmess, mux_connector, config.mux.clone()).await?;
+                RequestCommand::Mux => {
+                    write_response_header(
+                        &mut stream,
+                        config.handshake_timeout,
+                        &response_keys,
+                        response_header,
+                    )
+                    .await?;
+
+                    let (read_inner, write_inner) = split(stream);
+                    let vmess = VmessStream::from_halves(
+                        VmessReadHalf::new(read_inner, decoder),
+                        VmessWriteHalf::new(write_inner, writer, true),
+                    );
+                    let mux_connector = Arc::new(ProxyMuxConnector::new(Arc::clone(&connector)));
+                    let udp_connector = config.udp_connector.as_ref().map(|connector| {
+                        crate::account::scoped_mux_udp(connector.clone(), &user.lifecycle)
+                    });
+                    match (&udp_connector, &config.xudp) {
+                        (Some(udp_connector), Some(xudp)) => {
+                            MuxServer::new_with_udp_and_manager(
+                                mux_connector,
+                                Arc::clone(udp_connector),
+                                config.mux.clone(),
+                                Arc::clone(xudp),
+                            )
+                            .serve(vmess)
+                            .await?;
+                        }
+                        (Some(udp_connector), None) => {
+                            MuxServer::new_with_udp(
+                                mux_connector,
+                                Arc::clone(udp_connector),
+                                config.mux.clone(),
+                            )
+                            .serve(vmess)
+                            .await?;
+                        }
+                        (None, _) => {
+                            serve_mux(vmess, mux_connector, config.mux.clone()).await?;
+                        }
+                    }
+                    Ok(())
                 }
             }
-            Ok(())
-        }
-    }
+        })
+        .await
 }
 
 async fn write_response(
@@ -568,7 +575,9 @@ fn find_auth_user(
     let mut matched: Option<(usize, AuthIdData)> = None;
     for (index, user) in users.iter().enumerate() {
         let key = user.cmd_key();
-        if let Ok(data) = decode_auth_id(&key, auth_id) {
+        if let Ok(data) = decode_auth_id(&key, auth_id)
+            && user.lifecycle.accepts_authentication()
+        {
             matched = Some((index, data));
         }
     }

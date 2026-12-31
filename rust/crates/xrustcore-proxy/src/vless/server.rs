@@ -38,7 +38,9 @@ use super::{
     vision::{Flow, TestSeed, wrap_server},
 };
 use crate::{
-    Connector, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_RELAY_TIMEOUT, ProxyError, timed,
+    Connector, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_RELAY_TIMEOUT, ProxyError,
+    account::AccountLifecycle,
+    timed,
     udp::{self, UdpSession},
 };
 
@@ -49,7 +51,7 @@ use crate::{
 pub const MAX_REQUEST_HEADER_LEN: usize = 1 + 16 + 1 + MAX_ADDONS_LEN + 1 + 2 + 1 + 1 + 255;
 
 /// A configured VLESS user.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq)]
 pub struct VlessUser {
     /// Configured 16-byte user UUID.
     pub id: Uuid,
@@ -66,6 +68,19 @@ pub struct VlessUser {
     /// reverse tag are restricted to the `Rvs` command and routed to the
     /// matching [`VlessServerConfig::reverse_portals`] entry.
     pub reverse_tag: Option<String>,
+    /// Runtime lifecycle shared with authentication snapshots of this account.
+    pub lifecycle: AccountLifecycle,
+}
+
+impl PartialEq for VlessUser {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.flow == other.flow
+            && self.email == other.email
+            && self.level == other.level
+            && self.testseed == other.testseed
+            && self.reverse_tag == other.reverse_tag
+    }
 }
 
 impl VlessUser {
@@ -78,6 +93,7 @@ impl VlessUser {
             level: 0,
             testseed: Vec::new(),
             reverse_tag: None,
+            lifecycle: AccountLifecycle::default(),
         }
     }
 
@@ -491,158 +507,176 @@ where
         }
     };
 
-    let flow = validate_request_flow(&request, user)?;
-    let udp_only = request.command == RequestCommand::Mux && user.parsed_flow()?.is_vision();
-    if udp_only && !flow.is_vision() {
-        // Go allows a flow-less Mux request on a Vision account only when
-        // the first frame is recognizable as standalone XUDP.
-        if early_data.len() < 7 {
-            let start = early_data.len();
-            early_data.resize(7, 0);
-            timed(config.handshake_timeout, "VLESS XUDP preface", async {
-                stream.read_exact(&mut early_data[start..]).await?;
-                Ok(())
-            })
-            .await?;
-        }
-        if early_data[2..4] != [0, 0] || early_data[6] != xrustcore_mux::TARGET_NETWORK_UDP {
-            return Err(ProxyError::Unsupported("VLESS flow"));
-        }
-    }
-    if flow.is_vision() && !config.allow_vision {
-        return Err(ProxyError::Unsupported(
-            "VLESS Vision requires outer TLS 1.3 or VLESS Encryption",
-        ));
-    }
-    if let Some(tag) = &user.reverse_tag {
-        if request.command != RequestCommand::Rvs {
-            return Err(ReverseError::Rejected(
-                "reverse user is not allowed to use forward proxy".into(),
-            )
-            .into());
-        }
-        let portal = config
-            .reverse_portals
-            .get(tag)
-            .cloned()
-            .ok_or_else(|| ReverseError::UnknownPortal(tag.clone()))?;
-        write_response_header(&mut stream, config).await?;
-        let stream = wrap_carrier(stream, early_data, &request, user, config, flow);
-        return portal.accept_rvs(stream).await;
-    }
-    let id = request.uuid.as_bytes();
-    connector.authenticated(
-        user.email.as_deref(),
-        user.level,
-        Some(u16::from_be_bytes([id[6], id[7]])),
-    );
-    match request.command {
-        RequestCommand::Tcp if flow.is_vision() => {
-            let uuid = *request.uuid.as_bytes();
-            let testseed = user.resolved_testseed(&config.testseed);
-            relay_vision_tcp(
-                stream,
-                connector,
-                config,
-                request.destination,
-                early_data,
-                uuid,
-                testseed,
-            )
-            .await
-        }
-        RequestCommand::Tcp => {
-            let early_reply = connector.inspects_payload();
-            if early_reply {
-                write_response_header(&mut stream, config).await?;
-            }
-            let mut early_data = early_data;
-            let target = timed(
-                config.handshake_timeout,
-                "dial",
-                connector.connect_with_payload(request.destination, &mut stream, &mut early_data),
-            )
-            .await?;
-
-            if !early_reply {
-                write_response_header(&mut stream, config).await?;
-            }
-
-            let stream = PrefixedStream::new(early_data, stream);
-            relay_tcp_policy(stream, target, config.policy_timeouts(), "relay").await
-        }
-        RequestCommand::Udp => {
-            let session: Box<dyn UdpSession> = if let Some((connector, source)) = udp_connector {
-                let Some(session) = timed(
-                    config.handshake_timeout,
-                    "dial",
-                    connector.connect_udp(source, request.destination),
-                )
-                .await?
-                else {
-                    return Ok(());
-                };
-                session
-            } else {
-                let (socket, peer) = timed(
-                    config.handshake_timeout,
-                    "dial",
-                    open_udp_socket(&request.destination),
-                )
-                .await?;
-                Box::new(DirectUdp { socket, peer })
-            };
-
-            if session.rejection().is_none() {
-                write_response_header(&mut stream, config).await?;
-            }
-
-            relay_udp(
-                stream,
-                session.as_ref(),
-                early_data,
-                config.policy_timeouts(),
-            )
-            .await
-        }
-        RequestCommand::Mux => {
-            write_response_header(&mut stream, config).await?;
-            let stream = wrap_carrier(stream, early_data, &request, user, config, flow);
-            let mut options = config.mux.clone();
-            let mut mux_connector = ProxyMuxConnector::new(connector);
-            if udp_only {
-                let cancel = options.cancel.as_ref().map_or_else(
-                    xrustcore_mux::CancellationToken::new,
-                    xrustcore_mux::CancellationToken::child_token,
-                );
-                mux_connector = mux_connector.udp_only(cancel.clone());
-                options.cancel = Some(cancel);
-            }
-            let mux_connector = Arc::new(mux_connector);
-            match (&config.udp_connector, &config.xudp) {
-                (Some(udp_connector), Some(xudp)) => {
-                    MuxServer::new_with_udp_and_manager(
-                        mux_connector,
-                        Arc::clone(udp_connector),
-                        options,
-                        Arc::clone(xudp),
-                    )
-                    .serve(stream)
+    user.lifecycle
+        .relay(async move {
+            let flow = validate_request_flow(&request, user)?;
+            let udp_only =
+                request.command == RequestCommand::Mux && user.parsed_flow()?.is_vision();
+            if udp_only && !flow.is_vision() {
+                // Go allows a flow-less Mux request on a Vision account only when
+                // the first frame is recognizable as standalone XUDP.
+                if early_data.len() < 7 {
+                    let start = early_data.len();
+                    early_data.resize(7, 0);
+                    timed(config.handshake_timeout, "VLESS XUDP preface", async {
+                        stream.read_exact(&mut early_data[start..]).await?;
+                        Ok(())
+                    })
                     .await?;
                 }
-                (Some(udp_connector), None) => {
-                    MuxServer::new_with_udp(mux_connector, Arc::clone(udp_connector), options)
-                        .serve(stream)
-                        .await?;
-                }
-                (None, _) => {
-                    serve_mux(stream, mux_connector, options).await?;
+                if early_data[2..4] != [0, 0] || early_data[6] != xrustcore_mux::TARGET_NETWORK_UDP
+                {
+                    return Err(ProxyError::Unsupported("VLESS flow"));
                 }
             }
-            Ok(())
-        }
-        RequestCommand::Rvs => Err(ProxyError::Unsupported("VLESS reverse")),
-    }
+            if flow.is_vision() && !config.allow_vision {
+                return Err(ProxyError::Unsupported(
+                    "VLESS Vision requires outer TLS 1.3 or VLESS Encryption",
+                ));
+            }
+            if let Some(tag) = &user.reverse_tag {
+                if request.command != RequestCommand::Rvs {
+                    return Err(ReverseError::Rejected(
+                        "reverse user is not allowed to use forward proxy".into(),
+                    )
+                    .into());
+                }
+                let portal = config
+                    .reverse_portals
+                    .get(tag)
+                    .cloned()
+                    .ok_or_else(|| ReverseError::UnknownPortal(tag.clone()))?;
+                write_response_header(&mut stream, config).await?;
+                let stream = wrap_carrier(stream, early_data, &request, user, config, flow);
+                return portal.accept_rvs(stream).await;
+            }
+            let id = request.uuid.as_bytes();
+            connector.authenticated(
+                user.email.as_deref(),
+                user.level,
+                Some(u16::from_be_bytes([id[6], id[7]])),
+            );
+            match request.command {
+                RequestCommand::Tcp if flow.is_vision() => {
+                    let uuid = *request.uuid.as_bytes();
+                    let testseed = user.resolved_testseed(&config.testseed);
+                    relay_vision_tcp(
+                        stream,
+                        connector,
+                        config,
+                        request.destination,
+                        early_data,
+                        uuid,
+                        testseed,
+                    )
+                    .await
+                }
+                RequestCommand::Tcp => {
+                    let early_reply = connector.inspects_payload();
+                    if early_reply {
+                        write_response_header(&mut stream, config).await?;
+                    }
+                    let mut early_data = early_data;
+                    let target = timed(
+                        config.handshake_timeout,
+                        "dial",
+                        connector.connect_with_payload(
+                            request.destination,
+                            &mut stream,
+                            &mut early_data,
+                        ),
+                    )
+                    .await?;
+
+                    if !early_reply {
+                        write_response_header(&mut stream, config).await?;
+                    }
+
+                    let stream = PrefixedStream::new(early_data, stream);
+                    relay_tcp_policy(stream, target, config.policy_timeouts(), "relay").await
+                }
+                RequestCommand::Udp => {
+                    let session: Box<dyn UdpSession> =
+                        if let Some((connector, source)) = udp_connector {
+                            let Some(session) = timed(
+                                config.handshake_timeout,
+                                "dial",
+                                connector.connect_udp(source, request.destination),
+                            )
+                            .await?
+                            else {
+                                return Ok(());
+                            };
+                            session
+                        } else {
+                            let (socket, peer) = timed(
+                                config.handshake_timeout,
+                                "dial",
+                                open_udp_socket(&request.destination),
+                            )
+                            .await?;
+                            Box::new(DirectUdp { socket, peer })
+                        };
+
+                    if session.rejection().is_none() {
+                        write_response_header(&mut stream, config).await?;
+                    }
+
+                    relay_udp(
+                        stream,
+                        session.as_ref(),
+                        early_data,
+                        config.policy_timeouts(),
+                    )
+                    .await
+                }
+                RequestCommand::Mux => {
+                    write_response_header(&mut stream, config).await?;
+                    let stream = wrap_carrier(stream, early_data, &request, user, config, flow);
+                    let mut options = config.mux.clone();
+                    let mut mux_connector = ProxyMuxConnector::new(connector);
+                    if udp_only {
+                        let cancel = options.cancel.as_ref().map_or_else(
+                            xrustcore_mux::CancellationToken::new,
+                            xrustcore_mux::CancellationToken::child_token,
+                        );
+                        mux_connector = mux_connector.udp_only(cancel.clone());
+                        options.cancel = Some(cancel);
+                    }
+                    let mux_connector = Arc::new(mux_connector);
+                    let udp_connector = config.udp_connector.as_ref().map(|connector| {
+                        crate::account::scoped_mux_udp(connector.clone(), &user.lifecycle)
+                    });
+                    match (&udp_connector, &config.xudp) {
+                        (Some(udp_connector), Some(xudp)) => {
+                            MuxServer::new_with_udp_and_manager(
+                                mux_connector,
+                                Arc::clone(udp_connector),
+                                options,
+                                Arc::clone(xudp),
+                            )
+                            .serve(stream)
+                            .await?;
+                        }
+                        (Some(udp_connector), None) => {
+                            MuxServer::new_with_udp(
+                                mux_connector,
+                                Arc::clone(udp_connector),
+                                options,
+                            )
+                            .serve(stream)
+                            .await?;
+                        }
+                        (None, _) => {
+                            serve_mux(stream, mux_connector, options).await?;
+                        }
+                    }
+                    Ok(())
+                }
+                RequestCommand::Rvs => Err(ProxyError::Unsupported("VLESS reverse")),
+            }
+        })
+        .await
 }
 
 /// Validates the request/account flow pair and returns the negotiated flow.
@@ -962,7 +996,10 @@ where
                 if let Some(id) = buffer.get(1..17) {
                     let raw: [u8; 16] = id.try_into().map_err(|_| VlessError::Truncated)?;
                     let sent = Uuid::from_bytes(raw);
-                    if !users.iter().any(|user| user.matches(&sent)) {
+                    if !users
+                        .iter()
+                        .any(|user| user.matches(&sent) && user.lifecycle.accepts_authentication())
+                    {
                         return Ok(HeaderOutcome::Fallback { buffered: buffer });
                     }
                     match decode_request_header(&buffer) {
@@ -971,7 +1008,10 @@ where
                                 .iter()
                                 .enumerate()
                                 .rev()
-                                .find(|(_, user)| user.matches(&header.uuid))
+                                .find(|(_, user)| {
+                                    user.matches(&header.uuid)
+                                        && user.lifecycle.accepts_authentication()
+                                })
                                 .map(|(index, _)| index)
                                 .ok_or(ProxyError::Authentication)?;
                             let early_data = buffer.get(consumed..).unwrap_or_default().to_vec();
@@ -1034,7 +1074,10 @@ where
         {
             let raw: [u8; 16] = id.try_into().map_err(|_| VlessError::Truncated)?;
             let sent = Uuid::from_bytes(raw);
-            if !users.iter().any(|user| user.matches(&sent)) {
+            if !users
+                .iter()
+                .any(|user| user.matches(&sent) && user.lifecycle.accepts_authentication())
+            {
                 return Err(ProxyError::Authentication);
             }
         }
@@ -1043,7 +1086,9 @@ where
                 let user = users
                     .iter()
                     .rev()
-                    .find(|user| user.matches(&header.uuid))
+                    .find(|user| {
+                        user.matches(&header.uuid) && user.lifecycle.accepts_authentication()
+                    })
                     .ok_or(ProxyError::Authentication)?;
                 let early_data = buffer.get(consumed..).unwrap_or_default().to_vec();
                 return Ok((header, user, early_data));

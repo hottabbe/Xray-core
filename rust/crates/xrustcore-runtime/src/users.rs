@@ -1,4 +1,7 @@
-use std::sync::{Arc, RwLock};
+use std::{
+    collections::HashSet,
+    sync::{Arc, RwLock},
+};
 
 use xrustcore_api::tonic::Status;
 use xrustcore_proto::{
@@ -10,6 +13,7 @@ use xrustcore_proto::{
     },
 };
 use xrustcore_proxy::{
+    account::AccountLifecycle,
     hysteria::HysteriaUser,
     masque::{MasqueTunnelRegistry, MasqueUser, MasqueUsers},
     shadowsocks::ShadowsocksServerConfig,
@@ -40,27 +44,59 @@ struct Snapshot {
 }
 
 impl LiveProtocol {
-    pub(crate) fn new(protocol: Protocol, settings: &TypedMessage) -> SettingsResult<Self> {
+    pub(crate) fn new(mut protocol: Protocol, settings: &TypedMessage) -> SettingsResult<Self> {
         let masque_tunnels =
             matches!(&protocol, Protocol::Masque(_)).then(|| Arc::new(MasqueTunnelRegistry::new()));
         let masque_users = match &protocol {
             Protocol::Masque(config) => Some(config.users().clone()),
             _ => None,
         };
-        let users = match &protocol {
+        let users = match &mut protocol {
             Protocol::Vless { .. } => Some(settings.unpack::<vless::inbound::Config>()?.users),
-            Protocol::Vmess(_) => Some(settings.unpack::<vmess::inbound::Config>()?.user),
+            Protocol::Vmess(server) => {
+                let mut keys = HashSet::new();
+                for user in server.users.iter().rev() {
+                    if !keys.insert(user.cmd_key()) {
+                        user.lifecycle.disable_authentication();
+                    }
+                }
+                Some(settings.unpack::<vmess::inbound::Config>()?.user)
+            }
             Protocol::Trojan(_) => Some(settings.unpack::<trojan::ServerConfig>()?.users),
             Protocol::Hysteria(_) => Some(settings.unpack::<hysteria::ServerConfig>()?.users),
             Protocol::Masque(_) => Some(settings.unpack::<masque::ServerConfig>()?.users),
             Protocol::Shadowsocks(_) => Some(settings.unpack::<shadowsocks::ServerConfig>()?.users),
-            Protocol::Shadowsocks2022(config) if config.server.is_multi_user() => Some(
-                settings
+            Protocol::Shadowsocks2022(config) if config.server.is_multi_user() => {
+                let mut users = settings
                     .unpack::<shadowsocks_2022::MultiUserServerConfig>()?
-                    .users,
-            ),
+                    .users;
+                let server = Arc::make_mut(&mut config.server);
+                for (index, user) in users.iter_mut().enumerate() {
+                    if user.email.is_empty() {
+                        user.email =
+                            format!("unnamed-user-{index}-{}", xrustcore_util::Uuid::new_v4()?);
+                        server.set_user_email(index, user.email.clone());
+                    }
+                }
+                Some(users)
+            }
             _ => None,
         };
+        if matches!(
+            protocol,
+            Protocol::Vless { .. }
+                | Protocol::Vmess(_)
+                | Protocol::Trojan(_)
+                | Protocol::Shadowsocks2022(_)
+        ) && let Some(users) = &users
+        {
+            let mut emails = HashSet::new();
+            for user in users.iter().filter(|user| !user.email.is_empty()) {
+                if !emails.insert(user.email.to_lowercase()) {
+                    return Err(format!("User {} already exists.", user.email).into());
+                }
+            }
+        }
         Ok(Self {
             current: RwLock::new(Snapshot {
                 protocol: Arc::new(protocol),
@@ -163,6 +199,21 @@ fn same_email(protocol: &Protocol, user: &User, email: &str) -> bool {
     }
 }
 
+// Map-backed Go validators delete the wire credential even if another
+// email had overwritten that entry. Only the removed email's sessions end.
+fn revoke_credential<U, K: PartialEq>(
+    users: &[U],
+    removed: &U,
+    key: impl Fn(&U) -> K,
+    lifecycle: impl Fn(&U) -> &AccountLifecycle,
+) {
+    let removed_key = key(removed);
+    for user in users.iter().filter(|user| key(user) == removed_key) {
+        lifecycle(user).disable_authentication();
+    }
+    lifecycle(removed).revoke();
+}
+
 impl InboundConfig {
     pub(crate) fn add_user(
         &self,
@@ -205,11 +256,7 @@ impl InboundConfig {
                 }
                 validate_vision_transport(&self.stream, decryption.is_some()).map_err(invalid)?;
             }
-            if let Some(portal) = account_portal(&mut parsed, &account).map_err(invalid)? {
-                let key = parsed.id.to_string();
-                if server.reverse_portals.contains_key(&key) {
-                    return Err(Status::already_exists("duplicate VLESS reverse account ID"));
-                }
+            if let Some((key, portal)) = account_portal(&mut parsed, &account).map_err(invalid)? {
                 attach(std::slice::from_ref(&portal))?;
                 server.reverse_portals.insert(key, portal);
             }
@@ -249,6 +296,12 @@ impl InboundConfig {
                     user: vec![user.clone()],
                     ..Default::default()
                 })?;
+                for new in &parsed.users {
+                    let key = new.cmd_key();
+                    for user in server.users.iter().filter(|user| user.cmd_key() == key) {
+                        user.lifecycle.disable_authentication();
+                    }
+                }
                 server.users.extend(parsed.users);
             }
             Protocol::Trojan(server) => {
@@ -312,20 +365,42 @@ impl InboundConfig {
         match &mut next {
             Protocol::Vless { server, .. } => {
                 let user = server.users.remove(index);
-                if let Some(tag) = user.reverse_tag
-                    && let Some(portal) = server.reverse_portals.remove(&tag)
+                if let Some(tag) = &user.reverse_tag
+                    && let Some(portal) = server.reverse_portals.remove(tag)
                 {
                     detach(std::slice::from_ref(&portal))?;
                 }
+                revoke_credential(
+                    &server.users,
+                    &user,
+                    |user| user.id.processed(),
+                    |user| &user.lifecycle,
+                );
             }
             Protocol::Vmess(server) => {
-                server.users.remove(index);
+                let user = server.users.swap_remove(index);
+                revoke_credential(
+                    &server.users,
+                    &user,
+                    |user| user.cmd_key(),
+                    |user| &user.lifecycle,
+                );
             }
             Protocol::Trojan(server) => {
-                server.users.remove(index);
+                let user = server.users.remove(index);
+                revoke_credential(
+                    &server.users,
+                    &user,
+                    |user| user.hash,
+                    |user| &user.lifecycle,
+                );
             }
             Protocol::Shadowsocks(config) => {
-                Arc::make_mut(&mut config.server).users.remove(index);
+                Arc::make_mut(&mut config.server)
+                    .users
+                    .swap_remove(index)
+                    .lifecycle
+                    .revoke();
             }
             Protocol::Shadowsocks2022(config) => {
                 Arc::make_mut(&mut config.server).remove_user(index)
@@ -336,7 +411,11 @@ impl InboundConfig {
             Protocol::Masque(_) => {}
             _ => return Err(unsupported()),
         }
-        let removed = users.remove(index);
+        let removed = if matches!(next, Protocol::Vmess(_) | Protocol::Shadowsocks(_)) {
+            users.swap_remove(index)
+        } else {
+            users.remove(index)
+        };
         *protocol = Arc::new(next);
         if let Some(users) = masque_users {
             users.remove(&removed.email);

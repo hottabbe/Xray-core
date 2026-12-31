@@ -28,7 +28,7 @@ use super::{LegacyMethod, ShadowsocksError, derive_key_for_method};
 use crate::{DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_RELAY_TIMEOUT};
 
 /// A configured legacy Shadowsocks AEAD user.
-#[derive(Clone, Eq, Hash, PartialEq)]
+#[derive(Clone, Eq)]
 pub struct ShadowsocksUser {
     /// Cipher method for this user.
     pub method: LegacyMethod,
@@ -37,6 +37,26 @@ pub struct ShadowsocksUser {
     pub email: Option<String>,
     /// User policy level.
     pub level: u32,
+    /// Runtime lifecycle shared with authentication snapshots of this account.
+    pub lifecycle: crate::account::AccountLifecycle,
+}
+
+impl PartialEq for ShadowsocksUser {
+    fn eq(&self, other: &Self) -> bool {
+        self.method == other.method
+            && self.master_key == other.master_key
+            && self.email == other.email
+            && self.level == other.level
+    }
+}
+
+impl std::hash::Hash for ShadowsocksUser {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.method.hash(state);
+        self.master_key.hash(state);
+        self.email.hash(state);
+        self.level.hash(state);
+    }
 }
 
 impl ShadowsocksUser {
@@ -48,6 +68,7 @@ impl ShadowsocksUser {
             master_key: derive_key_for_method(password.as_ref(), method),
             email: None,
             level: 0,
+            lifecycle: Default::default(),
         }
     }
 
@@ -67,6 +88,7 @@ impl ShadowsocksUser {
             master_key,
             email: None,
             level: 0,
+            lifecycle: Default::default(),
         })
     }
 

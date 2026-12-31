@@ -114,6 +114,15 @@ struct UdpUser {
     psk: Vec<u8>,
     email: Option<String>,
     level: u32,
+    lifecycle: Option<crate::account::AccountLifecycle>,
+}
+
+impl UdpUser {
+    fn is_revoked(&self) -> bool {
+        self.lifecycle
+            .as_ref()
+            .is_some_and(|account| account.is_revoked())
+    }
 }
 
 struct FlowHandle {
@@ -122,6 +131,7 @@ struct FlowHandle {
 
 struct FlowReply {
     session_id: u64,
+    lifecycle: Option<crate::account::AccountLifecycle>,
     source: Destination,
     payload: Vec<u8>,
 }
@@ -149,6 +159,14 @@ fn accept_client_packet(
         }
         if !session.window.check_and_add(packet_id) {
             return Err(Shadowsocks2022Error::PacketIdNotUnique.into());
+        }
+        if session.user.is_revoked() {
+            // Authenticate against the live config again, retaining the replay
+            // window so re-adding the same key cannot replay old packets.
+            session.user = user;
+            session.flows.clear();
+            session.server_session_id = 0;
+            session.next_server_packet_id = 0;
         }
         session.client_addr = source;
         session.last_active = now;
@@ -198,6 +216,7 @@ fn decode_client_datagram(
                 psk: psk.to_vec(),
                 email: config.email().map(str::to_owned),
                 level: config.level(),
+                lifecycle: None,
             },
         ));
     }
@@ -216,6 +235,7 @@ fn decode_client_datagram(
         let session_id = u64::from_be_bytes(session_bytes);
         sessions
             .get(&session_id)
+            .filter(|session| !session.user.is_revoked())
             .map(|session| session.user.clone())
     } else {
         None
@@ -236,6 +256,7 @@ fn decode_client_datagram(
             psk: psk.clone(),
             email: user.email.clone(),
             level: user.level,
+            lifecycle: Some(user.lifecycle.clone()),
         });
         Some(psk)
     })?;
@@ -388,26 +409,34 @@ async fn serve_udp<C: UdpConnector + ?Sized + 'static>(
                 let reply_tx = replies_tx.clone();
                 let flow_target = target.clone();
                 let source = session.client_addr;
-                let identity = (session.user.email.clone(), session.user.level);
+                let user = session.user.clone();
                 workers.spawn(async move {
-                    run_flow(
+                    let lifecycle = user.lifecycle.clone();
+                    let flow = run_flow(
                         worker_connector,
                         session_id,
                         source,
                         flow_target,
-                        identity,
+                        user,
                         receiver,
                         reply_tx,
                         connect_timeout,
                         timeout,
-                    )
-                    .await;
+                    );
+                    if let Some(lifecycle) = lifecycle {
+                        lifecycle.until_revoked(flow).await;
+                    } else {
+                        flow.await;
+                    }
                 });
                 session.flows.insert(target, FlowHandle { sender });
             }
             Some(reply) = replies_rx.recv() => {
                 let mut outgoing = None;
-                if let Some(session) = sessions.get_mut(&reply.session_id) {
+                if let Some(session) = sessions.get_mut(&reply.session_id)
+                    && session.user.lifecycle == reply.lifecycle
+                    && !session.user.is_revoked()
+                {
                     session.last_active = Instant::now();
                     if let Ok(timestamp) = current_timestamp_secs()
                         && let Ok(server_session_id) = ensure_server_session_id(session)
@@ -445,10 +474,16 @@ async fn serve_udp<C: UdpConnector + ?Sized + 'static>(
                     }
                 }
                 if let Some((wire, client_addr)) = outgoing {
+                    let send = socket.send_to(&wire, client_addr);
                     tokio::select! {
                         () = &mut shutdown => break Ok(()),
-                        result = socket.send_to(&wire, client_addr) => {
-                            if let Ok(size) = result { connector.inbound_datagram(false, size); }
+                        result = async {
+                            match &reply.lifecycle {
+                                Some(account) => account.until_revoked(send).await,
+                                None => Some(send.await),
+                            }
+                        } => {
+                            if let Some(Ok(size)) = result { connector.inbound_datagram(false, size); }
                         }
                     }
                 }
@@ -477,7 +512,7 @@ async fn run_flow<C>(
     session_id: u64,
     source: SocketAddr,
     target: Destination,
-    identity: (Option<String>, u32),
+    user: UdpUser,
     mut packets: mpsc::Receiver<Vec<u8>>,
     replies: mpsc::Sender<FlowReply>,
     connect_timeout: Duration,
@@ -490,7 +525,7 @@ async fn run_flow<C>(
     };
     let session = match timeout(
         connect_timeout,
-        connector.connect_udp_as_user(source, target, &first, identity.0.as_deref(), identity.1),
+        connector.connect_udp_as_user(source, target, &first, user.email.as_deref(), user.level),
     )
     .await
     {
@@ -523,6 +558,7 @@ async fn run_flow<C>(
                 };
                 let reply = FlowReply {
                     session_id,
+                    lifecycle: user.lifecycle.clone(),
                     source,
                     payload: payload.to_vec(),
                 };

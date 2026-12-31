@@ -85,6 +85,172 @@ async fn tls_inbound_xudp_routes_target_changes_and_transfers_associations() {
 }
 
 #[tokio::test]
+async fn remove_user_closes_vision_and_udp_carriers_for_that_account() {
+    use super::{OTHER_ID, listener};
+    use std::{io::ErrorKind, time::Duration};
+    use xrustcore_api::{
+        ApiClient,
+        handler::{AddUserOperation, AlterInboundRequest, RemoveUserOperation},
+        tonic::Code,
+    };
+    use xrustcore_proto::{
+        TypedMessage,
+        xray::{common::protocol::User, proxy::vless},
+    };
+    use xrustcore_proxy::vless::{connect_vless_udp, connect_vless_with_flow};
+
+    timeout(LIMIT, async {
+        let key = identity();
+        let mut vless = inbound("secure", "vless");
+        vless["streamSettings"] = tls_server(&key);
+        vless["settings"]["clients"][0]["flow"] = json!("xtls-rprx-vision");
+        let config = runtime(json!({
+            "api":{"tag":"api","listen":"127.0.0.1:0","services":["HandlerService"]},
+            "inbounds":[vless],
+            "outbounds":[{"protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]
+        }));
+        config.start().await.unwrap();
+        let proxy = config.local_addrs()[0].addr;
+        let mut api = ApiClient::connect(&config.api_addrs()[0].to_string(), LIMIT)
+            .await
+            .unwrap();
+        let add = AlterInboundRequest {
+            tag: "secure".into(),
+            operation: Some(TypedMessage::pack(&AddUserOperation {
+                user: Some(User {
+                    email: "PRIMARY".into(),
+                    account: Some(TypedMessage::pack(&vless::Account {
+                        id: ID.into(),
+                        flow: "xtls-rprx-vision".into(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }),
+            })),
+        };
+        assert_eq!(
+            api.handler
+                .alter_inbound(add.clone())
+                .await
+                .unwrap_err()
+                .code(),
+            Code::AlreadyExists
+        );
+
+        let vision = VlessClientConfig::new(ID.parse().unwrap()).with_flow("xtls-rprx-vision");
+        let plain = VlessClientConfig::new(ID.parse().unwrap());
+        let other = VlessClientConfig::new(OTHER_ID.parse().unwrap());
+        let origin = listener().await;
+        let tcp: Destination = origin.local_addr().unwrap().to_string().parse().unwrap();
+        let mut active =
+            connect_vless_with_flow(tls_dial(proxy, &key).await.unwrap(), &vision, tcp)
+                .await
+                .unwrap();
+        active.write_all(b"hello").await.unwrap();
+        let (mut upstream, _) = origin.accept().await.unwrap();
+        let mut hello = [0; 5];
+        upstream.read_exact(&mut hello).await.unwrap();
+        upstream.write_all(&hello).await.unwrap();
+        active.read_exact(&mut hello).await.unwrap();
+        assert_eq!(&hello, b"hello");
+
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target: Destination = format!("udp:{}", echo.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let mut udp =
+            connect_vless_udp(tls_dial(proxy, &key).await.unwrap(), &plain, target.clone())
+                .await
+                .unwrap();
+        let mux = connect_vless_mux(tls_dial(proxy, &key).await.unwrap(), &vision)
+            .await
+            .unwrap();
+        let other_mux = connect_vless_mux(tls_dial(proxy, &key).await.unwrap(), &other)
+            .await
+            .unwrap();
+        let global = *b"revoking";
+        let mut packet = [0; 16];
+        udp.send_packet(b"plain UDP").await.unwrap();
+        let (size, from) = echo.recv_from(&mut packet).await.unwrap();
+        echo.send_to(&packet[..size], from).await.unwrap();
+        assert_eq!(udp.recv_packet().await.unwrap(), b"plain UDP");
+
+        let exchange = async |flow: &xrustcore_mux::MuxUdpSocket, body: &[u8]| {
+            flow.send_to(target.clone(), body).await.unwrap();
+            let mut packet = [0; 16];
+            let (size, from) = echo.recv_from(&mut packet).await.unwrap();
+            assert_eq!(&packet[..size], body);
+            echo.send_to(&packet[..size], from).await.unwrap();
+            assert_eq!(flow.recv_packet().await.unwrap().unwrap().1, body);
+            from
+        };
+        let xudp = mux
+            .open_udp_session_with_global_id(target.clone(), global)
+            .await
+            .unwrap();
+        exchange(&xudp, b"vision XUDP").await;
+        let unaffected = other_mux
+            .open_udp_session_with_global_id(target.clone(), global)
+            .await
+            .unwrap();
+        let unaffected_peer = exchange(&unaffected, b"other XUDP").await;
+
+        api.handler
+            .alter_inbound(AlterInboundRequest {
+                tag: "secure".into(),
+                operation: Some(TypedMessage::pack(&RemoveUserOperation {
+                    email: "PRIMARY".into(),
+                })),
+            })
+            .await
+            .unwrap();
+        // Re-add while the old carriers are still held by the client.
+        api.handler.alter_inbound(add).await.unwrap();
+        let budget = Duration::from_secs(2);
+        let closed = timeout(budget, active.read(&mut [0])).await.unwrap();
+        assert!(
+            matches!(closed, Ok(0))
+                || closed.is_err_and(|error| matches!(
+                    error.kind(),
+                    ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
+                ))
+        );
+        assert_eq!(
+            timeout(budget, upstream.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert!(timeout(budget, udp.recv_packet()).await.unwrap().is_err());
+        assert!(
+            timeout(budget, xudp.recv_packet())
+                .await
+                .unwrap()
+                .unwrap_or_default()
+                .is_none()
+        );
+        assert_eq!(exchange(&unaffected, b"still open").await, unaffected_peer);
+
+        let fresh = connect_vless_mux(tls_dial(proxy, &key).await.unwrap(), &vision)
+            .await
+            .unwrap();
+        let new_flow = fresh
+            .open_udp_session_with_global_id(target.clone(), global)
+            .await
+            .unwrap();
+        exchange(&new_flow, b"fresh XUDP").await;
+        assert_eq!(
+            exchange(&unaffected, b"still separate").await,
+            unaffected_peer
+        );
+        config.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn oversized_and_malformed_udp_frames_do_not_panic_runtime() {
     timeout(LIMIT, async {
         let config = runtime(json!({

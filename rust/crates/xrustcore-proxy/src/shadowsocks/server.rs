@@ -67,33 +67,37 @@ where
         .users
         .get(header.user_index)
         .ok_or(ProxyError::Authentication)?;
-    connector.authenticated(user.email.as_deref(), user.level, None);
+    user.lifecycle
+        .relay(async move {
+            connector.authenticated(user.email.as_deref(), user.level, None);
 
-    let (client_read_half, client_write_half) = tokio::io::split(stream);
-    let mut client_reader = AeadReadHalf::new_server(
-        client_read_half,
-        user.method,
-        user.master_key().to_vec(),
-        header.reader,
-        header.pending_ciphertext,
-    );
-    let mut prefix = header.early_data;
-    let mut target = timed(
-        config.handshake_timeout,
-        "dial",
-        connector.connect_with_payload(header.destination, &mut client_reader, &mut prefix),
-    )
-    .await?;
+            let (client_read_half, client_write_half) = tokio::io::split(stream);
+            let mut client_reader = AeadReadHalf::new_server(
+                client_read_half,
+                user.method,
+                user.master_key().to_vec(),
+                header.reader,
+                header.pending_ciphertext,
+            );
+            let mut prefix = header.early_data;
+            let mut target = timed(
+                config.handshake_timeout,
+                "dial",
+                connector.connect_with_payload(header.destination, &mut client_reader, &mut prefix),
+            )
+            .await?;
 
-    let salt = random_salt(user.method.iv_len())?;
-    let client_writer =
-        AeadWriteHalf::new_server(client_write_half, user.method, user.master_key(), salt)?;
-    let mut client = PrefixedStream::new(prefix, join(client_reader, client_writer));
-    timed(config.relay_timeout, "relay", async {
-        copy_bidirectional(&mut client, &mut target).await?;
-        Ok(())
-    })
-    .await
+            let salt = random_salt(user.method.iv_len())?;
+            let client_writer =
+                AeadWriteHalf::new_server(client_write_half, user.method, user.master_key(), salt)?;
+            let mut client = PrefixedStream::new(prefix, join(client_reader, client_writer));
+            timed(config.relay_timeout, "relay", async {
+                copy_bidirectional(&mut client, &mut target).await?;
+                Ok(())
+            })
+            .await
+        })
+        .await
 }
 
 /// Accepts TCP connections on `listener` and serves each with
@@ -155,6 +159,9 @@ fn scan_header(users: &[super::ShadowsocksUser], buffer: &[u8]) -> HeaderScan {
     let mut invalid: Option<ShadowsocksError> = None;
 
     for (index, user) in users.iter().enumerate() {
+        if !user.lifecycle.accepts_authentication() {
+            continue;
+        }
         let iv_len = user.method.iv_len();
         let length_block_start = iv_len;
         let minimum = length_block_start.saturating_add(LENGTH_BLOCK_LEN);

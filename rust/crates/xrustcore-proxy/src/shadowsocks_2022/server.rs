@@ -59,31 +59,39 @@ where
         read_request_header(&mut stream, config, now),
     )
     .await?;
-    connector.authenticated(header.email.as_deref(), header.level, None);
+    let lifecycle = header.lifecycle.clone();
+    let relay = async move {
+        connector.authenticated(header.email.as_deref(), header.level, None);
 
-    let (client_read_half, client_write_half) = tokio::io::split(stream);
-    let mut client_reader = StreamReadHalf::new_server(client_read_half, header.reader, Vec::new());
-    let mut prefix = header.early_data;
-    let mut target = timed(
-        config.handshake_timeout,
-        "dial",
-        connector.connect_with_payload(header.destination, &mut client_reader, &mut prefix),
-    )
-    .await?;
+        let (client_read_half, client_write_half) = tokio::io::split(stream);
+        let mut client_reader =
+            StreamReadHalf::new_server(client_read_half, header.reader, Vec::new());
+        let mut prefix = header.early_data;
+        let mut target = timed(
+            config.handshake_timeout,
+            "dial",
+            connector.connect_with_payload(header.destination, &mut client_reader, &mut prefix),
+        )
+        .await?;
 
-    let client_writer = StreamWriteHalf::new_server(
-        client_write_half,
-        config.method(),
-        header.psk,
-        header.client_salt,
-    );
+        let client_writer = StreamWriteHalf::new_server(
+            client_write_half,
+            config.method(),
+            header.psk,
+            header.client_salt,
+        );
 
-    let mut client = PrefixedStream::new(prefix, join(client_reader, client_writer));
-    timed(config.relay_timeout, "relay", async {
-        copy_bidirectional(&mut client, &mut target).await?;
-        Ok(())
-    })
-    .await
+        let mut client = PrefixedStream::new(prefix, join(client_reader, client_writer));
+        timed(config.relay_timeout, "relay", async {
+            copy_bidirectional(&mut client, &mut target).await?;
+            Ok(())
+        })
+        .await
+    };
+    match lifecycle {
+        Some(lifecycle) => lifecycle.relay(relay).await,
+        None => relay.await,
+    }
 }
 
 /// Accepts TCP connections on `listener` and serves each with
@@ -125,6 +133,7 @@ struct Handshake {
     client_salt: Vec<u8>,
     email: Option<String>,
     level: u32,
+    lifecycle: Option<crate::account::AccountLifecycle>,
 }
 
 async fn read_exact_header<S>(stream: &mut S, buffer: &mut [u8]) -> Result<(), ProxyError>
@@ -154,12 +163,13 @@ where
     let single_psk = config.single_psk().map(Vec::from);
     let master_psk = config.master_psk().map(Vec::from);
 
-    let (expected_psk, client_salt, email, level) = if let Some(psk) = single_psk {
+    let (expected_psk, client_salt, email, level, lifecycle) = if let Some(psk) = single_psk {
         (
             psk,
             read_single_salt(stream, salt_len).await?,
             config.email().map(str::to_owned),
             config.level(),
+            None,
         )
     } else if let Some(master) = master_psk {
         let salt = read_single_salt(stream, salt_len).await?;
@@ -169,7 +179,13 @@ where
         let user = config
             .find_user(&hash)
             .ok_or(Shadowsocks2022Error::InvalidRequest)?;
-        (user.psk().to_vec(), salt, user.email.clone(), user.level)
+        (
+            user.psk().to_vec(),
+            salt,
+            user.email.clone(),
+            user.level,
+            Some(user.lifecycle.clone()),
+        )
     } else {
         return Err(Shadowsocks2022Error::InvalidRequest.into());
     };
@@ -203,6 +219,7 @@ where
         client_salt: decoded.salt,
         email,
         level,
+        lifecycle,
     })
 }
 

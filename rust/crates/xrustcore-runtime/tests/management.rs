@@ -819,11 +819,22 @@ async fn authenticated_tcp(
     proxy: SocketAddr,
     target: Destination,
 ) -> Result<Box<dyn TestIo>, ProxyError> {
+    authenticated_tcp_as(protocol, proxy, target, false).await
+}
+
+async fn authenticated_tcp_as(
+    protocol: &str,
+    proxy: SocketAddr,
+    target: Destination,
+    base: bool,
+) -> Result<Box<dyn TestIo>, ProxyError> {
     let socket = TcpSocket::new_v4()?;
     // Go excludes only the canonical localhost address, not every 127/8 IP.
     socket.bind("127.0.0.2:0".parse().unwrap())?;
     let stream = socket.connect(proxy).await?;
-    let id = Uuid::parse_xray(TEST_ID).unwrap();
+    let id = Uuid::parse_xray(if base { BASE_ID } else { TEST_ID }).unwrap();
+    let password = if base { "initial" } else { ADDED_PASSWORD };
+    let key = if base { BASE_KEY } else { ADDED_KEY };
     Ok(match protocol {
         "vless" => {
             Box::new(connect_vless(stream, &VlessClientConfig::new(id.into()), target).await?)
@@ -834,19 +845,19 @@ async fn authenticated_tcp(
         "trojan" => Box::new(
             connect_trojan(
                 stream,
-                &TrojanClientConfig::new(TrojanUser::new(ADDED_PASSWORD)),
+                &TrojanClientConfig::new(TrojanUser::new(password)),
                 target,
             )
             .await?,
         ),
-        "shadowsocks" => Box::new(
-            connect_shadowsocks(stream, LegacyMethod::Aes128Gcm, ADDED_PASSWORD, target).await?,
-        ),
+        "shadowsocks" => {
+            Box::new(connect_shadowsocks(stream, LegacyMethod::Aes128Gcm, password, target).await?)
+        }
         "shadowsocks-2022" => Box::new(
             connect_shadowsocks_2022(
                 stream,
                 CipherMethod::parse("2022-blake3-aes-128-gcm").unwrap(),
-                &format!("{MASTER}:{ADDED_KEY}"),
+                &format!("{MASTER}:{key}"),
                 target,
             )
             .await?,
@@ -966,7 +977,8 @@ async fn live_user_mutations_and_online_stats_use_authenticated_sessions() {
             echo_roundtrip(active.as_mut()).await.unwrap();
             let mut second = authenticated_tcp(protocol, proxy, target.clone()).await.unwrap();
             echo_roundtrip(second.as_mut()).await.unwrap();
-            drop(second);
+            let mut base = authenticated_tcp_as(protocol, proxy, target.clone(), true).await.unwrap();
+            echo_roundtrip(base.as_mut()).await.unwrap();
             let online = api.stats.get_stats_online(request.clone()).await.unwrap().into_inner().stat.unwrap();
             assert_eq!(online.value, 1);
             let ips = api.stats.get_stats_online_ip_list(request.clone()).await.unwrap().into_inner().ips;
@@ -983,7 +995,11 @@ async fn live_user_mutations_and_online_stats_use_authenticated_sessions() {
             api.handler.alter_inbound(operation.clone()).await.unwrap();
             assert_eq!(api.handler.alter_inbound(operation).await.unwrap_err().code(), Code::NotFound);
             assert_eq!(api.handler.get_inbound_users_count(count).await.unwrap().into_inner().count, 1);
-            echo_roundtrip(active.as_mut()).await.unwrap();
+            for connection in [&mut active, &mut second] {
+                let result = timeout(Duration::from_secs(1), connection.read(&mut [0])).await;
+                assert!(matches!(result, Ok(Ok(0) | Err(_))), "{protocol}: {result:?}");
+            }
+            echo_roundtrip(base.as_mut()).await.unwrap();
             // Go's raw-TCP VMess drainer keeps an unknown-user connection
             // open while waiting for its deterministic remainder; treat that
             // pending rejection like an immediate protocol rejection.
@@ -995,7 +1011,6 @@ async fn live_user_mutations_and_online_stats_use_authenticated_sessions() {
             {
                 assert!(echo_roundtrip(rejected.as_mut()).await.is_err(), "{protocol}");
             }
-            drop(active);
             loop {
                 let online = api.stats.get_stats_online(request.clone()).await.unwrap().into_inner().stat.unwrap();
                 if online.value == 0 { break; }
@@ -1003,13 +1018,68 @@ async fn live_user_mutations_and_online_stats_use_authenticated_sessions() {
             }
             let name = format!("user>>>{USER}>>>traffic>>>uplink");
             assert_eq!(api.stats.get_stats(GetStatsRequest { name, reset: false })
-                .await.unwrap().into_inner().stat.unwrap().value, 4);
+                .await.unwrap().into_inner().stat.unwrap().value, 0);
             assert!(api.stats.get_users_stats(GetUsersStatsRequest { include_traffic: true, reset: false })
                 .await.unwrap().into_inner().users.is_empty());
+            api.handler.alter_inbound(alter(&AddUserOperation { user: Some(test_user(protocol)) })).await.unwrap();
+            let mut readded = authenticated_tcp(protocol, proxy, target.clone()).await.unwrap();
+            echo_roundtrip(readded.as_mut()).await.unwrap();
+            echo_roundtrip(base.as_mut()).await.unwrap();
             config.shutdown().await.unwrap();
         }
         echo.abort();
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn vless_removes_the_processed_uuid_mapping_but_only_revokes_the_named_account() {
+    timeout(LIMIT, async {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target: Destination = origin.local_addr().unwrap().to_string().parse().unwrap();
+        let config = runtime(json!({
+            "api":{"tag":"api","listen":"127.0.0.1:0","services":["HandlerService"]},
+            "inbounds":[{"tag":"users","listen":"127.0.0.1","port":0,"protocol":"vless",
+                "settings":{"decryption":"none","clients":[{"id":TEST_ID,"email":USER}]}}],
+            "outbounds":[{"protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]
+        }))
+        .unwrap();
+        config.start().await.unwrap();
+        let mut api = client(config.api_addrs()[0]).await;
+        let proxy = config.local_addrs()[0].addr;
+        let mut first = authenticated_tcp("vless", proxy, target.clone())
+            .await
+            .unwrap();
+        let (mut first_upstream, _) = origin.accept().await.unwrap();
+
+        let mut alias = test_user("vless");
+        alias.email = "alias".into();
+        alias.account = Some(TypedMessage::pack(&vless::Account {
+            id: "11111111-2222-1234-8444-555555555555".into(),
+            ..Default::default()
+        }));
+        api.handler
+            .alter_inbound(alter(&AddUserOperation { user: Some(alias) }))
+            .await
+            .unwrap();
+        let mut second = authenticated_tcp("vless", proxy, target.clone())
+            .await
+            .unwrap();
+        let (mut second_upstream, _) = origin.accept().await.unwrap();
+        api.handler
+            .alter_inbound(alter(&RemoveUserOperation { email: USER.into() }))
+            .await
+            .unwrap();
+        assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(first_upstream.read(&mut [0]).await.unwrap(), 0);
+        second.write_all(b"active alias").await.unwrap();
+        let mut bytes = [0; 12];
+        second_upstream.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"active alias");
+        assert!(authenticated_tcp("vless", proxy, target).await.is_err());
+        config.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

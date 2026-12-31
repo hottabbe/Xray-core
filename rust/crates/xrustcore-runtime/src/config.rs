@@ -1444,12 +1444,8 @@ fn parse_vless_inbound(
         .into_iter()
         .map(|user| {
             let (mut user, account) = parse_inbound_vless_user(user)?;
-            if let Some(portal) = account_portal(&mut user, &account)?
-                && inbound_portals
-                    .insert(user.id.to_string(), portal)
-                    .is_some()
-            {
-                return Err("duplicate VLESS reverse account ID".into());
+            if let Some((key, portal)) = account_portal(&mut user, &account)? {
+                inbound_portals.insert(key, portal);
             }
             Ok(user)
         })

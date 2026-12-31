@@ -99,6 +99,12 @@ pub trait UdpConnector: Send + Sync {
         &self,
         initial_target: Destination,
     ) -> Result<BoxUdpSession, MuxSessionError>;
+
+    /// An authenticated account generation, shared by its carriers. A
+    /// retained XUDP association expires immediately if this token is cancelled.
+    fn xudp_account(&self) -> Option<Arc<CancellationToken>> {
+        None
+    }
 }
 
 pub(crate) fn validate_udp_target(
@@ -415,13 +421,20 @@ struct XudpManagerInner {
 }
 
 struct XudpState {
-    flows: HashMap<[u8; 8], Arc<XudpFlow>>,
+    flows: HashMap<XudpKey, Arc<XudpFlow>>,
     sweep_armed: bool,
     sweep_cancel: Option<CancellationToken>,
 }
 
-struct XudpFlow {
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct XudpKey {
     global_id: [u8; 8],
+    account: Option<usize>,
+}
+
+struct XudpFlow {
+    key: XudpKey,
+    account: Option<Arc<CancellationToken>>,
     udp: OnceCell<BoxUdpSession>,
     state: Mutex<FlowState>,
     notify: Notify,
@@ -492,9 +505,14 @@ impl Drop for XudpManagerInner {
 }
 
 impl XudpFlow {
-    fn new(global_id: [u8; 8], manager: &Arc<XudpManagerInner>) -> Self {
+    fn new(
+        key: XudpKey,
+        account: Option<Arc<CancellationToken>>,
+        manager: &Arc<XudpManagerInner>,
+    ) -> Self {
         Self {
-            global_id,
+            key,
+            account,
             udp: OnceCell::new(),
             state: Mutex::new(FlowState {
                 binding: None,
@@ -843,7 +861,11 @@ impl XudpManager {
         if endpoint.cancel_token().is_cancelled() {
             return Err(MuxSessionError::Closed("XUDP endpoint closed".into()));
         }
-        let flow = Arc::new(XudpFlow::new([0; 8], &self.inner));
+        let key = XudpKey {
+            global_id: [0; 8],
+            account: None,
+        };
+        let flow = Arc::new(XudpFlow::new(key, None, &self.inner));
         {
             let mut state = lock(&flow.state);
             if state.closed || flow.cancel.is_cancelled() {
@@ -895,16 +917,23 @@ impl XudpManager {
     fn get_or_create_flow(
         &self,
         global_id: [u8; 8],
+        account: Option<Arc<CancellationToken>>,
     ) -> Result<(Arc<XudpFlow>, bool), MuxSessionError> {
-        if self.inner.cancel.is_cancelled() {
+        if self.inner.cancel.is_cancelled()
+            || account.as_ref().is_some_and(|token| token.is_cancelled())
+        {
             return Err(MuxSessionError::Closed("XUDP manager closed".into()));
         }
+        let key = XudpKey {
+            global_id,
+            account: account.as_ref().map(|token| Arc::as_ptr(token) as usize),
+        };
         let mut state = lock(&self.inner.state);
-        if let Some(flow) = state.flows.get(&global_id) {
+        if let Some(flow) = state.flows.get(&key) {
             return Ok((Arc::clone(flow), false));
         }
-        let flow = Arc::new(XudpFlow::new(global_id, &self.inner));
-        state.flows.insert(global_id, Arc::clone(&flow));
+        let flow = Arc::new(XudpFlow::new(key, account, &self.inner));
+        state.flows.insert(key, Arc::clone(&flow));
         XudpManagerInner::ensure_sweep(&self.inner, &mut state);
         Ok((flow, true))
     }
@@ -920,8 +949,25 @@ impl XudpManager {
             return;
         }
         let flow = Arc::clone(flow);
+        let manager = Arc::downgrade(&self.inner);
         tokio::spawn(async move {
-            drive_xudp_flow(flow, connector, initial_target, timeout).await;
+            tokio::select! {
+                biased;
+                () = async {
+                    if let Some(account) = &flow.account {
+                        account.cancelled().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    if let Some(inner) = manager.upgrade() {
+                        XudpManager { inner }.remove_flow(&flow);
+                    } else {
+                        flow.close();
+                    }
+                }
+                () = drive_xudp_flow(flow.clone(), connector, initial_target, timeout) => {}
+            }
         });
     }
 
@@ -933,7 +979,7 @@ impl XudpManager {
         initial_target: Destination,
         timeout: Option<Duration>,
     ) -> Result<Arc<XudpFlow>, MuxSessionError> {
-        let (flow, fresh) = self.get_or_create_flow(global_id)?;
+        let (flow, fresh) = self.get_or_create_flow(global_id, connector.xudp_account())?;
         if fresh {
             self.start_driver(&flow, Arc::clone(connector), initial_target, timeout);
         }
@@ -985,7 +1031,7 @@ impl XudpManager {
         Some(UdpBindingGuard {
             manager: Arc::downgrade(&self.inner),
             flow: Arc::downgrade(flow),
-            global_id: flow.global_id,
+            key: flow.key,
             session_id,
             entry: Arc::clone(entry),
         })
@@ -995,10 +1041,10 @@ impl XudpManager {
         let mut state = lock(&self.inner.state);
         let same = state
             .flows
-            .get(&flow.global_id)
+            .get(&flow.key)
             .is_some_and(|current| Arc::ptr_eq(current, flow));
         if same {
-            state.flows.remove(&flow.global_id);
+            state.flows.remove(&flow.key);
         }
         if state.flows.is_empty() {
             state.sweep_armed = false;
@@ -1077,7 +1123,7 @@ impl XudpManagerInner {
 struct UdpBindingGuard {
     manager: Weak<XudpManagerInner>,
     flow: Weak<XudpFlow>,
-    global_id: [u8; 8],
+    key: XudpKey,
     session_id: u16,
     entry: Arc<SessionEntry>,
 }
@@ -1110,7 +1156,7 @@ impl Drop for UdpBindingGuard {
                 let mut state = lock(&manager.state);
                 let still_present = state
                     .flows
-                    .get(&self.global_id)
+                    .get(&self.key)
                     .is_some_and(|current| Arc::ptr_eq(current, &flow));
                 if still_present {
                     XudpManagerInner::ensure_sweep(&manager, &mut state);
@@ -1594,7 +1640,7 @@ pub(crate) async fn start_udp_server_session(
     };
     let nonzero_global_id = global_id.filter(|id| *id != [0; 8]);
     if let Some(global_id) = nonzero_global_id {
-        let (flow, _fresh) = match manager.get_or_create_flow(global_id) {
+        let (flow, _fresh) = match manager.get_or_create_flow(global_id, connector.xudp_account()) {
             Ok(value) => value,
             Err(_) => {
                 let _ = reject_udp_new(carrier, session_id).await;

@@ -65,7 +65,9 @@ pub fn decode_shadowsocks_udp_request(
         });
     }
     for (index, user) in users.iter().enumerate() {
-        if let Ok(decoded) = decode_udp_packet(user.method, user.master_key(), packet) {
+        if user.lifecycle.accepts_authentication()
+            && let Ok(decoded) = decode_udp_packet(user.method, user.master_key(), packet)
+        {
             return Ok((index, decoded));
         }
     }
@@ -133,7 +135,7 @@ fn random_salt(length: usize) -> Result<Vec<u8>, ProxyError> {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct FlowKey {
     client: SocketAddr,
-    user: ShadowsocksUser,
+    generation: usize,
     target: Destination,
 }
 
@@ -144,6 +146,7 @@ struct FlowHandle {
 
 struct FlowReply {
     key: FlowKey,
+    user: ShadowsocksUser,
     source: Destination,
     payload: Vec<u8>,
 }
@@ -235,18 +238,6 @@ async fn serve_udp<C: UdpConnector + ?Sized + 'static>(
                 let config = config();
                 let decoded = decode_shadowsocks_udp_request(&config.users, packet).ok()
                     .map(|(index, decoded)| (config.users[index].clone(), decoded));
-                let configured_user = decoded.is_some();
-                let decoded = decoded.or_else(|| {
-                    if !clients.contains_key(&client) {
-                        return None;
-                    }
-                    // Removed credentials remain valid only for matching live flows.
-                    flows.iter().filter(|(key, handle)| key.client == client && !handle.sender.is_closed())
-                        .find_map(|(key, _)| {
-                            let (_, decoded) = decode_shadowsocks_udp_request(std::slice::from_ref(&key.user), packet).ok()?;
-                            (decoded.destination == key.target).then(|| (key.user.clone(), decoded))
-                        })
-                });
                 let Some((user, decoded)) = decoded else {
                     continue;
                 };
@@ -254,7 +245,7 @@ async fn serve_udp<C: UdpConnector + ?Sized + 'static>(
                 let payload = decoded.payload;
                 let key = FlowKey {
                     client,
-                    user,
+                    generation: user.lifecycle.generation(),
                     target,
                 };
                 if let Some(handle) = flows.get_mut(&key)
@@ -262,9 +253,6 @@ async fn serve_udp<C: UdpConnector + ?Sized + 'static>(
                 {
                     handle.last_active = Instant::now();
                     let _ = handle.sender.try_send(payload);
-                    continue;
-                }
-                if !configured_user {
                     continue;
                 }
                 remove_flow(&key, &mut flows, &mut clients);
@@ -284,14 +272,16 @@ async fn serve_udp<C: UdpConnector + ?Sized + 'static>(
                 let reply_tx = replies_tx.clone();
                 let connect_timeout = config.handshake_timeout;
                 workers.spawn(async move {
-                    run_flow(
+                    let lifecycle = user.lifecycle.clone();
+                    lifecycle.until_revoked(run_flow(
                         connector,
                         flow_key,
+                        user,
                         receiver,
                         reply_tx,
                         connect_timeout,
                         timeout,
-                    )
+                    ))
                     .await;
                 });
                 flows.insert(
@@ -304,18 +294,22 @@ async fn serve_udp<C: UdpConnector + ?Sized + 'static>(
                 *clients.entry(client).or_insert(0) += 1;
             }
             Some(reply) = replies_rx.recv() => {
+                let lifecycle = &reply.user.lifecycle;
+                if lifecycle.is_revoked() {
+                    continue;
+                }
                 if let Some(handle) = flows.get_mut(&reply.key) {
                     handle.last_active = Instant::now();
                 } else {
                     continue;
                 }
                 if let Ok(wire) =
-                    encode_shadowsocks_udp_response(&reply.key.user, &reply.source, &reply.payload)
+                    encode_shadowsocks_udp_response(&reply.user, &reply.source, &reply.payload)
                 {
                     tokio::select! {
                         () = &mut shutdown => break Ok(()),
-                        result = socket.send_to(&wire, reply.key.client) => {
-                            if let Ok(size) = result { connector.inbound_datagram(false, size); }
+                        result = lifecycle.until_revoked(socket.send_to(&wire, reply.key.client)) => {
+                            if let Some(Ok(size)) = result { connector.inbound_datagram(false, size); }
                         }
                     }
                 }
@@ -373,6 +367,7 @@ fn recompute_client_counts(
 async fn run_flow<C>(
     connector: Arc<C>,
     key: FlowKey,
+    user: ShadowsocksUser,
     mut packets: mpsc::Receiver<Vec<u8>>,
     replies: mpsc::Sender<FlowReply>,
     connect_timeout: Duration,
@@ -389,8 +384,8 @@ async fn run_flow<C>(
             key.client,
             key.target.clone(),
             &first,
-            key.user.email.as_deref(),
-            key.user.level,
+            user.email.as_deref(),
+            user.level,
         ),
     )
     .await
@@ -424,6 +419,7 @@ async fn run_flow<C>(
                 };
                 let reply = FlowReply {
                     key: key.clone(),
+                    user: user.clone(),
                     source,
                     payload: payload.to_vec(),
                 };

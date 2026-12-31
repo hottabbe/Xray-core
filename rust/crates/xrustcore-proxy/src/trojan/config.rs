@@ -33,7 +33,7 @@ use crate::{DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_RELAY_TIMEOUT};
 /// Go's `MemoryAccount` stores both the plaintext password and its key; the
 /// wire protocol and validator only ever use the 56-byte lowercase hex
 /// SHA-224 hash, which is all this type retains.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq)]
 pub struct TrojanUser {
     /// Lowercase hexadecimal SHA-224 password hash (`[u8; 56]`).
     pub hash: [u8; PASSWORD_HASH_LEN],
@@ -41,6 +41,14 @@ pub struct TrojanUser {
     pub email: Option<String>,
     /// User policy level.
     pub level: u32,
+    /// Runtime lifecycle shared with authentication snapshots of this account.
+    pub lifecycle: crate::account::AccountLifecycle,
+}
+
+impl PartialEq for TrojanUser {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.email == other.email && self.level == other.level
+    }
 }
 
 impl TrojanUser {
@@ -51,6 +59,7 @@ impl TrojanUser {
             hash: hash_password(password.as_ref()),
             email: None,
             level: 0,
+            lifecycle: Default::default(),
         }
     }
 
@@ -70,6 +79,7 @@ impl TrojanUser {
             hash,
             email: None,
             level: 0,
+            lifecycle: Default::default(),
         })
     }
 
@@ -80,6 +90,7 @@ impl TrojanUser {
             hash,
             email: None,
             level: 0,
+            lifecycle: Default::default(),
         })
     }
 
