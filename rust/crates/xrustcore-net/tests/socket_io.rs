@@ -768,6 +768,49 @@ async fn udp_listener_reports_original_destination() -> TestResult {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn udp_original_destination_with_dual_stack_packet_info() -> TestResult {
+    use nix::libc::{IP_PKTINFO, IPPROTO_IP, IPPROTO_IPV6, IPV6_RECVPKTINFO};
+    use xrustcore_net::{CustomSockopt, SocketOptions, recv_udp_with_original};
+
+    if tokio::net::UdpSocket::bind("[::1]:0").await.is_err() {
+        return Ok(());
+    }
+    let server = ListenOptions {
+        ipv6_only: false,
+        socket: SocketOptions {
+            receive_original_destination: true,
+            custom_sockopt: [(IPPROTO_IP, IP_PKTINFO), (IPPROTO_IPV6, IPV6_RECVPKTINFO)]
+                .into_iter()
+                .map(|(level, opt)| CustomSockopt {
+                    level: level.to_string(),
+                    opt: opt.to_string(),
+                    kind: "int".into(),
+                    value: "1".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+    .listen_udp(&"udp:[::]:0".parse()?)
+    .await?;
+    for bind in ["127.0.0.1:0", "[::1]:0"] {
+        let client = tokio::net::UdpSocket::bind(bind).await?;
+        let mut target = client.local_addr()?;
+        target.set_port(server.local_addr()?.port());
+        client.send_to(b"packet", target).await?;
+        let mut buf = [0; 32];
+        let (n, peer, dst) = timeout(LIMIT, recv_udp_with_original(&server, &mut buf)).await??;
+        assert_eq!(&buf[..n], b"packet");
+        assert_eq!(peer.ip().to_canonical(), client.local_addr()?.ip());
+        assert_eq!(dst.unwrap().socket_addr(), Some(target));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn tcp_mptcp_works_when_kernel_supports_it() -> TestResult {
     use xrustcore_net::{DialOptions, ListenOptions, SocketOptions};
 

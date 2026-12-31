@@ -117,7 +117,13 @@ impl Gecko {
         Ok(frames)
     }
 
-    pub(super) fn decode(&self, addr: SocketAddr, packet: &mut [u8], n: usize) -> Option<usize> {
+    pub(super) fn decode(
+        &self,
+        addr: SocketAddr,
+        original: Option<SocketAddr>,
+        packet: &mut [u8],
+        n: usize,
+    ) -> Option<usize> {
         let data = self.obfs.open(packet.get_mut(..n)?)?;
         if data.first()? & 0x80 == 0 {
             packet.copy_within(SALT..n, 0);
@@ -130,7 +136,7 @@ impl Gecko {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .accept(
-                (addr, id),
+                (addr, id, original),
                 (info >> 4) as usize,
                 (info & 15) as usize,
                 payload,
@@ -140,7 +146,9 @@ impl Gecko {
     }
 }
 
-type Key = (SocketAddr, u8);
+// A single sender can reuse a fragment id across intercepted destinations.
+// Keep the quota per sender even when it targets many different addresses.
+type Key = (SocketAddr, u8, Option<SocketAddr>);
 
 struct Entry {
     created: Instant,
@@ -261,7 +269,7 @@ mod tests {
             let frame = &frames[i];
             assert_eq!(frame.len(), 512);
             buf[..512].copy_from_slice(frame);
-            let n = g.decode(addr, &mut buf, 512);
+            let n = g.decode(addr, None, &mut buf, 512);
             if i == 0 {
                 assert_eq!(n, Some(data.len()));
                 assert_eq!(&buf[..data.len()], data);
@@ -269,16 +277,17 @@ mod tests {
             }
             assert!(n.is_none());
             buf[..512].copy_from_slice(frame);
-            assert!(g.decode(addr, &mut buf, 512).is_none());
+            assert!(g.decode(addr, None, &mut buf, 512).is_none());
         }
         let mut r = Reassembly::default();
         for i in 0..9 {
-            assert!(r.accept((addr, i), 0, 2, b"a").is_none());
+            assert!(r.accept((addr, i, None), 0, 2, b"a").is_none());
         }
         assert_eq!(r.by_id.len(), 8);
         tokio::time::advance(Duration::from_secs(9)).await;
-        assert!(r.accept((addr, 1), 1, 2, b"b").is_none());
+        assert!(r.accept((addr, 1, None), 1, 2, b"b").is_none());
         assert_eq!(r.by_id.len(), 1);
-        assert_eq!(r.accept((addr, 1), 0, 2, b"x").unwrap(), b"xb");
+        assert!(r.accept((addr, 1, Some(addr)), 0, 2, b"y").is_none());
+        assert_eq!(r.accept((addr, 1, None), 0, 2, b"x").unwrap(), b"xb");
     }
 }

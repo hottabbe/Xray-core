@@ -41,8 +41,8 @@ pub use socket::{AddressAttempt, AddressAttempts, SocketError};
 #[cfg(unix)]
 pub use socket::{dial_unix, listen_unix};
 pub use sockopt::{
-    CustomSockopt, SocketOptions, TproxyMode, bind_transparent_udp, recv_udp_with_original,
-    tcp_original_destination,
+    CustomSockopt, SocketOptions, TproxyMode, bind_transparent_udp, is_local_ip,
+    recv_udp_with_original, tcp_original_destination,
 };
 
 /// An invalid textual address or wire address field.
@@ -287,6 +287,16 @@ pub type Endpoint = Destination;
 pub type Endpoints = Vec<Endpoint>;
 
 impl Destination {
+    /// The IP endpoint, without resolving domain names.
+    pub fn socket_addr(&self) -> Option<std::net::SocketAddr> {
+        let ip = match self.address {
+            Address::Ipv4(ip) => IpAddr::V4(ip),
+            Address::Ipv6(ip) => IpAddr::V6(ip).to_canonical(),
+            _ => return None,
+        };
+        Some(std::net::SocketAddr::new(ip, self.port.get()))
+    }
+
     /// Pairs a transport with a matching address family and port.
     pub fn new(network: Network, address: Address, port: Port) -> Result<Self, AddressError> {
         match (&address, network) {

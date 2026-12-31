@@ -407,6 +407,7 @@ impl UdpChain {
         &self,
         client: bool,
         peer: SocketAddr,
+        original: Option<SocketAddr>,
         endpoints: impl Fn() -> Endpoints,
         buf: &mut [u8],
         mut n: usize,
@@ -427,7 +428,7 @@ impl UdpChain {
                     buf.copy_within(offset..n, 0);
                     n -= offset;
                 }
-                Stage::Gecko(g) => n = g.decode(peer, buf, n)?,
+                Stage::Gecko(g) => n = g.decode(peer, original, buf, n)?,
                 Stage::Sudoku(plan) => {
                     let decoded = plan.decode_datagram(&buf[..n]).ok()?;
                     n = decoded.len();
@@ -714,6 +715,14 @@ pub struct PacketIo {
 }
 
 pub(super) type Packet = (Bytes, SocketAddr);
+
+#[derive(Clone, Copy)]
+pub(super) enum Receive {
+    Plain,
+    Original,
+    // Standalone handshakes must also reply from the intercepted address.
+    Transparent(u32),
+}
 
 pub(super) enum Completion {
     Report(oneshot::Sender<io::Result<()>>),
@@ -1017,9 +1026,9 @@ impl PacketIo {
                     (out.filled().len(), addr)
                 }
             };
-            if let Some(n) = self
-                .masks
-                .decode(self.client, addr, || self.endpoints(addr), buf, n)
+            if let Some(n) =
+                self.masks
+                    .decode(self.client, addr, None, || self.endpoints(addr), buf, n)
             {
                 return Poll::Ready(Ok((n, addr)));
             }
@@ -1058,19 +1067,51 @@ impl PacketIo {
     }
 
     pub async fn send_to(&self, data: &[u8], peer: SocketAddr) -> io::Result<usize> {
+        self.send_via(data, peer, None).await
+    }
+
+    /// Encode a transparent reply with the listener's existing mask state,
+    /// substituting only the final physical send (dokodemo FakeUDP).
+    pub async fn send_transparent(
+        &self,
+        data: &[u8],
+        peer: SocketAddr,
+        socket: &UdpSocket,
+    ) -> io::Result<usize> {
+        if self.client {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.send_via(data, peer, Some(socket)).await
+    }
+
+    async fn send_via(
+        &self,
+        data: &[u8],
+        peer: SocketAddr,
+        via: Option<&UdpSocket>,
+    ) -> io::Result<usize> {
         if data.len() > u16::MAX as usize {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         self.prepare_peer(peer)?;
         if self.masks.is_empty() {
-            self.write_packet(data, peer).await?;
+            self.write_packet(data, peer, via).await?;
         } else {
-            self.send_buf(&mut data.to_vec(), peer).await?;
+            self.encode_and_send(&mut data.to_vec(), peer, via).await?;
         }
         Ok(data.len())
     }
 
     pub(crate) async fn send_buf(&self, data: &mut Vec<u8>, peer: SocketAddr) -> io::Result<()> {
+        self.encode_and_send(data, peer, None).await
+    }
+
+    async fn encode_and_send(
+        &self,
+        data: &mut Vec<u8>,
+        peer: SocketAddr,
+        via: Option<&UdpSocket>,
+    ) -> io::Result<()> {
         let _guard = if self.masks.burst || self.masks.hop.is_some() {
             let mut next = self.write.lock().await;
             if let Some(hop) = &self.masks.hop {
@@ -1089,49 +1130,92 @@ impl PacketIo {
                 }
             }
         }
+        let endpoints = || match via {
+            Some(socket) => Endpoints {
+                local: socket.local_addr().ok(),
+                remote: Some(peer),
+            },
+            None => self.endpoints(peer),
+        };
         let extra = self
             .masks
-            .encode(self.client, peer, || self.endpoints(peer), data, burst)?;
+            .encode(self.client, peer, endpoints, data, burst)?;
         for frame in extra {
-            let result = self.write_packet(&frame.data, peer).await;
+            let result = self.write_packet(&frame.data, peer, via).await;
             if !frame.noise {
                 result?;
             }
             delay(frame.delay).await;
         }
-        self.write_packet(data, peer).await?;
+        self.write_packet(data, peer, via).await?;
         self.masks.sent(peer);
         Ok(())
     }
 
-    async fn write_packet(&self, data: &[u8], peer: SocketAddr) -> io::Result<()> {
-        let n = self
-            .socket
-            .write(data, self.peer.is_none().then_some(peer))
-            .await?;
+    async fn write_packet(
+        &self,
+        data: &[u8],
+        peer: SocketAddr,
+        via: Option<&UdpSocket>,
+    ) -> io::Result<()> {
+        let n = match (via, &self.socket) {
+            (Some(socket), Socket::Fixed(_)) => {
+                let peer = match peer {
+                    SocketAddr::V6(v6) if let Some(ip) = v6.ip().to_ipv4_mapped() => {
+                        SocketAddr::new(ip.into(), v6.port())
+                    }
+                    _ => peer,
+                };
+                socket.send_to(data, peer).await?
+            }
+            (Some(_), Socket::StandaloneServer(inner, _)) => {
+                Box::pin(inner.send_via(data, peer, via)).await?
+            }
+            (Some(_), _) => return Err(io::ErrorKind::Unsupported.into()),
+            (None, _) => {
+                self.socket
+                    .write(data, self.peer.is_none().then_some(peer))
+                    .await?
+            }
+        };
         if n != data.len() {
             return Err(io::ErrorKind::WriteZero.into());
         }
         Ok(())
     }
 
-    /// Reads one datagram and, on an unmasked listener, its original
-    /// destination from `IP_RECVORIGDSTADDR`/`IPV6_RECVORIGDSTADDR`.
+    /// Read one decoded datagram with the same recvmsg's original destination.
+    /// Standalone passes application packets through; its handshake is consumed.
+    /// REALM owns the control/data receive loop; XDNS/XICMP deliver logical
+    /// tunnel packets. These and client-only carriers (TURN, UDPHop, etc.)
+    /// have no original-destination metadata for the logical payload.
     pub async fn recv_from_original(
         &self,
         out: &mut [u8],
     ) -> io::Result<(usize, SocketAddr, Option<Destination>)> {
-        if self.masks.is_empty()
-            && self.peer.is_none()
-            && let Socket::Fixed(socket) = &self.socket
-        {
-            return xrustcore_net::recv_udp_with_original(socket, out).await;
-        }
-        let (size, peer) = self.recv_from(out).await?;
-        Ok((size, peer, None))
+        self.recv_with(out, Receive::Original).await
+    }
+
+    /// Like `recv_from_original`, with transparent standalone handshake replies.
+    pub async fn recv_from_transparent(
+        &self,
+        out: &mut [u8],
+        mark: u32,
+    ) -> io::Result<(usize, SocketAddr, Option<Destination>)> {
+        self.recv_with(out, Receive::Transparent(mark)).await
     }
 
     pub async fn recv_from(&self, out: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        let (size, peer, _) = self.recv_with(out, Receive::Plain).await?;
+        Ok((size, peer))
+    }
+
+    pub(super) async fn recv_with(
+        &self,
+        out: &mut [u8],
+        mode: Receive,
+    ) -> io::Result<(usize, SocketAddr, Option<Destination>)> {
+        let mode = if self.client { Receive::Plain } else { mode };
         let punch = matches!(self.masks.stages.last(), Some(Stage::Punch(_)));
         let size = self.masks.read_size();
         if (self.masks.limited || punch || matches!(self.socket, Socket::StandaloneServer(..)))
@@ -1140,7 +1224,7 @@ impl PacketIo {
             let mut scratch = self.scratch.lock().await;
             scratch.resize(size, 0);
             loop {
-                let (n, peer) = self.receive(&mut scratch).await?;
+                let (n, peer, original) = self.receive(&mut scratch, mode).await?;
                 // Go NewUDPConn drops a complete Sudoku payload that cannot
                 // fit in the caller's buffer, rather than passing a prefix.
                 if n > out.len() && matches!(self.masks.stages.first(), Some(Stage::Sudoku(_))) {
@@ -1148,23 +1232,27 @@ impl PacketIo {
                 }
                 let n = n.min(out.len());
                 out[..n].copy_from_slice(&scratch[..n]);
-                return Ok((n, peer));
+                return Ok((n, peer, original));
             }
         }
-        self.receive(out).await
+        self.receive(out, mode).await
     }
 
-    async fn receive(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+    async fn receive(
+        &self,
+        buf: &mut [u8],
+        mode: Receive,
+    ) -> io::Result<(usize, SocketAddr, Option<Destination>)> {
         loop {
             // WireGuard keeps a reader running even during long write-idle
             // periods. Rotate (and retire the previous port) on the timer
             // too, without cancelling a partially read proxy stream.
-            let (n, peer) = if let Some(hop) = &self.masks.hop
+            let (n, peer, original) = if let Some(hop) = &self.masks.hop
                 && self.peer.is_none()
                 && let Some(at) = self.write.try_lock().ok().and_then(|guard| *guard)
             {
                 tokio::select! {
-                    result = self.socket.recv_from(buf) => result?,
+                    result = self.socket.recv_from(buf, mode) => result?,
                     _ = tokio::time::sleep_until(at) => {
                         let mut next = self.write.lock().await;
                         hop.update(&self.socket, &mut next).await?;
@@ -1172,16 +1260,24 @@ impl PacketIo {
                     }
                 }
             } else {
-                self.socket.recv_from(buf).await?
+                self.socket.recv_from(buf, mode).await?
             };
+            let dst = original.as_ref().and_then(Destination::socket_addr);
             if let Some(n) = self.masks.decode(
                 self.client,
                 self.peer.unwrap_or(peer),
-                || self.endpoints(peer),
+                dst,
+                || match (mode, dst) {
+                    (Receive::Transparent(_), Some(local)) => Endpoints {
+                        local: Some(local),
+                        remote: Some(peer),
+                    },
+                    _ => self.endpoints(peer),
+                },
                 buf,
                 n,
             ) {
-                return Ok((n, peer));
+                return Ok((n, peer, original));
             }
         }
     }

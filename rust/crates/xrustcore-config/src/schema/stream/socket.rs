@@ -21,6 +21,8 @@ pub(super) struct Socket {
     mark: i32,
     tcp_fast_open: Option<Value>,
     tproxy: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receive_original_dest_address: Option<bool>,
     accept_proxy_protocol: bool,
     domain_strategy: String,
     dialer_proxy: String,
@@ -111,6 +113,7 @@ impl Socket {
             mark: self.mark,
             tfo,
             tproxy: tproxy.into(),
+            receive_original_dest_address: self.receive_original_dest_address.unwrap_or_default(),
             domain_strategy: strategy(&self.domain_strategy, false)?,
             address_port_strategy: address_port_strategy.into(),
             accept_proxy_protocol: self.accept_proxy_protocol,
@@ -145,7 +148,6 @@ impl Socket {
                 max_concurrent_try: happy.max_concurrent_try,
             }),
             trusted_x_forwarded_for: self.trusted_x_forwarded_for.clone().unwrap_or_default(),
-            ..Default::default()
         })
     }
 }

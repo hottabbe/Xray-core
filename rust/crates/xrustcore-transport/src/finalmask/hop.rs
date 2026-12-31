@@ -12,7 +12,10 @@ use tokio::{net::UdpSocket, sync::watch, time::Instant};
 use xrustcore_net::{Destination, Network, Port};
 use xrustcore_util::fill_random;
 
-use super::{BaseDialer, InvalidMask, TransportError, base::BaseUdp, proto::udphop::Config, range};
+use super::{
+    BaseDialer, InvalidMask, TransportError, base::BaseUdp, proto::udphop::Config, range,
+    udp::Receive,
+};
 
 struct Prefix {
     ip: IpAddr,
@@ -271,28 +274,62 @@ impl Socket {
         }
     }
 
-    pub(super) async fn recv_from(&self, data: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let mut sockets = match self {
-            Self::Fixed(s) | Self::Punched(s, _) => return s.recv_from(data).await,
-            Self::Packet(s) => return s.read(data).await,
-            Self::Turn(c) => return std::future::poll_fn(|cx| c.inbox.poll_recv(cx, data)).await,
-            Self::Realm(c) => return std::future::poll_fn(|cx| c.inbox.poll_recv(cx, data)).await,
+    pub(super) async fn recv_from(
+        &self,
+        data: &mut [u8],
+        mode: Receive,
+    ) -> io::Result<(usize, SocketAddr, Option<Destination>)> {
+        let (n, peer) = match self {
+            Self::Fixed(s) if !matches!(mode, Receive::Plain) => {
+                return xrustcore_net::recv_udp_with_original(s, data).await;
+            }
+            Self::Fixed(s) | Self::Punched(s, _) => s.recv_from(data).await?,
+            Self::Packet(s) => s.read(data).await?,
+            Self::Turn(c) => std::future::poll_fn(|cx| c.inbox.poll_recv(cx, data)).await?,
+            Self::Realm(c) => std::future::poll_fn(|cx| c.inbox.poll_recv(cx, data)).await?,
             Self::Tunnel(c) | Self::StandaloneClient(_, c) => {
-                return std::future::poll_fn(|cx| c.inbox.poll_recv(cx, data)).await;
+                std::future::poll_fn(|cx| c.inbox.poll_recv(cx, data)).await?
             }
             Self::StandaloneServer(io, plan) => loop {
-                let (n, from) = Box::pin(io.recv_from(data)).await?;
+                let (n, from, original) = Box::pin(io.recv_with(data, mode)).await?;
+                let mut endpoints = io.endpoints(from);
+                let transparent = match (mode, original.as_ref().and_then(Destination::socket_addr))
+                {
+                    (Receive::Transparent(mark), Some(dst)) => {
+                        endpoints.local = Some(dst);
+                        Some((dst, mark))
+                    }
+                    _ => None,
+                };
                 if let Some(response) = plan
-                    .response(io.endpoints(from), &data[..n])
+                    .response(endpoints, &data[..n])
                     .map_err(io::Error::other)?
                 {
-                    Box::pin(io.send_to(&response, from)).await?;
+                    if let Some((dst, mark)) = transparent {
+                        match xrustcore_net::bind_transparent_udp(dst, mark).await {
+                            Ok(socket) => {
+                                Box::pin(io.send_transparent(&response, from, &socket)).await?;
+                            }
+                            Err(error) => {
+                                tracing::debug!(%error, %dst, "standalone transparent reply bind failed")
+                            }
+                        }
+                    } else {
+                        Box::pin(io.send_to(&response, from)).await?;
+                    }
                 } else {
-                    return Ok((n, from));
+                    return Ok((n, from, original));
                 }
             },
-            Self::Rotating(pair, _) => pair.subscribe(),
+            Self::Rotating(pair, _) => Self::recv_rotating(pair.subscribe(), data).await?,
         };
+        Ok((n, peer, None))
+    }
+
+    async fn recv_rotating(
+        mut sockets: watch::Receiver<Pair>,
+        data: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr)> {
         loop {
             let (cur, prev) = sockets.borrow_and_update().clone();
             tokio::select! {

@@ -451,10 +451,14 @@ impl Handshake {
     }
 }
 
+// A transparent listener shares its socket across original destinations.
+// Do not replay a capture from one destination in another's reply.
+type CaptureKey = (SocketAddr, Option<SocketAddr>);
+
 pub(super) struct Prefix {
     client: Sequence,
     server: Sequence,
-    state: Mutex<HashMap<SocketAddr, (Instant, Vars)>>,
+    state: Mutex<HashMap<CaptureKey, (Instant, Vars)>>,
 }
 
 fn convert(items: Vec<UdpItem>) -> Vec<TcpItem> {
@@ -487,7 +491,7 @@ impl Prefix {
         self.client.len.max(self.server.len)
     }
 
-    fn vars(&self, addr: SocketAddr) -> Vars {
+    fn vars(&self, addr: CaptureKey) -> Vars {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -497,7 +501,7 @@ impl Prefix {
             .unwrap_or_default()
     }
 
-    fn store(&self, addr: SocketAddr, vars: Vars) {
+    fn store(&self, addr: CaptureKey, vars: Vars) {
         if vars.is_empty() {
             return;
         }
@@ -519,6 +523,7 @@ impl Prefix {
         buf: &mut Vec<u8>,
     ) -> Result<()> {
         let seq = if client { &self.client } else { &self.server };
+        let addr = (addr, if client { None } else { endpoints.local });
         if seq.len > 0 && buf.len() + seq.len > UDP_SIZE {
             return Err(InvalidMask("custom datagram exceeds 4096 bytes"));
         }
@@ -540,6 +545,7 @@ impl Prefix {
         data: &[u8],
     ) -> Option<usize> {
         let seq = if client { &self.server } else { &self.client };
+        let addr = (addr, if client { None } else { endpoints.local });
         let mut ctx = EvalContext {
             endpoints,
             vars: self.vars(addr),

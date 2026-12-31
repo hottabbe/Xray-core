@@ -433,6 +433,108 @@ fn salamander() -> TypedMessage {
     })
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+async fn original_listener(
+    bind: &str,
+    masks: Vec<TypedMessage>,
+) -> xrustcore_transport::finalmask::PacketIo {
+    let mut ctx = listen(true, masks);
+    ctx.bind = bind.parse().unwrap();
+    Arc::make_mut(&mut ctx.stream_config).sockopt =
+        Some(xrustcore_proto::xray::transport::internet::SocketConfig {
+            receive_original_dest_address: true,
+            ..Default::default()
+        });
+    raw::listen_udp(ctx).await.unwrap()
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test]
+async fn original_destination_stays_with_each_accepted_masked_datagram() {
+    timeout(LIMIT, async {
+        let server = original_listener(
+            "udp:0.0.0.0:0",
+            vec![filter(true, [127, 0, 0, 1], 32), prefix()],
+        )
+        .await;
+        let port = server.local_addr().unwrap().port();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let blocked = UdpSocket::bind("127.0.0.2:0").await.unwrap();
+        let mut buf = [0; 3]; // force the reusable wire scratch path
+        let first = SocketAddr::from(([127, 0, 0, 1], port));
+        let second = SocketAddr::from(([127, 0, 0, 2], port));
+        client.send_to(b"wrong prefix", first).await.unwrap();
+        blocked.send_to(b"request****bad", first).await.unwrap();
+        assert!(
+            timeout(
+                Duration::from_millis(50),
+                server.recv_from_original(&mut buf)
+            )
+            .await
+            .is_err()
+        );
+        for dst in [second, first] {
+            client.send_to(b"bad", first).await.unwrap();
+            client.send_to(b"request****yes", dst).await.unwrap();
+            let (n, peer, original) = server.recv_from_original(&mut buf).await.unwrap();
+            assert_eq!(peer, client.local_addr().unwrap());
+            assert_eq!(&buf[..n], b"yes");
+            assert_eq!(original, Some(format!("udp:{dst}").parse().unwrap()));
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test]
+async fn original_destination_survives_fragmentation_and_standalone_handshake() {
+    timeout(LIMIT, async {
+        let standalone = TypedMessage::pack(&UdpStandaloneConfig {
+            client: vec![UdpItem {
+                packet: b"hello".to_vec(),
+                ..Default::default()
+            }],
+            server: vec![UdpItem {
+                packet: b"ack".to_vec(),
+                ..Default::default()
+            }],
+        });
+        for (bind, masks) in [
+            (
+                "udp:127.0.0.1:0",
+                vec![
+                    TypedMessage::pack(&salamander::GeckoConfig {
+                        password: "password".into(),
+                        ..Default::default()
+                    }),
+                    salamander(),
+                ],
+            ),
+            ("udp:127.0.0.1:0", vec![prefix(), standalone, salamander()]),
+            ("udp:[::1]:0", vec![sudoku()]),
+        ] {
+            if bind.contains('[') && UdpSocket::bind("[::1]:0").await.is_err() {
+                continue;
+            }
+            let server = original_listener(bind, masks.clone()).await;
+            let addr = server.local_addr().unwrap();
+            let client = raw::dial_udp(dial(true, addr, masks)).await.unwrap();
+            let mut buf = [0; 1024];
+            let data = [0xc0; 901];
+            let (sent, received) =
+                tokio::join!(client.send(&data), server.recv_from_original(&mut buf));
+            assert_eq!(sent.unwrap(), data.len());
+            let (n, peer, original) = received.unwrap();
+            assert_eq!(peer, client.local_addr().unwrap());
+            assert_eq!(&buf[..n], data);
+            assert_eq!(original, Some(format!("udp:{addr}").parse().unwrap()));
+        }
+    })
+    .await
+    .unwrap();
+}
+
 fn sudoku() -> TypedMessage {
     TypedMessage::pack(&sudoku::Config {
         password: "sudoku-test".into(),

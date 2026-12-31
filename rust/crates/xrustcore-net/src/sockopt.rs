@@ -841,6 +841,28 @@ fn set_receive_original_destination(_socket: &SockRef<'_>) -> io::Result<()> {
     ))
 }
 
+/// Go inbound.IsLocal checks exact interface addresses (not connected
+/// prefixes or the whole of 127/8). Take a fresh snapshot in the caller's
+/// network namespace, and fail open on enumeration errors as in Go.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn is_local_ip(ip: std::net::IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    nix::ifaddrs::getifaddrs().is_ok_and(|addrs| {
+        addrs.filter_map(|entry| entry.address).any(|addr| {
+            addr.as_sockaddr_in().is_some_and(|v4| ip == v4.ip())
+                || addr
+                    .as_sockaddr_in6()
+                    .is_some_and(|v6| ip == std::net::IpAddr::V6(v6.ip()).to_canonical())
+        })
+    })
+}
+
+/// Platforms without transparent listener support never capture a target.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn is_local_ip(ip: std::net::IpAddr) -> bool {
+    ip.to_canonical().is_loopback()
+}
+
 /// Reads the original destination recorded by a transparent listener.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn tcp_original_destination(
@@ -862,7 +884,7 @@ pub fn tcp_original_destination(
             } else {
                 socket.original_dst_v6().ok()?.as_socket()?
             };
-            if original == local {
+            if ip_destination(original) == ip_destination(local) {
                 return None;
             }
             Some(ip_destination(original))
@@ -901,6 +923,9 @@ pub async fn recv_udp_with_original(
     };
     use tokio::io::Interest;
 
+    // Leave room for both families' ORIGDSTADDR and PKTINFO, plus e.g.
+    // timestamps enabled through custom sockopts. Never route a datagram
+    // based on partial control data (or fall back to a rewrite for it).
     #[repr(align(16))]
     struct AlignedCmsg([u8; 512]);
     let mut cmsg = AlignedCmsg([0; 512]);
@@ -915,6 +940,9 @@ pub async fn recv_udp_with_original(
                 MsgFlags::MSG_DONTWAIT,
             )
             .map_err(io::Error::from)?;
+            if message.flags.contains(MsgFlags::MSG_CTRUNC) {
+                return Ok(None);
+            }
             let peer = message
                 .address
                 .as_ref()
@@ -934,32 +962,38 @@ pub async fn recv_udp_with_original(
                     )
                 })?;
             let mut original = None;
-            if let Ok(cmsgs) = message.cmsgs() {
-                for message in cmsgs {
-                    match message {
-                        ControlMessageOwned::Ipv4OrigDstAddr(sin) => {
-                            let address: std::net::SocketAddrV4 = SockaddrIn::from(sin).into();
-                            let mut destination = ip_destination(SocketAddr::V4(address));
-                            destination.network = Network::Udp;
-                            original = Some(destination);
-                            break;
-                        }
-                        ControlMessageOwned::Ipv6OrigDstAddr(sin6) => {
-                            let address: std::net::SocketAddrV6 = SockaddrIn6::from(sin6).into();
-                            let mut destination = ip_destination(SocketAddr::V6(address));
-                            destination.network = Network::Udp;
-                            original = Some(destination);
-                            break;
-                        }
-                        _ => {}
+            for message in message.cmsgs().map_err(io::Error::from)? {
+                match message {
+                    ControlMessageOwned::Ipv4OrigDstAddr(sin) => {
+                        let address: std::net::SocketAddrV4 = SockaddrIn::from(sin).into();
+                        let mut destination = ip_destination(SocketAddr::V4(address));
+                        destination.network = Network::Udp;
+                        original = Some(destination);
+                        break;
                     }
+                    ControlMessageOwned::Ipv6OrigDstAddr(sin6) => {
+                        let address: std::net::SocketAddrV6 = SockaddrIn6::from(sin6).into();
+                        let mut destination = ip_destination(SocketAddr::V6(address));
+                        destination.network = Network::Udp;
+                        original = Some(destination);
+                        break;
+                    }
+                    _ => {}
                 }
             }
-            Ok((message.bytes, peer, original))
+            Ok(Some((message.bytes, peer, original)))
         });
         match result {
-            Ok(value) => return Ok(value),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+            Ok(Some(value)) => return Ok(value),
+            Ok(None) => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
             Err(error) => return Err(error),
         }
     }

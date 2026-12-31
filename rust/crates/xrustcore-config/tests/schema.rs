@@ -1110,6 +1110,23 @@ fn empty_pointer_fields_and_port_list_keep_go_dump_semantics() {
 }
 
 #[test]
+fn explicit_receive_original_destination_does_not_enable_dokodemo_override() {
+    let config = build(json!({
+        "inbounds": [{
+            "protocol":"dokodemo-door","port":1234,
+            "streamSettings":{"sockopt":{"receiveOriginalDestAddress":true}},
+            "settings":{"network":"udp","portMap":{"1234":":5678"}}
+        }],
+        "outbounds":[{"protocol":"freedom"}]
+    }));
+    let receiver: ReceiverConfig = unpack(&config.inbound[0].receiver_settings);
+    assert!(!receiver.receive_original_destination);
+    let stream = receiver.stream_settings.unwrap();
+    let socket = stream.socket_settings.unwrap();
+    assert!(socket.receive_original_dest_address);
+}
+
+#[test]
 fn sockopt_and_dokodemo_redirect_fields_survive_build() {
     let config = build(json!({
         "inbounds": [{
