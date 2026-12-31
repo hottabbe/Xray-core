@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-exclude = ["vendor/quinn-proto"]
+exclude = ["vendor/quinn-proto", "vendor/rustls"]
 members = [
     "crates/xrustcore-proto",
     "crates/xrustcore-buf",
@@ -151,6 +151,7 @@ zeroize = "1"
 
 [patch.crates-io]
 quinn-proto = { path = "vendor/quinn-proto" }
+rustls = { path = "vendor/rustls" }
 
 [workspace.lints.cargo]
 unused_dependencies = "warn"

@@ -175,6 +175,16 @@ fn write_alpn(out: &mut Vec<u8>, protocols: &[&str]) -> Result<()> {
     finish(out, start)
 }
 
+/// Chrome's QUIC preset shares these two extension bodies with Chrome 155
+/// over TCP, but uses different ciphers, key shares and extensions.
+pub fn chrome_quic_extensions() -> Result<(Vec<u8>, Vec<u8>)> {
+    let mut anchors = Vec::new();
+    trust_anchors(&mut anchors)?;
+    let mut grease = Vec::new();
+    EchGrease::generate()?.write(&mut grease, Chrome155);
+    Ok((anchors, grease))
+}
+
 fn trust_anchors(out: &mut Vec<u8>) -> Result<()> {
     // Chrome 155 root-store IDs (u_chrome155.go), grouped by common prefix.
     let start = out.len();

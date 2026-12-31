@@ -11,7 +11,10 @@ mod parse;
 mod preset;
 pub mod reality;
 
-pub use hello::{ClientHelloParams, EchGrease, build_client_hello, build_with_ticket, record};
+pub use hello::{
+    ClientHelloParams, EchGrease, build_client_hello, build_with_ticket, chrome_quic_extensions,
+    record,
+};
 pub use keys::{ClientKeys, P256, P384, ServerShare, X25519, X25519_MLKEM768, server_key_share};
 pub use parse::{ClientHello, KeyShare, agent_len, parse_client_hello};
 pub use preset::{ALPS, ALPS_NEW, ClientHelloSpec, SUPPORTED_FINGERPRINTS};

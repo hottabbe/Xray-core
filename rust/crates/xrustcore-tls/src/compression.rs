@@ -5,7 +5,9 @@ use std::{borrow::Cow, io::Write};
 use brotli::{BrotliDecompressStream, BrotliResult, BrotliState, enc::StandardAlloc};
 use rustls::{
     CertificateCompressionAlgorithm,
-    compress::{CertCompressor, CompressionFailed, CompressionLevel},
+    compress::{
+        CertCompressor, CertDecompressor, CompressionFailed, CompressionLevel, DecompressionFailed,
+    },
 };
 use xrustcore_utls::ClientHello;
 
@@ -21,6 +23,41 @@ const BROTLI: u16 = 2;
 /// also change ClientHello and server defaults for unrelated transports.
 #[derive(Debug)]
 pub struct Brotli;
+
+impl CertDecompressor for Brotli {
+    fn algorithm(&self) -> CertificateCompressionAlgorithm {
+        CertificateCompressionAlgorithm::Brotli
+    }
+
+    fn decompress(
+        &self,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> std::result::Result<(), DecompressionFailed> {
+        let mut state = BrotliState::new_strict(
+            StandardAlloc::default(),
+            StandardAlloc::default(),
+            StandardAlloc::default(),
+        );
+        let mut remaining = input.len();
+        let mut space = output.len();
+        let result = BrotliDecompressStream(
+            &mut remaining,
+            &mut 0,
+            input,
+            &mut space,
+            &mut 0,
+            output,
+            &mut 0,
+            &mut state,
+        );
+        if matches!(result, BrotliResult::ResultSuccess) && remaining == 0 && space == 0 {
+            Ok(())
+        } else {
+            Err(DecompressionFailed)
+        }
+    }
+}
 
 impl CertCompressor for Brotli {
     fn algorithm(&self) -> CertificateCompressionAlgorithm {
@@ -99,29 +136,7 @@ pub(crate) fn body<'a>(hello: &ClientHello<'_>, raw: &'a [u8]) -> Result<Cow<'a,
     }
     let mut output = vec![0; size];
     let ok = match alg {
-        BROTLI => {
-            let mut state = BrotliState::new_strict(
-                StandardAlloc::default(),
-                StandardAlloc::default(),
-                StandardAlloc::default(),
-            );
-            let mut remaining = input.len();
-            let mut space = size;
-            matches!(
-                BrotliDecompressStream(
-                    &mut remaining,
-                    &mut 0,
-                    input,
-                    &mut space,
-                    &mut 0,
-                    &mut output,
-                    &mut 0,
-                    &mut state,
-                ),
-                BrotliResult::ResultSuccess
-            ) && remaining == 0
-                && space == 0
-        }
+        BROTLI => Brotli.decompress(input, &mut output).is_ok(),
         ZLIB => {
             let mut decoder = flate2::Decompress::new(true);
             matches!(
