@@ -1295,7 +1295,7 @@ pub(crate) fn parse_outbound(
 fn parse_proxy_outbound(
     settings: &TypedMessage,
     socket_strategy: Option<i32>,
-    mut stream: MemoryStreamConfig,
+    stream: MemoryStreamConfig,
     policy: Option<&app::policy::Config>,
 ) -> SettingsResult<OutboundHandler> {
     let (client, server, timeouts) = if settings.r#type == socks::ClientConfig::full_name() {
@@ -1326,21 +1326,19 @@ fn parse_proxy_outbound(
         if let Some(timeout) = handshake(policy, level) {
             client.timeout = timeout;
         }
-        // The default TLS list also offers h2. For a direct HTTP proxy, offer
-        // HTTP/1.1 by default; wrapped transports negotiate their own ALPN.
-        if stream.protocol_name == "raw"
-            && stream.security_type == SecurityType::Tls
-            && let Some(settings) = &mut stream.security_settings
+        let browser = if stream.security_type == SecurityType::Tls
+            && let Some(settings) = &stream.security_settings
         {
-            let mut tls = settings.unpack::<tls::Config>()?;
-            if tls.next_protocol.is_empty() {
-                tls.next_protocol.push("http/1.1".into());
-                *settings = TypedMessage::pack(&tls);
-            }
-        }
+            let tls = settings.unpack::<tls::Config>()?;
+            xrustcore_proxy::http::client_h2::Browser::from_fingerprint(&tls.fingerprint)
+        } else {
+            Default::default()
+        };
         let server = client.server.take();
         (
-            ProxyClient::Http(client),
+            ProxyClient::Http(Box::new(crate::dispatch::HttpOutbound::new(
+                client, browser,
+            ))),
             server,
             policy_timeouts(policy, level),
         )

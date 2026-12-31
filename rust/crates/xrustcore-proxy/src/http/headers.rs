@@ -105,6 +105,24 @@ impl Headers {
     }
 }
 
+impl xrustcore_util::browser::HeaderTarget for Headers {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.get(name)
+    }
+
+    fn has_header(&self, name: &str) -> bool {
+        self.contains(name)
+    }
+
+    fn set_header(&mut self, name: &str, value: &str) {
+        self.set(name, value);
+    }
+
+    fn remove_header(&mut self, name: &str) {
+        self.remove(name);
+    }
+}
+
 pub(crate) fn is_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
         || matches!(

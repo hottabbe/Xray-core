@@ -1,12 +1,14 @@
-//! HTTP/1.x proxy message codecs, server handler and CONNECT client helper.
+//! HTTP/1.x proxy message codecs, server handler and CONNECT clients.
 //!
 //! Parses and encodes HTTP/1.0 and HTTP/1.1 proxy requests (CONNECT and
 //! absolute-form plain HTTP), responses, headers and Basic proxy
 //! authentication. Asynchronous I/O lives in [`server`] (CONNECT and plain
-//! HTTP inbound) and [`client`] (HTTP/1.x CONNECT outbound tunnel helper).
+//! HTTP inbound), [`client`] (HTTP/1.x CONNECT outbound), and
+//! [`client_h2`] (HTTP/2 CONNECT outbound).
 
 mod auth;
 pub mod client;
+pub mod client_h2;
 mod error;
 mod headers;
 mod parse;

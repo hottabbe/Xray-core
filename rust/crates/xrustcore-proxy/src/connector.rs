@@ -160,6 +160,8 @@ pub enum ProxyError {
     Http(#[from] crate::http::HttpError),
     #[error(transparent)]
     HttpProxy(#[from] crate::http::HttpProxyError),
+    #[error("HTTP/2 proxy: {0}")]
+    Http2(#[from] h2::Error),
     #[error(transparent)]
     Vless(#[from] crate::vless::VlessError),
     #[error(transparent)]

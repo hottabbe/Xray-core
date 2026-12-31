@@ -1,10 +1,11 @@
-use std::{future::Future, net::SocketAddr, time::Duration};
+use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 
 use rcgen::generate_simple_self_signed;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
+    sync::oneshot,
     task::JoinSet,
     time::timeout,
 };
@@ -17,6 +18,7 @@ use xrustcore_proxy::{
     socks::{connect_socks4, connect_socks4a},
 };
 use xrustcore_runtime::Runtime;
+use xrustcore_transport::StreamAddr;
 
 const LIMIT: Duration = Duration::from_secs(10);
 const ID: &str = "66ad4540-b58c-4ad2-9926-ea63445a9b57";
@@ -218,6 +220,9 @@ async fn carrier_round_trip(protocol: &str, mut stream: Value, tls: bool) {
                 "certificates":[{"certificate":pem.lines().collect::<Vec<_>>(),
                     "key":key.signing_key.serialize_pem().lines().collect::<Vec<_>>()}]
             });
+            if protocol == "http" && stream["network"] == "raw" {
+                upstream["streamSettings"]["tlsSettings"]["alpn"] = json!(["http/1.1"]);
+            }
             stream["security"] = json!("tls");
             stream["tlsSettings"] = json!({"disableSystemRoot":true,
                 "certificates":[{"usage":"verify","certificate":pem.lines().collect::<Vec<_>>()}]
@@ -264,6 +269,128 @@ async fn carrier_round_trip(protocol: &str, mut stream: Value, tls: bool) {
 #[tokio::test]
 async fn http_connect_over_raw_tls() {
     carrier_round_trip("http", json!({"network":"raw"}), true).await;
+}
+
+async fn h2_connect_peer(socket: tokio_rustls::server::TlsStream<TcpStream>, origin: SocketAddr) {
+    assert_eq!(socket.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+    let mut connection = h2::server::handshake(socket).await.unwrap();
+    let mut streams = JoinSet::new();
+    loop {
+        tokio::select! {
+            done = streams.join_next(), if !streams.is_empty() => done.unwrap().unwrap(),
+            incoming = connection.accept() => match incoming {
+                Some(Ok((request, mut respond))) => {
+                    assert_eq!(request.method(), http::Method::CONNECT);
+                    assert_eq!(request.uri().authority().unwrap().as_str(), origin.to_string());
+                    let headers = request.headers();
+                    assert_eq!(headers["x-target"], format!("tcp:{origin}"));
+                    assert!(headers["x-source"].to_str().unwrap().starts_with("tcp:"));
+                    assert_eq!(headers["proxy-authorization"], "Basic cHJveHk6c2VjcmV0");
+                    assert_eq!(headers["user-agent"], xrustcore_util::browser::firefox_user_agent());
+                    assert_eq!(headers["sec-fetch-mode"], "navigate");
+                    streams.spawn(async move {
+                        let mut target = TcpStream::connect(origin).await.unwrap();
+                        let (mut read, mut write) = target.split();
+                        let mut recv = request.into_body();
+                        let mut send = respond.send_response(http::Response::new(()), false).unwrap();
+                        let upload = async {
+                            while let Some(data) = recv.data().await {
+                                let Ok(data) = data else { break };
+                                write.write_all(&data).await.unwrap();
+                                recv.flow_control().release_capacity(data.len()).unwrap();
+                            }
+                            write.shutdown().await.unwrap();
+                        };
+                        let download = async {
+                            let mut buffer = [0; 4096];
+                            loop {
+                                let n = read.read(&mut buffer).await.unwrap();
+                                if send.send_data(buffer[..n].to_vec().into(), n == 0).is_err() || n == 0 {
+                                    break;
+                                }
+                            }
+                        };
+                        tokio::join!(upload, download);
+                    });
+                }
+                // Closing the runtime may drop the TLS socket without close_notify.
+                Some(Err(_)) | None => break,
+            },
+        }
+    }
+}
+
+#[tokio::test]
+async fn http2_connect_over_tls_reuses_and_replaces_the_proxy_connection() {
+    bounded(async {
+        let proxy = listener().await;
+        let addr = proxy.local_addr().unwrap();
+        let origin = listener().await;
+        let origin_addr = origin.local_addr().unwrap();
+        let target: Destination = origin_addr.to_string().parse().unwrap();
+        let identity = generate_simple_self_signed(vec![NAME.into()]).unwrap();
+        #[allow(deprecated, reason = "Use the same ring provider as the runtime TLS client")]
+        let provider = rustls::crypto::ring::default_provider();
+        let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![identity.cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der()).into(),
+            )
+            .unwrap();
+        server.alpn_protocols = vec![b"h2".to_vec()];
+        let tls = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let (retire, retired) = oneshot::channel();
+        let (reconnect, reconnecting) = oneshot::channel();
+        let proxy_task = tokio::spawn(async move {
+            let (socket, _) = proxy.accept().await.unwrap();
+            let socket = tls.accept(socket).await.unwrap();
+            tokio::select! {
+                _ = h2_connect_peer(socket, origin_addr) => panic!("first h2 carrier closed early"),
+                _ = retired => {}
+            }
+            reconnect.send(()).unwrap();
+            let (socket, _) = proxy.accept().await.unwrap();
+            h2_connect_peer(tls.accept(socket).await.unwrap(), origin_addr).await;
+        });
+        let origin_task = tokio::spawn(echo(origin, 3));
+
+        let mut http = outbound("proxy", "http", addr);
+        http["settings"]["user"] = json!("proxy");
+        http["settings"]["pass"] = json!("secret");
+        http["settings"]["headers"] = json!({"X-Target":"{{ .Target }}", "X-Source":"{{.Source}}"});
+        http["streamSettings"] = json!({
+            "network":"raw", "security":"tls", "tlsSettings":{
+                "serverName":NAME, "fingerprint":"firefox", "disableSystemRoot":true,
+                "certificates":[{"usage":"verify", "certificate":identity.cert.pem().lines().collect::<Vec<_>>()}]
+            }
+        });
+        let local = start(json!([inbound("entry", "socks")]), json!([http])).await;
+        let inbound = local.local_addrs()[0].addr;
+        let (first, second) = tokio::try_join!(
+            via_socks(inbound, target.clone()),
+            via_socks(inbound, target.clone()),
+        )
+        .unwrap();
+        tokio::join!(expect_echo(first), expect_echo(second));
+
+        retire.send(()).unwrap();
+        reconnecting.await.unwrap();
+        let mut third = local.dial_tcp_outbound("proxy", target).await.unwrap();
+        assert!(matches!(third.peer_addr().unwrap(), Some(StreamAddr::Ip(peer)) if peer == addr));
+        assert!(matches!(third.local_addr().unwrap(), Some(StreamAddr::Ip(_))));
+        third.write_all(b"new carrier").await.unwrap();
+        let mut reply = [0; 11];
+        third.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"new carrier");
+        local.shutdown().await.unwrap();
+        assert!(third.read_u8().await.is_err());
+        proxy_task.await.unwrap();
+        origin_task.await.unwrap();
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -395,7 +522,9 @@ async fn http_custom_headers_and_early_tunnel_data() {
     bounded(async {
         let mock = listener().await;
         let mut http = outbound("proxy", "http", mock.local_addr().unwrap());
-        http["settings"]["headers"] = json!({"X-Route":"custom", "Host":"ignored"});
+        http["settings"]["headers"] = json!({
+            "X-Route":"custom", "Host":"ignored", "X-Target":"{{.Target.NetAddr}}"
+        });
         let local = start(json!([inbound("entry", "socks")]), json!([http])).await;
         let target: Destination = "target.test:8080".parse().unwrap();
         let upstream = async {
@@ -405,7 +534,9 @@ async fn http_custom_headers_and_early_tunnel_data() {
             assert!(request.is_connect());
             assert_eq!(request.destination(Port::new(80)).unwrap(), target);
             assert_eq!(request.headers.get("X-Route"), Some("custom"));
+            assert_eq!(request.headers.get("X-Target"), Some("target.test:8080"));
             assert_eq!(request.headers.get("Host"), Some("target.test:8080"));
+            assert_eq!(request.headers.get("Proxy-Connection"), Some("Keep-Alive"));
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\n\r\nserver greeting")
                 .await

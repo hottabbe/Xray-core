@@ -52,6 +52,7 @@ rustix = { workspace = true, features = ["net"] }
 
 [dev-dependencies]
 data-encoding.workspace = true
+h2.workspace = true
 h3.workspace = true
 h3-quinn.workspace = true
 prost.workspace = true

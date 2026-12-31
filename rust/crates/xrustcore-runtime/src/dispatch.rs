@@ -10,7 +10,7 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
-    sync::{Notify, OnceCell, broadcast, watch},
+    sync::{Mutex, Notify, OnceCell, broadcast, watch},
     time::{Instant, timeout},
 };
 use xrustcore_api::routing::RoutingContext;
@@ -34,7 +34,11 @@ use xrustcore_proto::{
 use xrustcore_proxy::{
     AsyncStream, BoxStream, Connector, PolicyTimeoutStream, PolicyTimeouts, ProxyError,
     connector::TunnelReply,
-    http::{HttpProxyClientConfig, connect_http_proxy},
+    http::{
+        Headers, HttpProxyClientConfig,
+        client_h2::{Browser, Http2ProxyConnection},
+        connect_http_proxy,
+    },
     hysteria::{HysteriaClientConfig, connect_hysteria, connect_hysteria_udp},
     masque::{MasqueClientTunnel, MasqueError, MasqueXmuxPool, XmuxLease, XmuxSelection},
     shadowsocks::{
@@ -70,9 +74,10 @@ use xrustcore_proxy::{
 use xrustcore_router::{HealthSnapshot, OutboundHealth, RouteContext, RouteResult, Router};
 use xrustcore_session::{Content, Inbound, Outbound as SessionOutbound};
 use xrustcore_transport::{
-    DialContext, DialerProxy, MemoryStreamConfig, ProxyDatagram, StreamAddr, TransportError,
-    TransportRegistry, TransportSettings, finalmask::PacketIo,
+    DialContext, DialerProxy, MemoryStreamConfig, ProxyDatagram, SecurityType, StreamAddr,
+    TransportError, TransportRegistry, TransportSettings, finalmask::PacketIo,
 };
+use xrustcore_util::browser::{HeaderVariant, try_default_headers};
 
 use crate::{
     RuntimeError,
@@ -156,7 +161,7 @@ pub(crate) enum OutboundHandler {
 
 pub(crate) enum ProxyClient {
     Socks(Socks5ClientConfig),
-    Http(HttpProxyClientConfig),
+    Http(Box<HttpOutbound>),
 }
 
 pub(crate) struct ProxyOutbound {
@@ -168,32 +173,236 @@ pub(crate) struct ProxyOutbound {
 }
 
 impl ProxyOutbound {
+    async fn dial(&self, connector: &RoutedConnector) -> Result<BoxStream, ProxyError> {
+        connector
+            .connect_stream(self.stream.clone(), self.server.clone(), self.strategy)
+            .await
+    }
+
     async fn connect(
         &self,
         connector: &RoutedConnector,
         target: Destination,
-    ) -> Result<BoxStream, ProxyError> {
-        let stream = connector
-            .connect_stream(self.stream.clone(), self.server.clone(), self.strategy)
-            .await?;
+        first_payload: &[u8],
+    ) -> Result<(BoxStream, usize), ProxyError> {
         match &self.client {
-            ProxyClient::Socks(client) => connect_socks5(stream, client, target).await,
-            ProxyClient::Http(client) => {
-                if self.stream.protocol_name == "raw"
-                    && stream.tls_info().is_some_and(|tls| tls.alpn == Some(b"h2"))
-                {
-                    return Err(ProxyError::Unsupported("HTTP/2 CONNECT outbound"));
+            ProxyClient::Socks(client) => Ok((
+                connect_socks5(self.dial(connector).await?, client, target).await?,
+                0,
+            )),
+            ProxyClient::Http(http) => {
+                tokio::select! {
+                    biased;
+                    () = http.closed.cancelled() => Err(io::Error::from(io::ErrorKind::Interrupted).into()),
+                    () = connector.cancel.cancelled() => Err(io::Error::from(io::ErrorKind::Interrupted).into()),
+                    result = http.connect(self, connector, target, first_payload) => result,
                 }
-                let peer = stream.peer_addr().ok().flatten();
-                let local = stream.local_addr().ok().flatten();
-                Ok(Box::new(ProxyOutboundStream {
-                    inner: connect_http_proxy(stream, client, target).await?,
-                    peer,
-                    local,
-                }))
             }
         }
     }
+
+    pub(crate) fn close(&self) {
+        if let ProxyClient::Http(http) = &self.client {
+            http.closed.cancel();
+        }
+    }
+}
+
+pub(crate) struct HttpOutbound {
+    client: HttpProxyClientConfig,
+    browser: Browser,
+    cached: Mutex<Option<Arc<ProxyOutboundStream<Http2ProxyConnection>>>>,
+    closed: CancellationToken,
+}
+
+impl Drop for HttpOutbound {
+    fn drop(&mut self) {
+        self.closed.cancel();
+    }
+}
+
+impl HttpOutbound {
+    pub(crate) fn new(client: HttpProxyClientConfig, browser: Browser) -> Self {
+        Self {
+            client,
+            browser,
+            cached: Mutex::new(None),
+            closed: CancellationToken::new(),
+        }
+    }
+
+    async fn connect(
+        &self,
+        outbound: &ProxyOutbound,
+        connector: &RoutedConnector,
+        target: Destination,
+        first_payload: &[u8],
+    ) -> Result<(BoxStream, usize), ProxyError> {
+        if target.network != Network::Tcp {
+            return Err(ProxyError::Unsupported("HTTP proxy non-TCP destination"));
+        }
+        let mut client = self.client.clone();
+        let source = connector.inbound.source.as_ref();
+        client.headers = expand_http_headers(&client.headers, source, &target)?;
+        if !client.headers.contains("user-agent") {
+            client
+                .headers
+                .set("User-Agent", self.browser.user_agent_alias());
+        }
+        try_default_headers(&mut client.headers, HeaderVariant::Nav);
+
+        let raw_tls = outbound.stream.protocol_name == "raw"
+            && outbound.stream.security_type == SecurityType::Tls;
+        if !raw_tls {
+            return Self::connect_http1(outbound.dial(connector).await?, client, target).await;
+        }
+
+        // Coalesce cold TLS dials, but never hold the cache lock while waiting
+        // for a CONNECT response on a shared carrier.
+        let mut retry = true;
+        loop {
+            let (carrier, request, reused) = {
+                let mut cached = self.cached.lock().await;
+                if let Some(carrier) = cached.as_ref().filter(|c| c.inner.accepts_requests()) {
+                    (carrier.clone(), carrier.inner.request(), true)
+                } else {
+                    let stream = outbound.dial(connector).await?;
+                    match stream.tls_info().and_then(|tls| tls.alpn) {
+                        None | Some(b"http/1.1") => {
+                            drop(cached);
+                            return Self::connect_http1(stream, client, target).await;
+                        }
+                        Some(b"h2") => {}
+                        Some(_) => {
+                            return Err(ProxyError::Unsupported("HTTP proxy negotiated ALPN"));
+                        }
+                    }
+                    let peer = stream.peer_addr().ok().flatten();
+                    let local = stream.local_addr().ok().flatten();
+                    let inner = Http2ProxyConnection::handshake(
+                        stream,
+                        self.browser,
+                        client.timeout,
+                        self.closed.clone().cancelled_owned(),
+                    )
+                    .await?;
+                    let carrier = Arc::new(ProxyOutboundStream { inner, peer, local });
+                    let request = carrier.inner.request();
+                    *cached = Some(carrier.clone());
+                    (carrier, request, false)
+                }
+            };
+            match request.connect(&client, &target, first_payload).await {
+                Ok(inner) => {
+                    return Ok((
+                        Box::new(ProxyOutboundStream {
+                            inner,
+                            peer: carrier.peer.clone(),
+                            local: carrier.local.clone(),
+                        }),
+                        first_payload.len(),
+                    ));
+                }
+                // A cached socket can close between the readiness check and
+                // the stream open. Retry once without replaying payload.
+                Err(ProxyError::Http2(error))
+                    if retry
+                        && reused
+                        && first_payload.is_empty()
+                        && (error.is_io() || error.is_go_away()) =>
+                {
+                    retry = false;
+                    let mut cached = self.cached.lock().await;
+                    if cached.as_ref().is_some_and(|c| Arc::ptr_eq(c, &carrier)) {
+                        *cached = None;
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    async fn connect_http1(
+        stream: BoxStream,
+        mut client: HttpProxyClientConfig,
+        target: Destination,
+    ) -> Result<(BoxStream, usize), ProxyError> {
+        match client.headers.get("user-agent") {
+            None => client.headers.set("User-Agent", "Go-http-client/1.1"),
+            Some("") => client.headers.remove("User-Agent"),
+            Some(_) => {}
+        }
+        let peer = stream.peer_addr().ok().flatten();
+        let local = stream.local_addr().ok().flatten();
+        Ok((
+            Box::new(ProxyOutboundStream {
+                inner: connect_http_proxy(stream, &client, target).await?,
+                peer,
+                local,
+            }),
+            0,
+        ))
+    }
+}
+
+fn expand_http_headers(
+    headers: &Headers,
+    source: Option<&Destination>,
+    target: &Destination,
+) -> Result<Headers, ProxyError> {
+    let placeholder = Destination {
+        network: Network::Tcp,
+        address: Address::Ipv4(std::net::Ipv4Addr::UNSPECIFIED),
+        port: Port::default(),
+    };
+    let source = source.unwrap_or(&placeholder);
+    let mut expanded = Headers::new();
+    for header in headers.entries() {
+        let mut value = String::new();
+        let mut tail = header.value.as_str();
+        while let Some((literal, action)) = tail.split_once("{{") {
+            let (action, rest) = action.split_once("}}").ok_or(ProxyError::InvalidMessage(
+                "unclosed HTTP proxy header template",
+            ))?;
+            value.push_str(literal);
+            let action = action
+                .trim()
+                .strip_prefix('.')
+                .ok_or(ProxyError::InvalidMessage(
+                    "unsupported HTTP proxy header template",
+                ))?;
+            let (field, property) = action.split_once('.').unwrap_or((action, ""));
+            let destination = match field {
+                "Source" => source,
+                "Target" => target,
+                _ => {
+                    return Err(ProxyError::InvalidMessage(
+                        "unsupported HTTP proxy header template",
+                    ));
+                }
+            };
+            let field = match property {
+                "" | "String" => destination.to_string(),
+                "Address" => destination.address.to_string(),
+                "Port" => destination.port.to_string(),
+                "Network" => destination.network.to_string().to_ascii_uppercase(),
+                "NetAddr" if destination.network == Network::Unix => {
+                    destination.address.to_string()
+                }
+                "NetAddr" => format!("{}:{}", destination.address, destination.port),
+                _ => {
+                    return Err(ProxyError::InvalidMessage(
+                        "unsupported HTTP proxy header template",
+                    ));
+                }
+            };
+            value.push_str(&field);
+            tail = rest;
+        }
+        value.push_str(tail);
+        expanded.set(header.name.clone(), value);
+    }
+    Ok(expanded)
 }
 
 pub(crate) struct TrojanOutbound {
@@ -1833,6 +2042,7 @@ impl Dispatcher {
                 }
                 OutboundHandler::WireGuard(client) => client.shutdown().await,
                 OutboundHandler::Masque(masque) => masque.shutdown().await,
+                OutboundHandler::Proxy(proxy) => proxy.close(),
                 _ => {}
             }
         }
@@ -2667,21 +2877,34 @@ impl RoutedConnector {
                 self.log(original, outbound, AccessStatus::Accepted, None);
                 shadowsocks.connect(self, target).await?
             }
-            OutboundHandler::Proxy(proxy) => match proxy.connect(self, target).await {
-                Ok(stream) => {
-                    self.log(original, outbound, AccessStatus::Accepted, None);
-                    stream
+            OutboundHandler::Proxy(proxy) => {
+                // Forward data already read by sniffing or the inbound head
+                // parser. Waiting for new data here could delay server-first
+                // protocols and SOCKS clients still awaiting their reply.
+                let first_payload = payload.as_ref().map_or(&[][..], |p| p.prefix.as_slice());
+                match proxy.connect(self, target, first_payload).await {
+                    Ok((stream, sent)) => {
+                        if let Some(payload) = payload.filter(|_| sent != 0) {
+                            outbound.traffic.written(sent);
+                            if let Some(user) = self.user.get() {
+                                user.traffic.written(sent);
+                            }
+                            payload.prefix.clear();
+                        }
+                        self.log(original, outbound, AccessStatus::Accepted, None);
+                        stream
+                    }
+                    Err(error) => {
+                        self.log(
+                            original,
+                            outbound,
+                            AccessStatus::Rejected,
+                            Some(&error.to_string()),
+                        );
+                        return Err(error);
+                    }
                 }
-                Err(error) => {
-                    self.log(
-                        original,
-                        outbound,
-                        AccessStatus::Rejected,
-                        Some(&error.to_string()),
-                    );
-                    return Err(error);
-                }
-            },
+            }
         };
         Ok(outbound.traffic.wrap(result))
     }

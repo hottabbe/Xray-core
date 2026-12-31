@@ -793,6 +793,9 @@ impl HandlerBackend for Handlers {
                 if let OutboundHandler::WireGuard(client) = &outbound.handler {
                     client.shutdown().await;
                 }
+                if let OutboundHandler::Proxy(proxy) = &outbound.handler {
+                    proxy.close();
+                }
             }
             Ok(())
         })

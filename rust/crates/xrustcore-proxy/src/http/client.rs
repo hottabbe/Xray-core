@@ -26,8 +26,8 @@ use xrustcore_proto::{
 use xrustcore_transport::PrefixedStream;
 
 use super::{
-    BasicAuth, Headers, HttpError, HttpRequest, HttpResponse, HttpVersion, MAX_HEADER_BYTES,
-    MAX_STATUS_LINE_LEN, decode_response, encode_request,
+    BasicAuth, Headers, HttpError, HttpRequest, HttpVersion, MAX_HEADER_BYTES, MAX_STATUS_LINE_LEN,
+    decode_response, encode_request,
     headers::{is_field_value, is_token},
 };
 use crate::{DEFAULT_HANDSHAKE_TIMEOUT, ProxyError, timed};
@@ -280,9 +280,8 @@ impl HttpProxyError {
         }
     }
 
-    fn from_response(response: &HttpResponse) -> Self {
-        let reason = response.reason.clone();
-        match response.status {
+    pub(super) fn from_status(status: u16, reason: String) -> Self {
+        match status {
             407 => Self::ProxyAuthenticationRequired { reason },
             403 => Self::Forbidden { reason },
             502 => Self::BadGateway { reason },
@@ -378,7 +377,7 @@ where
             }
         };
         if response.status != 200 {
-            return Err(HttpProxyError::from_response(&response).into());
+            return Err(HttpProxyError::from_status(response.status, response.reason).into());
         }
         Ok(head.split_off(consumed))
     })
