@@ -804,8 +804,24 @@ async fn drive_mock_go_interop_both_directions() {
     .unwrap();
 }
 
-#[tokio::test]
-async fn encrypted_vless_xdrive_template_uses_h3_storage() {
+#[test]
+fn encrypted_vless_xdrive_template_uses_h3_storage() {
+    std::thread::Builder::new()
+        .name("xdrive-h3-storage".into())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(encrypted_vless_xdrive_template_uses_h3_storage_inner());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn encrypted_vless_xdrive_template_uses_h3_storage_inner() {
     timeout(Duration::from_secs(25), async {
         let pair = identity();
         #[allow(deprecated, reason = "The XDrive TLS client uses the classical ring provider")]
