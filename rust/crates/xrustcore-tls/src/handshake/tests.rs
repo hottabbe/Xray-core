@@ -8,6 +8,64 @@ fn keys(suite: CipherSuite) -> Handshake {
     Handshake::new(suite, &[0x42; 64], &CLIENT[5..], SERVER).unwrap()
 }
 
+#[tokio::test]
+async fn reality_client_completes_classical_x25519_transcript() -> Result<()> {
+    let server = RealityServer::new(crate::RealityServerConfig::new(
+        "entry.test:443".into(),
+        vec!["entry.test".into()],
+        [11; 32],
+        vec![[1; 8]],
+    ))?;
+    let mut config =
+        RealityClientConfig::new("entry.test".into(), server.config.public_key(), [1; 8]);
+    for name in ["ios", "edge", "qq"] {
+        config.fingerprint = name.into();
+        let params = ClientHelloParams::new(config.spec()?, &config.server_name)?;
+        let sealed = config.seal(params, 1_700_000_000)?;
+        let hello = parse_client_hello(&sealed.raw)?;
+
+        // Model a server that accepts a standalone share. Use the sealed
+        // auth key for the leaf, but derive the TLS secrets independently.
+        let (suite, group) = messages::select(&hello, &server.options)?;
+        assert_eq!(group, X25519);
+        let share = server_key_share(group, hello.key_share(group).unwrap())?;
+        let sh = messages::server_hello(&hello, suite, group, &share.data)?;
+        let mut peer = Handshake::new(suite, &share.secret, hello.raw, &sh)?;
+        let der = server
+            .identity
+            .certificate(&sealed.auth_key, hello.raw, &sh)?;
+        let established =
+            crate::retry::client(&mut tokio::io::empty(), &hello, sealed.keys, sh).await?;
+        let mut client = established.hs;
+        let leaf =
+            config.verify_certificate(&sealed.auth_key, hello.raw, &established.proof_sh, &der)?;
+        for msg in [
+            messages::encrypted_extensions(true, None, None)?,
+            messages::certificate(&der)?,
+        ] {
+            peer.update(&msg);
+            client.update(&msg);
+        }
+        let sig = server
+            .identity
+            .sign_certificate_verify(peer.hash().as_ref())?;
+        leaf.verify_certificate_verify(client.hash().as_ref(), &sig)?;
+        let cv = messages::certificate_verify(&sig)?;
+        peer.update(&cv);
+        client.update(&cv);
+        let fin = finished(&peer.server, &peer)?;
+        verify_finished(&client.server, &client, &fin)?;
+        peer.update(&fin);
+        client.update(&fin);
+        let reply = client_reply(&mut client, false, None)?;
+        let fin = Flight::default()
+            .read(&mut reply.as_slice(), Some(&mut peer.client), FINISHED)
+            .await?;
+        verify_finished(&peer.client, &peer, &fin)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn alps_response_matches_the_offered_codepoint_and_alpn() {
     let offer = parse_client_hello(CLIENT).unwrap();

@@ -482,6 +482,27 @@ async fn fallback_auth_failures_and_shutdown_do_not_deliver_proxy_streams() {
 }
 
 #[tokio::test]
+async fn reality_classical_x25519_outbounds_start() {
+    let dest = listener().await.local_addr().unwrap();
+    let (_, mut client) = pair("raw", dest, false);
+    for fp in [
+        "ios",
+        "helloios_auto",
+        "helloios_14",
+        "edge",
+        "helloedge_auto",
+        "helloedge_85",
+        "qq",
+        "helloqq_auto",
+        "helloqq_11_1",
+    ] {
+        client["realitySettings"]["fingerprint"] = json!(fp);
+        let (instance, _) = local(tunnel(dest, client.clone())).await;
+        instance.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn reality_policy_and_listener_rollback() {
     let dest = Target::start().await;
     let (server, client) = pair("raw", dest.addr, false);
@@ -499,7 +520,8 @@ async fn reality_policy_and_listener_rollback() {
         );
     }
     for (field, value) in [
-        ("fingerprint", json!("ios")),
+        ("fingerprint", json!("android")),
+        ("fingerprint", json!("360")),
         ("publicKey", json!(BASE64URL_NOPAD.encode(&[0; 32]))),
     ] {
         let mut bad = client.clone();

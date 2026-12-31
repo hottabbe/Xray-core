@@ -35,7 +35,9 @@ impl RealityClientConfig {
     pub fn spec(&self) -> Result<ClientHelloSpec> {
         let spec = ClientHelloSpec::from_fingerprint(&self.fingerprint)?;
         if !spec.supports_reality() {
-            return Err(Error::RealityOffer);
+            return Err(Error::Config(
+                "REALITY client requires TLS 1.3 with X25519 or X25519MLKEM768",
+            ));
         }
         sni(&self.server_name)?;
         if self

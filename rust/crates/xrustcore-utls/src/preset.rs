@@ -3,7 +3,7 @@
 
 use std::sync::OnceLock;
 
-use crate::{Error, Result, index};
+use crate::{Error, P256, Result, X25519, X25519_MLKEM768, index};
 use ClientHelloSpec::*;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -83,8 +83,22 @@ impl ClientHelloSpec {
         })
     }
 
+    /// Xray's REALITY client can authenticate with either X25519 component.
+    /// Current REALITY servers have a stricter admission policy.
     pub fn supports_reality(self) -> bool {
-        MODERN.contains(&self)
+        let shares = self.key_share_groups();
+        shares.contains(&X25519) || shares.contains(&X25519_MLKEM768)
+    }
+
+    /// Initial TLS 1.3 key shares, excluding GREASE. `supported_groups` also
+    /// lists curves without a share, even for some TLS 1.2-only presets.
+    pub(crate) fn key_share_groups(self) -> &'static [u16] {
+        match self {
+            Chrome131 | Chrome133 | Chrome155 | Safari26_3 => &[X25519_MLKEM768, X25519],
+            Firefox148 => &[X25519_MLKEM768, X25519, P256],
+            Ios14 | Edge85 | Qq11_1 => &[X25519],
+            Android11OkHttp | Browser360_7_5 => &[],
+        }
     }
 
     pub(crate) fn shuffled(self) -> bool {

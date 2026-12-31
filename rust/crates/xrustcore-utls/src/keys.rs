@@ -147,8 +147,9 @@ impl ClientKeys {
         } else {
             StaticSecret::from(classical)
         };
-        let (p256, p256_public) = match (spec, p256_public) {
-            (ClientHelloSpec::Firefox148, None) => {
+        let shares = spec.key_share_groups();
+        let (p256, p256_public) = match (shares.contains(&P256), p256_public) {
+            (true, None) => {
                 let key = generate_ec(P256)?;
                 let public = key.compute_public_key().map_err(|_| Error::Crypto)?;
                 (
@@ -156,14 +157,14 @@ impl ClientKeys {
                     Some(public.as_ref().try_into().map_err(|_| Error::Crypto)?),
                 )
             }
-            (ClientHelloSpec::Firefox148, Some(point)) if point[0] == 4 => (None, Some(point)),
+            (true, Some(point)) if point[0] == 4 => (None, Some(point)),
             (_, Some(_)) => return Err(Error::KeyShare),
             (_, None) => (None, None),
         };
         Ok(Self {
             spec: Some(spec),
-            classical: spec.extensions().contains(&51).then_some(classical),
-            hybrid: spec.supports_reality().then(|| {
+            classical: shares.contains(&X25519).then_some(classical),
+            hybrid: shares.contains(&X25519_MLKEM768).then(|| {
                 Box::new(Hybrid {
                     x: hybrid,
                     kem: DecapsulationKey768::from_seed((*kem).into()),

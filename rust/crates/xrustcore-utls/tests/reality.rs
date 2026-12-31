@@ -55,6 +55,52 @@ fn go_seal_rust_open_and_exact_rust_seal() {
 }
 
 #[test]
+fn classical_profiles_match_sealed_go_records_but_fail_current_server_policy() {
+    let (mut client, server) = configs();
+    // Same Go seal and synthetic inputs as go_sealed(), with each profile's
+    // complete uTLS record as associated data (zero SID, no record header).
+    for (name, spec, record, sid) in [
+        (
+            "ios",
+            Ios14,
+            include_bytes!("go/ios14.bin").as_slice(),
+            "3f3f878b991b0ce6351ed830a47ef938f93fd43a4c1acd5b8c0d134c691b4197",
+        ),
+        (
+            "edge",
+            Edge85,
+            include_bytes!("go/edge85.bin").as_slice(),
+            "3f3f878b991b0ce6351ed830a47ef938601290ac8b8b6c23cba7ff066a8d0134",
+        ),
+        (
+            "qq",
+            Qq11_1,
+            include_bytes!("go/qq.bin").as_slice(),
+            "3f3f878b991b0ce6351ed830a47ef938f2e90933d0584f64324c2bd3eb47a3b2",
+        ),
+    ] {
+        client.fingerprint = name.into();
+        assert_eq!(client.spec(), Ok(spec));
+        let sealed = client.seal(params(spec), 1_700_000_000).unwrap();
+        let mut expected = record[5..].to_vec();
+        expected[39..71].copy_from_slice(&hex::<32>(sid));
+        assert_eq!(sealed.raw, expected, "{name}");
+        let hello = parse_client_hello(&sealed.raw).unwrap();
+        assert!(hello.supported_versions.contains(&0x0304));
+        let [grease, x] = hello.key_shares.as_slice() else {
+            panic!("expected GREASE and X25519 for {name}");
+        };
+        assert_eq!(grease.group & 0x0f0f, 0x0a0a);
+        assert_eq!(grease.data, [0]);
+        assert_eq!((x.group, x.data.len()), (X25519, 32));
+        assert_eq!(
+            server.open(&sealed.raw, NOW).err(),
+            Some(Error::RealityOffer)
+        );
+    }
+}
+
+#[test]
 fn modern_profiles_with_and_without_separate_x25519() {
     let (mut client, server) = configs();
     client.server_name.clear(); // use destination
@@ -192,16 +238,18 @@ fn config_validation_fails_closed() {
     let (mut client, mut server) = configs();
     client.validate().unwrap();
     server.validate().unwrap();
-    for fp in [
-        "unsafe",
-        "HelloGolang",
-        "ios",
-        "edge",
-        "android",
-        "qq",
-        "360",
-        "invented",
-    ] {
+    for &fp in SUPPORTED_FINGERPRINTS {
+        client.fingerprint = fp.into();
+        let spec = ClientHelloSpec::from_fingerprint(fp).unwrap();
+        if matches!(spec, Android11OkHttp | Browser360_7_5) {
+            assert!(client.spec().is_err(), "{fp}");
+            assert!(client.validate().is_err(), "{fp}");
+        } else {
+            assert_eq!(client.spec(), Ok(spec), "{fp}");
+            client.validate().unwrap();
+        }
+    }
+    for fp in ["unsafe", "HelloGolang", "invented"] {
         client.fingerprint = fp.into();
         assert!(client.validate().is_err());
     }
