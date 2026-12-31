@@ -4,6 +4,7 @@ pub mod client;
 mod doh;
 mod doq;
 pub mod fakedns;
+mod routes;
 mod tcp_pool;
 mod tls;
 mod upstream;
@@ -16,6 +17,7 @@ use xrustcore_net::SocketError;
 
 pub use client::{DnsClient, DnsClientConfig, DomainStrategy, HostMapping, HostValue, NameServer};
 pub use fakedns::{FakeDnsEngine, FakeDnsError, FakeDnsHolder, FakeDnsPool, FakeDnsPoolConfig};
+pub use routes::check_routes;
 pub use tcp_pool::TcpPoolConfig;
 pub use upstream::{DnsDatagram, DnsStream, UpstreamDispatcher};
 use wire::RCode;

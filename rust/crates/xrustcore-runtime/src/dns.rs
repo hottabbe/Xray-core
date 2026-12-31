@@ -1,5 +1,6 @@
 use std::{
     io,
+    net::IpAddr,
     sync::{Arc, OnceLock, Weak},
     time::Duration,
 };
@@ -122,10 +123,11 @@ pub(crate) fn build(
     fake_dns: Option<&Arc<FakeDnsHolder>>,
     dispatcher: Arc<DnsDispatch>,
 ) -> SettingsResult<DnsClient> {
-    if !config.script.is_empty() || !config.client_ip.is_empty() {
-        return Err("unsupported DNS script or EDNS client subnet".into());
+    let global_client_ip = parse_client_ip(&config.client_ip)?;
+    let (strategy, use_system_routes) = query_strategy(config.query_strategy)?;
+    if !config.script.is_empty() {
+        return Err("unsupported DNS script".into());
     }
-    let strategy = query_strategy(config.query_strategy)?;
     let default_tag = if config.tag.is_empty() {
         format!("xray.system.{}", xrustcore_util::Uuid::new_v4()?)
     } else {
@@ -136,7 +138,7 @@ pub(crate) fn build(
         .into_iter()
         .enumerate()
         .map(|(index, server)| {
-            nameserver(server, geo, fake_dns, &default_tag)
+            nameserver(server, geo, fake_dns, &default_tag, global_client_ip)
                 .map_err(|error| format!("nameserver #{index}: {error}"))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -169,6 +171,7 @@ pub(crate) fn build(
             name_servers,
             host_mappings,
             strategy,
+            use_system_routes,
             disable_cache: config.disable_cache,
             disable_fallback: config.disable_fallback,
             disable_fallback_if_match: config.disable_fallback_if_match,
@@ -180,13 +183,30 @@ pub(crate) fn build(
     )?)
 }
 
-fn query_strategy(value: i32) -> SettingsResult<DomainStrategy> {
+fn query_strategy(value: i32) -> SettingsResult<(DomainStrategy, bool)> {
     Ok(match dns::QueryStrategy::try_from(value)? {
-        dns::QueryStrategy::UseIp => DomainStrategy::UseIP,
-        dns::QueryStrategy::UseIp4 => DomainStrategy::UseIPv4,
-        dns::QueryStrategy::UseIp6 => DomainStrategy::UseIPv6,
-        dns::QueryStrategy::UseSys => return Err("unsupported DNS UseSystem query strategy".into()),
+        dns::QueryStrategy::UseIp => (DomainStrategy::UseIP, false),
+        dns::QueryStrategy::UseIp4 => (DomainStrategy::UseIPv4, false),
+        dns::QueryStrategy::UseIp6 => (DomainStrategy::UseIPv6, false),
+        dns::QueryStrategy::UseSys => (DomainStrategy::UseIP, true),
     })
+}
+
+fn parse_client_ip(bytes: &[u8]) -> SettingsResult<Option<IpAddr>> {
+    match bytes.len() {
+        0 => Ok(None),
+        4 => {
+            let mut octets = [0; 4];
+            octets.copy_from_slice(bytes);
+            Ok(Some(IpAddr::from(octets)))
+        }
+        16 => {
+            let mut octets = [0; 16];
+            octets.copy_from_slice(bytes);
+            Ok(Some(IpAddr::from(octets)))
+        }
+        len => Err(format!("unexpected client IP length {len}").into()),
+    }
 }
 
 fn nameserver(
@@ -194,10 +214,9 @@ fn nameserver(
     geo: &mut GeoAssets<'_>,
     fake_dns: Option<&Arc<FakeDnsHolder>>,
     default_tag: &str,
+    global_client_ip: Option<IpAddr>,
 ) -> SettingsResult<NameServer> {
-    if !config.client_ip.is_empty() {
-        return Err("unsupported DNS EDNS client subnet".into());
-    }
+    let client_ip = parse_client_ip(&config.client_ip)?.or(global_client_ip);
     let endpoint = config.address.ok_or("missing DNS endpoint")?;
     let address = endpoint
         .address
@@ -247,7 +266,10 @@ fn nameserver(
         server.timeout = Duration::from_millis(config.timeout_ms);
     }
     server.retries = 0;
-    server.strategy = query_strategy(config.query_strategy)?;
+    let (strategy, use_system_routes) = query_strategy(config.query_strategy)?;
+    server.strategy = strategy;
+    server.use_system_routes = use_system_routes;
+    server.client_ip = client_ip;
     server.skip_fallback = config.skip_fallback;
     server.final_query = config.final_query;
     server.disable_cache = config.disable_cache;

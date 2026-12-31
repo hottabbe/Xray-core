@@ -1,9 +1,9 @@
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use xrustcore_dns::DnsError;
 use xrustcore_dns::wire::{
     Header, MAX_MESSAGE_SIZE, Message, Name, OptOption, RCode, Record, RecordClass, RecordData,
-    RecordType,
+    RecordType, edns_client_subnet,
 };
 
 const QUERY: &[u8] = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\
@@ -165,6 +165,52 @@ fn invalid_record_lengths_cannot_use_bytes_from_the_next_record() {
         message.to_bytes(),
         Err(DnsError::InvalidRecordData)
     ));
+}
+
+#[test]
+fn edns_client_subnet_options_match_go() {
+    let ipv4: IpAddr = "203.0.113.77".parse().unwrap();
+    let ipv4_opt = edns_client_subnet(ipv4);
+    assert_eq!(ipv4_opt.name, Name::new(".").unwrap());
+    assert_eq!(ipv4_opt.class, RecordClass(1350));
+    assert_eq!(ipv4_opt.ttl, 0xe000_8000);
+    assert_ne!(ipv4_opt.ttl & 0x8000, 0, "DNSSEC OK bit");
+    assert_eq!(
+        ipv4_opt.data,
+        RecordData::Opt(vec![OptOption {
+            code: 8,
+            data: vec![0x00, 0x01, 24, 0, 0xcb, 0x00, 0x71],
+        }])
+    );
+
+    let ipv6: IpAddr = "2001:db8::1".parse().unwrap();
+    let ipv6_opt = edns_client_subnet(ipv6);
+    assert_eq!(ipv6_opt.name, Name::new(".").unwrap());
+    assert_eq!(ipv6_opt.class, RecordClass(1350));
+    assert_eq!(ipv6_opt.ttl, 0xe000_8000);
+    assert_eq!(
+        ipv6_opt.data,
+        RecordData::Opt(vec![OptOption {
+            code: 8,
+            data: vec![
+                0x00, 0x02, 96, 0, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        }])
+    );
+
+    // A plain query carries no OPT record; ECS is only added when configured.
+    let mut plain = Message::query("example.test", RecordType::A).unwrap();
+    assert!(plain.additionals.is_empty());
+    let plain_bytes = plain.to_bytes().unwrap();
+    assert!(Message::parse(&plain_bytes).unwrap().additionals.is_empty());
+
+    plain.header.id = 0x1234;
+    plain.additionals.push(ipv4_opt);
+    let bytes = plain.to_bytes().unwrap();
+    let parsed = Message::parse(&bytes).unwrap();
+    assert_eq!(parsed, plain);
+    assert_eq!(parsed.additionals.len(), 1);
+    assert_eq!(parsed.additionals[0].class, RecordClass(1350));
 }
 
 #[test]

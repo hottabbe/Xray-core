@@ -1,7 +1,7 @@
 //! DNS wire format (RFC 1035), with EDNS OPT and opaque HTTPS data.
 
 use std::fmt;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::{self, FromStr};
 
 use crate::DnsError;
@@ -292,6 +292,41 @@ impl Message {
             writer.record(record)?;
         }
         Ok(writer.0)
+    }
+}
+
+/// Builds the additional EDNS0 OPT record with an EDNS Client Subnet option
+/// (RFC 7871), matching Go Xray's `genEDNS0Options` and
+/// `ResourceHeader.SetEDNS0(1350, 0xfe00, true)`.
+pub fn edns_client_subnet(client_ip: IpAddr) -> Record {
+    const EDNS0_CLIENT_SUBNET: u16 = 8;
+    const EDNS0_UDP_PAYLOAD_SIZE: u16 = 1350;
+    // SetEDNS0(1350, 0xfe00, true): ((0xfe00 >> 4) << 24) | DNSSEC OK.
+    const EDNS0_TTL: u32 = 0xe000_8000;
+
+    let mut data = Vec::with_capacity(16);
+    match client_ip {
+        IpAddr::V4(ip) => {
+            data.extend_from_slice(&1u16.to_be_bytes());
+            data.push(24);
+            data.push(0);
+            data.extend_from_slice(&ip.octets()[..3]);
+        }
+        IpAddr::V6(ip) => {
+            data.extend_from_slice(&2u16.to_be_bytes());
+            data.push(96);
+            data.push(0);
+            data.extend_from_slice(&ip.octets()[..12]);
+        }
+    }
+    Record {
+        name: Name(String::from(".")),
+        class: RecordClass(EDNS0_UDP_PAYLOAD_SIZE),
+        ttl: EDNS0_TTL,
+        data: RecordData::Opt(vec![OptOption {
+            code: EDNS0_CLIENT_SUBNET,
+            data,
+        }]),
     }
 }
 

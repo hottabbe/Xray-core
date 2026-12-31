@@ -18,9 +18,11 @@ use xrustcore_util::fill_random;
 
 use crate::doh::{DohClient, DohUrl};
 use crate::doq::QuicClient;
+use crate::routes::{check_routes, family_allowed};
 use crate::tls::TlsContext;
 use crate::wire::{
-    MAX_MESSAGE_SIZE, Message, Name, RCode, RecordClass, RecordData, RecordType, matching_header,
+    MAX_MESSAGE_SIZE, Message, Name, RCode, RecordClass, RecordData, RecordType,
+    edns_client_subnet, matching_header,
 };
 use crate::{
     DnsError, FakeDnsHolder, TcpPoolConfig,
@@ -79,6 +81,10 @@ pub struct NameServer {
     pub final_query: bool,
     pub domains: Vec<(Arc<GeoSiteMatcher>, bool)>,
     pub strategy: DomainStrategy,
+    /// EDNS Client Subnet address included in DNS queries when set.
+    pub client_ip: Option<IpAddr>,
+    /// Restrict address families to routes reported by [`check_routes`].
+    pub use_system_routes: bool,
     pub disable_cache: Option<bool>,
     pub expected_ips: Vec<(Arc<GeoIpMatcher>, bool)>,
     pub unexpected_ips: Vec<(Arc<GeoIpMatcher>, bool)>,
@@ -107,6 +113,8 @@ impl NameServer {
             final_query: false,
             domains: Vec::new(),
             strategy: DomainStrategy::default(),
+            client_ip: None,
+            use_system_routes: false,
             disable_cache: None,
             expected_ips: Vec::new(),
             unexpected_ips: Vec::new(),
@@ -358,6 +366,9 @@ impl NameServer {
         runtime: &ServerRuntime,
     ) -> Result<Message, DnsError> {
         let mut query = Message::query_name(name, qtype);
+        if let Some(client_ip) = self.client_ip {
+            query.additionals.push(edns_client_subnet(client_ip));
+        }
         if matches!(self.transport, Transport::Https(_) | Transport::Quic) {
             // RFC 8484 and RFC 9250 use a zero DNS ID for cacheability, as Go does.
             query.header.id = 0;
@@ -722,6 +733,8 @@ pub struct DnsClientConfig {
     /// Exact match, with case and a trailing dot normalized at construction.
     pub hosts: HashMap<String, Vec<IpAddr>>,
     pub strategy: DomainStrategy,
+    /// Restrict address families globally to routes reported by [`check_routes`].
+    pub use_system_routes: bool,
     /// Maximum cached (name, address type) pairs. Zero disables caching.
     pub cache_capacity: usize,
     pub host_mappings: Vec<HostMapping>,
@@ -756,6 +769,7 @@ impl Default for DnsClientConfig {
             name_servers: Vec::new(),
             hosts: HashMap::new(),
             strategy: DomainStrategy::default(),
+            use_system_routes: false,
             cache_capacity: 1024,
             host_mappings: Vec::new(),
             disable_fallback: false,
@@ -835,6 +849,7 @@ pub struct DnsClient {
     runtimes: Vec<ServerRuntime>,
     hosts: HashMap<Name, Vec<IpAddr>>,
     strategy: DomainStrategy,
+    use_system_routes: bool,
     cache: Mutex<HashMap<CacheKey, CachedAddresses>>,
     cache_capacity: usize,
     host_mappings: Vec<HostMapping>,
@@ -979,6 +994,7 @@ impl DnsClient {
             name_servers: config.name_servers,
             hosts,
             strategy: config.strategy,
+            use_system_routes: config.use_system_routes,
             cache: Mutex::new(HashMap::new()),
             cache_capacity: config.cache_capacity,
             host_mappings: config.host_mappings,
@@ -1055,6 +1071,12 @@ impl DnsClient {
         allows: impl Fn(IpAddr) -> bool + Copy,
         fake_enabled: bool,
     ) -> Result<CachedAddresses, DnsError> {
+        let routes = if self.use_system_routes {
+            check_routes()
+        } else {
+            (true, true)
+        };
+        let allows = move |ip: IpAddr| allows(ip) && family_allowed(ip, routes);
         if let Ok(ip) = name.parse::<IpAddr>() {
             return CachedAddresses::new(
                 vec![ip].into_iter().filter(|&ip| allows(ip)).collect(),
@@ -1217,7 +1239,12 @@ impl DnsClient {
         allows: impl Fn(IpAddr) -> bool,
     ) -> Result<CachedAddresses, DnsError> {
         let server = &self.name_servers[index];
-        let allows = |ip| allows(ip) && server.strategy.allows(ip);
+        let routes = if server.use_system_routes {
+            check_routes()
+        } else {
+            (true, true)
+        };
+        let allows = |ip| allows(ip) && server.strategy.allows(ip) && family_allowed(ip, routes);
         let mut records = if let Some(holder) = &server.fake_dns {
             let families = IpFamilies {
                 ipv4: allows(std::net::Ipv4Addr::UNSPECIFIED.into()),
