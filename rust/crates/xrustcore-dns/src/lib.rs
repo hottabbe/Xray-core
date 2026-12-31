@@ -3,6 +3,7 @@
 pub mod client;
 mod doh;
 mod doq;
+mod event;
 pub mod fakedns;
 mod routes;
 mod tcp_pool;
@@ -19,6 +20,7 @@ pub use client::{
     DnsClient, DnsClientConfig, DnsCore, DnsScript, DomainStrategy, HostMapping, HostValue,
     NameServer, lookup_system_records,
 };
+pub use event::{DnsEvent, DnsEventSink, DnsStatus};
 pub use fakedns::{FakeDnsEngine, FakeDnsError, FakeDnsHolder, FakeDnsPool, FakeDnsPoolConfig};
 pub use routes::check_routes;
 pub use tcp_pool::TcpPoolConfig;

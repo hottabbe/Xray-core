@@ -657,6 +657,7 @@ pub(crate) fn build(
             disable_fallback_if_match: config.disable_fallback_if_match,
             apply_server_selection: true,
             parallel_query: config.enable_parallel_query,
+            event_sink: logger.dns_event_sink(),
             ..DnsClientConfig::default()
         },
         dispatcher,

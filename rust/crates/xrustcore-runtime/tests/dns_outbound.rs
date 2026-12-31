@@ -363,6 +363,79 @@ async fn udp_hijack_uses_dns_app_cache_and_reports_failures() {
 }
 
 #[tokio::test]
+async fn dns_status_log_uses_masked_access_sink_without_recursive_upstream_logging() {
+    let upstream = MockUdp::start().await;
+    let directory = tempfile::tempdir().unwrap();
+    for (enabled, level, expected_records) in [
+        (true, "warning", 4),
+        (false, "warning", 0),
+        (true, "none", 0),
+    ] {
+        let access = directory.path().join(format!("{enabled}-{level}.log"));
+        let mut value = config(json!({}));
+        value["log"] = json!({
+            "access": access, "error": "none", "loglevel": level,
+            "dnsLog": enabled, "maskAddress": "half"
+        });
+        value["dns"] = json!({
+            "tag": "resolver", "servers": [format!("udp://{}", upstream.addr)],
+            "hosts": {"static.test": "192.0.2.9"}
+        });
+        value["routing"]["rules"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "inboundTag": ["resolver"], "outboundTag": "intercept"
+            }));
+        let (runtime, addr) = start(value).await;
+        let socket = udp_client(addr).await;
+        for (name, code) in [
+            ("answer.test", RCode::NO_ERROR),
+            ("answer.test", RCode::NO_ERROR),
+            ("missing.test", RCode::NX_DOMAIN),
+            ("missing.test", RCode::NX_DOMAIN),
+            ("static.test", RCode::NO_ERROR),
+        ] {
+            let reply = query_udp(&socket, &query(name, RecordType::A, 42), code).await;
+            assert_eq!(reply.answers.len(), usize::from(code == RCode::NO_ERROR));
+        }
+        runtime.close().await.unwrap();
+
+        let text = if level == "none" {
+            assert!(!access.exists());
+            String::new()
+        } else {
+            std::fs::read_to_string(access).unwrap()
+        };
+        let lines: Vec<_> = text
+            .lines()
+            .filter(|line| line.starts_with("UDP:"))
+            .collect();
+        assert_eq!(lines.len(), expected_records, "{text}");
+        if expected_records != 0 {
+            let prefix = format!("UDP:127.0.*.*:{}", upstream.addr.port());
+            let elapsed = lines[0]
+                .strip_prefix(&format!(
+                    "{prefix} got answer: answer.test. -> [192.0.*.*] "
+                ))
+                .unwrap_or_else(|| panic!("unexpected DNS log: {}", lines[0]));
+            assert!(elapsed.ends_with('s'), "{elapsed}");
+            assert_eq!(
+                lines[1],
+                format!("{prefix} cache HIT: answer.test. -> [192.0.*.*]")
+            );
+            assert!(lines[2].starts_with(&format!("{prefix} got answer: missing.test. -> [] ")));
+            assert!(lines[2].ends_with(" <rcode: 3>"));
+            assert_eq!(
+                lines[3],
+                format!("{prefix} cache HIT: missing.test. -> [] <rcode: 3>")
+            );
+        }
+    }
+    assert_eq!(upstream.seen.lock().unwrap().len(), 6);
+}
+
+#[tokio::test]
 async fn rule_order_drop_and_malformed_queries_keep_flows_open() {
     let (runtime, addr) = start(config(json!({"rules":[
         {"action":"return", "qType":"1,28", "domain":"full:Exact.Test.", "rCode":5},

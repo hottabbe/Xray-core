@@ -277,7 +277,7 @@ mod tests {
             .log(Level::Error, "at [2001:db8:1::1]:80\nretry")
             .unwrap();
         logger
-            .dns("resolver got answer: example.org -> [192.0.2.3]")
+            .dns("UDP:192.0.2.53:53 got answer: example.org. -> [192.0.2.3]")
             .unwrap();
         assert_eq!(
             access.text(),
@@ -286,7 +286,7 @@ mod tests {
         assert_eq!(error.text(), "[Error] at [2001:db8::/32]:80 retry\n");
         assert_eq!(
             dns.text(),
-            "resolver got answer: example.org -> [192.0.*.*]\n"
+            "UDP:192.0.*.*:53 got answer: example.org. -> [192.0.*.*]\n"
         );
     }
 

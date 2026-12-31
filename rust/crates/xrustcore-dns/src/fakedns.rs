@@ -288,7 +288,7 @@ fn mask_address(address: IpAddr, prefix_len: u8) -> IpAddr {
 }
 
 /// Address-family selection matching Go `GetFakeIPForDomain3(domain, ipv4, ipv6)`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct IpFamilies {
     pub ipv4: bool,
     pub ipv6: bool,

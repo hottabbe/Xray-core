@@ -15,8 +15,8 @@ use xrustcore_dns::wire::{
     Header, Message, Name, RCode, Record, RecordClass, RecordData, RecordType,
 };
 use xrustcore_dns::{
-    DnsClient, DnsClientConfig, DnsDatagram, DnsError, DnsStream, DomainStrategy, NameServer,
-    TcpPoolConfig, UpstreamDispatcher,
+    DnsClient, DnsClientConfig, DnsDatagram, DnsError, DnsEventSink, DnsStatus, DnsStream,
+    DomainStrategy, FakeDnsHolder, NameServer, TcpPoolConfig, UpstreamDispatcher,
 };
 use xrustcore_net::{Destination, Network, Port};
 
@@ -621,6 +621,7 @@ async fn cache_is_bounded_and_zero_ttl_is_not_cached() {
 struct MockUpstream(mpsc::UnboundedSender<MockRequest>);
 
 struct MockRequest {
+    tag: String,
     query: Message,
     reply: oneshot::Sender<Message>,
 }
@@ -631,9 +632,18 @@ impl MockRequest {
         response.answers[0].data = data;
         self.reply.send(response).unwrap();
     }
+
+    fn negative(self, code: RCode, answers: Vec<Record>, authorities: Vec<Record>) {
+        let mut response = response(self.query);
+        response.header.flags |= code.0;
+        response.answers = answers;
+        response.authorities = authorities;
+        self.reply.send(response).unwrap();
+    }
 }
 
 struct MockDatagram {
+    tag: String,
     requests: mpsc::UnboundedSender<MockRequest>,
     reply: Mutex<Option<oneshot::Receiver<Message>>>,
 }
@@ -644,7 +654,13 @@ impl DnsDatagram for MockDatagram {
         let query = Message::parse(bytes).unwrap();
         let (reply, receiver) = oneshot::channel();
         *self.reply.lock().await = Some(receiver);
-        self.requests.send(MockRequest { query, reply }).unwrap();
+        self.requests
+            .send(MockRequest {
+                tag: self.tag.clone(),
+                query,
+                reply,
+            })
+            .unwrap();
         Ok(())
     }
 
@@ -666,11 +682,313 @@ impl UpstreamDispatcher for MockUpstream {
         unreachable!("mock upstream only uses UDP")
     }
 
-    async fn udp(&self, _: &str, _: Destination) -> io::Result<Box<dyn DnsDatagram>> {
+    async fn udp(&self, tag: &str, _: Destination) -> io::Result<Box<dyn DnsDatagram>> {
         Ok(Box::new(MockDatagram {
+            tag: tag.to_owned(),
             requests: self.0.clone(),
             reply: Mutex::default(),
         }))
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn wire_negatives_cache_for_default_ttl_and_ignore_authority_soa() {
+    for code in [
+        RCode::NO_ERROR,
+        RCode::NX_DOMAIN,
+        RCode::SERV_FAIL,
+        RCode::REFUSED,
+    ] {
+        let (events, mut logs) = mpsc::channel(8);
+        let (client, mut requests) = stale_client(DnsClientConfig {
+            name_servers: vec![mock_server().with_tag("upstream".into())],
+            event_sink: Some(DnsEventSink::new(move |event| {
+                let _ = events.try_send(event);
+            })),
+            ..Default::default()
+        });
+        let name = Name::new("negative.test").unwrap();
+        let lookup = |domain| client.resolve_query(domain, true, false, false);
+        let (result, ()) = tokio::join!(lookup("Negative.test"), async {
+            let request = mock_request(&mut requests).await;
+            time::sleep(Duration::from_millis(23)).await;
+            request.negative(
+                code,
+                vec![],
+                vec![Record {
+                    name: Name::new("test").unwrap(),
+                    class: RecordClass::IN,
+                    ttl: 2,
+                    data: RecordData::Soa {
+                        mname: Name::new("ns.test").unwrap(),
+                        rname: Name::new("admin.test").unwrap(),
+                        serial: 1,
+                        refresh: 2,
+                        retry: 2,
+                        expire: 2,
+                        minimum: 1,
+                    },
+                }],
+            );
+        });
+        let expected = if code == RCode::NO_ERROR {
+            assert!(matches!(result, Err(DnsError::NoRecords)));
+            "empty response".to_owned()
+        } else {
+            assert!(matches!(result, Err(DnsError::ResponseCode(rcode)) if rcode == code));
+            format!("rcode: {}", code.0)
+        };
+        let event = logs.try_recv().unwrap();
+        assert_eq!(event.tag, "upstream");
+        assert_eq!(event.status, DnsStatus::Queried);
+        assert_eq!(event.elapsed, Duration::from_millis(23));
+        assert_eq!(
+            event.to_string(),
+            format!("UDP:127.0.0.1:53 got answer: Negative.test. -> [] 23ms <{expected}>")
+        );
+
+        time::advance(Duration::from_secs(299)).await;
+        assert!(lookup("negative.test.").await.is_err());
+        assert!(requests.try_recv().is_err());
+        assert_eq!(
+            logs.try_recv().unwrap().to_string(),
+            format!("UDP:127.0.0.1:53 cache HIT: negative.test. -> [] <{expected}>")
+        );
+
+        time::advance(Duration::from_secs(1)).await;
+        assert_eq!(
+            lookup_a_with_reply(&client, &name, &mut requests, IPV4, 60).await,
+            (vec![IPV4.into()], 60)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn negative_cache_uses_answer_ttl_and_respects_rfc_zero_and_high_bit() {
+    for ttl in [2, 0, 1 << 31, u32::MAX] {
+        let (client, mut requests) = stale_client(DnsClientConfig {
+            name_servers: vec![mock_server()],
+            serve_stale: ttl != 2,
+            ..Default::default()
+        });
+        let name = Name::new("negative.test").unwrap();
+        let lookup = || client.resolve_record(&name, RecordType::A);
+        let (negative, ()) = tokio::join!(lookup(), async {
+            let request = mock_request(&mut requests).await;
+            request.negative(
+                RCode::NX_DOMAIN,
+                vec![
+                    alias(&name, "target.test", ttl),
+                    alias(&name, "target.test", 20),
+                ],
+                vec![],
+            );
+        });
+        assert!(matches!(
+            negative,
+            Err(DnsError::ResponseCode(RCode::NX_DOMAIN))
+        ));
+        if ttl == 2 {
+            time::advance(Duration::from_secs(1)).await;
+            assert!(matches!(
+                lookup().await,
+                Err(DnsError::ResponseCode(RCode::NX_DOMAIN))
+            ));
+            time::advance(Duration::from_secs(1)).await;
+        }
+        assert_eq!(
+            lookup_a_with_reply(&client, &name, &mut requests, IPV4, 60).await,
+            (vec![IPV4.into()], 60)
+        );
+        assert!(requests.try_recv().is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn transport_timeout_emits_queried_error_without_negative_caching() {
+    let (events, mut logs) = mpsc::channel(8);
+    let (client, mut requests) = stale_client(DnsClientConfig {
+        name_servers: vec![mock_server()],
+        event_sink: Some(DnsEventSink::new(move |event| {
+            let _ = events.try_send(event);
+        })),
+        ..Default::default()
+    });
+    let name = Name::new("timeout.test").unwrap();
+    let (result, ()) = tokio::join!(client.resolve_record(&name, RecordType::A), async {
+        mock_request(&mut requests).await.reply.closed().await;
+    });
+    assert!(matches!(result, Err(DnsError::Timeout)));
+    assert_eq!(
+        logs.try_recv().unwrap().to_string(),
+        "UDP:127.0.0.1:53 got answer: timeout.test. -> [] 2s <record not found>"
+    );
+    lookup_a_with_reply(&client, &name, &mut requests, IPV4, 60).await;
+    assert_eq!(logs.try_recv().unwrap().status, DnsStatus::Queried);
+}
+
+#[tokio::test]
+async fn system_queries_log_success_while_fakedns_answers_do_not_log() {
+    let (events, mut logs) = mpsc::channel(8);
+    let fake = NameServer::fake_dns(
+        mock_server().destination,
+        Arc::new(FakeDnsHolder::default_ipv4().unwrap()),
+    );
+    let client = DnsClient::new(DnsClientConfig {
+        name_servers: vec![fake, NameServer::system()],
+        strategy: DomainStrategy::UseIPv4,
+        event_sink: Some(DnsEventSink::new(move |event| {
+            let _ = events.try_send(event);
+        })),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(
+        client
+            .resolve_query("fake.test", true, false, true)
+            .await
+            .is_ok()
+    );
+    assert!(logs.try_recv().is_err());
+    assert!(
+        client
+            .resolve_ip("LocalHost")
+            .await
+            .unwrap()
+            .iter()
+            .all(IpAddr::is_loopback)
+    );
+    let event = logs.try_recv().unwrap();
+    assert_eq!(event.server, "localhost");
+    assert_eq!(event.domain, "LocalHost.");
+    assert_eq!(event.status, DnsStatus::Queried);
+    assert!(logs.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn negative_and_positive_cache_entries_share_capacity() {
+    let (client, mut requests) = stale_client(DnsClientConfig {
+        name_servers: vec![mock_server()],
+        cache_capacity: 1,
+        ..Default::default()
+    });
+    let positive = Name::new("positive.test").unwrap();
+    let missing = Name::new("missing.test").unwrap();
+    let lookup = || client.resolve_record(&missing, RecordType::A);
+    lookup_a_with_reply(&client, &positive, &mut requests, IPV4, 60).await;
+    let (negative, ()) = tokio::join!(lookup(), async {
+        mock_request(&mut requests)
+            .await
+            .negative(RCode::NX_DOMAIN, vec![], vec![]);
+    });
+    assert!(matches!(
+        negative,
+        Err(DnsError::ResponseCode(RCode::NX_DOMAIN))
+    ));
+    assert!(lookup().await.is_err());
+
+    lookup_a_with_reply(&client, &positive, &mut requests, IPV4, 60).await;
+    lookup_a_with_reply(&client, &missing, &mut requests, IPV4, 60).await;
+    assert!(requests.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn cached_negative_still_falls_back_in_selected_order() {
+    for parallel_query in [false, true] {
+        let (events, mut logs) = mpsc::channel(8);
+        let mut matched = mock_server().with_tag("matched".into());
+        matched.skip_fallback = true;
+        let domains = xrustcore_geodata::GeoSiteMatcher::new([xrustcore_geodata::Domain {
+            r#type: xrustcore_geodata::domain::Type::Full.into(),
+            value: "ordered.test".into(),
+            ..Default::default()
+        }])
+        .unwrap();
+        matched.domains.push((Arc::new(domains), false));
+        let mut fallback = mock_server().with_tag("fallback".into());
+        fallback.policy_id = 1;
+        let (client, mut requests) = stale_client(DnsClientConfig {
+            name_servers: vec![fallback, matched],
+            apply_server_selection: true,
+            parallel_query,
+            event_sink: Some(DnsEventSink::new(move |event| {
+                let _ = events.try_send(event);
+            })),
+            ..Default::default()
+        });
+        let name = Name::new("ordered.test").unwrap();
+        let lookup = || client.resolve_record(&name, RecordType::A);
+        let (result, ()) = tokio::join!(lookup(), async {
+            // In parallel mode policy groups start together; the positive
+            // result still waits for the selected group to fail.
+            for _ in 0..2 {
+                let request = mock_request(&mut requests).await;
+                match request.tag.as_str() {
+                    "matched" => request.negative(RCode::SERV_FAIL, vec![], vec![]),
+                    "fallback" => request.answer(RecordData::A(IPV4), 60),
+                    tag => panic!("unexpected server {tag}"),
+                }
+            }
+        });
+        assert_eq!(result.unwrap(), (vec![IPV4.into()], 60));
+        let _ = logs.try_recv().unwrap();
+        let _ = logs.try_recv().unwrap();
+        assert_eq!(lookup().await.unwrap(), (vec![IPV4.into()], 60));
+        for tag in ["matched", "fallback"] {
+            let event = logs.try_recv().unwrap();
+            assert_eq!(event.tag, tag);
+            assert_eq!(event.status, DnsStatus::CacheHit);
+        }
+        assert!(requests.try_recv().is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_negative_is_returned_and_refreshed_unless_cache_is_disabled() {
+    for disable_cache in [false, true] {
+        let (events, mut logs) = mpsc::channel(8);
+        let (client, mut requests) = stale_client(DnsClientConfig {
+            name_servers: vec![mock_server()],
+            serve_stale: true,
+            disable_cache,
+            event_sink: Some(DnsEventSink::new(move |event| {
+                let _ = events.try_send(event);
+            })),
+            ..Default::default()
+        });
+        let name = Name::new("missing.test").unwrap();
+        let (negative, ()) = tokio::join!(client.resolve_record(&name, RecordType::A), async {
+            mock_request(&mut requests)
+                .await
+                .negative(RCode::NX_DOMAIN, vec![], vec![]);
+        });
+        assert!(matches!(
+            negative,
+            Err(DnsError::ResponseCode(RCode::NX_DOMAIN))
+        ));
+        assert_eq!(logs.try_recv().unwrap().status, DnsStatus::Queried);
+        time::advance(Duration::from_secs(300)).await;
+        if disable_cache {
+            lookup_a_with_reply(&client, &name, &mut requests, IPV4, 60).await;
+            assert_eq!(logs.try_recv().unwrap().status, DnsStatus::Queried);
+        } else {
+            assert!(matches!(
+                client.resolve_record(&name, RecordType::A).await,
+                Err(DnsError::ResponseCode(RCode::NX_DOMAIN))
+            ));
+            let event = logs.try_recv().unwrap();
+            assert_eq!(event.status, DnsStatus::Optimiste);
+            assert_eq!(event.error.as_deref(), Some("rcode: 3"));
+            assert_eq!(event.elapsed, Duration::ZERO);
+            mock_request(&mut requests)
+                .await
+                .answer(RecordData::A(IPV4), 60);
+            assert_eq!(logs.recv().await.unwrap().status, DnsStatus::Queried);
+            assert_eq!(
+                client.resolve_record(&name, RecordType::A).await.unwrap(),
+                (vec![IPV4.into()], 60)
+            );
+        }
     }
 }
 
@@ -892,14 +1210,146 @@ async fn mixed_and_stale_address_families_merge_with_ttl_one() {
     assert_eq!(lookup().await.unwrap(), (ips.clone(), 1));
     let ipv4 = mock_request(&mut requests).await;
     assert_eq!(ipv4.query.questions[0].qtype, RecordType::A);
-    time::advance(Duration::from_secs(2)).await;
-    assert_eq!(lookup().await.unwrap(), (ips, 1));
     let ipv6 = mock_request(&mut requests).await;
     assert_eq!(ipv6.query.questions[0].qtype, RecordType::AAAA);
+    time::advance(Duration::from_secs(2)).await;
+    assert_eq!(lookup().await.unwrap(), (ips, 1));
     ipv4.answer(RecordData::A(IPV4), 60);
     ipv6.answer(RecordData::Aaaa(IPV6), 60);
     time::sleep(Duration::from_millis(1)).await;
     assert!(requests.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn grouped_refresh_survives_canceled_waiter_and_keeps_fresh_sibling_after_timeout() {
+    let mut server = mock_server();
+    server.timeout = Duration::from_secs(30);
+    let (events, mut logs) = mpsc::channel(16);
+    let (client, mut requests) = stale_client(DnsClientConfig {
+        name_servers: vec![server],
+        serve_stale: true,
+        serve_expired_ttl: 1,
+        apply_server_selection: true,
+        event_sink: Some(DnsEventSink::new(move |event| {
+            let _ = events.try_send(event);
+        })),
+        ..Default::default()
+    });
+    let lookup = || client.resolve_query("group.test", true, true, false);
+    let (fresh, ()) = tokio::join!(lookup(), async {
+        mock_request(&mut requests)
+            .await
+            .answer(RecordData::A(IPV4), 2);
+        mock_request(&mut requests)
+            .await
+            .answer(RecordData::Aaaa(IPV6), 60);
+    });
+    assert_eq!(fresh.unwrap(), (vec![IPV4.into(), IPV6.into()], 2));
+    assert_eq!(logs.try_recv().unwrap().status, DnsStatus::Queried);
+    time::advance(Duration::from_secs(2)).await;
+    let (first, second) = tokio::join!(lookup(), lookup());
+    for result in [first, second] {
+        assert_eq!(result.unwrap(), (vec![IPV4.into(), IPV6.into()], 1));
+        assert_eq!(logs.try_recv().unwrap().status, DnsStatus::Optimiste);
+    }
+
+    let ipv4 = mock_request(&mut requests).await;
+    assert_eq!(ipv4.query.questions[0].qtype, RecordType::A);
+    let mut ipv6 = mock_request(&mut requests).await;
+    assert_eq!(ipv6.query.questions[0].qtype, RecordType::AAAA);
+    time::advance(Duration::from_secs(1)).await;
+    let mut waiter = Box::pin(lookup());
+    assert!(
+        waiter
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    drop(waiter);
+    assert!(!ipv4.reply.is_closed());
+    assert!(!ipv6.reply.is_closed());
+    assert!(requests.try_recv().is_err());
+    ipv4.answer(RecordData::A(Ipv4Addr::LOCALHOST), 60);
+    time::timeout(Duration::from_secs(8), ipv6.reply.closed())
+        .await
+        .unwrap();
+
+    let event = logs.recv().await.unwrap();
+    assert_eq!(event.status, DnsStatus::Queried);
+    assert_eq!(event.elapsed, Duration::from_secs(8));
+    assert!(event.error.is_none());
+    let ips = vec![Ipv4Addr::LOCALHOST.into(), IPV6.into()];
+    assert_eq!(event.ips, ips);
+    assert_eq!(lookup().await.unwrap(), (ips, 50));
+    assert_eq!(logs.try_recv().unwrap().status, DnsStatus::CacheHit);
+    assert!(requests.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn callers_past_stale_window_share_the_refresh_failure() {
+    let mut server = mock_server();
+    server.timeout = Duration::from_secs(30);
+    let (client, mut requests) = stale_client(DnsClientConfig {
+        name_servers: vec![server],
+        serve_stale: true,
+        serve_expired_ttl: 1,
+        ..Default::default()
+    });
+    let name = Name::new("expiry.test").unwrap();
+    lookup_a_with_reply(&client, &name, &mut requests, IPV4, 2).await;
+    time::advance(Duration::from_secs(2)).await;
+    let lookup = || client.resolve_record(&name, RecordType::A);
+    assert_eq!(lookup().await.unwrap(), (vec![IPV4.into()], 1));
+    let mut request = mock_request(&mut requests).await;
+    time::advance(Duration::from_secs(1)).await;
+
+    let (first, second, ()) = time::timeout(Duration::from_secs(8), async {
+        tokio::join!(lookup(), lookup(), request.reply.closed())
+    })
+    .await
+    .unwrap();
+    for result in [first, second] {
+        assert!(matches!(result, Err(DnsError::Timeout)));
+    }
+    assert!(requests.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn grouped_wire_negatives_merge_errors_and_contribute_to_positive_ttl() {
+    let (client, mut requests) = stale_client(DnsClientConfig {
+        name_servers: vec![mock_server()],
+        apply_server_selection: true,
+        ..Default::default()
+    });
+    for (name, code) in [
+        ("partial.test", RCode::NO_ERROR),
+        ("conflict.test", RCode::NX_DOMAIN),
+    ] {
+        let lookup = || client.resolve_query(name, true, true, false);
+        let (result, ()) = tokio::join!(lookup(), async {
+            let ipv4 = mock_request(&mut requests).await;
+            if code == RCode::NO_ERROR {
+                ipv4.answer(RecordData::A(IPV4), 600);
+            } else {
+                ipv4.negative(code, vec![], vec![]);
+            }
+            let ipv6 = mock_request(&mut requests).await;
+            let qname = &ipv6.query.questions[0].name;
+            let short_answer = alias(qname, "target.test", 9);
+            ipv6.negative(RCode::REFUSED, vec![short_answer], vec![]);
+        });
+        for result in [result, lookup().await] {
+            if code == RCode::NO_ERROR {
+                assert_eq!(result.unwrap(), (vec![IPV4.into()], 9));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(DnsError::ResponseCode(RCode::SERV_FAIL))
+                ));
+            }
+        }
+        assert!(requests.try_recv().is_err());
+    }
 }
 
 #[tokio::test(start_paused = true)]

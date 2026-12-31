@@ -117,10 +117,14 @@ impl IpMask {
 
     fn write_token(self, output: &mut String, token: &str) {
         let address = token.trim_end_matches('.');
-        let endpoint = address
-            .strip_prefix("tcp:")
-            .or_else(|| address.strip_prefix("udp:"))
-            .unwrap_or(address);
+        let endpoint = match address.split_once(':') {
+            Some((prefix, rest))
+                if prefix.eq_ignore_ascii_case("tcp") || prefix.eq_ignore_ascii_case("udp") =>
+            {
+                rest
+            }
+            _ => address,
+        };
         let host = endpoint.split_once('%').map_or(endpoint, |(host, _)| host);
         let masked = match host.parse::<IpAddr>() {
             Ok(ip @ IpAddr::V6(_)) if self.ipv6 != 128 => Some((ip, host.len())),

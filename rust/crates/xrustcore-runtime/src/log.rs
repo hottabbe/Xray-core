@@ -1,6 +1,11 @@
-use std::{fmt, io, sync::RwLock};
+use std::{
+    fmt, io,
+    sync::{Arc, RwLock, mpsc},
+    thread,
+};
 
-use xrustcore_apps::log::{AccessRecord, Level, LogOutput, Logger};
+use xrustcore_apps::log::{AccessRecord, DnsOutput, Level, LogOutput, Logger};
+use xrustcore_dns::{DnsEvent, DnsEventSink};
 use xrustcore_proto::xray::app::log::Config;
 
 use crate::{SettingsResult, config::parse_log};
@@ -10,9 +15,16 @@ use crate::{SettingsResult, config::parse_log};
 #[derive(Default)]
 pub(crate) struct RuntimeLogger {
     config: Option<Config>,
-    current: RwLock<Option<Logger>>,
+    current: Arc<RwLock<Option<Logger>>>,
     info_enabled: bool,
     access_enabled: bool,
+    dns_enabled: bool,
+    dns_writer: RwLock<Option<DnsWriter>>,
+}
+
+struct DnsWriter {
+    queue: mpsc::SyncSender<DnsEvent>,
+    task: thread::JoinHandle<()>,
 }
 
 impl RuntimeLogger {
@@ -24,11 +36,21 @@ impl RuntimeLogger {
         let access_enabled = parsed.as_ref().is_some_and(|log| {
             log.level != Level::None && !matches!(log.access, LogOutput::Disabled)
         });
+        let dns_enabled = parsed.as_ref().is_some_and(|log| {
+            log.level != Level::None
+                && match log.dns {
+                    DnsOutput::Disabled | DnsOutput::Separate(LogOutput::Disabled) => false,
+                    DnsOutput::Access => access_enabled,
+                    DnsOutput::Separate(_) => true,
+                }
+        });
         Ok(Self {
             config,
-            current: RwLock::default(),
+            current: Arc::default(),
             info_enabled,
             access_enabled,
+            dns_enabled,
+            dns_writer: RwLock::default(),
         })
     }
 
@@ -49,6 +71,23 @@ impl RuntimeLogger {
     pub(crate) fn start(&self) -> SettingsResult<()> {
         let logger = self.open()?;
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = Some(logger);
+        if self.dns_enabled {
+            let (queue, events) = mpsc::sync_channel::<DnsEvent>(256);
+            let current = self.current.clone();
+            let task = thread::Builder::new()
+                .name("xrust-dns-log".into())
+                .spawn(move || {
+                    while let Ok(event) = events.recv() {
+                        if let Some(logger) =
+                            current.read().unwrap_or_else(|e| e.into_inner()).as_ref()
+                        {
+                            let _ = logger.dns(event);
+                        }
+                    }
+                })?;
+            *self.dns_writer.write().unwrap_or_else(|e| e.into_inner()) =
+                Some(DnsWriter { queue, task });
+        }
         Ok(())
     }
 
@@ -66,7 +105,16 @@ impl RuntimeLogger {
         Ok(())
     }
 
-    pub(crate) fn close(&self) {
+    pub(crate) async fn close(&self) {
+        let writer = self
+            .dns_writer
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(DnsWriter { queue, task }) = writer {
+            drop(queue);
+            let _ = tokio::task::spawn_blocking(move || task.join()).await;
+        }
         self.current
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -83,5 +131,25 @@ impl RuntimeLogger {
     pub(crate) fn access(&self, record: &AccessRecord<'_>) -> io::Result<()> {
         let current = self.current.read().unwrap_or_else(|e| e.into_inner());
         current.as_ref().map_or(Ok(()), |log| log.access(record))
+    }
+
+    pub(crate) fn dns_event_sink(self: &Arc<Self>) -> Option<DnsEventSink> {
+        self.dns_enabled.then(|| {
+            let logger = Arc::downgrade(self);
+            DnsEventSink::new(move |event| {
+                if let Some(logger) = logger.upgrade() {
+                    logger.dns(event);
+                }
+            })
+        })
+    }
+
+    pub(crate) fn dns(&self, event: DnsEvent) {
+        // DNS never waits for a slow writer or for queue space.
+        if let Ok(writer) = self.dns_writer.try_read()
+            && let Some(writer) = writer.as_ref()
+        {
+            let _ = writer.queue.try_send(event);
+        }
     }
 }

@@ -673,7 +673,7 @@ impl Component for Listeners {
                 bound.close().await;
             }
             dispatcher.shutdown().await;
-            self.log.close();
+            self.log.close().await;
             return Err(error);
         }
         *self
@@ -756,7 +756,7 @@ impl Component for Listeners {
                 stats.clear_online();
             }
         }
-        self.log.close();
+        self.log.close().await;
         outcome
     }
 }

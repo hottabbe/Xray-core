@@ -1,15 +1,15 @@
-//! Direct DNS resolution with static hosts and a bounded positive cache.
+//! Direct DNS resolution with static hosts and a bounded response cache.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use futures_util::stream::{FuturesOrdered, FuturesUnordered, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{self, Instant};
 use tokio_rustls::TlsConnector;
@@ -26,7 +26,7 @@ use crate::wire::{
     matching_header,
 };
 use crate::{
-    DnsError, FakeDnsHolder, TcpPoolConfig,
+    DnsError, DnsEvent, DnsEventSink, DnsStatus, FakeDnsHolder, TcpPoolConfig,
     fakedns::{FAKE_DNS_TTL_SECS, IpFamilies},
     tcp_pool::{PooledStream, TcpPool},
     upstream::{DnsDatagram, Upstream, UpstreamDispatcher},
@@ -34,7 +34,7 @@ use crate::{
 
 const MAX_CNAME_HOPS: usize = 16;
 const HOSTS_TTL: u32 = 10;
-const SYSTEM_TTL: u32 = 300;
+const DEFAULT_TTL: u32 = 300;
 const STALE_REFRESH_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -105,6 +105,7 @@ pub struct NameServer {
     transport: Transport,
     local: bool,
     tag: String,
+    quic_url: Option<String>,
 }
 
 impl NameServer {
@@ -137,6 +138,7 @@ impl NameServer {
             transport,
             local: false,
             tag: String::new(),
+            quic_url: None,
         }
     }
 
@@ -148,6 +150,24 @@ impl NameServer {
 
     fn is_routed(&self) -> bool {
         !self.local && !self.system && self.fake_dns.is_none()
+    }
+
+    fn log_name(&self) -> String {
+        let endpoint = &self.destination;
+        match &self.transport {
+            _ if self.system => "localhost".to_owned(),
+            Transport::Udp if !self.local => endpoint.to_string().to_ascii_uppercase(),
+            Transport::Udp => format!("UDPL//{}:{}", endpoint.address, endpoint.port),
+            Transport::Tcp if self.local => format!("TCPL//{}:{}", endpoint.address, endpoint.port),
+            Transport::Tcp => format!("TCP//{}:{}", endpoint.address, endpoint.port),
+            Transport::Tls => format!("TLS//{}:{}", endpoint.address, endpoint.port),
+            Transport::Https(url) if self.local => format!("DOHL//{}", url.authority),
+            Transport::Https(url) => format!("DOH//{}", url.authority),
+            Transport::Quic => self
+                .quic_url
+                .clone()
+                .unwrap_or_else(|| endpoint.to_string()),
+        }
     }
 
     /// Parses a nameserver endpoint:
@@ -270,7 +290,7 @@ impl NameServer {
         name: &Name,
         qtype: RecordType,
         runtime: &ServerRuntime,
-    ) -> Result<CachedAddresses, DnsError> {
+    ) -> Result<WireRecord, DnsError> {
         let mut retries_left = self.retries;
         loop {
             let result = time::timeout(self.timeout, self.lookup_once(name, qtype, runtime))
@@ -286,9 +306,9 @@ impl NameServer {
                     | DnsError::TruncatedTcpResponse
                     | DnsError::ResponseMismatch
                     | DnsError::Tls(_)
-                    | DnsError::Quic(_)
-                    | DnsError::ResponseCode(RCode::SERV_FAIL),
+                    | DnsError::Quic(_),
                 ) => true,
+                Ok(record) => record.rcode == RCode::SERV_FAIL,
                 Err(DnsError::HttpStatus(status)) => *status >= 500,
                 _ => false,
             };
@@ -304,7 +324,7 @@ impl NameServer {
         name: &Name,
         qtype: RecordType,
         runtime: &ServerRuntime,
-    ) -> Result<CachedAddresses, DnsError> {
+    ) -> Result<WireRecord, DnsError> {
         let mut current = name.clone();
         let mut visited = HashSet::from([current.clone()]);
         let mut alias_expiry = None;
@@ -312,7 +332,7 @@ impl NameServer {
             let response = self.exchange(current.clone(), qtype, runtime).await?;
             let rcode = response.rcode();
             if rcode != RCode::NO_ERROR {
-                return Err(DnsError::ResponseCode(rcode));
+                return Ok(WireRecord::negative(&response, alias_expiry));
             }
             let received_at = Instant::now();
             let mut followed_alias = false;
@@ -338,7 +358,7 @@ impl NameServer {
                         }
                         _ => continue,
                     }
-                    ttl = ttl.min(record.ttl);
+                    ttl = ttl.min(wire_ttl(record.ttl));
                 }
 
                 let expires_at = expiry(received_at, ttl);
@@ -355,17 +375,21 @@ impl NameServer {
                 } else if !ips.is_empty() {
                     let mut unique = HashSet::new();
                     ips.retain(|ip| unique.insert(*ip));
-                    return Ok(CachedAddresses {
-                        ips,
-                        expires_at: min_expiry(alias_expiry, expires_at),
-                        response_ttl: None,
+                    let expires_at = min_expiry(alias_expiry, expires_at);
+                    return Ok(WireRecord {
+                        addresses: CachedAddresses {
+                            ips,
+                            expires_at,
+                            response_ttl: (expires_at <= received_at).then_some(0),
+                        },
+                        rcode,
                     });
                 } else if followed_alias {
                     // This reply ended with an alias: ask the same server for
                     // the target without extending the attempt's deadline.
                     break;
                 } else {
-                    return Err(DnsError::NoRecords);
+                    return Ok(WireRecord::negative(&response, alias_expiry));
                 }
             }
         }
@@ -677,6 +701,9 @@ fn parse_url(endpoint: &str) -> Result<NameServer, DnsError> {
     let mut server = NameServer::new(destination);
     server.local =
         scheme.ends_with("+local") || matches!(transport, Transport::Tls | Transport::Quic);
+    if matches!(transport, Transport::Quic) {
+        server.quic_url = Some(format!("{scheme}://{rest}"));
+    }
     server.transport = transport;
     Ok(server)
 }
@@ -777,7 +804,7 @@ pub struct DnsClientConfig {
     pub disable_fallback: bool,
     pub disable_fallback_if_match: bool,
     pub disable_cache: bool,
-    /// Return expired positive cache entries while refreshing them.
+    /// Return expired DNS responses while refreshing them.
     pub serve_stale: bool,
     /// Maximum age after expiry for a stale answer, in seconds. Zero is unlimited.
     pub serve_expired_ttl: u32,
@@ -788,6 +815,7 @@ pub struct DnsClientConfig {
     /// appended to the platform roots (or the bundled Mozilla roots when the
     /// platform store is empty). Mostly useful for private CAs and tests.
     pub tls_roots: Vec<Vec<u8>>,
+    pub event_sink: Option<DnsEventSink>,
 }
 
 #[derive(Clone, Debug)]
@@ -820,6 +848,7 @@ impl Default for DnsClientConfig {
             apply_server_selection: false,
             parallel_query: false,
             tls_roots: Vec::new(),
+            event_sink: None,
         }
     }
 }
@@ -851,11 +880,53 @@ impl CachedAddresses {
     }
 }
 
-fn expiry(received_at: Instant, ttl: u32) -> Instant {
+#[derive(Clone, Debug)]
+struct WireRecord {
+    addresses: CachedAddresses,
+    rcode: RCode,
+}
+
+impl WireRecord {
+    fn negative(response: &Message, alias_expiry: Option<Instant>) -> Self {
+        // Go's parseResponse uses the minimum answer TTL (including CNAMEs)
+        // or DefaultTTL if there are no answers. It ignores authority SOAs.
+        let ttl = response
+            .answers
+            .iter()
+            .map(|record| wire_ttl(record.ttl))
+            .min()
+            .unwrap_or(DEFAULT_TTL);
+        let now = Instant::now();
+        let expires_at = min_expiry(alias_expiry, expiry(now, ttl));
+        Self {
+            addresses: CachedAddresses {
+                ips: Vec::new(),
+                expires_at,
+                response_ttl: (expires_at <= now).then_some(0),
+            },
+            rcode: response.rcode(),
+        }
+    }
+
+    fn into_result(self) -> Result<CachedAddresses, DnsError> {
+        if self.rcode != RCode::NO_ERROR {
+            return Err(DnsError::ResponseCode(self.rcode));
+        }
+        if self.addresses.ips.is_empty() {
+            return Err(DnsError::NoRecords);
+        }
+        Ok(self.addresses)
+    }
+}
+
+fn wire_ttl(ttl: u32) -> u32 {
     // RFC 2181: a TTL with the high bit set is treated as zero.
-    let ttl = if ttl > i32::MAX as u32 { 0 } else { ttl };
+    if ttl > i32::MAX as u32 { 0 } else { ttl }
+}
+
+fn expiry(received_at: Instant, ttl: u32) -> Instant {
     received_at
-        .checked_add(Duration::from_secs(u64::from(ttl)))
+        .checked_add(Duration::from_secs(u64::from(wire_ttl(ttl))))
         .unwrap_or(received_at)
 }
 
@@ -946,7 +1017,7 @@ pub struct DnsCore {
     hosts: HashMap<Name, Vec<IpAddr>>,
     strategy: DomainStrategy,
     use_system_routes: bool,
-    cache: Arc<Mutex<HashMap<CacheKey, CacheEntry>>>,
+    cache: Arc<Mutex<CacheState>>,
     cache_capacity: usize,
     host_mappings: Vec<HostMapping>,
     disable_fallback: bool,
@@ -956,27 +1027,38 @@ pub struct DnsCore {
     serve_expired_ttl: u32,
     apply_server_selection: bool,
     parallel_query: bool,
+    event_sink: Option<DnsEventSink>,
 }
 
 type CacheKey = (usize, Name, RecordType);
+type RefreshKey = (usize, Name, IpFamilies);
+type RefreshResult = Result<CachedAddresses, Arc<DnsError>>;
 
-#[derive(Debug)]
-struct CacheEntry {
-    addresses: CachedAddresses,
-    refresh: Option<CacheRefresh>,
+#[derive(Clone, Copy)]
+struct LookupName<'a> {
+    wire: &'a Name,
+    spelling: &'a str,
+}
+
+#[derive(Debug, Default)]
+struct CacheState {
+    records: HashMap<CacheKey, WireRecord>,
+    refreshes: HashMap<RefreshKey, CacheRefresh>,
 }
 
 #[derive(Debug)]
 struct CacheRefresh {
-    task: JoinHandle<()>,
-    // The task owns the only sender. Closing the channel wakes lookups that
-    // can no longer serve this entry stale but still need the fresh result.
-    done: watch::Receiver<()>,
+    task: Option<JoinHandle<()>>,
+    // Callers past the stale window can join this request and receive its
+    // result, including failures and uncacheable replies.
+    result: watch::Receiver<Option<RefreshResult>>,
 }
 
 impl Drop for CacheRefresh {
     fn drop(&mut self) {
-        self.task.abort();
+        if let Some(task) = &self.task {
+            task.abort();
+        }
     }
 }
 
@@ -988,14 +1070,15 @@ impl DnsCore {
             .cache
             .lock()
             .await
-            .values_mut()
-            .filter_map(|entry| entry.refresh.take())
+            .refreshes
+            .drain()
+            .filter_map(|(_, mut refresh)| refresh.task.take())
             .collect();
         for refresh in &refreshes {
-            refresh.task.abort();
+            refresh.abort();
         }
-        for mut refresh in refreshes {
-            let _ = (&mut refresh.task).await;
+        for refresh in refreshes {
+            let _ = refresh.await;
         }
         for runtime in &self.runtimes {
             runtime.pool.clear();
@@ -1136,6 +1219,7 @@ impl DnsCore {
             serve_expired_ttl: config.serve_expired_ttl,
             apply_server_selection: config.apply_server_selection,
             parallel_query: config.parallel_query,
+            event_sink: config.event_sink,
         })
     }
 
@@ -1258,6 +1342,7 @@ impl DnsCore {
                 0,
             );
         }
+        let mut spelling = Some(name);
         let mut name = Name::new(name)?;
         for _ in 0..=MAX_CNAME_HOPS {
             if let Some(ips) = self.hosts.get(&name) {
@@ -1285,6 +1370,7 @@ impl DnsCore {
             }
             if let Some(target) = alias.filter(|_| ips.is_empty()) {
                 name = target;
+                spelling = None;
             } else if found {
                 let mut unique = HashSet::new();
                 ips.retain(|&ip| allows(ip) && unique.insert(ip));
@@ -1310,7 +1396,16 @@ impl DnsCore {
                         response_ttl: Some(ttl),
                     });
                 }
-                return self.lookup(&name, allows, fake_enabled).await;
+                return self
+                    .lookup(
+                        LookupName {
+                            wire: &name,
+                            spelling: spelling.unwrap_or(name.as_str()),
+                        },
+                        allows,
+                        fake_enabled,
+                    )
+                    .await;
             }
         }
         Err(DnsError::InvalidCnameChain)
@@ -1349,11 +1444,11 @@ impl DnsCore {
 
     async fn lookup(
         &self,
-        name: &Name,
+        name: LookupName<'_>,
         allows: impl Fn(IpAddr) -> bool + Copy,
         fake_enabled: bool,
     ) -> Result<CachedAddresses, DnsError> {
-        let mut candidates = self.candidates(name);
+        let mut candidates = self.candidates(name.wire);
         let eligible = |index: &usize| fake_enabled || self.name_servers[*index].fake_dns.is_none();
         if !candidates.is_empty() && !candidates.iter().any(eligible) {
             return Err(DnsError::NoRecords);
@@ -1390,7 +1485,7 @@ impl DnsCore {
     async fn serial(
         &self,
         candidates: &[usize],
-        name: &Name,
+        name: LookupName<'_>,
         allows: impl Fn(IpAddr) -> bool + Copy,
     ) -> Result<CachedAddresses, DnsError> {
         let mut error = DnsError::NoNameServers;
@@ -1411,7 +1506,7 @@ impl DnsCore {
     async fn race(
         &self,
         group: impl Iterator<Item = usize>,
-        name: &Name,
+        name: LookupName<'_>,
         allows: impl Fn(IpAddr) -> bool + Copy,
     ) -> Result<CachedAddresses, DnsError> {
         let mut queries: FuturesUnordered<_> = group
@@ -1430,7 +1525,7 @@ impl DnsCore {
     async fn lookup_server(
         &self,
         index: usize,
-        name: &Name,
+        name: LookupName<'_>,
         allows: impl Fn(IpAddr) -> bool,
     ) -> Result<CachedAddresses, DnsError> {
         let server = &self.name_servers[index];
@@ -1446,7 +1541,7 @@ impl DnsCore {
                 ipv6: allows(std::net::Ipv6Addr::UNSPECIFIED.into()),
             };
             CachedAddresses::new(
-                holder.lookup_ip(name.as_str(), families)?,
+                holder.lookup_ip(name.wire.as_str(), families)?,
                 FAKE_DNS_TTL_SECS,
             )?
         } else if server.system {
@@ -1455,21 +1550,33 @@ impl DnsCore {
             {
                 return Err(DnsError::NoRecords);
             }
+            let start = Instant::now();
             let addresses = time::timeout(
                 server.timeout,
-                xrustcore_net::system_lookup(domain_text(name), 0),
+                xrustcore_net::system_lookup(domain_text(name.wire), 0),
             )
             .await
             .map_err(|_| DnsError::Timeout)??;
             let mut unique = HashSet::new();
-            CachedAddresses::new(
+            let records = CachedAddresses::new(
                 addresses
                     .into_iter()
                     .map(|addr| addr.ip())
                     .filter(|&ip| allows(ip) && unique.insert(ip))
                     .collect(),
-                SYSTEM_TTL,
-            )?
+                DEFAULT_TTL,
+            );
+            if records.is_ok() {
+                report_dns(
+                    self.event_sink.as_ref(),
+                    server,
+                    name.spelling,
+                    DnsStatus::Queried,
+                    start.elapsed(),
+                    &records,
+                );
+            }
+            records?
         } else {
             self.lookup_families(index, name, allows).await?
         };
@@ -1480,123 +1587,99 @@ impl DnsCore {
     async fn lookup_families(
         &self,
         index: usize,
-        name: &Name,
+        name: LookupName<'_>,
         allows: impl Fn(IpAddr) -> bool,
     ) -> Result<CachedAddresses, DnsError> {
-        match (
-            allows(std::net::Ipv4Addr::UNSPECIFIED.into()),
-            allows(std::net::Ipv6Addr::UNSPECIFIED.into()),
-        ) {
-            (true, false) => self.lookup_record(index, name, RecordType::A).await,
-            (false, true) => self.lookup_record(index, name, RecordType::AAAA).await,
-            (false, false) => Err(DnsError::NoRecords),
-            (true, true) => {
-                let (ipv4, ipv6) = tokio::join!(
-                    self.lookup_record(index, name, RecordType::A),
-                    self.lookup_record(index, name, RecordType::AAAA),
-                );
-                merge_families(ipv4, ipv6)
-            }
+        let families = IpFamilies {
+            ipv4: allows(std::net::Ipv4Addr::UNSPECIFIED.into()),
+            ipv6: allows(std::net::Ipv6Addr::UNSPECIFIED.into()),
+        };
+        if families == IpFamilies::NONE {
+            return Err(DnsError::NoRecords);
         }
-    }
-
-    async fn lookup_record(
-        &self,
-        index: usize,
-        name: &Name,
-        qtype: RecordType,
-    ) -> Result<CachedAddresses, DnsError> {
         let server = &self.name_servers[index];
         let cache_enabled =
             self.cache_capacity != 0 && !server.disable_cache.unwrap_or(self.disable_cache);
+        let lookup = WireLookup {
+            server: server.clone(),
+            runtime: self.runtimes[index].clone(),
+            cache: if cache_enabled {
+                Arc::downgrade(&self.cache)
+            } else {
+                Default::default()
+            },
+            capacity: self.cache_capacity,
+            key: (index, name.wire.clone(), families),
+            log: self
+                .event_sink
+                .clone()
+                .map(|sink| (sink, name.spelling.to_owned())),
+        };
         if !cache_enabled {
-            return server.lookup(name, qtype, &self.runtimes[index]).await;
+            return lookup.fetch(None).await;
         }
         let serve_stale = server.serve_stale.unwrap_or(self.serve_stale);
         let stale_limit = u64::from(server.serve_expired_ttl.unwrap_or(self.serve_expired_ttl));
-        let key = (index, name.clone(), qtype);
-        loop {
-            let mut pending = {
-                let mut cache = self.cache.lock().await;
-                let Some(entry) = cache.get_mut(&key) else {
-                    break;
-                };
+        let pending = {
+            let mut cache = self.cache.lock().await;
+            if cache
+                .refreshes
+                .get(&lookup.key)
+                .is_some_and(|job| job.result.has_changed().is_err())
+            {
+                cache.refreshes.remove(&lookup.key);
+            }
+            if let Some(record) = cache.read_group(&lookup.key) {
                 let now = Instant::now();
-                if entry.addresses.expires_at > now {
-                    return Ok(entry.addresses.clone());
+                if record.addresses.expires_at > now {
+                    drop(cache);
+                    return lookup.cached(record, DnsStatus::CacheHit);
                 }
-                let pending = entry
-                    .refresh
-                    .as_ref()
-                    .filter(|refresh| refresh.done.has_changed().is_ok());
                 // Go rounds remaining TTL up: once expired, the negated TTL
                 // is the age in whole seconds. The limit itself is excluded.
                 if serve_stale
                     && (stale_limit == 0
-                        || now.duration_since(entry.addresses.expires_at).as_secs() < stale_limit)
+                        || now.duration_since(record.addresses.expires_at).as_secs() < stale_limit)
                 {
-                    if pending.is_none() {
-                        entry.refresh = Some(self.refresh_record(key));
-                    }
-                    let mut answer = entry.addresses.clone();
-                    answer.response_ttl = Some(1);
-                    return Ok(answer);
-                }
-                let Some(pending) = pending else {
-                    cache.remove(&key);
-                    break;
-                };
-                pending.done.clone()
-            };
-            let _ = pending.changed().await;
-        }
-
-        let entry = server.lookup(name, qtype, &self.runtimes[index]).await?;
-        self.cache_addresses(key, entry.clone()).await;
-        Ok(entry)
-    }
-
-    fn refresh_record(&self, key: CacheKey) -> CacheRefresh {
-        let server = self.name_servers[key.0].clone();
-        let runtime = self.runtimes[key.0].clone();
-        let cache = Arc::downgrade(&self.cache);
-        let (done, receiver) = watch::channel(());
-        let refresh_id = receiver.clone();
-        // A refresh is independent of the caller, bounded by the DNS task's
-        // deadline, and canceled when the cache entry or resolver is dropped.
-        let task = tokio::spawn(async move {
-            let result = time::timeout(
-                STALE_REFRESH_TIMEOUT,
-                server.lookup(&key.1, key.2, &runtime),
-            )
-            .await;
-            if let Ok(Ok(addresses)) = result
-                && let Some(cache) = cache.upgrade()
-            {
-                let mut cache = cache.lock().await;
-                // Eviction or a foreground fetch may have replaced this entry.
-                if let Some(entry) = cache.get_mut(&key)
-                    && entry
-                        .refresh
-                        .as_ref()
-                        .is_some_and(|refresh| refresh.done.same_channel(&refresh_id))
-                {
-                    if addresses.expires_at > Instant::now() {
-                        entry.addresses = addresses;
-                        entry.refresh = None;
+                    let start = if cache.refreshes.len() < self.cache_capacity
+                        && !cache.refreshes.contains_key(&lookup.key)
+                    {
+                        let (start, go) = oneshot::channel();
+                        cache
+                            .refreshes
+                            .insert(lookup.key.clone(), lookup.clone().refresh(go));
+                        Some(start)
                     } else {
-                        // A successful zero-TTL answer invalidates the stale
-                        // entry without becoming cacheable itself.
-                        cache.remove(&key);
-                    }
+                        None
+                    };
+                    drop(cache);
+                    let result = lookup.cached(record, DnsStatus::Optimiste);
+                    // Report the stale result before starting the background fetch.
+                    drop(start);
+                    return result;
                 }
             }
-            drop(done);
-        });
-        CacheRefresh {
-            task,
-            done: receiver,
+            cache
+                .refreshes
+                .get(&lookup.key)
+                .map(|job| job.result.clone())
+        };
+        if let Some(mut pending) = pending
+            && let Ok(result) = pending.wait_for(Option::is_some).await
+            && let Some(result) = result.as_ref()
+        {
+            return match result {
+                Ok(records) => Ok(records.clone()),
+                Err(error) => Err(match error.as_ref() {
+                    DnsError::NoRecords => DnsError::NoRecords,
+                    DnsError::ResponseCode(code) => DnsError::ResponseCode(*code),
+                    DnsError::Timeout => DnsError::Timeout,
+                    DnsError::Io(io) => DnsError::Io(io::Error::new(io.kind(), error.clone())),
+                    _ => DnsError::Io(io::Error::other(error.clone())),
+                }),
+            };
         }
+        lookup.fetch(None).await
     }
 
     /// Resolve against one configured nameserver directly, for Lua
@@ -1642,7 +1725,16 @@ impl DnsCore {
             }
         }
         let name = Name::new(domain)?;
-        let records = self.lookup_server(index, &name, allows).await?;
+        let records = self
+            .lookup_server(
+                index,
+                LookupName {
+                    wire: &name,
+                    spelling: domain,
+                },
+                allows,
+            )
+            .await?;
         let ttl = records.remaining_ttl();
         Ok((records.ips, ttl))
     }
@@ -1662,28 +1754,253 @@ impl DnsCore {
             .get(index)
             .is_some_and(|server| server.fake_dns.is_some())
     }
+}
 
-    async fn cache_addresses(&self, key: CacheKey, entry: CachedAddresses) {
-        let mut cache = self.cache.lock().await;
-        if entry.expires_at <= Instant::now() {
+impl CacheState {
+    fn read_group(&self, (index, name, families): &RefreshKey) -> Option<WireRecord> {
+        match (families.ipv4, families.ipv6) {
+            (true, true) => Some(merge_wire_records(
+                self.records
+                    .get(&(*index, name.clone(), RecordType::A))?
+                    .clone(),
+                self.records
+                    .get(&(*index, name.clone(), RecordType::AAAA))?
+                    .clone(),
+            )),
+            (true, false) => self
+                .records
+                .get(&(*index, name.clone(), RecordType::A))
+                .cloned(),
+            (false, true) => self
+                .records
+                .get(&(*index, name.clone(), RecordType::AAAA))
+                .cloned(),
+            (false, false) => None,
+        }
+    }
+
+    fn store(&mut self, key: CacheKey, record: WireRecord, capacity: usize) {
+        if record.addresses.expires_at <= Instant::now() {
+            // A wire reply with an uncacheable TTL supersedes stale data.
+            self.records.remove(&key);
             return;
         }
-        if cache.len() >= self.cache_capacity
-            && !cache.contains_key(&key)
-            && let Some(evicted) = cache
+        if self.records.len() >= capacity
+            && !self.records.contains_key(&key)
+            && let Some(evicted) = self
+                .records
                 .iter()
-                .min_by_key(|(_, entry)| entry.addresses.expires_at)
+                .min_by_key(|(_, record)| record.addresses.expires_at)
                 .map(|(key, _)| key.clone())
         {
-            cache.remove(&evicted);
+            self.records.remove(&evicted);
         }
-        cache.insert(
-            key,
-            CacheEntry {
-                addresses: entry,
-                refresh: None,
-            },
-        );
+        self.records.insert(key, record);
+    }
+}
+
+#[derive(Clone)]
+struct WireLookup {
+    server: Arc<NameServer>,
+    runtime: Arc<ServerRuntime>,
+    cache: Weak<Mutex<CacheState>>,
+    capacity: usize,
+    key: RefreshKey,
+    log: Option<(DnsEventSink, String)>,
+}
+
+impl WireLookup {
+    fn cached(
+        &self,
+        mut record: WireRecord,
+        status: DnsStatus,
+    ) -> Result<CachedAddresses, DnsError> {
+        if status == DnsStatus::Optimiste {
+            record.addresses.response_ttl = Some(1);
+        }
+        let result = record.into_result();
+        self.report(status, Duration::ZERO, &result);
+        result
+    }
+
+    fn refresh(self, start: oneshot::Receiver<()>) -> CacheRefresh {
+        let (report, receiver) = watch::channel(None);
+        let identity = receiver.clone();
+        // The resolver owns the task. Eviction or caller cancellation does not
+        // cancel it, and the task only holds a weak reference back to the cache.
+        let task = tokio::spawn(async move {
+            let _ = start.await;
+            let result = self
+                .fetch(Some(Instant::now() + STALE_REFRESH_TIMEOUT))
+                .await
+                .map_err(Arc::new);
+            report.send_replace(Some(result));
+            if let Some(cache) = self.cache.upgrade() {
+                let mut cache = cache.lock().await;
+                let job = cache.refreshes.entry(self.key);
+                if let std::collections::hash_map::Entry::Occupied(job) = job
+                    && identity.same_channel(&job.get().result)
+                {
+                    // This task is already finishing; don't abort it on drop.
+                    job.remove().task.take();
+                }
+            }
+        });
+        CacheRefresh {
+            task: Some(task),
+            result: receiver,
+        }
+    }
+
+    async fn fetch(&self, deadline: Option<Instant>) -> Result<CachedAddresses, DnsError> {
+        let start = Instant::now();
+        let result = match (self.key.2.ipv4, self.key.2.ipv6) {
+            (true, false) => self
+                .fetch_family(RecordType::A, deadline)
+                .await
+                .and_then(WireRecord::into_result),
+            (false, true) => self
+                .fetch_family(RecordType::AAAA, deadline)
+                .await
+                .and_then(WireRecord::into_result),
+            (true, true) => {
+                let (mut ipv4, mut ipv6) = tokio::join!(
+                    self.fetch_family(RecordType::A, deadline),
+                    self.fetch_family(RecordType::AAAA, deadline),
+                );
+                // Go republishes an unexpired sibling when it receives a
+                // wire response. Use that sibling if the other exchange failed.
+                match (ipv4.is_ok(), ipv6.is_ok()) {
+                    (true, false) => {
+                        ipv6 = self.fresh_sibling(RecordType::AAAA).await.map_or(ipv6, Ok)
+                    }
+                    (false, true) => {
+                        ipv4 = self.fresh_sibling(RecordType::A).await.map_or(ipv4, Ok)
+                    }
+                    _ => {}
+                }
+                match (ipv4, ipv6) {
+                    (Ok(ipv4), Ok(ipv6)) => {
+                        let mut record = merge_wire_records(ipv4, ipv6);
+                        // A fast wire reply can age out while waiting for the
+                        // other family. Keep an explicitly zero wire TTL.
+                        if record.addresses.expires_at <= Instant::now()
+                            && record.addresses.response_ttl.is_none()
+                        {
+                            record.addresses.response_ttl = Some(1);
+                        }
+                        record.into_result()
+                    }
+                    (Ok(record), Err(_)) | (Err(_), Ok(record))
+                        if !record.addresses.ips.is_empty() =>
+                    {
+                        record.into_result()
+                    }
+                    (Err(error), _) | (_, Err(error)) => Err(error),
+                }
+            }
+            (false, false) => Err(DnsError::NoRecords),
+        };
+        self.report(DnsStatus::Queried, start.elapsed(), &result);
+        result
+    }
+
+    async fn fresh_sibling(&self, qtype: RecordType) -> Option<WireRecord> {
+        let cache = self.cache.upgrade()?;
+        cache
+            .lock()
+            .await
+            .records
+            .get(&(self.key.0, self.key.1.clone(), qtype))
+            .filter(|record| record.addresses.expires_at > Instant::now())
+            .cloned()
+    }
+
+    async fn fetch_family(
+        &self,
+        qtype: RecordType,
+        deadline: Option<Instant>,
+    ) -> Result<WireRecord, DnsError> {
+        let lookup = self.server.lookup(&self.key.1, qtype, &self.runtime);
+        let record = if let Some(deadline) = deadline {
+            time::timeout_at(deadline, lookup)
+                .await
+                .map_err(|_| DnsError::Timeout)?
+        } else {
+            lookup.await
+        }?;
+        if let Some(cache) = self.cache.upgrade() {
+            cache.lock().await.store(
+                (self.key.0, self.key.1.clone(), qtype),
+                record.clone(),
+                self.capacity,
+            );
+        }
+        Ok(record)
+    }
+
+    fn report(
+        &self,
+        status: DnsStatus,
+        elapsed: Duration,
+        result: &Result<CachedAddresses, DnsError>,
+    ) {
+        if let Some((sink, spelling)) = &self.log {
+            report_dns(Some(sink), &self.server, spelling, status, elapsed, result);
+        }
+    }
+}
+
+fn merge_wire_records(mut ipv4: WireRecord, ipv6: WireRecord) -> WireRecord {
+    ipv4.addresses.ips.extend(ipv6.addresses.ips);
+    ipv4.addresses.expires_at = ipv4
+        .addresses
+        .expires_at
+        .min(ipv6.addresses.expires_at)
+        .min(expiry(Instant::now(), DEFAULT_TTL));
+    ipv4.addresses.response_ttl = ipv4.addresses.response_ttl.or(ipv6.addresses.response_ttl);
+    if !ipv4.addresses.ips.is_empty() {
+        ipv4.rcode = RCode::NO_ERROR;
+    } else if ipv4.rcode != ipv6.rcode {
+        ipv4.rcode = RCode::SERV_FAIL;
+    }
+    ipv4
+}
+
+fn report_dns(
+    sink: Option<&DnsEventSink>,
+    server: &NameServer,
+    name: &str,
+    status: DnsStatus,
+    elapsed: Duration,
+    result: &Result<CachedAddresses, DnsError>,
+) {
+    if let Some(sink) = sink {
+        let (ips, error) = match result {
+            Ok(records) => (records.ips.clone(), None),
+            Err(error) => {
+                let error = match error {
+                    DnsError::NoRecords => "empty response".to_owned(),
+                    DnsError::ResponseCode(code) => format!("rcode: {}", code.0),
+                    // A transport failure produces no Go IPRecord.
+                    _ => "record not found".to_owned(),
+                };
+                (Vec::new(), Some(error))
+            }
+        };
+        let mut domain = name.to_owned();
+        if !domain.ends_with('.') {
+            domain.push('.');
+        }
+        sink.send(DnsEvent {
+            server: server.log_name(),
+            tag: server.tag.clone(),
+            domain,
+            ips,
+            status,
+            elapsed,
+            error,
+        });
     }
 }
 
@@ -1860,4 +2177,54 @@ fn merge_families(
 
 fn domain_text(name: &Name) -> &str {
     name.as_str().trim_end_matches('.')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{net::Ipv4Addr, sync::OnceLock};
+
+    #[tokio::test(start_paused = true)]
+    async fn cache_status_hook_runs_outside_cache_lock() {
+        let cache = Arc::new(OnceLock::<Weak<Mutex<CacheState>>>::new());
+        let core = DnsCore::new(DnsClientConfig {
+            name_servers: vec![NameServer::parse("udp+local://127.0.0.1").unwrap()],
+            serve_stale: true,
+            event_sink: Some(DnsEventSink::new({
+                let cache = cache.clone();
+                move |_| {
+                    let cache = cache.get().unwrap().upgrade().unwrap();
+                    assert!(cache.try_lock().is_ok());
+                }
+            })),
+            ..Default::default()
+        })
+        .unwrap();
+        cache.set(Arc::downgrade(&core.cache)).unwrap();
+        let name = Name::new("cache.test").unwrap();
+        core.cache.lock().await.store(
+            (0, name.clone(), RecordType::A),
+            WireRecord {
+                addresses: CachedAddresses::new(vec![Ipv4Addr::LOCALHOST.into()], 1).unwrap(),
+                rcode: RCode::NO_ERROR,
+            },
+            core.cache_capacity,
+        );
+        assert_eq!(
+            core.resolve_record_script(&name, RecordType::A, None)
+                .await
+                .unwrap()
+                .1,
+            1
+        );
+        time::advance(Duration::from_secs(1)).await;
+        assert_eq!(
+            core.resolve_record_script(&name, RecordType::A, None)
+                .await
+                .unwrap()
+                .1,
+            1
+        );
+        core.close_connections().await;
+    }
 }
