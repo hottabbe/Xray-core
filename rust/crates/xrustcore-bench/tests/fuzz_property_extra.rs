@@ -963,6 +963,7 @@ fn fuzz_finalmask_chains_xicmp_and_realm() {
             let mut masks = FinalMask {
                 tcp: vec![message.clone()],
                 udp: vec![message],
+                ..Default::default()
             };
             if let Ok(chain) = masks.tcp_chain() {
                 let _ = chain.is_empty();

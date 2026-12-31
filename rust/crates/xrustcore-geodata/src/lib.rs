@@ -38,6 +38,8 @@ pub enum GeoDataError {
     EmptyCode { dataset: &'static str, index: usize },
     #[error("duplicate {dataset} code {code:?}")]
     DuplicateCode { dataset: &'static str, code: String },
+    #[error("unknown {dataset} code {code:?}")]
+    UnknownCode { dataset: &'static str, code: String },
     #[error("could not compile {dataset} entry {code:?}: {source}")]
     InvalidEntry {
         dataset: &'static str,
@@ -101,6 +103,39 @@ impl GeoIpDb {
         self.matchers
             .get(normalize_ascii(code).as_ref())
             .map(Arc::as_ref)
+    }
+
+    /// Decode a protobuf GeoIPList and return the raw CIDRs of one code.
+    ///
+    /// The entry's own `reverse_match` flag is intentionally ignored, matching
+    /// Go `loadIP` used by `IPReg.BuildIPMatcher` (for example by firewalls and
+    /// finalmask filters), which only takes `GeoIP.Cidr`.
+    pub fn cidrs_from_bytes(bytes: &[u8], code: &str) -> Result<Vec<Cidr>, GeoDataError> {
+        Self::cidrs_from_list(decode("GeoIP", bytes)?, code)
+    }
+
+    /// Like [`Self::cidrs_from_bytes`], reading a size-limited asset file.
+    pub fn cidrs_from_file(path: impl AsRef<Path>, code: &str) -> Result<Vec<Cidr>, GeoDataError> {
+        let bytes = read("GeoIP", path.as_ref())?;
+        Self::cidrs_from_bytes(&bytes, code)
+    }
+
+    pub fn cidrs_from_list(list: GeoIpList, code: &str) -> Result<Vec<Cidr>, GeoDataError> {
+        let wanted = normalize_ascii(code);
+        if wanted.is_empty() {
+            return Err(GeoDataError::UnknownCode {
+                dataset: "GeoIP",
+                code: code.to_owned(),
+            });
+        }
+        list.entry
+            .into_iter()
+            .find(|entry| normalize_ascii(&entry.code) == wanted)
+            .map(|entry| entry.cidr)
+            .ok_or_else(|| GeoDataError::UnknownCode {
+                dataset: "GeoIP",
+                code: code.to_owned(),
+            })
     }
 }
 

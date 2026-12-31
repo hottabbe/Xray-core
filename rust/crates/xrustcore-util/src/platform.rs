@@ -42,7 +42,7 @@ pub fn executable_dir() -> PathBuf {
 /// An owned snapshot of `xray.*`, `XRAY_*` and the supported Go Hray
 /// spellings. Construct from key/value pairs with `PlatformEnv::from_iter`
 /// or snapshot the process.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct PlatformEnv {
     vars: HashMap<String, OsString>,
 }

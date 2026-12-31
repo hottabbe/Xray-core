@@ -39,7 +39,22 @@ async fn listener() -> TcpListener {
 }
 
 async fn socks(proxy: SocketAddr, auth: bool, target: &str) -> (TcpStream, Socks5ReplyCode) {
-    let mut client = TcpStream::connect(proxy).await.unwrap();
+    socks_from(proxy, None, auth, target).await
+}
+
+async fn socks_from(
+    proxy: SocketAddr,
+    source: Option<&str>,
+    auth: bool,
+    target: &str,
+) -> (TcpStream, Socks5ReplyCode) {
+    let mut client = if let Some(source) = source {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(format!("{source}:0").parse().unwrap()).unwrap();
+        socket.connect(proxy).await.unwrap()
+    } else {
+        TcpStream::connect(proxy).await.unwrap()
+    };
     client.write_all(&[5, 2, 0, 2]).await.unwrap();
     let mut method = [0; 2];
     client.read_exact(&mut method).await.unwrap();
@@ -1029,6 +1044,87 @@ async fn freedom_legacy_noises_precede_first_udp_packet_by_apply_to() {
             ]
         );
         runtime.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn finalmask_filter_geoip_assets_use_runtime_env() {
+    timeout(Duration::from_secs(10), async {
+        let dir = tempfile::tempdir().unwrap();
+        let list = GeoIpList {
+            entry: vec![
+                GeoIp {
+                    code: "BLOCK".into(),
+                    cidr: vec![Cidr {
+                        ip: vec![127, 0, 0, 1],
+                        prefix: 32,
+                    }],
+                    // The dataset's own reverse flag must be ignored by filter rules.
+                    reverse_match: true,
+                },
+                GeoIp {
+                    code: "OFFICE".into(),
+                    cidr: vec![Cidr {
+                        ip: vec![127, 0, 0, 2],
+                        prefix: 32,
+                    }],
+                    reverse_match: false,
+                },
+            ],
+        }
+        .encode_to_vec();
+        for file in ["geoip.dat", "office.dat"] {
+            std::fs::write(dir.path().join(file), &list).unwrap();
+        }
+        let origin = listener().await;
+        let target = origin.local_addr().unwrap();
+        let runtime = runtime(json!({
+            "env": {"xray.location.asset": dir.path()},
+            "inbounds": [{
+                "listen": "127.0.0.1",
+                "port": 0,
+                "protocol": "socks",
+                "streamSettings": {"finalmask": {"tcp": [{
+                    "type": "filter",
+                    "settings": {
+                        "blockedSourceIPs": ["geoip:block"],
+                        "allowedSourceIPs": ["ext:office.dat:office"]
+                    }
+                }]}}
+            }],
+            "outbounds": [{
+                "protocol": "freedom",
+                "streamSettings": {"finalmask": {"tcp": [{
+                    "type": "filter",
+                    "settings": {"blockedSourceIPs": ["geoip:block"]}
+                }]}}
+            }]
+        }));
+        runtime.start().await.unwrap();
+        let proxy = runtime.local_addrs()[0].addr;
+        for source in ["127.0.0.1", "127.0.0.3"] {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind(format!("{source}:0").parse().unwrap()).unwrap();
+            let mut client = socket.connect(proxy).await.unwrap();
+            match timeout(LIMIT, client.read(&mut [0])).await.unwrap() {
+                Ok(0) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                other => panic!("{source}: expected filter rejection, got {other:?}"),
+            }
+        }
+        let (mut client, status) =
+            socks_from(proxy, Some("127.0.0.2"), false, &target.to_string()).await;
+        assert_eq!(status, Socks5ReplyCode::Success);
+        client.write_all(b"ok").await.unwrap();
+        let (mut server, _) = origin.accept().await.unwrap();
+        let mut payload = [0u8; 2];
+        server.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"ok");
+        server.write_all(b"ok").await.unwrap();
+        client.read_exact(&mut payload).await.unwrap();
+        runtime.shutdown().await.unwrap();
     })
     .await
     .unwrap();

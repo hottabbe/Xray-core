@@ -54,6 +54,8 @@ pub enum TransportError {
     UnsupportedSetting(&'static str),
     #[error("invalid FinalMask: {0}")]
     InvalidMask(&'static str),
+    #[error("invalid FinalMask GeoIP asset: {0}")]
+    GeoIpAsset(String),
     #[error("invalid stream configuration: {0}")]
     InvalidConfig(&'static str),
     #[error("invalid TLS certificate or key: {0}")]

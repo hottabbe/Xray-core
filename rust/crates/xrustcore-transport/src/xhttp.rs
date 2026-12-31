@@ -509,6 +509,69 @@ mod tests {
     use super::*;
     use xrustcore_proto::TypedMessage;
 
+    #[test]
+    fn download_settings_inherit_platform_env_for_filter_geoip() {
+        use xrustcore_geodata::{Cidr as GeoCidr, GeoIp, GeoIpList};
+        use xrustcore_proto::{
+            Message as _,
+            xray::{
+                common::geodata::{GeoIpRule, IpRule, ip_rule},
+                common::net::{IpOrDomain, ip_or_domain},
+                transport::internet::finalmask::filter,
+            },
+        };
+        use xrustcore_util::PlatformEnv;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("geoip.dat"),
+            GeoIpList {
+                entry: vec![GeoIp {
+                    code: "CN".into(),
+                    cidr: vec![GeoCidr {
+                        ip: vec![127, 0, 0, 1],
+                        prefix: 32,
+                    }],
+                    reverse_match: false,
+                }],
+            }
+            .encode_to_vec(),
+        )
+        .unwrap();
+        let nested = StreamConfig {
+            protocol_name: "xhttp".into(),
+            address: Some(IpOrDomain {
+                address: Some(ip_or_domain::Address::Ip(vec![127, 0, 0, 1])),
+            }),
+            port: 80,
+            tcpmasks: vec![TypedMessage::pack(&filter::Config {
+                blocked_source_ips: vec![IpRule {
+                    value: Some(ip_rule::Value::Geoip(GeoIpRule {
+                        file: "geoip.dat".into(),
+                        code: "CN".into(),
+                        reverse_match: false,
+                    })),
+                }],
+                ..Default::default()
+            })],
+            ..Default::default()
+        };
+        let mut parent = MemoryStreamConfig {
+            protocol_name: "xhttp".into(),
+            ..Default::default()
+        };
+        parent.finalmask.platform_env = Some(PlatformEnv::default());
+        assert!(matches!(
+            download::Download::validate(&parent, nested.clone()),
+            Err(TransportError::GeoIpAsset(_))
+        ));
+        parent.finalmask.platform_env = Some(PlatformEnv::from_iter([(
+            "xray.location.asset",
+            dir.path(),
+        )]));
+        assert!(download::Download::validate(&parent, nested).is_ok());
+    }
+
     fn parse(config: Config) -> Settings {
         Settings::parse(&MemoryStreamConfig {
             protocol_name: "xhttp".into(),

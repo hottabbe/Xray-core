@@ -205,17 +205,21 @@ impl Mask {
                     allowed: Vec<String>,
                 }
                 let f: Filter = decode(settings)?;
+                let blocked_source_ips = f
+                    .blocked
+                    .iter()
+                    .map(|s| ip_rule(s, platform))
+                    .collect::<Result<_>>()
+                    .context("invalid \"blockedSourceIPs\"")?;
+                let allowed_source_ips = f
+                    .allowed
+                    .iter()
+                    .map(|s| ip_rule(s, platform))
+                    .collect::<Result<_>>()
+                    .context("invalid \"allowedSourceIPs\"")?;
                 Ok(TypedMessage::pack(&filter::Config {
-                    blocked_source_ips: f
-                        .blocked
-                        .iter()
-                        .map(|s| ip_rule(s, platform))
-                        .collect::<Result<_>>()?,
-                    allowed_source_ips: f
-                        .allowed
-                        .iter()
-                        .map(|s| ip_rule(s, platform))
-                        .collect::<Result<_>>()?,
+                    blocked_source_ips,
+                    allowed_source_ips,
                 }))
             }
             (false, "salamander") => {

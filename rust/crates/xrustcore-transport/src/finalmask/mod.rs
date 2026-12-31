@@ -20,10 +20,10 @@ pub mod xdns;
 pub mod xicmp;
 pub mod xmc;
 
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{borrow::Cow, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use xrustcore_proto::{Name, TypedMessage, xray::transport::internet::finalmask as proto};
-use xrustcore_util::fill_random;
+use xrustcore_util::{PlatformEnv, fill_random};
 
 use crate::{
     BoxStream, FinalMask, StreamAddr,
@@ -75,13 +75,26 @@ enum TcpMask {
 }
 
 impl FinalMask {
+    pub(crate) fn resolved_platform_env(&self) -> Cow<'_, PlatformEnv> {
+        match &self.platform_env {
+            Some(env) => Cow::Borrowed(env),
+            None => Cow::Owned(PlatformEnv::from_process_env()),
+        }
+    }
+
     pub fn tcp_chain(&self) -> Result<TcpChain, TransportError> {
+        let env = self.resolved_platform_env();
+        self.tcp_chain_with_env(&env)
+    }
+
+    /// Compile TCP masks with an explicit environment for GeoIP asset lookup.
+    pub fn tcp_chain_with_env(&self, env: &PlatformEnv) -> Result<TcpChain, TransportError> {
         check_chain(&self.tcp)?;
         let mut masks = Vec::new();
         for m in self.tcp.iter().rev() {
             let name = &m.r#type;
             masks.push(if name == &proto::filter::Config::full_name() {
-                TcpMask::Filter(filter::Filter::new(unpack(m)?)?)
+                TcpMask::Filter(filter::Filter::new(unpack(m)?, env)?)
             } else if name == &proto::fragment::Config::full_name() {
                 TcpMask::Fragment(Arc::new(fragment::Plan::new(unpack(m)?)?))
             } else if name == &proto::proxyprotocol::Config::full_name() {

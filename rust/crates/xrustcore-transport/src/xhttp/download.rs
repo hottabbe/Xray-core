@@ -98,6 +98,7 @@ impl Download {
         mut memory: MemoryStreamConfig,
         destination: Destination,
     ) -> Result<Self, TransportError> {
+        memory.finalmask.platform_env = parent.finalmask.platform_env.clone();
         if parent.sockopt.as_ref().is_some_and(|s| s.penetrate) {
             memory.sockopt.clone_from(&parent.sockopt);
         }

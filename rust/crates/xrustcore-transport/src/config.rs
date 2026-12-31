@@ -8,6 +8,7 @@ use xrustcore_proto::{
         transport::internet::{QuicParams, SocketConfig, raw},
     },
 };
+use xrustcore_util::PlatformEnv;
 
 use crate::{SecurityType, TransportError, tls::TlsOptions};
 
@@ -36,6 +37,9 @@ pub enum TransportSettings {
 pub struct FinalMask {
     pub tcp: Vec<TypedMessage>,
     pub udp: Vec<TypedMessage>,
+    /// Environment for resolving GeoIP assets referenced by `filter` masks.
+    /// `None` falls back to the current process environment when compiled.
+    pub platform_env: Option<PlatformEnv>,
 }
 
 /// Effective settings for one transport. An explicit dial or bind endpoint is
@@ -138,6 +142,7 @@ impl TryFrom<StreamConfig> for MemoryStreamConfig {
             finalmask: FinalMask {
                 tcp: config.tcpmasks,
                 udp: config.udpmasks,
+                platform_env: None,
             },
             quic_params: config.quic_params,
         })

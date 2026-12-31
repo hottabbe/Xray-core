@@ -696,7 +696,7 @@ pub(crate) fn parse_inbound(
         Protocol::Hysteria(_) => HysteriaMode::Proxy,
         _ => HysteriaMode::Transport,
     };
-    let mut stream = parse_stream(receiver.stream_settings, true, hysteria)?;
+    let mut stream = parse_stream(receiver.stream_settings, true, hysteria, env)?;
     let wireguard = matches!(protocol, Protocol::WireGuard(_));
     let tun_protocol = matches!(protocol, Protocol::Tun(_));
     if wireguard {
@@ -1036,7 +1036,7 @@ pub(crate) fn parse_outbound(
     } else {
         HysteriaMode::Transport
     };
-    let stream = parse_stream(stream, false, hysteria)?;
+    let stream = parse_stream(stream, false, hysteria, env)?;
     if stream.protocol_name == "xdrive" && settings.r#type != vless::outbound::Config::full_name() {
         return Err("the xdrive transport can only be used by VLESS".into());
     }
@@ -1705,6 +1705,7 @@ fn parse_stream(
     config: Option<StreamConfig>,
     inbound: bool,
     hysteria: HysteriaMode,
+    env: &PlatformEnv,
 ) -> SettingsResult<MemoryStreamConfig> {
     let config = config.unwrap_or_default();
     let protocol = unified_protocol_name(&config.protocol_name);
@@ -1727,6 +1728,7 @@ fn parse_stream(
         return Err(TransportError::UnsupportedTransport(protocol.to_owned()).into());
     }
     let mut stream = MemoryStreamConfig::try_from(config)?;
+    stream.finalmask.platform_env = Some(env.clone());
     let tls = match stream.security_type {
         SecurityType::None => None,
         SecurityType::Tls => Some(

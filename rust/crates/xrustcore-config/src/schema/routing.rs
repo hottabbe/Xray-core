@@ -131,7 +131,11 @@ pub(super) fn cidr(text: &str) -> Result<geodata::Cidr> {
     let prefix = if bits.is_empty() {
         max
     } else {
-        bits.parse::<u32>().map_err(invalid)?
+        if !bits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(invalid(format!("invalid CIDR prefix length: {bits}")));
+        }
+        bits.parse::<u32>()
+            .map_err(|_| invalid(format!("invalid CIDR prefix length: {bits}")))?
     };
     if prefix > max {
         return Err(invalid(format!(
@@ -145,19 +149,33 @@ pub(super) fn cidr(text: &str) -> Result<geodata::Cidr> {
 }
 
 pub(super) fn ip_rule(input: &str, platform: &PlatformEnv) -> Result<IpRule> {
+    parse_ip_rule(input, platform).context(format_args!("illegal ip rule: {input}"))
+}
+
+fn parse_ip_rule(input: &str, platform: &PlatformEnv) -> Result<IpRule> {
     let s = input.trim_start_matches('!');
     let mut reverse_match = (input.len() - s.len()) % 2 == 1;
-    let ext = s.strip_prefix("ext:").or_else(|| s.strip_prefix("ext-ip:"));
-    let external = s.strip_prefix("geoip:").map(|code| ("geoip.dat", code));
-    let value = if let Some((file, code)) = external.or_else(|| ext.and_then(|s| s.split_once(':')))
-    {
+    let geoip = if let Some(code) = s.strip_prefix("geoip:") {
+        Some(("geoip.dat", code))
+    } else if let Some(rest) = s.strip_prefix("ext:").or_else(|| s.strip_prefix("ext-ip:")) {
+        Some(
+            rest.split_once(':')
+                .ok_or_else(|| invalid("syntax error"))?,
+        )
+    } else {
+        None
+    };
+    let value = if let Some((file, code)) = geoip {
+        if file.is_empty() {
+            return Err(invalid("empty file"));
+        }
         let plain = code.trim_start_matches('!');
         reverse_match ^= (code.len() - plain.len()) % 2 == 1;
-        if file.is_empty() || plain.is_empty() {
-            return Err(invalid(format!("illegal ip rule: {input}")));
+        if plain.is_empty() {
+            return Err(invalid("empty code"));
         }
         let code = plain.to_uppercase();
-        check_asset(platform, file, &code).context(format_args!("illegal ip rule: {input}"))?;
+        check_asset(platform, file, &code)?;
         ip_rule::Value::Geoip(geodata::GeoIpRule {
             file: file.into(),
             code,

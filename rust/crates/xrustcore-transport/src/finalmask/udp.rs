@@ -13,6 +13,7 @@ use tokio::{
 };
 use xrustcore_net::{Address, Destination, DialOptions, ListenOptions, Network};
 use xrustcore_proto::Name;
+use xrustcore_util::PlatformEnv;
 
 use super::{
     FinalMask, InvalidMask, TransportError, UDP_READ_SIZE, UDP_SIZE, UnsupportedSetting,
@@ -59,10 +60,21 @@ enum TunnelPlan {
 
 impl FinalMask {
     pub fn udp_chain(&self) -> Result<UdpChain, TransportError> {
-        self.udp_chain_for(0)
+        let env = self.resolved_platform_env();
+        self.udp_chain_for_env(0, &env)
+    }
+
+    /// Compile UDP masks with an explicit environment for GeoIP asset lookup.
+    pub fn udp_chain_with_env(&self, env: &PlatformEnv) -> Result<UdpChain, TransportError> {
+        self.udp_chain_for_env(0, env)
     }
 
     pub(crate) fn udp_chain_for(&self, mtu: usize) -> Result<UdpChain, TransportError> {
+        let env = self.resolved_platform_env();
+        self.udp_chain_for_env(mtu, &env)
+    }
+
+    fn udp_chain_for_env(&self, mtu: usize, env: &PlatformEnv) -> Result<UdpChain, TransportError> {
         check_chain(&self.udp)?;
         let mut stages = Vec::new();
         let mut hop = None;
@@ -90,7 +102,7 @@ impl FinalMask {
                 continue;
             }
             if name == &proto::filter::Config::full_name() {
-                stages.push(Stage::Filter(Filter::new(unpack(m)?)?));
+                stages.push(Stage::Filter(Filter::new(unpack(m)?, env)?));
             } else if name == &proto::sudoku::Config::full_name() {
                 let plan = Sudoku::new(unpack(m)?)?;
                 size = plan.wire_bound(size);

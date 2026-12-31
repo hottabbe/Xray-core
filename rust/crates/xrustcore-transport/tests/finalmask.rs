@@ -5,10 +5,11 @@ use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
     time::timeout,
 };
+use xrustcore_geodata::{GeoIp, GeoIpList};
 use xrustcore_proto::{
     TypedMessage,
     xray::{
-        common::geodata::{Cidr, CidrRule, IpRule, ip_rule},
+        common::geodata::{Cidr, CidrRule, GeoIpRule, IpRule, ip_rule},
         transport::internet::finalmask::{
             filter, fragment,
             header::custom::{TcpConfig, TcpItem, TcpSequence, UdpConfig, UdpItem},
@@ -22,6 +23,7 @@ use xrustcore_transport::{
     DialContext, FinalMask, ListenContext, MemoryStreamConfig, StreamAddr, StreamConfig,
     TransportError, TransportRegistry, raw,
 };
+use xrustcore_util::PlatformEnv;
 
 const LIMIT: Duration = Duration::from_secs(5);
 
@@ -625,6 +627,70 @@ async fn udp_gecko_long_and_short_headers_roundtrip() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn udp_filter_geoip_uses_platform_env() {
+    use prost::Message as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("geoip.dat"),
+        GeoIpList {
+            entry: vec![GeoIp {
+                code: "BLOCK".into(),
+                cidr: vec![Cidr {
+                    ip: vec![127, 0, 0, 1],
+                    prefix: 32,
+                }],
+                reverse_match: false,
+            }],
+        }
+        .encode_to_vec(),
+    )
+    .unwrap();
+    let cfg = StreamConfig {
+        udpmasks: vec![TypedMessage::pack(&filter::Config {
+            blocked_source_ips: vec![IpRule {
+                value: Some(ip_rule::Value::Geoip(GeoIpRule {
+                    file: "geoip.dat".into(),
+                    code: "block".into(),
+                    reverse_match: false,
+                })),
+            }],
+            ..Default::default()
+        })],
+        ..Default::default()
+    };
+    let mut memory = MemoryStreamConfig::try_from(cfg).unwrap();
+    memory.finalmask.platform_env = Some(PlatformEnv::from_iter([(
+        "XRAY_LOCATION_ASSET",
+        dir.path(),
+    )]));
+    let server = raw::listen_udp(ListenContext::new(
+        "udp:127.0.0.1:0".parse().unwrap(),
+        Arc::new(memory),
+        CancellationToken::new(),
+    ))
+    .await
+    .unwrap();
+    let server_addr = server.local_addr().unwrap();
+    let blocked = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let allowed = UdpSocket::bind("127.0.0.2:0").await.unwrap();
+    let mut buf = [0u8; 8];
+    blocked.send_to(b"drop", server_addr).await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(100), server.recv_from(&mut buf))
+            .await
+            .is_err()
+    );
+    allowed.send_to(b"pass", server_addr).await.unwrap();
+    let (n, peer) = timeout(LIMIT, server.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"pass");
+    assert_eq!(peer.ip().to_string(), "127.0.0.2");
 }
 
 #[tokio::test]

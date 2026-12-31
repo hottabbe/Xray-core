@@ -838,6 +838,144 @@ fn mask_ranges_are_sorted_and_invalid_packets_rejected_only_at_build() {
 }
 
 #[test]
+fn finalmask_filter_parses_custom_and_geoip_rules_with_field_context() {
+    use xrustcore_proto::xray::common::geodata::{GeoIpList, ip_rule};
+
+    let dir = std::env::temp_dir().join(format!(
+        "xrustcore-config-filter-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = |code: &str| xrustcore_proto::xray::common::geodata::GeoIp {
+        code: code.into(),
+        cidr: vec![],
+        reverse_match: false,
+    };
+    let list = GeoIpList {
+        entry: vec![entry("CN"), entry("OFFICE")],
+    };
+    use xrustcore_proto::Message as _;
+    std::fs::write(dir.join("geoip.dat"), list.encode_to_vec()).unwrap();
+    std::fs::write(dir.join("office.dat"), list.encode_to_vec()).unwrap();
+
+    let config = build_config_with_env(&ConfigValue::Json(json!({
+        "env": {"xray.location.asset": dir},
+        "outbounds": [{
+            "protocol": "freedom",
+            "streamSettings": {
+                "finalmask": {
+                    "tcp": [{"type": "filter", "settings": {
+                        "blockedSourceIPs": [
+                            "192.0.2.0/24",
+                            "!2001:db8::/32",
+                            "198.51.100.1",
+                            "geoip:cn",
+                            "!geoip:!cn",
+                            "ext:office.dat:office",
+                            "ext-ip:office.dat:!office"
+                        ],
+                        "allowedSourceIPs": ["!!geoip:office"]
+                    }}]
+                }
+            }
+        }]
+    })))
+    .unwrap();
+    assert_eq!(
+        config.env.get("xray.location.asset").map(String::as_str),
+        Some(dir.to_str().unwrap())
+    );
+    let stream = sender(&config.config, 0).stream_settings.unwrap();
+    let filter = stream.tcpmasks[0]
+        .unpack::<xrustcore_proto::xray::transport::internet::finalmask::filter::Config>()
+        .unwrap();
+    let blocked = &filter.blocked_source_ips;
+    assert_eq!(blocked.len(), 7);
+    assert!(matches!(blocked[0].value, Some(ip_rule::Value::Custom(_))));
+    let Some(ip_rule::Value::Custom(custom)) = &blocked[1].value else {
+        panic!("expected custom rule");
+    };
+    assert!(custom.reverse_match && custom.cidr.as_ref().unwrap().prefix == 32);
+    assert!(matches!(blocked[2].value, Some(ip_rule::Value::Custom(_))));
+    for (index, file, code, reverse) in [
+        (3, "geoip.dat", "CN", false),
+        (4, "geoip.dat", "CN", false),
+        (5, "office.dat", "OFFICE", false),
+        (6, "office.dat", "OFFICE", true),
+    ] {
+        let Some(ip_rule::Value::Geoip(rule)) = &blocked[index].value else {
+            panic!("expected GeoIP rule at {index}");
+        };
+        assert_eq!(
+            (rule.file.as_str(), rule.code.as_str(), rule.reverse_match),
+            (file, code, reverse)
+        );
+    }
+    let Some(ip_rule::Value::Geoip(rule)) = &filter.allowed_source_ips[0].value else {
+        panic!("expected GeoIP allow rule");
+    };
+    assert_eq!(
+        (rule.file.as_str(), rule.code.as_str(), rule.reverse_match),
+        ("geoip.dat", "OFFICE", false)
+    );
+
+    for (field, rule, expected) in [
+        (
+            "blockedSourceIPs",
+            "192.0.2.0/33",
+            "CIDR prefix length 33 exceeds max 32",
+        ),
+        (
+            "allowedSourceIPs",
+            "192.0.2.0/33",
+            "CIDR prefix length 33 exceeds max 32",
+        ),
+        (
+            "blockedSourceIPs",
+            "geoip:missing",
+            "illegal ip rule: geoip:missing",
+        ),
+        (
+            "allowedSourceIPs",
+            "ext:missing.dat:cn",
+            "failed to open missing.dat",
+        ),
+        (
+            "blockedSourceIPs",
+            "ext:../geoip.dat:cn",
+            "asset path must stay in asset directory",
+        ),
+        ("blockedSourceIPs", "ext:geoip.dat", "syntax error"),
+        ("allowedSourceIPs", "ext::CN", "empty file"),
+        ("blockedSourceIPs", "ext:geoip.dat:", "empty code"),
+        ("allowedSourceIPs", "geoip:", "empty code"),
+        ("blockedSourceIPs", "geoip:!", "empty code"),
+    ] {
+        let mut settings = serde_json::Map::new();
+        settings.insert(field.into(), json!([rule]));
+        let raw = ConfigValue::Json(json!({
+            "env": {"xray.location.asset": dir},
+            "outbounds": [{
+                "protocol": "freedom",
+                "streamSettings": {"finalmask": {"tcp": [{
+                    "type": "filter", "settings": settings
+                }]}}
+            }]
+        }));
+        let error = build_config(&raw).unwrap_err().to_string();
+        assert!(
+            error.contains(expected) && error.contains(field),
+            "{field} {rule:?}: {error}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn empty_pointer_fields_and_port_list_keep_go_dump_semantics() {
     let input = ConfigValue::Json(json!({
         "api":{"listen":""},"routing":{"domainStrategy":""},

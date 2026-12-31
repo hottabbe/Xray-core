@@ -287,6 +287,37 @@ fn combined_registry_loads_files_and_bytes() {
 }
 
 #[test]
+fn raw_entry_cidrs_are_case_insensitive_and_ignore_reverse_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("geoip.dat");
+    std::fs::write(&path, ip_asset().encode_to_vec()).unwrap();
+    let cidrs = GeoIpDb::cidrs_from_file(&path, "pRiVaTe").unwrap();
+    assert_eq!(cidrs.len(), 2);
+    assert_eq!(cidrs[0], cidr("10.31.17.31", 8));
+    // GeoIP.REVERSE has reverse_match=true in the asset, but raw loaders such
+    // as Go loadIP only take GeoIP.Cidr.
+    assert_eq!(
+        GeoIpDb::cidrs_from_file(&path, "reverse").unwrap(),
+        [cidr("192.0.2.0", 24)]
+    );
+    assert!(matches!(
+        GeoIpDb::cidrs_from_file(&path, "missing"),
+        Err(GeoDataError::UnknownCode { dataset: "GeoIP", code }) if code == "missing"
+    ));
+    assert!(matches!(
+        GeoIpDb::cidrs_from_bytes(&[], "missing"),
+        Err(GeoDataError::UnknownCode { .. })
+    ));
+    assert!(matches!(
+        GeoIpDb::cidrs_from_bytes(&[0x0a, 0x80], "private"),
+        Err(GeoDataError::Decode {
+            dataset: "GeoIP",
+            ..
+        })
+    ));
+}
+
+#[test]
 fn invalid_protobuf_codes_and_cidrs() {
     assert!(GeoData::from_bytes(&[], &[]).is_ok());
     assert!(GeoData::from_bytes(&[0x12, 0x01, 0x00], &[]).is_ok()); // Go Lua guard field.
