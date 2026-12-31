@@ -363,7 +363,11 @@ async fn connect_with_keepalive(
     apply_outbound_interface(&socket, address.ip())?;
     let std_stream: std::net::TcpStream = socket.into();
     let socket = TcpSocket::from_std_stream(std_stream);
-    socket.connect(address).await
+    let stream = socket.connect(address).await?;
+    // Go's net package enables TCP_NODELAY on every TCP connection
+    // (net.newTCPConn); keep the same default for latency-sensitive proxies.
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
 }
 
 async fn connect_with_keepalive_owned(
@@ -438,6 +442,12 @@ async fn tcp_attempts<T>(
     budget: Duration,
     connect: impl AsyncFn(SocketAddr) -> io::Result<T>,
 ) -> Result<T, AddressAttempts> {
+    if addresses.len() == 1 && concurrency >= 1 {
+        let address = addresses[0];
+        return connect(address)
+            .await
+            .map_err(|source| AddressAttempts(vec![AddressAttempt { address, source }]));
+    }
     let started = Instant::now();
     let mut launch_at = started;
     let mut remaining = addresses.into_iter();

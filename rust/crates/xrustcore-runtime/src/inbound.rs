@@ -27,7 +27,7 @@ use xrustcore_proxy::{
         udp::serve_shadowsocks_2022_udp_live,
     },
     socks::server::{
-        SocksServerConfig, SocksUdpConfig, handle_socks_auto, handle_socks_auto_with_udp,
+        SocksServerConfig, SocksUdpConfig, handle_socks_auto_stream, handle_socks_auto_with_udp,
     },
     trojan::{TrojanServerConfig, handle_trojan_with_fallback_connector},
     vless::{
@@ -961,7 +961,7 @@ async fn serve(
                             idle_timeout: udp.idle_timeout,
                         }).await
                     } else {
-                        handle_socks_auto(stream, connector, server).await
+                        handle_socks_auto_stream(stream, connector, server).await
                     }
                 }
                 Protocol::Http(config) => handle_http(stream, connector, config).await,

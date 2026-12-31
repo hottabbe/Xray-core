@@ -7,6 +7,8 @@ use std::{
 use rustix::pipe::{PipeFlags, SpliceFlags, pipe_with, splice};
 use tokio::{io::Interest, net::TcpStream};
 
+const SPLICE_PIPE_SIZE: usize = 1 << 20;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SpliceDirection {
     Read,
@@ -23,6 +25,9 @@ pub struct SplicePipe {
 impl SplicePipe {
     pub fn new() -> io::Result<Self> {
         let (reader, writer) = pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK)?;
+        // Match Go's splice pipe sizing so one drain/pump pair can move up
+        // to 1 MiB. A smaller kernel limit (or permission failure) is fine.
+        let _ = rustix::pipe::fcntl_setpipe_size(&reader, SPLICE_PIPE_SIZE);
         Ok(Self { reader, writer })
     }
 

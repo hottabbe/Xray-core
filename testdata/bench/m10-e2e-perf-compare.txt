@@ -1,0 +1,15 @@
+M10 e2e SOCKS5 -> freedom -> loopback echo (5 repeats, medians; quiet window loadavg ~2.0)
+metric                                Rust before     Rust after             Go after/before   after/Go
+Throughput one-way (MB/s)                   491.2         1411.5         1277.9        2.87x      1.10x
+Throughput one-way (Mbit/s)                  3930          11292          10224        2.87x      1.10x
+Request RTT p50 (us)                         80.7           75.8           83.2        0.94x      0.91x
+Request RTT p95 (us)                        128.9          144.4          221.3        1.12x      0.65x
+Request RTT p99 (us)                        179.2          355.6          886.5        1.98x      0.40x
+Connect latency p50 (us)                   1448.5          245.2          220.4        0.17x      1.11x
+Connect latency p99 (us)                   2396.9         1056.9          737.2        0.44x      1.43x
+Startup to socks ready (ms)                  5.14           8.09          21.26        1.57x      0.38x
+Stop SIGTERM->exit (ms)                      4.78           5.73           7.43        1.20x      0.77x
+Idle RSS after 1s (MiB)                     14.84          12.40          28.95        0.84x      0.43x
+Threads                                         3              3              7        1.00x      0.43x
+Binary stripped (bytes)                  37917968       24215048       34066032        0.64x      0.71x
+Binary stripped (MiB)                       36.16          23.09          32.49        0.64x      0.71x

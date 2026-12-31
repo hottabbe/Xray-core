@@ -10,11 +10,11 @@ use std::{
 };
 
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     time::{Instant, timeout_at},
 };
 use xrustcore_net::{Address, AddressError, Port, SocketError};
-use xrustcore_transport::{PrefixedStream, StreamAddr};
+use xrustcore_transport::StreamAddr;
 
 use super::{
     AUTH_METHOD_NO_ACCEPTABLE, AUTH_VERSION, MAX_CREDENTIAL_LEN, MAX_DOMAIN_LEN,
@@ -24,8 +24,11 @@ use super::{
     decode_socks4_request, encode_reply, encode_socks4_reply,
 };
 use crate::{
-    Connector, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_RELAY_TIMEOUT, ProxyError,
-    http::constant_time_eq, timed, udp::UdpConnector,
+    BoxStream, Connector, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_RELAY_TIMEOUT, ProxyError,
+    http::constant_time_eq,
+    relay::{self, PlainIo, RelayPrefixed, RelayStream},
+    timed,
+    udp::UdpConnector,
 };
 
 mod udp;
@@ -70,7 +73,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send,
     C: Connector + ?Sized,
 {
-    handle(stream, connector, config, None).await
+    handle(PlainIo(stream), connector, config, None).await
 }
 
 /// UDP ASSOCIATE options. By default the relay binds the control connection's
@@ -100,7 +103,7 @@ where
 {
     let deadline = Instant::now() + config.handshake_timeout;
     handle_with_deadline(
-        stream,
+        PlainIo(stream),
         connector,
         config,
         Some((udp_connector, udp_config)),
@@ -125,7 +128,7 @@ where
     C: Connector + ?Sized,
 {
     let deadline = Instant::now() + config.handshake_timeout;
-    handle_socks4_with_deadline(stream, connector, config, deadline).await
+    handle_socks4_with_deadline(PlainIo(stream), connector, config, deadline).await
 }
 
 /// Auto-detects SOCKS4/4a or SOCKS5 from the first byte and handles CONNECT.
@@ -133,7 +136,7 @@ where
 /// Other version bytes fail with [`SocksError::InvalidVersion`] without a
 /// reply, matching the version dispatch in Go's `ServerSession.Handshake`.
 pub async fn handle_socks_auto<S, C>(
-    mut stream: S,
+    stream: S,
     connector: Arc<C>,
     config: &SocksServerConfig,
 ) -> Result<(), ProxyError>
@@ -141,9 +144,34 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send,
     C: Connector + ?Sized,
 {
+    handle_socks_auto_impl(PlainIo(stream), connector, config).await
+}
+
+/// Auto-detects SOCKS4/4a or SOCKS5 from a runtime stream, preserving
+/// write-side splice support for RAW TCP relays.
+pub async fn handle_socks_auto_stream<C>(
+    stream: BoxStream,
+    connector: Arc<C>,
+    config: &SocksServerConfig,
+) -> Result<(), ProxyError>
+where
+    C: Connector + ?Sized,
+{
+    handle_socks_auto_impl(stream, connector, config).await
+}
+
+async fn handle_socks_auto_impl<S, C>(
+    mut stream: S,
+    connector: Arc<C>,
+    config: &SocksServerConfig,
+) -> Result<(), ProxyError>
+where
+    S: RelayStream,
+    C: Connector + ?Sized,
+{
     let deadline = Instant::now() + config.handshake_timeout;
     let version = read_version(&mut stream, deadline).await?;
-    let stream = PrefixedStream::new(vec![version], stream);
+    let stream = RelayPrefixed::new(vec![version], stream);
     match version {
         SOCKS4_VERSION => handle_socks4_with_deadline(stream, connector, config, deadline).await,
         SOCKS5_VERSION => handle_with_deadline(stream, connector, config, None, deadline).await,
@@ -166,7 +194,7 @@ where
 
 /// Auto-detects SOCKS4/4a or SOCKS5 and supports SOCKS5 UDP ASSOCIATE.
 pub async fn handle_socks_auto_with_udp<S, C>(
-    mut stream: S,
+    stream: S,
     connector: Arc<C>,
     config: &SocksServerConfig,
     udp_connector: Arc<dyn UdpConnector>,
@@ -176,9 +204,10 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send,
     C: Connector + ?Sized,
 {
+    let mut stream = PlainIo(stream);
     let deadline = Instant::now() + config.handshake_timeout;
     let version = read_version(&mut stream, deadline).await?;
-    let stream = PrefixedStream::new(vec![version], stream);
+    let stream = RelayPrefixed::new(vec![version], stream);
     match version {
         SOCKS4_VERSION => handle_socks4_with_deadline(stream, connector, config, deadline).await,
         SOCKS5_VERSION => {
@@ -237,7 +266,7 @@ async fn handle<S, C>(
     udp: Option<(Arc<dyn UdpConnector>, SocksUdpConfig)>,
 ) -> Result<(), ProxyError>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
+    S: RelayStream,
     C: Connector + ?Sized,
 {
     let deadline = Instant::now() + config.handshake_timeout;
@@ -252,7 +281,7 @@ async fn handle_with_deadline<S, C>(
     handshake_deadline: Instant,
 ) -> Result<(), ProxyError>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
+    S: RelayStream,
     C: Connector + ?Sized,
 {
     let (request, username) = timed_until(handshake_deadline, "SOCKS handshake", async {
@@ -318,9 +347,9 @@ where
     }
 
     let mut target = dial?;
-    let mut stream = PrefixedStream::new(prefix, stream);
+    let mut stream = RelayPrefixed::new(prefix, stream);
     timed(config.relay_timeout, "relay", async {
-        copy_bidirectional(&mut stream, &mut target).await?;
+        relay::copy_bidirectional(&mut stream, &mut target).await?;
         Ok(())
     })
     .await
@@ -333,7 +362,7 @@ async fn handle_socks4_with_deadline<S, C>(
     handshake_deadline: Instant,
 ) -> Result<(), ProxyError>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
+    S: RelayStream,
     C: Connector + ?Sized,
 {
     let request = timed_until(handshake_deadline, "SOCKS handshake", async {
@@ -392,9 +421,9 @@ where
         .await?;
     }
     let mut target = dial?;
-    let mut stream = PrefixedStream::new(prefix, stream);
+    let mut stream = RelayPrefixed::new(prefix, stream);
     timed(config.relay_timeout, "relay", async {
-        copy_bidirectional(&mut stream, &mut target).await?;
+        relay::copy_bidirectional(&mut stream, &mut target).await?;
         Ok(())
     })
     .await

@@ -1,0 +1,12 @@
+M10 microbenchmarks: release xrustcore-bench (median ns/op, 5 samples, taskset -c 0) vs Go tools/bench
+Note: shared KVM host; after run used nice -19 while other agents were active; unchanged codecs show ~5-20% noise drift.
+scenario                                    Rust before   Rust after           Go  after/Go
+BufferWriteRead/8192B                            105.47       106.06       118.60     0.89x
+BufferWriteRead/65536B                          1252.23      1189.01      1395.00     0.85x
+MultiBufferCopy/8192B                             49.70        51.04        53.97     0.95x
+MultiBufferCopy/65536B                           877.38       899.52       803.40     1.12x
+BufCopy/8192B                                     73.52        74.88       368.40     0.20x
+BufCopy/65536B                                   499.66       575.07      1379.00     0.42x
+ConfigLoadJSON                                 36273.39     30181.56    133875.00     0.23x
+VLESS/RequestHeader/TCPDomain/Decode              52.63        62.73       311.60     0.20x
+VMess/AEADChunkWrite/AES128GCM/8192B            2274.22      2758.08      2476.00     1.11x

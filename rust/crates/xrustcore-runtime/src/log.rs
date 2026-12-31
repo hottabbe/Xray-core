@@ -12,26 +12,32 @@ pub(crate) struct RuntimeLogger {
     config: Option<Config>,
     current: RwLock<Option<Logger>>,
     info_enabled: bool,
+    access_enabled: bool,
 }
 
 impl RuntimeLogger {
     pub(crate) fn new(config: Option<Config>) -> SettingsResult<Self> {
-        let info_enabled = config
-            .as_ref()
-            .map(parse_log)
-            .transpose()?
-            .is_some_and(|log| {
-                log.level.allows(Level::Info) && !matches!(log.error, LogOutput::Disabled)
-            });
+        let parsed = config.as_ref().map(parse_log).transpose()?;
+        let info_enabled = parsed.as_ref().is_some_and(|log| {
+            log.level.allows(Level::Info) && !matches!(log.error, LogOutput::Disabled)
+        });
+        let access_enabled = parsed.as_ref().is_some_and(|log| {
+            log.level != Level::None && !matches!(log.access, LogOutput::Disabled)
+        });
         Ok(Self {
             config,
             current: RwLock::default(),
             info_enabled,
+            access_enabled,
         })
     }
 
     pub(crate) fn info_enabled(&self) -> bool {
         self.info_enabled
+    }
+
+    pub(crate) fn access_enabled(&self) -> bool {
+        self.access_enabled
     }
 
     fn open(&self) -> SettingsResult<Logger> {

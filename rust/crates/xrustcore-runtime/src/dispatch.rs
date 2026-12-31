@@ -1998,6 +1998,9 @@ impl RoutedConnector {
         status: AccessStatus,
         reason: Option<&str>,
     ) {
+        if !self.logger.access_enabled() {
+            return;
+        }
         let from = inbound
             .source
             .as_ref()

@@ -1,0 +1,78 @@
+{
+  "schema": "xrustcore-m10-e2e-perf-microbench-v1",
+  "notes": "before=testdata/bench/rust-bench.json; after=full 73-bench release run; Go=testdata/bench/go-baseline-m10.txt",
+  "rows": [
+    {
+      "scenario": "BufferWriteRead/8192B",
+      "go_benchmark": "BufferWriteRead/8192B",
+      "rust_before_ns": 105.4705635575444,
+      "rust_after_ns": 106.06190208216094,
+      "go_ns": 118.6,
+      "rust_after_over_go": 0.894
+    },
+    {
+      "scenario": "BufferWriteRead/65536B",
+      "go_benchmark": "BufferWriteRead/65536B",
+      "rust_before_ns": 1252.2344262295082,
+      "rust_after_ns": 1189.0079787234042,
+      "go_ns": 1395.0,
+      "rust_after_over_go": 0.852
+    },
+    {
+      "scenario": "MultiBufferCopy/8192B",
+      "go_benchmark": "MultiBufferCopy/8192B",
+      "rust_before_ns": 49.70377780525364,
+      "rust_after_ns": 51.042470671812296,
+      "go_ns": 53.97,
+      "rust_after_over_go": 0.946
+    },
+    {
+      "scenario": "MultiBufferCopy/65536B",
+      "go_benchmark": "MultiBufferCopy/65536B",
+      "rust_before_ns": 877.3832512315271,
+      "rust_after_ns": 899.52,
+      "go_ns": 803.4,
+      "rust_after_over_go": 1.12
+    },
+    {
+      "scenario": "BufCopy/8192B",
+      "go_benchmark": "BufCopy/8192B",
+      "rust_before_ns": 73.52444472409236,
+      "rust_after_ns": 74.88479001135073,
+      "go_ns": 368.4,
+      "rust_after_over_go": 0.203
+    },
+    {
+      "scenario": "BufCopy/65536B",
+      "go_benchmark": "BufCopy/65536B",
+      "rust_before_ns": 499.6614602252089,
+      "rust_after_ns": 575.0659172202351,
+      "go_ns": 1379.0,
+      "rust_after_over_go": 0.417
+    },
+    {
+      "scenario": "ConfigLoadJSON",
+      "go_benchmark": "ConfigLoadJSON",
+      "rust_before_ns": 36273.39344262295,
+      "rust_after_ns": 30181.555555555555,
+      "go_ns": 133875.0,
+      "rust_after_over_go": 0.225
+    },
+    {
+      "scenario": "VLESS/RequestHeader/TCPDomain/Decode",
+      "go_benchmark": "VLESSRequestHeader/TCPDomain/Decode",
+      "rust_before_ns": 52.63076923076923,
+      "rust_after_ns": 62.73202141513529,
+      "go_ns": 311.6,
+      "rust_after_over_go": 0.201
+    },
+    {
+      "scenario": "VMess/AEADChunkWrite/AES128GCM/8192B",
+      "go_benchmark": "VMessAEADChunkWrite/AES128GCM/8192B",
+      "rust_before_ns": 2274.2248322147652,
+      "rust_after_ns": 2758.0816929133857,
+      "go_ns": 2476.0,
+      "rust_after_over_go": 1.114
+    }
+  ]
+}

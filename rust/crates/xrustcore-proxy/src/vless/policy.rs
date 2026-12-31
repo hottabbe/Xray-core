@@ -310,10 +310,14 @@ struct StreamWaiters(Mutex<[Option<Waker>; 2]>);
 impl StreamWaiters {
     fn set(&self, writing: bool, waker: Option<&Waker>) {
         let mut waiters = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        let slot = &mut waiters[usize::from(writing)];
-        match (slot.as_mut(), waker) {
-            (Some(current), Some(waker)) => current.clone_from(waker),
-            _ => *slot = waker.cloned(),
+        let slot: &mut Option<Waker> = &mut waiters[usize::from(writing)];
+        match waker {
+            Some(waker) => match slot {
+                Some(current) if current.will_wake(waker) => {}
+                Some(current) => current.clone_from(waker),
+                None => *slot = Some(waker.clone()),
+            },
+            None => *slot = None,
         }
     }
 }
@@ -337,6 +341,8 @@ struct StreamState {
     deadline: Option<Instant>,
     read_done: bool,
     write_done: bool,
+    read_registered: bool,
+    write_registered: bool,
 }
 
 /// Wraps an outbound byte stream with Go sliding policy timeouts.
@@ -349,8 +355,10 @@ struct StreamState {
 pub struct PolicyTimeoutStream<S> {
     inner: S,
     timeout: PolicyTimeouts,
-    state: Mutex<StreamState>,
+    state: StreamState,
     timer: Option<Pin<Box<Sleep>>>,
+    timer_armed: bool,
+    timer_waker: Waker,
     waiters: Arc<StreamWaiters>,
 }
 
@@ -358,18 +366,23 @@ impl<S> PolicyTimeoutStream<S> {
     /// Wraps `inner`; the timer starts immediately with `connection_idle`.
     pub fn new(inner: S, timeout: PolicyTimeouts) -> Self {
         let deadline = Instant::now().checked_add(timeout.connection_idle);
-        let timer = deadline.map(|deadline| Box::pin(sleep_until(deadline)));
+        let waiters = Arc::new(StreamWaiters::default());
+        let timer_waker = Waker::from(Arc::clone(&waiters));
         Self {
             inner,
             timeout,
-            state: Mutex::new(StreamState {
+            state: StreamState {
                 timeout: timeout.connection_idle,
                 deadline,
                 read_done: false,
                 write_done: false,
-            }),
-            timer,
-            waiters: Arc::default(),
+                read_registered: false,
+                write_registered: false,
+            },
+            timer: None,
+            timer_armed: false,
+            timer_waker,
+            waiters,
         }
     }
 
@@ -379,12 +392,10 @@ impl<S> PolicyTimeoutStream<S> {
     }
 
     fn check(&self) -> io::Result<()> {
-        let expired = {
-            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            state
-                .deadline
-                .is_some_and(|deadline| Instant::now() >= deadline)
-        };
+        let expired = self
+            .state
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline);
         if expired {
             self.waiters.wake_by_ref();
             Err(io::Error::from(io::ErrorKind::TimedOut))
@@ -393,29 +404,61 @@ impl<S> PolicyTimeoutStream<S> {
         }
     }
 
-    fn set_deadline_locked(&mut self, timeout: Duration) {
+    fn reset_timer_to(&mut self, deadline: Instant) {
+        match self.timer.as_mut() {
+            Some(timer) if timer.deadline() == deadline => {}
+            Some(timer) => timer.as_mut().reset(deadline),
+            None => self.timer = Some(Box::pin(sleep_until(deadline))),
+        }
+    }
+
+    fn set_deadline(&mut self, timeout: Duration) {
         let deadline = Instant::now().checked_add(timeout);
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        state.timeout = timeout;
-        state.deadline = deadline;
-        drop(state);
-        self.timer = deadline.map(|deadline| Box::pin(sleep_until(deadline)));
+        self.state.timeout = timeout;
+        self.state.deadline = deadline;
+        match deadline {
+            Some(deadline) => {
+                if self.timer_armed {
+                    self.reset_timer_to(deadline);
+                }
+            }
+            None => {
+                self.timer = None;
+                self.timer_armed = false;
+            }
+        }
     }
 
     fn touch(&mut self) {
-        let (timeout, both_done) = {
-            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            (state.timeout, state.read_done && state.write_done)
-        };
-        if both_done {
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            state.deadline = None;
-            drop(state);
+        if self.state.read_done && self.state.write_done {
+            self.state.deadline = None;
             self.timer = None;
-        } else {
-            self.set_deadline_locked(timeout);
+            self.timer_armed = false;
+            return;
         }
-        self.waiters.wake_by_ref();
+        let timeout = self.state.timeout;
+        self.set_deadline(timeout);
+    }
+
+    fn clear_waiter(&mut self, writing: bool) {
+        let registered = if writing {
+            &mut self.state.write_registered
+        } else {
+            &mut self.state.read_registered
+        };
+        if *registered {
+            *registered = false;
+            self.waiters.set(writing, None);
+        }
+    }
+
+    fn register_waiter(&mut self, writing: bool, waker: &Waker) {
+        if writing {
+            self.state.write_registered = true;
+        } else {
+            self.state.read_registered = true;
+        }
+        self.waiters.set(writing, Some(waker));
     }
 
     fn finish<U>(
@@ -425,21 +468,33 @@ impl<S> PolicyTimeoutStream<S> {
         result: Poll<io::Result<U>>,
     ) -> Poll<io::Result<U>> {
         if result.is_ready() {
-            self.waiters.set(writing, None);
-        } else if let Some(timer) = self.timer.as_mut() {
-            self.waiters.set(writing, Some(cx.waker()));
-            let waker = Waker::from(self.waiters.clone());
-            if timer
-                .as_mut()
-                .poll(&mut Context::from_waker(&waker))
-                .is_ready()
-            {
-                self.waiters.set(writing, None);
-                self.waiters.wake_by_ref();
-                return Poll::Ready(Err(io::Error::from(io::ErrorKind::TimedOut)));
+            self.clear_waiter(writing);
+            return result;
+        }
+        self.register_waiter(writing, cx.waker());
+        if let Some(deadline) = self.state.deadline {
+            self.reset_timer_to(deadline);
+            let timer = self.timer.as_mut();
+            if let Some(timer) = timer {
+                let mut timer_context = Context::from_waker(&self.timer_waker);
+                let ready = timer.as_mut().poll(&mut timer_context).is_ready();
+                self.timer_armed = true;
+                if ready {
+                    self.timer_armed = false;
+                    if writing {
+                        self.state.write_registered = false;
+                    } else {
+                        self.state.read_registered = false;
+                    }
+                    self.waiters.set(writing, None);
+                    self.waiters.wake_by_ref();
+                    self.state.read_registered = false;
+                    self.state.write_registered = false;
+                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::TimedOut)));
+                }
             }
         }
-        result
+        Poll::Pending
     }
 
     fn on_read(&mut self, read: usize) {
@@ -447,45 +502,33 @@ impl<S> PolicyTimeoutStream<S> {
             self.touch();
             return;
         }
-        let (already, both_done) = {
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            let already = state.read_done;
-            state.read_done = true;
-            (already, state.read_done && state.write_done)
-        };
-        if already {
+        if self.state.read_done {
             return;
         }
-        if both_done {
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            state.deadline = None;
-            drop(state);
+        self.state.read_done = true;
+        if self.state.write_done {
+            self.state.deadline = None;
             self.timer = None;
+            self.timer_armed = false;
         } else {
-            self.set_deadline_locked(self.timeout.uplink_only);
+            let timeout = self.timeout.uplink_only;
+            self.set_deadline(timeout);
         }
-        self.waiters.wake_by_ref();
     }
 
     fn on_write_done(&mut self) {
-        let (already, both_done) = {
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            let already = state.write_done;
-            state.write_done = true;
-            (already, state.read_done && state.write_done)
-        };
-        if already {
+        if self.state.write_done {
             return;
         }
-        if both_done {
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            state.deadline = None;
-            drop(state);
+        self.state.write_done = true;
+        if self.state.read_done {
+            self.state.deadline = None;
             self.timer = None;
+            self.timer_armed = false;
         } else {
-            self.set_deadline_locked(self.timeout.downlink_only);
+            let timeout = self.timeout.downlink_only;
+            self.set_deadline(timeout);
         }
-        self.waiters.wake_by_ref();
     }
 }
 

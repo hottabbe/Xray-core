@@ -20,6 +20,7 @@ pub mod connector;
 pub mod http;
 pub mod hysteria;
 pub mod masque;
+mod relay;
 pub mod shadowsocks;
 pub mod shadowsocks_2022;
 pub mod socks;

@@ -436,6 +436,8 @@ impl BoundSocket {
         match self {
             Self::Tcp(socket) => {
                 let (stream, _) = socket.accept().await?;
+                // Match Go net TCPConn defaults for every accepted stream.
+                let _ = stream.set_nodelay(true);
                 let original = tcp_original_destination(&stream, tproxy);
                 Ok((Box::new(stream), original))
             }
