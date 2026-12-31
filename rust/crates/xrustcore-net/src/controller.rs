@@ -43,12 +43,14 @@ pub fn set_listener_controller(controller: Option<SocketController>) {
         .unwrap_or_else(|poison| poison.into_inner()) = controller;
 }
 
+#[cfg(unix)]
 fn controller(slot: &RwLock<Option<SocketController>>) -> Option<SocketController> {
     slot.read()
         .unwrap_or_else(|poison| poison.into_inner())
         .clone()
 }
 
+#[cfg(unix)]
 fn run_controller(
     slot: &RwLock<Option<SocketController>>,
     fd: RawFd,

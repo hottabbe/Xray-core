@@ -21,11 +21,21 @@ nix = { workspace = true, features = ["net", "socket", "poll"] }
 [target.'cfg(any(target_os = "macos", target_os = "freebsd"))'.dependencies]
 nix = { workspace = true, features = ["net", "socket", "poll", "fs"] }
 
+[target.'cfg(windows)'.dependencies]
+md-5.workspace = true
+tracing.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_Networking_WinSock",
+    "Win32_Security_Authorization", "Win32_System_LibraryLoader", "Win32_System_Registry",
+    "Win32_System_Rpc", "Win32_System_SystemInformation", "Win32_System_Threading",
+] }
+
 [dev-dependencies]
+md-5.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "sync", "test-util", "time"] }
 
-# Match workspace lint settings except for a single FreeBSD tun(4) ioctl.
-# Only the wrapper for TUNSIFMODE opts out of deny(unsafe_code).
+# Only the FreeBSD ioctl wrapper and Windows FFI modules opt out.
 [lints.rust]
 unsafe_code = "deny"
 unreachable_pub = "warn"

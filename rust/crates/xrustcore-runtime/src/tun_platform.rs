@@ -25,6 +25,8 @@ use crate::{
 };
 
 const PROBE_SOURCE_PORT: u16 = 49152;
+#[cfg(windows)]
+mod windows;
 
 /// Backend injection point for platform tests. Production uses
 /// [`SystemPlatformServices`].
@@ -48,9 +50,13 @@ pub(crate) struct SystemPlatformServices;
 
 impl PlatformServices for SystemPlatformServices {
     fn network(&self, _config: &TunInboundConfig) -> io::Result<Arc<dyn NetworkControl>> {
+        #[cfg(windows)]
+        return Ok(xrustcore_tun::platform::windows::network_control(
+            &_config.auto_system_routing_table,
+        ));
         #[cfg(any(target_os = "macos", target_os = "freebsd"))]
         return xrustcore_tun::platform::bsd_network_control(&_config.addresses, self.dns_runner());
-        #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "freebsd")))]
         xrustcore_tun::platform::system_network_control()
     }
 
@@ -68,6 +74,8 @@ impl PlatformServices for SystemPlatformServices {
 /// clears the outbound interface binding in Go's `LinuxTun.Close` order.
 #[derive(Default)]
 pub(crate) struct TunPlatform {
+    #[cfg(windows)]
+    resolver: Option<Arc<dyn xrustcore_net::SystemResolver>>,
     dns: Option<SystemDns>,
     routes: Option<AppliedRoutes>,
     outbound: Option<Arc<dyn Binding>>,
@@ -102,14 +110,21 @@ impl TunPlatform {
         logger: &Arc<RuntimeLogger>,
         services: &dyn PlatformServices,
     ) -> SettingsResult<Self> {
-        let wants_routes = !config.auto_system_routing_table.is_empty();
-        let wants_dns = config.auto_system_dns_to_gateway;
+        // Windows programs both families, explicit DNS and WFP together
+        // during adapter startup. autoSystemDnsToGateway is Unix-only.
+        let wants_routes = !cfg!(windows) && !config.auto_system_routing_table.is_empty();
+        let wants_dns = !cfg!(windows) && config.auto_system_dns_to_gateway;
         let wants_outbound = !config.auto_outbounds_interface.is_empty();
-        if !(wants_routes || wants_dns || wants_outbound) {
+        #[cfg(windows)]
+        let wants_resolver = !config.windows.dns.is_empty();
+        #[cfg(not(windows))]
+        let wants_resolver = false;
+        if !(wants_routes || wants_dns || wants_outbound || wants_resolver) {
             return Ok(Self::default());
         }
 
         if !cfg!(any(
+            windows,
             target_os = "linux",
             target_os = "macos",
             target_os = "freebsd"
@@ -133,7 +148,9 @@ impl TunPlatform {
             };
 
             if wants_outbound {
-                if cfg!(any(target_os = "macos", target_os = "freebsd")) && interface.is_none() {
+                if cfg!(any(windows, target_os = "macos", target_os = "freebsd"))
+                    && interface.is_none()
+                {
                     return Err(format!("inbound {tag:?}: autoOutboundsInterface requires a native TUN interface with an index").into());
                 }
                 let network = control
@@ -166,6 +183,9 @@ impl TunPlatform {
                         services.install_outbound(Some(&selected.name))
                     }
                     Err(error) => {
+                        if cfg!(windows) && !automatic {
+                            return Err(format!("inbound {tag:?}: invalid autoOutboundsInterface {configured:?}: {error}").into());
+                        }
                         if cfg!(target_os = "freebsd") {
                             return Err(format!(
                                 "inbound {tag:?}: cannot populate escape FIB: {error}"
@@ -198,6 +218,8 @@ impl TunPlatform {
                             Ok(selected) => binding.update(Some(&selected.name)),
                             Err(error) => {
                                 binding.update(None);
+                                #[cfg(windows)]
+                                let _ = control.sync_outbound(None);
                                 let _ = log.log(
                                     Level::Info,
                                     format_args!("[tun] failed to refresh interface: {error}"),
@@ -206,6 +228,15 @@ impl TunPlatform {
                         }
                     }))
                     .map_err(|error| format!("inbound {tag:?}: route monitor: {error}"))?;
+            }
+
+            #[cfg(windows)]
+            if wants_resolver {
+                let index = interface
+                    .as_ref()
+                    .ok_or("Windows TUN DNS requires a native adapter")?
+                    .index;
+                platform.resolver = Some(windows::install(index));
             }
 
             if wants_routes {
@@ -287,11 +318,37 @@ impl TunPlatform {
         }
     }
 
+    pub(crate) async fn close_device(
+        &mut self,
+        device: &dyn xrustcore_tun::IpDevice,
+    ) -> Vec<String> {
+        #[cfg(windows)]
+        {
+            // Stop IP Helper callbacks and restore weak-host settings first.
+            // Keep the binding and resolver until adapter routes and WFP
+            // have both gone away.
+            self.monitor.take();
+            if let Some(control) = self.outbound_control.take() {
+                let _ = control.sync_outbound(None);
+            }
+            device.close().await;
+            self.close()
+        }
+        #[cfg(not(windows))]
+        {
+            let warnings = self.close();
+            device.close().await;
+            warnings
+        }
+    }
+
     /// Reverts system DNS, removes routes and drops the outbound binding.
     /// Returns warnings to log; all steps are attempted even if one fails.
     pub(crate) fn close(&mut self) -> Vec<String> {
         let mut warnings = Vec::new();
         self.monitor.take();
+        #[cfg(windows)]
+        self.resolver.take();
         if let Some(mut dns) = self.dns.take()
             && let Err(error) = dns.unset()
         {
@@ -965,6 +1022,9 @@ mod tests {
         let interface = IpPrefix::new("192.168.100.1".parse().unwrap(), 30).unwrap();
         let route = IpPrefix::new("198.51.100.0".parse().unwrap(), 24).unwrap();
         TunInboundConfig {
+            #[cfg(windows)]
+            windows: Default::default(),
+            #[cfg(not(windows))]
             name: "tun0".into(),
             mtu: 1500,
             addresses: vec![interface],

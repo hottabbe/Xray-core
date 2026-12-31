@@ -120,8 +120,11 @@ fn schema_rejects_invalid_tun_settings_before_start() {
             "auto route prefix too long",
             json!({"autoSystemRoutingTable": ["10.0.0.0/33"]}),
         ),
+        #[cfg(not(windows))]
         ("name with whitespace", json!({"name": "tun 0"})),
+        #[cfg(not(windows))]
         ("name too long", json!({"name": "tun0123456789abcd"})),
+        #[cfg(not(windows))]
         (
             "auto outbound interface with whitespace",
             json!({"autoOutboundsInterface": "eth 0"}),
@@ -142,6 +145,85 @@ fn schema_rejects_invalid_tun_settings_before_start() {
             "{label}: settings {settings} were accepted"
         );
     }
+}
+
+#[test]
+fn leak_expansion_masks_prefixes_preserves_order_and_rejects_bad_rules() {
+    let settings = |values: Value| {
+        json!({
+            "autoSystemRoutingTable":["0.0.0.0/0"],
+            "dns":["192.0.2.1"],
+            "autoSystemWfpBlockLeak":values
+        })
+    };
+    let config = tun_config(settings(json!([
+        "10.1.2.3/8:AllExceptLAN",
+        "10.0.0.0/8:DNS",
+        "10.1.1.1/8:0053",
+        "[2001:DB8::1/32]:UDP/0001-20",
+        "TCP/1-65535",
+        "1-65535",
+        "icmp",
+        "MiSConfigTUN"
+    ])));
+    assert_eq!(
+        config.auto_system_wfp_block_leak,
+        [
+            "10.0.0.0/8:allexceptlan",
+            "10.0.0.0/8:53",
+            "10.0.0.0/8:853",
+            "10.0.0.0/8:windnsclient",
+            "[2001:db8::/32]:udp/1-20",
+            "tcp",
+            "1-65535",
+            "icmp",
+            "misconfigtun"
+        ]
+    );
+    for bad in [
+        "+53",
+        "tcp/+53",
+        "udp/20-10",
+        "udp/0",
+        "65536",
+        "tcp/53/1",
+        "icmp/8",
+        " dns",
+        "1.1.1.1:53",
+        "[::ffff:1.1.1.1/120]:all",
+        "[1.1.1.0/24]:53",
+        "::/0:all",
+        "[::/129]:udp",
+        "[::/0]:20-10",
+    ] {
+        assert!(build(settings(json!([bad]))).is_err(), "{bad}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_requires_routes_and_explicit_dns_for_dns_blocks() {
+    assert!(build(json!({"autoSystemWfpBlockLeak":["icmp"]})).is_err());
+    for leak in [
+        "dns",
+        "windnsclient",
+        "tcp/50-60",
+        "all",
+        "allexceptlan",
+        "[::/0]:udp",
+    ] {
+        assert!(
+            build(json!({"autoSystemRoutingTable":["::/0"],"autoSystemWfpBlockLeak":[leak]}))
+                .is_err()
+        );
+    }
+    assert!(
+        build(
+            json!({"autoOutboundsInterface":"Ethernet 2","autoSystemRoutingTable":["::/0"],
+        "autoSystemDnsToGateway":true,"autoSystemWfpBlockLeak":["misconfigtun","udp/54-60"]})
+        )
+        .is_ok()
+    );
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]

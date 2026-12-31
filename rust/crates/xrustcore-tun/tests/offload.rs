@@ -15,12 +15,12 @@ use tokio::{
     time::timeout,
 };
 use xrustcore_tun::{
-    Config, Engine, IpDevice, MemoryTun, MultiQueueDevice, Stack, TUN_F_CSUM, TUN_F_TSO4,
-    TUN_F_TSO6, TunPacket, VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_TCPV4,
-    VIRTIO_NET_HDR_GSO_TCPV6, VirtioNetHdr, ip::parse_ip_packet, tcp::parse_tcp_segment,
+    Config, Engine, MemoryTun, MultiQueueDevice, Stack, TUN_F_CSUM, TUN_F_TSO4, TUN_F_TSO6,
+    TunPacket, VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_GSO_TCPV6,
+    VirtioNetHdr, ip::parse_ip_packet, tcp::parse_tcp_segment,
 };
 #[cfg(target_os = "linux")]
-use xrustcore_tun::{DeviceError, InterfaceRef, NativeTun, NativeTunOptions};
+use xrustcore_tun::{DeviceError, InterfaceRef, IpDevice, NativeTun, NativeTunOptions};
 
 const LIMIT: Duration = Duration::from_secs(15);
 

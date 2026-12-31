@@ -237,7 +237,10 @@ fn tun_prefix(value: &str, field: &str, local: bool) -> Result<IpAddr> {
 }
 
 fn tun_interface_name(value: &str, field: &str) -> Result<()> {
-    if value.contains('\0') || value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if value
+        .chars()
+        .any(|c| c.is_control() || (!cfg!(windows) && c.is_whitespace()))
+    {
         return Err(invalid(format!(
             "TUN: invalid {field} {value:?}: control or whitespace characters are not allowed"
         )));
@@ -315,7 +318,9 @@ pub(super) fn tun(s: Settings) -> Result<TypedMessage> {
             )));
         }
     }
-    let (auto_system_wfp_block_leak, blocks_dns) = expand_leaks(s.read("autoSystemWfpBlockLeak")?)?;
+    let (auto_system_wfp_block_leak, blocks_dns) =
+        xrustcore_tun::platform::expand_leaks(&s.read::<Vec<String>>("autoSystemWfpBlockLeak")?)
+            .map_err(invalid)?;
     if cfg!(windows) {
         if !auto_system_wfp_block_leak.is_empty() && auto_system_routing_table.is_empty() {
             return Err(invalid(
@@ -345,8 +350,14 @@ fn tun_name() -> Result<String> {
     let mut bytes = [0; 4];
     fill_random(&mut bytes).map_err(invalid)?;
     let start = u32::from_ne_bytes(bytes) % 1015;
+    #[cfg(windows)]
+    let interfaces = xrustcore_tun::platform::system_network_control().map_err(invalid)?;
     for offset in 0..1015 {
         let name = format!("utun{}", 10 + (start + offset) % 1015);
+        #[cfg(windows)]
+        if interfaces.interface_by_name(&name).is_ok() {
+            continue;
+        }
         if !cfg!(target_os = "linux")
             || !std::path::Path::new("/sys/class/net").join(&name).exists()
         {
@@ -356,93 +367,4 @@ fn tun_name() -> Result<String> {
     Err(invalid(
         "no available TUN interface name in range utun10-utun1024",
     ))
-}
-
-fn expand_leaks(values: Vec<String>) -> Result<(Vec<String>, bool)> {
-    let mut seen = HashSet::new();
-    let mut expanded = vec![];
-    let mut blocks_dns = false;
-    for value in values {
-        let input = value.to_ascii_lowercase();
-        let bad = || invalid(format!("unknown autoSystemWfpBlockLeak value: {value}"));
-        let (prefix, rule) = if let Some((cidr, rest)) = input.rsplit_once(':') {
-            let bracketed = cidr.starts_with('[');
-            let cidr = if bracketed {
-                cidr.strip_prefix('[')
-                    .and_then(|s| s.strip_suffix(']'))
-                    .ok_or_else(bad)?
-            } else {
-                cidr
-            };
-            let (host, bits) = cidr.split_once('/').ok_or_else(bad)?;
-            let bits = bits.parse::<u32>().map_err(|_| bad())?;
-            let prefix = match host.parse::<IpAddr>().map_err(|_| bad())? {
-                IpAddr::V4(ip) if !bracketed && bits <= 32 => {
-                    let mask = u32::MAX.checked_shl(32 - bits).unwrap_or_default();
-                    format!("{}/{bits}:", std::net::Ipv4Addr::from(ip.to_bits() & mask))
-                }
-                IpAddr::V6(ip) if bracketed && bits <= 128 && ip.to_ipv4_mapped().is_none() => {
-                    let mask = u128::MAX.checked_shl(128 - bits).unwrap_or_default();
-                    format!(
-                        "[{}/{bits}]:",
-                        std::net::Ipv6Addr::from(ip.to_bits() & mask)
-                    )
-                }
-                _ => return Err(bad()),
-            };
-            (prefix, rest)
-        } else {
-            (String::new(), input.as_str())
-        };
-        let mut add = |item: &str| {
-            let text = format!("{prefix}{item}");
-            if seen.insert(text.clone()) {
-                expanded.push(text);
-            }
-        };
-        match rule {
-            "dns" | "allexceptlan" => {
-                if rule == "allexceptlan" {
-                    add(rule);
-                }
-                for entry in ["53", "853", "windnsclient"] {
-                    add(entry);
-                }
-                blocks_dns = true;
-            }
-            "tcp" | "udp" | "all" | "windnsclient" => {
-                add(rule);
-                blocks_dns = true;
-            }
-            "icmp" | "misconfigtun" => add(rule),
-            _ => {
-                let (protocol, ports) = rule
-                    .split_once('/')
-                    .map_or(("", rule), |(proto, p)| (proto, p));
-                if !matches!(protocol, "tcp" | "udp") && rule.contains('/') {
-                    return Err(bad());
-                }
-                let (lo, hi) = ports.split_once('-').unwrap_or((ports, ports));
-                let lo = lo.parse::<u16>().map_err(|_| bad())?;
-                let hi = hi.parse::<u16>().map_err(|_| bad())?;
-                if lo == 0 || hi < lo {
-                    return Err(bad());
-                }
-                blocks_dns |= (lo..=hi).contains(&53);
-                let range = if lo == hi {
-                    lo.to_string()
-                } else {
-                    format!("{lo}-{hi}")
-                };
-                if protocol.is_empty() {
-                    add(&range);
-                } else if (lo, hi) == (1, 65535) {
-                    add(protocol);
-                } else {
-                    add(&format!("{protocol}/{range}"));
-                }
-            }
-        }
-    }
-    Ok((expanded, blocks_dns))
 }

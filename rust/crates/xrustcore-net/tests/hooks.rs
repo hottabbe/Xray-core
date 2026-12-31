@@ -3,21 +3,22 @@ use std::{
     future::Future,
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    os::fd::AsRawFd,
     pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use tokio::{
-    net::{TcpListener, UdpSocket},
-    time::timeout,
-};
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use tokio::net::UdpSocket;
+use tokio::{net::TcpListener, time::timeout};
 use xrustcore_net::{
-    Destination, DialOptions, Network, SocketError, SystemResolver, listen_tcp, listen_udp,
-    set_dialer_controller, set_listener_controller, set_system_resolver, system_lookup,
-    system_resolver,
+    Destination, DialOptions, SystemResolver, set_dialer_controller, set_listener_controller,
+    set_system_resolver, system_lookup, system_resolver,
 };
+#[cfg(unix)]
+use xrustcore_net::{Network, SocketError, listen_tcp, listen_udp};
 
 type TestResult = Result<(), Box<dyn Error>>;
 const LIMIT: Duration = Duration::from_secs(3);
@@ -35,7 +36,9 @@ impl Drop for ResetHooks {
     }
 }
 
+#[cfg(unix)]
 type DialerRecord = (std::os::fd::RawFd, Network, SocketAddr);
+#[cfg(unix)]
 type ListenerRecord = (std::os::fd::RawFd, Network, SocketAddr);
 
 fn local(port: u16) -> SocketAddr {
@@ -54,11 +57,12 @@ fn fd_is_open(fd: std::os::fd::RawFd) -> bool {
         .is_ok_and(|target| target.to_string_lossy().starts_with("socket:"))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn fd_is_open(_fd: std::os::fd::RawFd) -> bool {
     false
 }
 
+#[cfg(unix)]
 fn into_attempts(error: SocketError) -> xrustcore_net::AddressAttempts {
     match error {
         SocketError::AttemptsFailed { attempts, .. } => attempts,
@@ -66,6 +70,7 @@ fn into_attempts(error: SocketError) -> xrustcore_net::AddressAttempts {
     }
 }
 
+#[cfg(unix)]
 fn assert_permission_denied(attempts: &xrustcore_net::AddressAttempts, expected: SocketAddr) {
     assert_eq!(attempts.0.len(), 1);
     assert_eq!(attempts.0[0].address, expected);
@@ -78,6 +83,7 @@ fn assert_permission_denied(attempts: &xrustcore_net::AddressAttempts, expected:
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn dialer_controller_receives_fd_network_and_target_for_tcp_and_udp() -> TestResult {
     let _lock = HOOK_LOCK.lock().await;
@@ -126,6 +132,7 @@ async fn dialer_controller_receives_fd_network_and_target_for_tcp_and_udp() -> T
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn listener_controller_receives_fd_network_and_bind_address_for_tcp_and_udp() -> TestResult {
     let _lock = HOOK_LOCK.lock().await;
@@ -153,6 +160,7 @@ async fn listener_controller_receives_fd_network_and_bind_address_for_tcp_and_ud
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn dialer_refusal_aborts_tcp_and_udp_without_connecting() -> TestResult {
     let _lock = HOOK_LOCK.lock().await;
@@ -212,6 +220,7 @@ async fn dialer_refusal_aborts_tcp_and_udp_without_connecting() -> TestResult {
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn listener_refusal_aborts_tcp_and_udp_before_bind() -> TestResult {
     let _lock = HOOK_LOCK.lock().await;
@@ -353,6 +362,7 @@ async fn socket_resolution_uses_system_resolver_hook() -> TestResult {
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn happy_eyeballs_runs_controller_for_each_attempt() -> TestResult {
     let _lock = HOOK_LOCK.lock().await;

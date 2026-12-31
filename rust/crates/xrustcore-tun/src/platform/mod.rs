@@ -17,7 +17,13 @@
 //! backup is written and supplemental domain resolvers are not replaced.
 
 pub mod dns;
+mod leaks;
 pub mod routing;
+pub use leaks::expand_leaks;
+#[cfg(windows)]
+pub mod windows;
+#[cfg(any(windows, test))]
+mod windows_plan;
 
 #[cfg(any(
     target_os = "macos",

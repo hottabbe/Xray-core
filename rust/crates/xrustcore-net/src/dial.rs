@@ -147,6 +147,7 @@ fn bind_device_fd<S: AsFd>(socket: &S, interface: &str) -> io::Result<()> {
     SockRef::from(socket).bind_device(Some(interface.as_bytes()))
 }
 
+#[cfg(not(windows))]
 #[cfg(not(all(
     unix,
     any(
@@ -184,7 +185,15 @@ fn apply_outbound_interface<S: AsFd>(socket: &S, peer: IpAddr) -> io::Result<()>
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn apply_outbound_interface(socket: &Socket, peer: IpAddr) -> io::Result<()> {
+    if let Some(interface) = outbound_interface_for(peer)? {
+        crate::sockopt::bind_interface(&SockRef::from(socket), &interface, peer.is_ipv6())?;
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
 fn apply_outbound_interface<S>(_socket: &S, peer: IpAddr) -> io::Result<()> {
     if let Some(interface) = outbound_interface_for(peer)? {
         bind_device_fd(_socket, &interface)?;

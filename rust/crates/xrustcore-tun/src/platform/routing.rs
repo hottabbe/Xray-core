@@ -109,12 +109,23 @@ pub trait NetworkControl: Send + Sync {
     fn interface_by_index(&self, index: u32) -> io::Result<InterfaceInfo>;
     fn routes(&self, family: AddressFamily) -> io::Result<Vec<RouteInfo>>;
 
+    /// Windows compares metrics across both families and prefers Wi-Fi.
+    fn default_interface(&self, tun_index: u32) -> io::Result<InterfaceInfo> {
+        for family in [AddressFamily::Ipv4, AddressFamily::Ipv6] {
+            if let Ok(interface) = find_default_interface(self, family, tun_index) {
+                return Ok(interface);
+            }
+        }
+        Err(io::Error::other("no usable outbound interface found"))
+    }
+
     /// Validate optional OS routing resources before installing a controller.
     fn prepare_outbound(&self) -> io::Result<()> {
         Ok(())
     }
 
-    /// Refresh the FreeBSD escape table, or remove its owned routes on close.
+    /// Refresh the FreeBSD escape table or Windows weak-host guard;
+    /// `None` reverts the previous interface's state.
     fn sync_outbound(&self, _interface: Option<&InterfaceInfo>) -> io::Result<()> {
         Ok(())
     }
@@ -138,7 +149,16 @@ pub fn system_network_control() -> io::Result<Arc<dyn NetworkControl>> {
     {
         super::bsd_network_control(&[], Arc::new(super::SystemCommandRunner))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+    #[cfg(windows)]
+    {
+        Ok(super::windows::network_control(&[]))
+    }
+    #[cfg(not(any(
+        windows,
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd"
+    )))]
     {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -245,16 +265,11 @@ pub fn select_outbound_interface(
         ));
     };
 
-    for family in [AddressFamily::Ipv4, AddressFamily::Ipv6] {
-        if let Ok(interface) = find_default_interface(control, family, tun_index) {
-            return Ok(interface);
-        }
-    }
-    Err(io::Error::other("no usable outbound interface found"))
+    control.default_interface(tun_index)
 }
 
 fn find_default_interface(
-    control: &dyn NetworkControl,
+    control: &(impl NetworkControl + ?Sized),
     family: AddressFamily,
     tun_index: u32,
 ) -> io::Result<InterfaceInfo> {

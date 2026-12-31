@@ -34,6 +34,8 @@ pub use listen::{ListenOptions, listen_tcp, listen_udp};
 pub use process::{
     ProcessFinder, ProcessInfo, ProcessLookupError, find_process, set_process_finder,
 };
+#[cfg(windows)]
+pub use resolver::set_tun_resolver;
 pub use resolver::{SystemResolver, set_system_resolver, system_lookup, system_resolver};
 pub use socket::{AddressAttempt, AddressAttempts, SocketError};
 #[cfg(unix)]

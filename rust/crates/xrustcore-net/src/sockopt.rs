@@ -10,7 +10,7 @@ use std::{io, net::SocketAddr, time::Duration};
 use socket2::SockRef;
 
 use crate::{
-    Destination, Network, Port, SocketError,
+    Destination, Network, SocketError,
     keepalive::{TcpKeepAliveConfig, TcpKeepAliveError},
 };
 
@@ -425,7 +425,87 @@ pub(crate) fn bind_interface(
     }
 }
 
+#[cfg(windows)]
+pub(crate) use windows::bind_interface;
+#[cfg(windows)]
+use windows::set_max_seg;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod windows {
+    use socket2::{SockRef, Type};
+    use std::{io, os::windows::io::AsRawSocket};
+    use windows_sys::Win32::{
+        NetworkManagement::IpHelper::{ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex},
+        Networking::WinSock::*,
+    };
+
+    fn set(socket: &SockRef<'_>, level: i32, option: i32, value: u32) -> io::Result<()> {
+        // SAFETY: the borrowed socket and four-byte option live through setsockopt.
+        if unsafe {
+            setsockopt(
+                socket.as_raw_socket() as SOCKET,
+                level,
+                option,
+                (&raw const value).cast(),
+                4,
+            )
+        } == SOCKET_ERROR
+        {
+            // SAFETY: WSAGetLastError reads this thread's most recent Winsock error.
+            return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_max_seg(socket: &SockRef<'_>, mss: i32) -> io::Result<()> {
+        set(socket, IPPROTO_TCP, TCP_MAXSEG, mss as u32)
+    }
+
+    pub(crate) fn bind_interface(
+        socket: &SockRef<'_>,
+        interface: &str,
+        ipv6: bool,
+    ) -> io::Result<()> {
+        if interface.contains('\0') {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let alias: Vec<u16> = interface.encode_utf16().chain([0]).collect();
+        let mut luid = Default::default();
+        let mut index = 0;
+        // SAFETY: alias is NUL-terminated, both outputs are writable, and the
+        // second call consumes the LUID only after successful conversion.
+        unsafe {
+            let status = ConvertInterfaceAliasToLuid(alias.as_ptr(), &mut luid);
+            if status != 0 {
+                return Err(io::Error::from_raw_os_error(status as i32));
+            }
+            let status = ConvertInterfaceLuidToIndex(&luid, &mut index);
+            if status != 0 {
+                return Err(io::Error::from_raw_os_error(status as i32));
+            }
+        }
+        let udp = socket.r#type()? == Type::DGRAM;
+        if ipv6 {
+            set(socket, IPPROTO_IPV6, IPV6_UNICAST_IF, index)?;
+            if !udp {
+                return Ok(());
+            }
+            socket.set_multicast_if_v6(index)?;
+            if socket.only_v6()? {
+                return Ok(());
+            }
+        }
+        // Unlike IPv6, both IPv4 socket options expect a network-order index.
+        set(socket, IPPROTO_IP, IP_UNICAST_IF, index.to_be())?;
+        if udp {
+            set(socket, IPPROTO_IP, IP_MULTICAST_IF, index.to_be())?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(not(any(
+    windows,
     target_os = "linux",
     target_os = "android",
     target_os = "fuchsia",
@@ -497,7 +577,7 @@ fn set_user_timeout(_socket: &SockRef<'_>, _timeout_ms: i32) -> io::Result<()> {
     ))
 }
 
-#[cfg(not(any(target_os = "redox", target_os = "wasi")))]
+#[cfg(not(any(windows, target_os = "redox", target_os = "wasi")))]
 fn set_max_seg(socket: &SockRef<'_>, mss: i32) -> io::Result<()> {
     socket.set_tcp_mss(mss as u32)
 }
@@ -589,11 +669,12 @@ pub fn tcp_original_destination(
     None
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn ip_destination(address: SocketAddr) -> Destination {
     Destination {
         network: Network::Tcp,
         address: address.ip().to_canonical().into(),
-        port: Port::new(address.port()),
+        port: crate::Port::new(address.port()),
     }
 }
 

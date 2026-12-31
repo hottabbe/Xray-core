@@ -1,4 +1,4 @@
-//! Native OS TUN packet device backed by the safe `tokio-tun` crate.
+//! Native OS TUN packet device backed by `tokio-tun` on Unix or Wintun on Windows.
 //!
 //! Linux can create a transient TUN interface from the configured name, MTU,
 //! addresses and up state, optionally with `IFF_VNET_HDR`/`TUNSETOFFLOAD`
@@ -533,7 +533,11 @@ mod native {
 ))]
 pub use native::NativeTun;
 
+#[cfg(windows)]
+pub use crate::platform::windows::NativeTun;
+
 #[cfg(not(any(
+    windows,
     target_os = "linux",
     target_os = "android",
     target_os = "macos",
@@ -591,6 +595,7 @@ mod unsupported {
 }
 
 #[cfg(not(any(
+    windows,
     target_os = "linux",
     target_os = "android",
     target_os = "macos",
@@ -599,7 +604,12 @@ mod unsupported {
 )))]
 pub use unsupported::NativeTun;
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+#[cfg(not(any(
+    windows,
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd"
+)))]
 impl NativeTun {
     /// Creates a native TUN device when the current platform supports
     /// allocation; other platforms require an attached [`crate::IpDevice`].

@@ -25,9 +25,11 @@ use xrustcore_net::Network;
 use xrustcore_proto::xray::{app::policy, proxy::tun as proto};
 use xrustcore_proxy::{Connector, ProxyError, udp::UdpConnector};
 use xrustcore_transport::PrefixedStream;
+#[cfg(unix)]
+use xrustcore_tun::NativeTun;
 use xrustcore_tun::{
     Config, DEFAULT_UDP_IDLE_TIMEOUT, IncomingTcp, IncomingUdp, InterfaceRef, IpDevice, IpPrefix,
-    NativeTun, Reject443Event, Stack,
+    Reject443Event, Stack,
 };
 use xrustcore_util::{PlatformEnv, Uuid};
 
@@ -56,6 +58,9 @@ const PACER_CHUNK: usize = 8192;
 const DEFAULT_HANDSHAKE: Duration = Duration::from_secs(16);
 
 pub(crate) struct TunInboundConfig {
+    #[cfg(windows)]
+    pub(crate) windows: xrustcore_tun::platform::windows::WindowsOptions,
+    #[cfg(not(windows))]
     pub(crate) name: String,
     pub(crate) mtu: usize,
     pub(crate) addresses: Vec<IpPrefix>,
@@ -120,11 +125,25 @@ pub(crate) fn config(
     for route in &raw.auto_system_routing_table {
         auto_system_routing_table.push(parse_prefix(route, "autoSystemRoutingTable")?);
     }
-    for server in &raw.dns {
-        if server.parse::<IpAddr>().is_err() {
+    let dns = raw
+        .dns
+        .iter()
+        .map(|server| {
+            server
+                .parse::<IpAddr>()
+                .map_err(|_| format!("TUN: invalid dns address {server:?}: expected an IP literal"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let (leaks, blocks_dns) =
+        xrustcore_tun::platform::expand_leaks(&raw.auto_system_wfp_block_leak)?;
+    if cfg!(windows) {
+        if !leaks.is_empty() && auto_system_routing_table.is_empty() {
             return Err(
-                format!("TUN: invalid dns address {server:?}: expected an IP literal").into(),
+                "TUN: autoSystemWfpBlockLeak needs autoSystemRoutingTable to be set".into(),
             );
+        }
+        if blocks_dns && dns.is_empty() {
+            return Err("TUN: autoSystemWfpBlockLeak needs dns to be set".into());
         }
     }
     if cfg!(any(target_os = "linux", target_os = "freebsd"))
@@ -144,6 +163,22 @@ pub(crate) fn config(
         .filter(|value| !value.is_empty());
 
     Ok(TunInboundConfig {
+        #[cfg(windows)]
+        windows: xrustcore_tun::platform::windows::WindowsOptions {
+            name: raw.name,
+            desc: raw.desc,
+            guid: raw.guid,
+            mtu,
+            addresses: addresses.clone(),
+            routes: auto_system_routing_table.clone(),
+            dns,
+            leaks,
+            dll: env
+                .get_os("xray.wintun.dll")
+                .filter(|p| !p.is_empty())
+                .map(Into::into),
+        },
+        #[cfg(not(windows))]
         name: raw.name,
         mtu,
         addresses,
@@ -168,7 +203,7 @@ pub(crate) fn config(
 fn validate_interface_name(value: &str, field: &str) -> SettingsResult<()> {
     if value
         .chars()
-        .any(|ch| ch.is_control() || ch.is_whitespace())
+        .any(|ch| ch.is_control() || (!cfg!(windows) && ch.is_whitespace()))
     {
         return Err(format!(
             "TUN: invalid {field} {value:?}: control or whitespace characters are not allowed"
@@ -521,8 +556,7 @@ pub(crate) struct TunBinding {
 impl TunBinding {
     pub(crate) async fn close(mut self) {
         self.stack.close().await;
-        let _ = self.platform.close();
-        self.device.close().await;
+        let _ = self.platform.close_device(self.device.as_ref()).await;
     }
 }
 
@@ -562,6 +596,21 @@ pub(crate) async fn open(
         )
         .into());
     }
+    #[cfg(windows)]
+    if attachment.is_some()
+        && (!config.windows.routes.is_empty()
+            || !config.windows.dns.is_empty()
+            || !config.windows.leaks.is_empty())
+    {
+        return Err(format!(
+            "inbound {tag:?}: Windows routes, dns and WFP require a native Wintun adapter"
+        )
+        .into());
+    }
+    #[cfg(windows)]
+    let mut activated = None;
+    #[cfg(not(windows))]
+    let activated = None;
     let device: Arc<dyn IpDevice> = match attachment {
         Some(TunAttachment::Device(device)) => device,
         #[cfg(unix)]
@@ -583,7 +632,29 @@ pub(crate) async fn open(
                     )?,
                 )
             }
-            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+            #[cfg(windows)]
+            {
+                use xrustcore_tun::platform::windows::WindowsAdapter;
+                let options = config.windows.clone();
+                let adapter = tokio::task::spawn_blocking(move || WindowsAdapter::open(options))
+                    .await?
+                    .map_err(|e| format!("inbound {tag:?}: could not open Windows TUN: {e}"))?;
+                let interface = adapter.interface_ref()?;
+                let platform =
+                    TunPlatform::apply(tag, config, Some(interface), dispatcher, logger).await?;
+                // Keep the outbound guard with the blocking task even if the
+                // caller cancels during IP Helper retries or WFP setup.
+                let (tun, platform) =
+                    tokio::task::spawn_blocking(move || (adapter.start(), platform)).await?;
+                activated = Some(platform);
+                Arc::new(tun.map_err(|e| format!("inbound {tag:?}: configuring Windows TUN: {e}"))?)
+            }
+            #[cfg(not(any(
+                windows,
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd"
+            )))]
             {
                 return Err(format!(
                     "inbound {tag:?}: native TUN creation is not supported on this platform; attach a device with Runtime::attach_tun_device"
@@ -628,12 +699,16 @@ pub(crate) async fn open(
             return Err(format!("inbound {tag:?}: TUN stack: {error}").into());
         }
     };
-    let platform = match TunPlatform::apply(tag, config, interface, dispatcher, logger).await {
-        Ok(platform) => platform,
-        Err(error) => {
-            stack.close().await;
-            device.close().await;
-            return Err(error);
+    let platform = if let Some(platform) = activated {
+        platform
+    } else {
+        match TunPlatform::apply(tag, config, interface, dispatcher, logger).await {
+            Ok(platform) => platform,
+            Err(error) => {
+                stack.close().await;
+                device.close().await;
+                return Err(error);
+            }
         }
     };
     Ok(TunBinding {
@@ -738,13 +813,12 @@ pub(crate) async fn serve(
     udp.abort_all();
     while tcp.join_next().await.is_some() {}
     while udp.join_next().await.is_some() {}
-    for warning in platform.close() {
+    for warning in platform.close_device(device.as_ref()).await {
         let _ = logger.log(
             Level::Info,
             format_args!("inbound {:?}: {warning}", inbound.tag),
         );
     }
-    device.close().await;
     result
 }
 

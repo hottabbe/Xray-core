@@ -3375,6 +3375,7 @@ dependencies = [
  "xrustcore-core",
  "xrustcore-lua",
  "xrustcore-proto",
+ "xrustcore-tun",
  "xrustcore-util",
  "xrustcore-wireguard",
 ]
@@ -3512,6 +3513,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.27",
  "tokio",
+ "windows-sys 0.61.2",
  "xrustcore-util",
 ]
 
@@ -3754,10 +3756,13 @@ name = "xrustcore-tun"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "md-5",
  "nix",
  "thiserror 2.0.27",
  "tokio",
  "tokio-tun",
+ "tracing",
+ "windows-sys 0.61.2",
  "xrustcore-util",
 ]
 
