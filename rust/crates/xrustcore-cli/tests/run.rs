@@ -278,9 +278,18 @@ fn protobuf_test_decodes_and_validates_every_application() {
         stdin(&["-test", "-format=pb"], &config.encode_to_vec())
     };
     for (name, reason) in [
-        ("unknown.Config", "unknown Xray protobuf message"),
-        ("xray.proxy.freedom.Config", "unsupported app configuration"),
-        ("", "unknown Xray protobuf message"),
+        ("unknown.Config", "proto: not found"),
+        (
+            "xray.proxy.freedom.Config",
+            "core: unsupported app configuration: xray.proxy.freedom.Config",
+        ),
+        ("", "proto: not found"),
+        ("xray.app.router.Config", "require a dispatcher"),
+        ("xray.core.app.observatory.Config", "require a dispatcher"),
+        (
+            "xray.core.app.observatory.burst.Config",
+            "require a dispatcher",
+        ),
     ] {
         let result = check(TypedMessage {
             r#type: name.into(),
@@ -299,7 +308,12 @@ fn protobuf_test_decodes_and_validates_every_application() {
     assert!(check(TypedMessage::pack(&version)).status.success());
     let mut malformed = TypedMessage::pack(&version);
     malformed.value = vec![0x80];
-    assert_eq!(check(malformed).status.code(), Some(23));
+    let result = check(malformed);
+    assert_eq!(result.status.code(), Some(23));
+    assert!(
+        String::from_utf8_lossy(&result.stdout)
+            .contains("proto: cannot parse invalid wire-format data")
+    );
 }
 
 #[test]

@@ -786,7 +786,7 @@ fn rejects_invalid_metrics_configuration_before_binding() {
     assert!(
         error
             .to_string()
-            .contains("duplicate application \"xray.app.metrics.Config\""),
+            .contains("core: duplicate app configuration: xray.app.metrics.Config"),
         "{error}"
     );
 }

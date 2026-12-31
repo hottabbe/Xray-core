@@ -15,7 +15,7 @@ use xrustcore_apps::{
 use xrustcore_dns::FakeDnsHolder;
 use xrustcore_net::{Address, Destination, Network, Port};
 use xrustcore_proto::{
-    Name, TypedMessage,
+    Name, TypedMessage, TypedMessageError,
     xray::{
         app::{
             self, log::LogType, policy::system_policy::Stats, proxyman::ReceiverConfig,
@@ -313,80 +313,115 @@ struct Apps {
 
 impl Apps {
     fn parse(apps: &[TypedMessage]) -> Result<Self, RuntimeError> {
+        fn decode_error(error: TypedMessageError) -> RuntimeError {
+            RuntimeError::Config(match error {
+                TypedMessageError::UnknownType(_) => "proto: not found".into(),
+                TypedMessageError::InvalidPayload { .. } => {
+                    "proto: cannot parse invalid wire-format data".into()
+                }
+                TypedMessageError::TypeMismatch { .. } => error.to_string(),
+            })
+        }
+
+        fn decode<M: Name + Default>(message: &TypedMessage) -> Result<M, RuntimeError> {
+            message.unpack().map_err(decode_error)
+        }
+
         let mut result = Self::default();
         let mut types = HashSet::new();
         let mut version = None;
+        let mut commander = None;
+        let mut metrics = None;
+        let mut fake_pool = None;
+        let mut fake_pools = None;
+        // core.decodeApps decodes every payload before constructing services.
         for message in apps {
             let name = message.r#type.as_str();
+            match name {
+                "xray.app.version.Config" => version = Some(decode(message)?),
+                "xray.app.log.Config" => result.log = Some(decode(message)?),
+                "xray.app.commander.Config" => commander = Some(decode(message)?),
+                "xray.app.metrics.Config" => metrics = Some(decode(message)?),
+                "xray.app.router.Config" => result.router = Some(decode(message)?),
+                "xray.app.dns.Config" => result.dns = Some(decode(message)?),
+                "xray.app.dns.fakedns.FakeDnsPool" => fake_pool = Some(decode(message)?),
+                "xray.app.dns.fakedns.FakeDnsPoolMulti" => fake_pools = Some(decode(message)?),
+                "xray.app.geodata.Config" => result.geodata = decode(message)?,
+                "xray.app.policy.Config" => result.policy = Some(decode(message)?),
+                "xray.app.stats.Config" => {
+                    decode::<app::stats::Config>(message)?;
+                    result.stats = true;
+                }
+                "xray.app.proxyman.InboundConfig" => {
+                    decode::<app::proxyman::InboundConfig>(message)?;
+                }
+                "xray.app.proxyman.OutboundConfig" => {
+                    decode::<app::proxyman::OutboundConfig>(message)?;
+                }
+                "xray.app.dispatcher.Config" => {
+                    decode::<app::dispatcher::Config>(message)?;
+                }
+                "xray.core.app.observatory.Config" => {
+                    result
+                        .observatories
+                        .push(ObservationApp::Basic(decode(message)?));
+                }
+                "xray.core.app.observatory.burst.Config" => {
+                    result
+                        .observatories
+                        .push(ObservationApp::Burst(decode(message)?));
+                }
+                _ => {
+                    message.unpack_dynamic().map_err(decode_error)?;
+                    return Err(RuntimeError::Config(format!(
+                        "core: unsupported app configuration: {name}"
+                    )));
+                }
+            }
             if !types.insert(name) {
                 return Err(RuntimeError::Config(format!(
-                    "duplicate application {name:?}"
+                    "core: duplicate app configuration: {name}"
                 )));
             }
-            scoped("application", name, || {
-                match name {
-                    "xray.app.version.Config" => version = Some(message.unpack()?),
-                    "xray.app.log.Config" => result.log = Some(message.unpack()?),
-                    "xray.app.commander.Config" => {
-                        result.commander = Some(CommanderConfig::parse(message.unpack()?)?);
-                    }
-                    "xray.app.metrics.Config" => {
-                        result.metrics = Some(MetricsConfig::parse(message.unpack()?)?);
-                    }
-                    "xray.app.router.Config" => result.router = Some(message.unpack()?),
-                    "xray.app.dns.Config" => result.dns = Some(message.unpack()?),
-                    "xray.app.dns.fakedns.FakeDnsPool"
-                    | "xray.app.dns.fakedns.FakeDnsPoolMulti" => {
-                        if result.fake_dns.is_some() {
-                            return Err(
-                                "both single and multi FakeDNS applications are configured".into(),
-                            );
-                        }
-                        let pools = if name == app::dns::fakedns::FakeDnsPool::full_name() {
-                            app::dns::fakedns::FakeDnsPoolMulti {
-                                pools: vec![message.unpack()?],
-                            }
-                        } else {
-                            message.unpack()?
-                        };
-                        result.fake_dns = Some(Arc::new(FakeDnsHolder::from_proto(&pools)?));
-                    }
-                    "xray.app.geodata.Config" => result.geodata = message.unpack()?,
-                    "xray.app.policy.Config" => result.policy = Some(message.unpack()?),
-                    "xray.app.stats.Config" => {
-                        message.unpack::<app::stats::Config>()?;
-                        result.stats = true;
-                    }
-                    "xray.app.proxyman.InboundConfig" => {
-                        message.unpack::<app::proxyman::InboundConfig>()?;
-                    }
-                    "xray.app.proxyman.OutboundConfig" => {
-                        message.unpack::<app::proxyman::OutboundConfig>()?;
-                    }
-                    "xray.app.dispatcher.Config" => {
-                        message.unpack::<app::dispatcher::Config>()?;
-                    }
-                    "xray.core.app.observatory.Config" => {
-                        result
-                            .observatories
-                            .push(ObservationApp::Basic(message.unpack()?));
-                    }
-                    "xray.core.app.observatory.burst.Config" => {
-                        result
-                            .observatories
-                            .push(ObservationApp::Burst(message.unpack()?));
-                    }
-                    _ => {
-                        message.unpack_dynamic()?;
-                        return Err(format!("unsupported app configuration: {name}").into());
-                    }
-                }
-                Ok(())
-            })?;
         }
+        let fake_dns = match (fake_pool, fake_pools) {
+            (Some(_), Some(_)) => {
+                return Err(RuntimeError::Config(
+                    "core: duplicate FakeDNS configuration".into(),
+                ));
+            }
+            (Some(pool), None) => Some((
+                "xray.app.dns.fakedns.FakeDnsPool",
+                app::dns::fakedns::FakeDnsPoolMulti { pools: vec![pool] },
+            )),
+            (None, Some(pools)) => Some(("xray.app.dns.fakedns.FakeDnsPoolMulti", pools)),
+            (None, None) => None,
+        };
         if let Some(config) = version {
             version::validate(&config)
                 .map_err(|e| RuntimeError::Config(format!("app/version: {e}")))?;
+        }
+        if let Some((name, pools)) = fake_dns {
+            result.fake_dns = Some(scoped("application", name, || {
+                Ok(Arc::new(FakeDnsHolder::from_proto(&pools)?))
+            })?);
+        }
+        if !types.contains("xray.app.dispatcher.Config")
+            && (result.router.is_some() || !result.observatories.is_empty())
+        {
+            return Err(RuntimeError::Config(
+                "core: routing and observatory configuration require a dispatcher".into(),
+            ));
+        }
+        if let Some(config) = commander {
+            result.commander = Some(scoped("application", "xray.app.commander.Config", || {
+                CommanderConfig::parse(config)
+            })?);
+        }
+        if let Some(config) = metrics {
+            result.metrics = Some(scoped("application", "xray.app.metrics.Config", || {
+                MetricsConfig::parse(config)
+            })?);
         }
         Ok(result)
     }
