@@ -5,7 +5,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     os::fd::AsRawFd,
     pin::Pin,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -22,13 +22,8 @@ use xrustcore_net::{
 type TestResult = Result<(), Box<dyn Error>>;
 const LIMIT: Duration = Duration::from_secs(3);
 
-static HOOK_LOCK: Mutex<()> = Mutex::new(());
-
-fn lock() -> MutexGuard<'static, ()> {
-    HOOK_LOCK
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-}
+// Tests share the process-wide hooks, including while socket I/O is pending.
+static HOOK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct ResetHooks;
 
@@ -85,7 +80,7 @@ fn assert_permission_denied(attempts: &xrustcore_net::AddressAttempts, expected:
 
 #[tokio::test]
 async fn dialer_controller_receives_fd_network_and_target_for_tcp_and_udp() -> TestResult {
-    let _lock = lock();
+    let _lock = HOOK_LOCK.lock().await;
     let _reset = ResetHooks;
 
     let tcp_listener = TcpListener::bind(local(0)).await?;
@@ -133,7 +128,7 @@ async fn dialer_controller_receives_fd_network_and_target_for_tcp_and_udp() -> T
 
 #[tokio::test]
 async fn listener_controller_receives_fd_network_and_bind_address_for_tcp_and_udp() -> TestResult {
-    let _lock = lock();
+    let _lock = HOOK_LOCK.lock().await;
     let _reset = ResetHooks;
 
     let records: Arc<Mutex<Vec<ListenerRecord>>> = Arc::new(Mutex::new(Vec::new()));
@@ -160,7 +155,7 @@ async fn listener_controller_receives_fd_network_and_bind_address_for_tcp_and_ud
 
 #[tokio::test]
 async fn dialer_refusal_aborts_tcp_and_udp_without_connecting() -> TestResult {
-    let _lock = lock();
+    let _lock = HOOK_LOCK.lock().await;
     let _reset = ResetHooks;
 
     let tcp_listener = TcpListener::bind(local(0)).await?;
@@ -219,7 +214,7 @@ async fn dialer_refusal_aborts_tcp_and_udp_without_connecting() -> TestResult {
 
 #[tokio::test]
 async fn listener_refusal_aborts_tcp_and_udp_before_bind() -> TestResult {
-    let _lock = lock();
+    let _lock = HOOK_LOCK.lock().await;
     let _reset = ResetHooks;
 
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -295,7 +290,7 @@ impl SystemResolver for FailingResolver {
 
 #[tokio::test]
 async fn system_resolver_hook_overrides_and_restores_default() -> TestResult {
-    let _lock = lock();
+    let _lock = HOOK_LOCK.lock().await;
     let _reset = ResetHooks;
 
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -330,7 +325,7 @@ async fn system_resolver_hook_overrides_and_restores_default() -> TestResult {
 
 #[tokio::test]
 async fn socket_resolution_uses_system_resolver_hook() -> TestResult {
-    let _lock = lock();
+    let _lock = HOOK_LOCK.lock().await;
     let _reset = ResetHooks;
 
     let listener = TcpListener::bind(local(0)).await?;
@@ -360,7 +355,7 @@ async fn socket_resolution_uses_system_resolver_hook() -> TestResult {
 
 #[tokio::test]
 async fn happy_eyeballs_runs_controller_for_each_attempt() -> TestResult {
-    let _lock = lock();
+    let _lock = HOOK_LOCK.lock().await;
     let _reset = ResetHooks;
 
     let listener_a = TcpListener::bind(local(0)).await?;
