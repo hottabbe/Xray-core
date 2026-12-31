@@ -249,7 +249,13 @@ async fn separate_tls_and_plain_ports_with_dns_and_parallel_sessions() {
 }
 
 async fn reality_split(go: Option<bool>) {
-    let dest = listener().await.local_addr().unwrap();
+    let site;
+    let dest = if go == Some(false) {
+        listener().await.local_addr().unwrap()
+    } else {
+        site = reality::Target::start().await;
+        site.addr
+    };
     let (mut inbound, mut upload) = reality::pair("xhttp", dest, false);
     inbound["xhttpSettings"]["mode"] = json!("stream-up");
     let (remote, addr) = server(inbound, go == Some(false)).await;

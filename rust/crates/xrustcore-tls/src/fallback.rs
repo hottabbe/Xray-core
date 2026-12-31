@@ -106,6 +106,22 @@ pub(crate) async fn connect<S>(
     addresses: Option<(SocketAddr, SocketAddr)>,
     prefix: Vec<u8>,
 ) -> Result<Fallback<S>> {
+    let dest = dial(config, addresses).await?;
+    Ok(Fallback {
+        io,
+        dest,
+        prefix,
+        upload: Bucket::new(&config.limit_fallback_upload),
+        download: Bucket::new(&config.limit_fallback_download),
+    })
+}
+
+/// Both the authenticated mirror and the transparent relay use the original
+/// client addresses. Only the latter ever gets ownership of the client I/O.
+pub(crate) async fn dial(
+    config: &RealityServerConfig,
+    addresses: Option<(SocketAddr, SocketAddr)>,
+) -> Result<TcpStream> {
     let mut dest = TcpStream::connect(&config.dest)
         .await
         .map_err(Error::Dest)?;
@@ -115,13 +131,7 @@ pub(crate) async fn connect<S>(
             .await
             .map_err(Error::Dest)?;
     }
-    Ok(Fallback {
-        io,
-        dest,
-        prefix,
-        upload: Bucket::new(&config.limit_fallback_upload),
-        download: Bucket::new(&config.limit_fallback_download),
-    })
+    Ok(dest)
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Fallback<S> {

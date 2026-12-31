@@ -200,7 +200,7 @@ fn server_config(c: Config) -> Result<RealityServerConfig, TransportError> {
 
 impl MemoryStreamConfig {
     /// Validate one endpoint before starting the runtime. No key generation,
-    /// fallback connection or DNS resolution happens at this stage.
+    /// Target connection or DNS resolution happens at this stage.
     pub fn validate_reality_settings(&self, inbound: bool) -> Result<(), TransportError> {
         validate_transport(self)?;
         let config = settings(self)?;
@@ -300,6 +300,9 @@ pub(crate) async fn accept(
     server: &RealityServer,
     stream: BoxStream,
 ) -> Result<Accepted<BoxStream>, TransportError> {
+    // PROXY v1/v2 to Target uses the inbound addresses for both mirrored
+    // ClientHello and fallback, including addresses from an inbound PROXY
+    // header. The Target dial and first flight share the handshake budget.
     let addresses = match (stream.peer_addr()?, stream.local_addr()?) {
         (Some(StreamAddr::Ip(peer)), Some(StreamAddr::Ip(local))) => Some((peer, local)),
         _ => None,

@@ -78,7 +78,8 @@ async fn go_client_rust_server() {
             ("safari", ""),
         ]) {
             bounded(async {
-                let (_, config) = configs(name, pq == "pq");
+                let (_, mut config) = configs(name, pq == "pq");
+                let dest = super::target::bind(&mut config).await;
                 let alpn = (!protocol.is_empty()).then(|| protocol.as_bytes().to_vec());
                 let server = RealityServer::with_options(
                     config,
@@ -97,7 +98,11 @@ async fn go_client_rust_server() {
                     .spawn()
                     .unwrap();
                 let (tcp, _) = listener.accept().await.unwrap();
-                let mut stream = server.accept_tcp(tcp).await.unwrap();
+                let (stream, ()) = tokio::join!(
+                    server.accept_tcp(tcp),
+                    super::target::serve(&dest, suite, group),
+                );
+                let mut stream = stream.unwrap();
                 assert_eq!(stream.negotiated().group, group);
                 assert_eq!(stream.negotiated().suite, suite);
                 assert_eq!(stream.server_name(), Some(name));
@@ -133,6 +138,7 @@ async fn go_utls_application_settings_and_retry() {
                 },
             )
             .unwrap()
+            .with_local_handshake()
             .with_certificate_compression()
             .with_application_settings(vec![0, 0, 0, 4, 0, 0, 0, 0, 0])
             .unwrap();

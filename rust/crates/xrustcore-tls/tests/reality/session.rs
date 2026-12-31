@@ -36,7 +36,8 @@ async fn all_suites_modern_fingerprints_and_key_shares() {
                         client_cert_verifier: None,
                     },
                 )
-                .unwrap();
+                .unwrap()
+                .with_local_handshake(); // Test local preferences, including P-256 HRR.
                 let srv = if group == P256 && fp == "yandex" {
                     cfg.mldsa65_verify = srv.mldsa65_public_key();
                     srv.with_certificate_compression()
@@ -82,9 +83,15 @@ async fn tcp_concurrent_large_echo_and_authenticated_half_close() {
     bounded(async {
         let listener = TcpListener::bind(LOCAL).await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (_, config) = configs(NAME, true);
+        let (_, mut config) = configs(NAME, true);
+        let dest = super::target::bind(&mut config).await;
         let srv = Arc::new(RealityServer::new(config).unwrap());
         let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            for _ in 0..6 {
+                super::target::serve(&dest, CipherSuite::Aes256GcmSha384, X25519_MLKEM768).await;
+            }
+        });
         for _ in 0..6 {
             let (mut config, _) = configs(NAME, true);
             config.mldsa65_verify = srv.mldsa65_public_key();
@@ -134,7 +141,7 @@ async fn tcp_concurrent_large_echo_and_authenticated_half_close() {
 async fn tiny_transport_and_reciprocal_key_updates() {
     bounded(async {
         let (cfg, sc) = configs(NAME, false);
-        let srv = RealityServer::new(sc).unwrap();
+        let srv = RealityServer::new(sc).unwrap().with_local_handshake();
         let (a, b) = duplex(7);
         let (a, b) = tokio::join!(client(a, &cfg), server(b, &srv));
         let (mut a, mut b) = (a.unwrap(), b.unwrap());
@@ -169,7 +176,7 @@ async fn rejects_missing_or_wrong_mldsa_proof() {
             let mut other = configs(NAME, true).1;
             other.mldsa65_seed = Some([66; 32].into());
             cfg.mldsa65_verify = RealityServer::new(other).unwrap().mldsa65_public_key();
-            let srv = RealityServer::new(sc).unwrap();
+            let srv = RealityServer::new(sc).unwrap().with_local_handshake();
             let (a, b) = duplex(4096);
             let (dial, accept) = tokio::join!(client(a, &cfg), server(b, &srv));
             assert!(matches!(dial, Err(Error::Reality(UtlsError::MlDsa))));
@@ -226,7 +233,8 @@ async fn fragmented_client_hello_and_server_hello() {
     }
 
     bounded(async {
-        let (cfg, sc) = configs(NAME, false);
+        let (cfg, mut sc) = configs(NAME, false);
+        let dest = super::target::bind(&mut sc).await;
         let srv = RealityServer::new(sc).unwrap();
         let listener = TcpListener::bind(LOCAL).await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -235,7 +243,11 @@ async fn fragmented_client_hello_and_server_hello() {
         let middle_b = TcpStream::connect(addr).await.unwrap();
         let b = listener.accept().await.unwrap().0;
         tokio::join!(fragment(middle_a, middle_b), async {
-            let (a, b) = tokio::join!(client(a, &cfg), srv.accept_tcp(b));
+            let (a, b, ()) = tokio::join!(
+                client(a, &cfg),
+                srv.accept_tcp(b),
+                super::target::serve(&dest, CipherSuite::Aes128GcmSha256, X25519),
+            );
             let (mut a, mut b) = (a.unwrap(), b.unwrap());
             tokio::join!(exchange(&mut a, true), exchange(&mut b, false));
             a.shutdown().await.unwrap();

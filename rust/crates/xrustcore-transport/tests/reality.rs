@@ -14,6 +14,9 @@ use xrustcore_transport::{
     tls::{PeerVerification, RealitySecurity, SecurityLayer, TlsVersion},
 };
 
+#[path = "common/reality.rs"]
+mod site;
+
 const NAME: &str = "transport.test";
 const LOCAL: &str = "127.0.0.1:0";
 
@@ -81,11 +84,12 @@ async fn security_layer_negotiates_h2_and_cancels_inline_fallback() {
         let dial = DialContext::new(endpoint.clone(), Arc::new(client), CancellationToken::new());
         let listen = ListenContext::new(endpoint, Arc::new(server), CancellationToken::new());
         let (c, (s, _)) = tokio::try_join!(TcpStream::connect(addr), listener.accept()).unwrap();
-        let (mut client, mut server) = tokio::try_join!(
+        let (client, server, ()) = tokio::join!(
             RealitySecurity.connect(Box::new(c), &dial),
-            RealitySecurity.accept(Box::new(s), &listen)
-        )
-        .unwrap();
+            RealitySecurity.accept(Box::new(s), &listen),
+            async { site::target(dest.accept().await.unwrap().0).await },
+        );
+        let (mut client, mut server) = (client.unwrap(), server.unwrap());
         for socket in [&client, &server] {
             assert_eq!(socket.tls_info().unwrap().alpn, Some(b"h2".as_slice()));
         }
@@ -108,6 +112,50 @@ async fn security_layer_negotiates_h2_and_cancels_inline_fallback() {
         };
         let (result, ()) = tokio::join!(RealitySecurity.accept(Box::new(s), &listen), relay);
         assert!(matches!(result, Err(TransportError::Cancelled)));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn reality_handshake_budget_closes_a_stalled_authenticated_mirror() {
+    timeout(Duration::from_secs(8), async {
+        let listener = TcpListener::bind(LOCAL).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dest = TcpListener::bind(LOCAL).await.unwrap();
+        let server = memory(&Config {
+            dest: dest.local_addr().unwrap().to_string(),
+            private_key: vec![7; 32],
+            server_names: vec![NAME.into()],
+            short_ids: vec![vec![0; 8]],
+            ..Default::default()
+        });
+        let public = RealityServerConfig::new(String::new(), vec![], [7; 32], vec![]).public_key();
+        let client = RealityClientConfig::new(NAME.into(), public, [0; 8]);
+        let mut ctx = ListenContext::new(
+            addr.to_string().parse().unwrap(),
+            Arc::new(server),
+            CancellationToken::new(),
+        );
+        ctx.handshake_timeout = Duration::from_secs(2);
+        let (c, (s, _)) = tokio::try_join!(TcpStream::connect(addr), listener.accept()).unwrap();
+        let stalled = async {
+            let (mut mirror, _) = dest.accept().await.unwrap();
+            xrustcore_tls::browser::read_client_hello(&mut mirror)
+                .await
+                .unwrap();
+            tokio::time::pause();
+            tokio::time::advance(ctx.handshake_timeout).await;
+            tokio::time::resume();
+            assert_eq!(mirror.read(&mut [0]).await.unwrap(), 0);
+        };
+        let (dial, accept, ()) = tokio::join!(
+            xrustcore_tls::client(c, &client),
+            RealitySecurity.accept(Box::new(s), &ctx),
+            stalled,
+        );
+        assert!(dial.is_err());
+        assert!(matches!(accept, Err(TransportError::TimedOut(_))));
     })
     .await
     .unwrap();
@@ -247,7 +295,29 @@ async fn expired_hello_is_replayed_with_proxy_and_only_verified_stream_is_accept
                     CancellationToken::new(),
                 );
                 ctx.resolved_addr = Some(addr.ip());
-                registry.dial(ctx).await.unwrap()
+                let mirror = async {
+                    let (mut target, _) = dest.accept().await.unwrap();
+                    let mut proxy = Vec::new();
+                    if xver == 1 {
+                        // The source port need not have the same number of
+                        // digits as the listener's port.
+                        while proxy.len() < 108 && !proxy.ends_with(b"\r\n") {
+                            proxy.push(target.read_u8().await.unwrap());
+                        }
+                    } else if xver == 2 {
+                        proxy.resize(28, 0); // PROXY v2 IPv4
+                        target.read_exact(&mut proxy).await.unwrap();
+                    }
+                    site::target(target).await;
+                    proxy
+                };
+                let (dial, proxy) = tokio::join!(registry.dial(ctx), mirror);
+                let stream = dial.unwrap();
+                let Some(StreamAddr::Ip(source)) = stream.local_addr().unwrap() else {
+                    unreachable!()
+                };
+                assert_eq!(proxy, header(xver, source, addr));
+                stream
             };
             let (mut peer, accepted) = tokio::join!(requests, listener.accept());
             let mut accepted = accepted.unwrap();

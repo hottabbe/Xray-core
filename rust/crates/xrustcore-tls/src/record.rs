@@ -61,10 +61,25 @@ pub(crate) fn seal(tx: &mut Traffic, kind: u8, data: &[u8], out: &mut Vec<u8>) -
 /// Reproduce one complete Target record, header and tag included. Padding
 /// follows the inner type, so the authenticated application payload is empty.
 pub(crate) fn empty(tx: &mut Traffic, wire: usize, out: &mut Vec<u8>) -> Result<()> {
-    if tx.is_tls12() || !(MIN_WIRE..=MIN_WIRE + MAX_PLAIN).contains(&wire) {
+    padded(tx, APP, &[], wire, out)
+}
+
+/// Match a Target wire length without including padding in the transcript.
+/// Check the budget before consuming the traffic sequence number.
+pub(crate) fn padded(
+    tx: &mut Traffic,
+    kind: u8,
+    data: &[u8],
+    wire: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    if tx.is_tls12() || wire > MIN_WIRE + MAX_PLAIN {
         return Err(Error::Protocol("invalid REALITY record length"));
     }
-    seal_tls13(tx, APP, &[], wire - MIN_WIRE, out)
+    let padding = wire
+        .checked_sub(MIN_WIRE + data.len())
+        .ok_or(Error::Protocol("REALITY Target record too short"))?;
+    seal_tls13(tx, kind, data, padding, out)
 }
 
 fn seal_tls13(

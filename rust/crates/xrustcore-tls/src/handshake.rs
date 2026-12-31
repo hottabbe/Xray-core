@@ -18,6 +18,7 @@ use crate::{
         self, CERTIFICATE, CERTIFICATE_VERIFY, ENCRYPTED_EXTENSIONS, FINISHED, SERVER_HELLO,
     },
     record::{self, CCS, DUMMY_CCS, HANDSHAKE, Incoming},
+    target::{self, Layout},
 };
 
 #[cfg(test)]
@@ -234,14 +235,24 @@ pub(crate) async fn server<S: AsyncRead + AsyncWrite + Unpin>(
             return Ok(Accepted::Fallback { relay, reason });
         }
     };
-    // From here on TLS errors are terminal: the server has committed to
-    // REALITY and must never replay authenticated traffic to Dest.
-    drop(wire);
-    let (suite, group) = messages::select(&auth.hello, &server.options)?;
-    let retry = if auth.hello.key_share(group).is_none() {
-        Some(crate::retry::server(&mut io, &auth.hello, suite, group).await?)
-    } else {
+    // Admission is final. The mirror can send only the original ClientHello
+    // records (including fragmentation); no error below can start a relay.
+    let target = if server.local_handshake {
         None
+    } else {
+        Some(target::mirror(&server.config, addresses, &wire, &auth.hello).await?)
+    };
+    drop(wire);
+    let (suite, group, retry) = if let Some(t) = &target {
+        (t.suite, t.group, None)
+    } else {
+        let (suite, group) = messages::select(&auth.hello, &server.options)?;
+        let retry = if auth.hello.key_share(group).is_none() {
+            Some(crate::retry::server(&mut io, &auth.hello, suite, group).await?)
+        } else {
+            None
+        };
+        (suite, group, retry)
     };
     let alpn = messages::select_alpn(&auth.hello, &server.options)?;
     let records = server.record_lengths(&auth.hello)?;
@@ -258,11 +269,27 @@ pub(crate) async fn server<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
     }
-    let (mut hs, flight, negotiated) =
-        server_flight(server, auth, suite, group, retry, alpn, alps)?;
+    let negotiated = Negotiated {
+        suite,
+        group,
+        alpn,
+        server_name: auth.hello.server_name.map(str::to_owned),
+        peer: Peer::Client {
+            version: auth.version,
+            unix_seconds: auth.unix_seconds,
+            short_id: auth.short_id,
+        },
+    };
+    let ticket = target.as_ref().and_then(|t| t.ticket);
+    let (mut hs, mut flight) = server_flight(server, auth, &negotiated, retry, target, alps)?;
+    let (rx, mut tx) = hs.application()?;
+    if let Some(length) = ticket {
+        // The hidden ticket is application epoch sequence zero. Reuse this
+        // same traffic state for the later probe records and the stream.
+        record::empty(&mut tx, length, &mut flight)?;
+    }
     io.write_all(&flight).await?;
     io.flush().await?;
-    let (rx, mut tx) = hs.application()?;
     let mut flight = Flight::default();
     if let Some((id, _)) = alps {
         let ee = flight
@@ -294,13 +321,13 @@ pub(crate) async fn server<S: AsyncRead + AsyncWrite + Unpin>(
 fn server_flight(
     server: &RealityServer,
     auth: Authenticated<'_>,
-    suite: crate::CipherSuite,
-    group: u16,
+    negotiated: &Negotiated,
     retry: Option<crate::retry::Retried>,
-    alpn: Option<Vec<u8>>,
+    target: Option<target::Flight>,
     alps: Option<(u16, &[u8])>,
-) -> Result<(Handshake, Vec<u8>, Negotiated)> {
+) -> Result<(Handshake, Vec<u8>)> {
     let hello = &auth.hello;
+    let (suite, group) = (negotiated.suite, negotiated.group);
     let (prefix, offered, proof_hello) = match &retry {
         Some(r) => (r.prefix.as_slice(), r.key.as_slice(), r.second.as_slice()),
         None => (
@@ -310,7 +337,11 @@ fn server_flight(
         ),
     };
     let share = server_key_share(group, offered)?;
-    let sh = messages::server_hello(hello, suite, group, &share.data)?;
+    let layout = target.as_ref().map(|t| t.layout);
+    let sh = match target {
+        Some(t) => t.rewrite(&share.data)?,
+        None => messages::server_hello(hello, suite, group, &share.data)?,
+    };
     let mut hs = Handshake::new(suite, &share.secret, prefix, &sh)?;
     let mut out = record::plain_handshake(&sh)?;
     if retry.is_none() {
@@ -321,32 +352,42 @@ fn server_flight(
     let der = server
         .identity
         .certificate(&auth.auth_key, proof_hello, proof_sh)?;
-    let ee = messages::encrypted_extensions(hello.server_name.is_some(), alpn.as_deref(), alps)?;
-    send(&mut hs, &mut out, &ee)?;
+    let ee = messages::encrypted_extensions(
+        hello.server_name.is_some(),
+        negotiated.alpn.as_deref(),
+        alps,
+    )?;
+    hs.update(&ee);
     let mut cert = messages::certificate(&der)?;
     if server.compress_certificates {
         cert = crate::compression::certificate(hello, cert)?;
     }
-    send(&mut hs, &mut out, &cert)?;
+    hs.update(&cert);
     let sig = server
         .identity
         .sign_certificate_verify(hs.hash().as_ref())?;
-    send(&mut hs, &mut out, &messages::certificate_verify(&sig)?)?;
+    let cv = messages::certificate_verify(&sig)?;
+    hs.update(&cv);
     let fin = finished(&hs.server, &hs)?;
-    send(&mut hs, &mut out, &fin)?;
+    hs.update(&fin);
 
-    let negotiated = Negotiated {
-        suite,
-        group,
-        alpn,
-        server_name: hello.server_name.map(str::to_owned),
-        peer: Peer::Client {
-            version: auth.version,
-            unix_seconds: auth.unix_seconds,
-            short_id: auth.short_id,
-        },
-    };
-    Ok((hs, out, negotiated))
+    let messages = [ee, cert, cv, fin];
+    match layout {
+        Some(Layout::Combined(n)) => {
+            record::padded(&mut hs.server, HANDSHAKE, &messages.concat(), n, &mut out)?;
+        }
+        Some(Layout::Separate(lengths)) => {
+            for (msg, n) in messages.iter().zip(lengths) {
+                record::padded(&mut hs.server, HANDSHAKE, msg, n, &mut out)?;
+            }
+        }
+        None => {
+            for msg in messages {
+                record::seal(&mut hs.server, HANDSHAKE, &msg, &mut out)?;
+            }
+        }
+    }
+    Ok((hs, out))
 }
 
 pub(crate) fn send(hs: &mut Handshake, out: &mut Vec<u8>, message: &[u8]) -> Result<()> {

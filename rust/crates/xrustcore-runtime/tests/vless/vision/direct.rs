@@ -191,7 +191,15 @@ async fn scenario(peer: Peer, layer: Outer, version: &str) {
     let key = identity();
     let reserved = listener().await;
     let addr = reserved.local_addr().unwrap();
-    let target = listener().await.local_addr().unwrap();
+    let site = if layer == Outer::Reality && peer != Peer::GoServer {
+        Some(reality::Target::start().await)
+    } else {
+        None
+    };
+    let target = match &site {
+        Some(site) => site.addr,
+        None => listener().await.local_addr().unwrap(),
+    };
     let (mut server, mut client) = match layer {
         Outer::Reality => reality::pair("raw", target, true),
         Outer::Encryption(_) | Outer::Resumed => (json!({}), json!({})),

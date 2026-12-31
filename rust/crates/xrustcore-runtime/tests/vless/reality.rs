@@ -136,8 +136,8 @@ async fn through_socks(proxy: SocketAddr) {
 
 /// A separate TLS 1.3 echo endpoint. Normal REALITY sessions must never
 /// expose a proxy request to it; ordinary TLS clients verify its own leaf.
-struct Target {
-    addr: SocketAddr,
+pub(super) struct Target {
+    pub(super) addr: SocketAddr,
     key: CertifiedKey<KeyPair>,
     task: JoinHandle<()>,
 }
@@ -149,11 +149,27 @@ impl Drop for Target {
 }
 
 impl Target {
-    async fn start() -> Self {
-        let key = identity();
+    pub(super) async fn start() -> Self {
+        // Leave room for the REALITY ML-DSA-65 proof even when the Target
+        // negotiates Brotli certificate compression with a browser client.
+        let mut extension = vec![0; 5000];
+        SystemRandom::new().fill(&mut extension).unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![NAME.to_owned()]).unwrap();
+        params
+            .custom_extensions
+            .push(rcgen::CustomExtension::from_oid_content(
+                &[1, 2, 3, 4],
+                extension,
+            ));
+        let signing_key = KeyPair::generate().unwrap();
+        let key = CertifiedKey {
+            cert: params.self_signed(&signing_key).unwrap(),
+            signing_key,
+        };
         let mut settings = tls_server(&key);
         settings["tlsSettings"]["minVersion"] = json!("1.3");
         settings["tlsSettings"]["maxVersion"] = json!("1.3");
+        settings["tlsSettings"]["curvePreferences"] = json!(["X25519MLKEM768", "X25519"]);
         settings["tlsSettings"]["rejectUnknownSni"] = json!(false);
         let config = client_stream(
             &json!({"protocol":"freedom","streamSettings":settings,"settings":{"firewall":[{"action":"allow"}]}}),

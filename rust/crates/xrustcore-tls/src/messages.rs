@@ -150,10 +150,7 @@ pub(crate) fn contains(bytes: &[u8], id: u16) -> bool {
     bytes.as_chunks::<2>().0.contains(&id.to_be_bytes())
 }
 
-pub(crate) fn select(
-    hello: &ClientHello<'_>,
-    options: &ServerOptions,
-) -> Result<(CipherSuite, u16)> {
+pub(crate) fn offered_groups<'a>(hello: &ClientHello<'a>) -> Result<&'a [u8]> {
     if hello.extension(51).is_none() {
         return Err(Error::Protocol("missing key_share"));
     }
@@ -168,6 +165,14 @@ pub(crate) fn select(
     if !groups.len().is_multiple_of(2) || !signatures.len().is_multiple_of(2) {
         return Err(INVALID);
     }
+    Ok(groups)
+}
+
+pub(crate) fn select(
+    hello: &ClientHello<'_>,
+    options: &ServerOptions,
+) -> Result<(CipherSuite, u16)> {
+    let groups = offered_groups(hello)?;
     let suite = options
         .suites
         .iter()

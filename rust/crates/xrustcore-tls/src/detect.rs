@@ -36,8 +36,8 @@ pub(crate) fn profiles(names: &[String]) -> Profiles {
 
 impl RealityServer {
     /// Run once in the listener's cancellation scope. At most three active
-    /// sockets, regardless of the number of names. A slow or unreachable
-    /// Target never stalls a verified client or triggers a retry per dial.
+    /// sockets, regardless of the number of names. The per-connection
+    /// handshake mirror does not wait for these independent probes.
     pub async fn detect_post_handshake_records(&self, verifier: Arc<WebPkiServerVerifier>) {
         for (name, profiles) in &self.profiles {
             let detect = |i: usize| {
@@ -174,11 +174,19 @@ mod tests {
     async fn verified_target_profiles_are_cached_and_replayed_before_inner_tls() {
         let name = "target.test";
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let pair = rcgen::generate_simple_self_signed(vec![name.into()]).unwrap();
+        // Keep the combined rustls flight above the 512-byte cutoff even
+        // when there is no ALPN response.
+        let pair = rcgen::generate_simple_self_signed(vec![
+            name.into(),
+            format!("{}.test", "a".repeat(60)),
+        ])
+        .unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(pair.cert.der().clone()).unwrap();
         #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider.kx_groups = vec![rustls::crypto::ring::kx_group::X25519];
+        let provider = Arc::new(provider);
         let verifier =
             WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
                 .build()
@@ -233,10 +241,12 @@ mod tests {
                 .await
                 .unwrap();
             let (b, _) = listener.accept().await.unwrap();
-            let (dial, accept) = tokio::join!(
+            let (dial, accept, target) = tokio::join!(
                 crate::client_with_params(a, &client, params),
-                server.accept_tcp(b)
+                server.accept_tcp(b),
+                async { acceptor.accept(listener.accept().await.unwrap().0).await },
             );
+            assert!(target.is_err()); // Mirror never sends client Finished.
             let (mut client, mut server) = (dial.unwrap(), accept.unwrap());
             let mut header = [0; 5];
             assert_eq!(

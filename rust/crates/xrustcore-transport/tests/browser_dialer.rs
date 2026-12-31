@@ -30,6 +30,9 @@ use xrustcore_transport::{
 };
 use xrustcore_util::{PlatformEnv, Uuid};
 
+#[path = "common/reality.rs"]
+mod site;
+
 const LIMIT: Duration = Duration::from_secs(8);
 const LOCAL: &str = "127.0.0.1:0";
 type Ws = WebSocketStream<TcpStream>;
@@ -676,7 +679,15 @@ async fn xhttp_streaming_body_rejected_and_reality_remains_direct() {
             stream.write_u8(byte).await.unwrap();
             stream.flush().await.unwrap();
         };
-        tokio::join!(client, remote);
+        let target = async {
+            loop {
+                site::target(fallback.accept().await.unwrap().0).await;
+            }
+        };
+        tokio::select! {
+            () = async { tokio::join!(client, remote); } => {}
+            () = target => unreachable!(),
+        }
     })
     .await
     .unwrap();

@@ -2,9 +2,11 @@
 //! [`browser`] client for final, externally constructed TLS ClientHellos.
 //!
 //! Prepare one [`RealityServer`] per listener. [`RealityServer::accept_tcp`]
-//! handles both authenticated sessions and the complete TCP Dest relay; a
-//! completed relay returns [`Error::Fallback`]. The caller owns deadlines
-//! and concurrency limits. Dropping the handshake future drops its transport.
+//! mirrors the authenticated ClientHello to the configured TCP Target and
+//! uses its TLS 1.3 ServerHello and record layout. Only failed admission
+//! starts a Dest relay; a completed relay returns [`Error::Fallback`].
+//! The caller owns handshake deadlines and concurrency limits. Target I/O
+//! also has a ten-second limit. Dropping the future drops both transports.
 //! A successful [`client`] requires a REALITY proof, never just a PKI chain.
 
 pub mod browser;
@@ -19,6 +21,7 @@ mod messages;
 mod record;
 mod retry;
 mod stream;
+mod target;
 
 use rustls::server::danger::ClientCertVerifier;
 use std::{io, net::SocketAddr, sync::Arc};
@@ -87,7 +90,8 @@ pub struct Negotiated {
     pub peer: Peer,
 }
 
-/// Preferences are in server order. An empty ALPN list (Xray default)
+/// Preferences are in server order. Mirrored REALITY handshakes use the
+/// Target's suite and group instead. An empty ALPN list (Xray default)
 /// accepts any client offer and sends no ALPN response.
 pub struct ServerOptions {
     pub suites: Vec<CipherSuite>,
@@ -115,6 +119,7 @@ pub struct RealityServer {
     options: ServerOptions,
     application_settings: Option<Vec<u8>>,
     compress_certificates: bool,
+    local_handshake: bool,
     profiles: detect::Profiles,
 }
 
@@ -177,7 +182,17 @@ impl RealityServer {
             options,
             application_settings: None,
             compress_certificates: false,
+            local_handshake: false,
         })
+    }
+
+    /// Standalone mode: generate the server flight locally using `ServerOptions`
+    /// (including P-256/P-384 and HelloRetryRequest). Dest is used only for
+    /// fallback and explicit probes. Xray listeners always mirror the Target,
+    /// which must select an offered X25519 or X25519MLKEM768 share without HRR.
+    pub fn with_local_handshake(mut self) -> Self {
+        self.local_handshake = true;
+        self
     }
 
     /// Negotiate h2 ALPS only when explicitly configured and offered. The

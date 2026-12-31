@@ -4,6 +4,8 @@ mod fallback;
 mod go;
 #[path = "reality/session.rs"]
 mod session;
+#[path = "reality/target.rs"]
+mod target;
 
 use std::{sync::Arc, time::Duration};
 use tokio::{
