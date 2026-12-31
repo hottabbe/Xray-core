@@ -1,0 +1,24 @@
+{
+  "inbounds": [
+    {
+      "tag": "vless",
+      "protocol": "vless",
+      "settings": {"decryption": "none"},
+      "streamSettings": {
+        "security": "reality",
+        "realitySettings": {
+          "dest": 18443,
+          "serverNames": ["corpus.test", "alt.test"],
+          "privateKey": "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo",
+          "shortIds": [],
+          "xver": 2,
+          "minClientVer": "26.1",
+          "maxClientVer": "26.12.255",
+          "limitFallbackUpload": {"afterBytes": 4096, "bytesPerSec": 65536, "burstBytesPerSec": 98304}
+        }
+      },
+      "listen": "127.0.0.1",
+      "port": 14443
+    }
+  ]
+}

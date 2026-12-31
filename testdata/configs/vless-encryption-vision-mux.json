@@ -1,0 +1,23 @@
+{
+  "outbounds": [
+    {
+      "tag": "vless",
+      "protocol": "vless",
+      "settings": {
+        "address": "corpus.test",
+        "port": 443,
+        "id": "m11-client",
+        "encryption": "mlkem768x25519plus.xorpub.0rtt.hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+        "flow": "xtls-rprx-vision-udp443",
+        "multiplex": {
+          "maxInnerConns": 8,
+          "maxReuseTimes": 30,
+          "xudpMaxInnerConns": 4,
+          "xudpMaxReuseTimes": 8,
+          "xudpProxyUDP443": "allow"
+        },
+        "testseed": [900, 500, 900, 256]
+      }
+    }
+  ]
+}

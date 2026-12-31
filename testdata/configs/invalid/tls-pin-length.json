@@ -1,0 +1,13 @@
+{
+  "outbounds": [
+    {
+      "tag": "vless",
+      "protocol": "vless",
+      "settings": {"address": "corpus.test", "port": 443, "id": "m11-client", "encryption": "none"},
+      "streamSettings": {
+        "security": "tls",
+        "tlsSettings": {"serverName": "corpus.test", "alpn": ["h2"], "pinnedPeerCertSha256": "AB:CD:EF"}
+      }
+    }
+  ]
+}

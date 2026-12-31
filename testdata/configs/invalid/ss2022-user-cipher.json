@@ -1,0 +1,15 @@
+{
+  "inbounds": [
+    {
+      "tag": "shadowsocks",
+      "protocol": "shadowsocks",
+      "settings": {
+        "method": "2022-blake3-aes-128-gcm",
+        "password": "AAECAwQFBgcICQoLDA0ODw==",
+        "users": [{"method": "aes-128-gcm", "password": "EBESExQVFhcYGRobHB0eHw=="}]
+      },
+      "listen": "127.0.0.1",
+      "port": 14443
+    }
+  ]
+}

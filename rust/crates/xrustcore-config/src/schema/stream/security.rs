@@ -306,6 +306,9 @@ impl Limit {
 impl Reality {
     pub(super) fn build(self) -> Result<reality::Config> {
         fn key(text: &str, name: &str, len: usize) -> Result<Vec<u8>> {
+            if text.is_empty() {
+                return Err(invalid(format!("empty \"{name}\"")));
+            }
             base64::URL_SAFE_NO_PAD
                 .decode(text)
                 .ok()
@@ -320,24 +323,21 @@ impl Reality {
             id.resize(8, 0);
             Ok(id)
         }
-        fn version(v: &str) -> Result<Vec<u8>> {
+        fn version(v: &str, field: &str) -> Result<Vec<u8>> {
             if v.is_empty() {
                 return Ok(vec![]);
             }
-            let mut parts = v
-                .split('.')
-                .take(4)
-                .map(|s| {
-                    if !s.bytes().all(|b| b.is_ascii_digit()) {
-                        return Err(invalid("invalid REALITY client version"));
-                    }
-                    s.parse::<u8>().map_err(invalid)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            if parts.len() > 3 {
-                return Err(invalid("invalid REALITY client version"));
+            let mut parts = vec![0; 3];
+            for (i, s) in v.split('.').enumerate() {
+                let Some(part) = parts.get_mut(i) else {
+                    return Err(invalid(format!("invalid \"{field}\": {v}")));
+                };
+                *part = s
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|_| s.bytes().all(|b| b.is_ascii_digit()))
+                    .ok_or_else(|| invalid(format!("\"{field}[{i}]\" should be less than 256")))?;
             }
-            parts.resize(3, 0);
             Ok(parts)
         }
         let mut cfg = reality::Config {
@@ -368,8 +368,8 @@ impl Reality {
                 return Err(invalid("empty \"serverNames\""));
             }
             cfg.private_key = key(&self.private_key, "privateKey", 32)?;
-            cfg.min_client_ver = version(&self.min_client_ver)?;
-            cfg.max_client_ver = version(&self.max_client_ver)?;
+            cfg.min_client_ver = version(&self.min_client_ver, "minClientVer")?;
+            cfg.max_client_ver = version(&self.max_client_ver, "maxClientVer")?;
             cfg.max_time_diff = self.max_time_diff;
             cfg.short_ids = self
                 .short_ids
@@ -393,10 +393,10 @@ impl Reality {
             if matches!(cfg.fingerprint.as_str(), "unsafe" | "hellogolang") {
                 return Err(invalid("invalid REALITY fingerprint"));
             }
-            if self.server_names.is_some_and(|v| !v.is_empty())
-                || self.short_ids.is_some_and(|v| !v.is_empty())
-            {
-                return Err(invalid("use serverName and shortId on a REALITY client"));
+            if self.server_names.is_some_and(|v| !v.is_empty()) {
+                return Err(invalid(
+                    r#"non-empty "serverNames", please use "serverName" instead"#,
+                ));
             }
             cfg.server_name = self.server_name;
             cfg.public_key = key(
@@ -404,6 +404,11 @@ impl Reality {
                 "password",
                 32,
             )?;
+            if self.short_ids.is_some_and(|v| !v.is_empty()) {
+                return Err(invalid(
+                    r#"non-empty "shortIds", please use "shortId" instead"#,
+                ));
+            }
             cfg.short_id = short_id(&self.short_id)?;
             if !self.mldsa65_verify.is_empty() {
                 cfg.mldsa65_verify = key(&self.mldsa65_verify, "mldsa65Verify", 1952)?;

@@ -1,0 +1,29 @@
+{
+  "dns": {
+    "queryStrategy": "UseIP",
+    "enableParallelQuery": true,
+    "hosts": {"full:dns.test": ["192.0.2.53", "2001:db8::53"], "domain:alias.test": "dns.test"},
+    "servers": [
+      {
+        "address": "https+local://dns.test/dns-query",
+        "queryStrategy": "UseIPv4",
+        "expectedIPs": ["192.0.2.0/24"],
+        "timeoutMs": 1500,
+        "tag": "doh"
+      },
+      {
+        "address": "quic+local://dns.test:853",
+        "queryStrategy": "UseIPv6",
+        "unexpectedIPs": ["2001:db8:1::/48"],
+        "disableCache": true,
+        "tag": "doq"
+      },
+      {
+        "address": "tls://dns.test:853",
+        "tag": "dot",
+        "domains": ["domain:fixture.test"],
+        "skipFallback": true
+      }
+    ]
+  }
+}

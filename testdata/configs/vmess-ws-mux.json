@@ -1,0 +1,22 @@
+{
+  "outbounds": [
+    {
+      "tag": "vmess",
+      "protocol": "vmess",
+      "settings": {
+        "address": "corpus.test",
+        "port": 443,
+        "id": "m11-vmess",
+        "security": "chacha20-poly1305",
+        "experiments": "AuthenticatedLength",
+        "multiplex": {"maxInnerConns": 4, "xudpMaxInnerConns": 2, "xudpProxyUDP443": "reject"}
+      },
+      "streamSettings": {
+        "security": "tls",
+        "tlsSettings": {"serverName": "corpus.test", "alpn": ["http/1.1"]},
+        "network": "ws",
+        "wsSettings": {"host": "corpus.test", "path": "/vm?ed=1024", "heartbeatPeriod": 15}
+      }
+    }
+  ]
+}

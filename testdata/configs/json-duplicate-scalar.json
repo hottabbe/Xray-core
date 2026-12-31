@@ -1,0 +1,9 @@
+{
+  "outbounds": [{
+    "protocol": "freedom",
+    "tag": "first",
+    "tag": "last",
+    "futureOption": 12,
+    "settings": {"vendor": {"items": [3, 1, 2]}}
+  }]
+}

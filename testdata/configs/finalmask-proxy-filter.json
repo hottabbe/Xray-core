@@ -1,0 +1,23 @@
+{
+  "inbounds": [
+    {
+      "tag": "socks",
+      "protocol": "socks",
+      "settings": {"auth": "noauth"},
+      "streamSettings": {
+        "network": "raw",
+        "finalmask": {
+          "tcp": [
+            {
+              "type": "filter",
+              "settings": {"allowedSourceIPs": ["127.0.0.0/8", "::1/128"]}
+            },
+            {"type": "proxy-protocol", "settings": {"version": 2}}
+          ]
+        }
+      },
+      "listen": "127.0.0.1",
+      "port": 14443
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "inbounds": [
+    {
+      "tag": "masque",
+      "protocol": "masque",
+      "settings": {"address": ["192.0.2.1/30"], "mtu": 1279},
+      "streamSettings": {
+        "network": "masque",
+        "masqueSettings": {},
+        "security": "tls",
+        "tlsSettings": {"serverName": "corpus.test", "alpn": ["h2"]}
+      },
+      "listen": "127.0.0.1",
+      "port": 14443
+    }
+  ]
+}

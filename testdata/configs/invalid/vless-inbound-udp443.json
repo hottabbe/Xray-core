@@ -1,0 +1,14 @@
+{
+  "inbounds": [
+    {
+      "tag": "vless",
+      "protocol": "vless",
+      "settings": {
+        "decryption": "none",
+        "users": [{"id": "m11-client", "flow": "xtls-rprx-vision-udp443"}]
+      },
+      "listen": "127.0.0.1",
+      "port": 14443
+    }
+  ]
+}

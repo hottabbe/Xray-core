@@ -137,7 +137,16 @@ impl Xhttp {
                 "auto" => "X-Data",
                 "cookie" if mode == "packet-up" => "x_data",
                 "header" if mode == "packet-up" => "X-Data",
-                _ => return Err(invalid("unsupported uplink data placement")),
+                "cookie" | "header" => {
+                    return Err(invalid(format!(
+                        "UplinkDataPlacement can be {uplink_data_placement} only in packet-up mode"
+                    )));
+                }
+                _ => {
+                    return Err(invalid(format!(
+                        "unsupported uplink data placement: {uplink_data_placement}"
+                    )));
+                }
             },
         );
         let uplink_http_method =

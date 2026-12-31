@@ -1,0 +1,15 @@
+{
+  "outbounds": [
+    {
+      "tag": "trojan",
+      "protocol": "trojan",
+      "settings": {"address": "corpus.test", "port": 443, "password": "fixture"},
+      "streamSettings": {
+        "security": "tls",
+        "tlsSettings": {"serverName": "corpus.test", "alpn": ["http/1.1"]},
+        "network": "httpupgrade",
+        "httpupgradeSettings": {"host": "corpus.test", "path": "/upload?ed=512", "headers": {"X-Corpus": "m11"}}
+      }
+    }
+  ]
+}

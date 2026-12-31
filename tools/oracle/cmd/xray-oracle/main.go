@@ -12,9 +12,13 @@ import (
 	"path/filepath"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/xtls/xray-core/common/log"
 )
 
 func main() {
+	// Keep codec debug logs (e.g. XtlsPadding) out of the oracle's output.
+	// Config diagnostics come from independent CLI subprocesses.
+	log.ReplaceWithSeverityLogger(log.Severity_Info)
 	os.Exit(run(os.Args[1:]))
 }
 

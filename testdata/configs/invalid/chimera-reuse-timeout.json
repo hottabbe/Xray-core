@@ -1,0 +1,28 @@
+{
+  "outbounds": [
+    {
+      "tag": "vless",
+      "protocol": "vless",
+      "settings": {"address": "corpus.test", "port": 443, "id": "m11-client", "encryption": "none"},
+      "streamSettings": {
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "corpus.test",
+          "alpn": ["h2"],
+          "fingerprint": "yandex",
+          "minVersion": "1.2",
+          "maxVersion": "1.2",
+          "enableSessionResumption": true
+        },
+        "network": "chimera",
+        "chimeraSettings": {
+          "host": "corpus.test",
+          "path": "/m11/",
+          "mode": "chimera-16kb",
+          "openTimeoutMs": 2000,
+          "reuseTimeoutMs": 2000
+        }
+      }
+    }
+  ]
+}

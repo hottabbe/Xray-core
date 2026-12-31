@@ -1,0 +1,50 @@
+{
+  "inbounds": [
+    {
+      "tag": "tproxy",
+      "protocol": "dokodemo-door",
+      "settings": {"network": "tcp,udp", "followRedirect": true},
+      "streamSettings": {
+        "sockopt": {
+          "tproxy": "tproxy",
+          "mark": 2,
+          "tcpKeepAliveIdle": 90,
+          "tcpKeepAliveInterval": 30
+        }
+      },
+      "listen": "127.0.0.1",
+      "port": 12345
+    },
+    {
+      "tag": "redirect",
+      "protocol": "dokodemo-door",
+      "settings": {"network": "tcp", "followRedirect": true},
+      "streamSettings": {
+        "sockopt": {
+          "tproxy": "redirect",
+          "mark": 2,
+          "tcpKeepAliveIdle": 90,
+          "tcpKeepAliveInterval": 30
+        }
+      },
+      "listen": "127.0.0.1",
+      "port": 12346
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "freedom",
+      "protocol": "freedom",
+      "settings": {},
+      "streamSettings": {
+        "sockopt": {
+          "mark": 1,
+          "interface": "lo",
+          "tcpFastOpen": true,
+          "tcpUserTimeout": 10000,
+          "tcpMaxSeg": 1360
+        }
+      }
+    }
+  ]
+}

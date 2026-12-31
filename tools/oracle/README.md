@@ -56,22 +56,31 @@ go run ./cmd/xray-oracle verify -xray /path/to/go-xray
 версии, отметки времени, абсолютный префикс worktree и несколько
 конкретных асинхронных сообщений, которые Go успевает вывести не всегда:
 `Reading config`, выбор TCP/IP стека WireGuard, предупреждения об устаревании
-WS/gRPC/VMess/Trojan/Shadowsocks. Остальные строки, включая цепочки ошибок,
-позиции в файле и разделение stdout/stderr, сравниваются как есть.
+WS/HTTPUpgrade/gRPC/VMess/Trojan/Shadowsocks. Для HTTPUpgrade исключена
+только точная строка о переходе на XHTTP. Остальные строки, включая
+цепочки ошибок, позиции в файле и разделение stdout/stderr, сравниваются
+как есть.
 
-`diff-compat.sh` использует `run -test -c <file>` и ту же нормализацию
-для обоих бинарников. Исполняемая заглушка без реализации CLI отображается
-как расхождение, в том числе если она возвращает `0` с пустым выводом.
+`diff-compat.sh` запускает `run -test -c <file>` **и** `run -dump -c <file>`
+у обоих бинарников для каждой записи манифеста, включая ожидаемые отказы.
+Сравнение идёт с живым эталоном, независимо от файлов golden. Используется
+та же нормализация, что и при `verify`. Некорректный JSON успешного `-dump`
+кандидата считается расхождением; ошибки обоих режимов одного конфига
+считаются за один несовпавший сценарий. Исполняемая заглушка без реализации
+CLI отображается как расхождение, в том числе если она возвращает `0` с
+пустым выводом.
 Если процесс не запускается, выводится `unsupported`.
 
-Чтобы добавить конфиг, положите его в корпус, прогоните Go-эталон и
-добавьте в манифест относительный `file`, `format`, полученный `expected` и
-краткие `notes`. Затем выполните генерацию и проверьте diff golden.
+В [корпусе M11](../../testdata/configs/README.md) 132 сценария: 72 pass,
+60 fail, из них 50 с успешным `-dump`. Сканирования каталога нет. Чтобы
+добавить конфиг, положите его в корпус, прогоните Go-эталон и добавьте в
+манифест относительный `file`, `format`, полученный `expected` и краткие
+`notes`. Затем выполните генерацию и проверьте diff golden.
 
 ## Wire-векторы
 
-`testdata/golden/wire/vectors.json` — массив объектов `name`, `input`, `hex`
-и опционального `output`. `hex` — байты в порядке передачи либо результат
+`testdata/golden/wire/vectors.json` — 39 векторов с полями `name`, `input`,
+`hex` и опциональным `output`. `hex` — байты в порядке передачи либо результат
 преобразования (UUID/base64). Для добавления вектора используйте
 фиксированный вход и Go API в `cmd/xray-oracle/wire.go`; проверьте, что две
 последовательные генерации дают одинаковые файлы.
@@ -79,14 +88,29 @@ WS/gRPC/VMess/Trojan/Shadowsocks. Остальные строки, включа�
 * Адреса: `common/net` и `common/protocol` для SOCKS; экспортированный
   `common/xudp.AddrParser` использует тот же port-first формат, что закрытые
   парсеры VLESS и VMess. VLESS дополнительно проверен полными заголовками.
-* VLESS: заголовки TCP/UDP/Mux, включая Vision addons в TCP, ответ без addons
-  и два UDP-пакета с префиксами длины.
+* VLESS: заголовки TCP/UDP/Mux/Reverse, включая Vision addons в TCP, Mux
+  и Reverse, ответ без addons и два UDP-пакета с префиксами длины.
+* Vision: `proxy.XtlsPadding` для двух последовательностей Continue → End
+  и Continue → Direct. `testseed` задаёт два диапазона `[0,1)`; первый
+  блок передаёт UUID и 16 байт padding, следующий — только заголовок и данные.
+* Hysteria v2: `UDPMessage.Serialize` и `ParseUDPMessage`, IPv6, переход
+  QUIC varint на два байта при длине адреса 64 и последний фрагмент.
+  Session ID на уровне proxy нулевой, его заполняет транспорт. Rust проверяет
+  VLESS, Vision и Hysteria в `cargo test -p xrustcore-proxy --test golden`.
 * `mux.cool`: метаданные New, Keep, End, End с Error и KeepAlive;
   XUDP New/Keep — полные кадры с данными, фиксированным GlobalID для New и
   отдельными случаями Keep с адресом и без него.
 * UUID: канонический, компактный и детерминированная генерация v5 из строк;
   base64: префиксный формат Xray и декодирование с префиксом или без него.
 * VMess: последовательности обычных и SHAKE-masked заголовков длины чанков.
+
+Проверка всех групп на Rust из `rust/`:
+
+```sh
+cargo test --locked -p xrustcore-net -p xrustcore-util -p xrustcore-mux \
+  -p xrustcore-proxy --test address --test golden --test vmess_codec -- \
+  match_go_oracle match_go_wire_vectors
+```
 
 Отложены случайный UUID v4, полный VMess AEAD-заголовок и пакеты SS/SS2022:
 обычные writer API сами выбирают случайные параметры (VMess также

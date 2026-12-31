@@ -1,0 +1,9 @@
+{
+  "outbounds": [
+    {
+      "tag": "vmess",
+      "protocol": "vmess",
+      "settings": {"vnext": [{"address": "corpus.test", "port": 443, "users": [{"id": "m11-old"}]}]}
+    }
+  ]
+}

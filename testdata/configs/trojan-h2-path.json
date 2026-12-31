@@ -1,0 +1,14 @@
+{
+  "inbounds": [
+    {
+      "tag": "trojan-fallback",
+      "protocol": "trojan",
+      "settings": {
+        "users": [{"password": "fixture"}],
+        "fallbacks": [{"alpn": "h2", "path": "/http", "dest": 8080}]
+      },
+      "listen": "127.0.0.1",
+      "port": 14443
+    }
+  ]
+}

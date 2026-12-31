@@ -1,0 +1,14 @@
+{
+  "outbounds": [
+    {
+      "tag": "vless",
+      "protocol": "vless",
+      "settings": {
+        "address": "corpus.test",
+        "port": 443,
+        "id": "m11-client",
+        "encryption": "mlkem768x25519plus.random.1rtt.ABCDEFGHIJKLMNOPQRST"
+      }
+    }
+  ]
+}

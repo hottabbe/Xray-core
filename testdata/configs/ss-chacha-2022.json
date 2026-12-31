@@ -1,0 +1,24 @@
+{
+  "outbounds": [
+    {
+      "tag": "legacy",
+      "protocol": "shadowsocks",
+      "settings": {
+        "address": "corpus.test",
+        "port": 443,
+        "method": "chacha20-ietf-poly1305",
+        "password": "fixture"
+      }
+    },
+    {
+      "tag": "modern",
+      "protocol": "shadowsocks",
+      "settings": {
+        "address": "corpus.test",
+        "port": 443,
+        "method": "2022-blake3-chacha20-poly1305",
+        "password": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+      }
+    }
+  ]
+}

@@ -1,0 +1,3 @@
+{
+  "dns": {"script": "0", "enableParallelQuery": true, "servers": ["192.0.2.53"]}
+}

@@ -1,0 +1,16 @@
+{
+  "outbounds": [
+    {
+      "tag": "hysteria",
+      "protocol": "hysteria",
+      "settings": {"address": "corpus.test", "port": 443, "version": 2},
+      "streamSettings": {
+        "network": "hysteria",
+        "hysteriaSettings": {"version": 2, "auth": "fixture", "udpIdleTimeout": 90},
+        "security": "tls",
+        "tlsSettings": {"serverName": "corpus.test", "alpn": ["h3"]},
+        "finalmask": {"quicParams": {"congestion": "brutal", "brutalDown": "524280 bps"}}
+      }
+    }
+  ]
+}

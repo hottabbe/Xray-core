@@ -332,13 +332,7 @@ fn bandwidth(s: &str) -> Result<u64> {
         "t" | "tb" | "tbps" => 1e12,
         unit => return Err(invalid(format!("unsupported unit: {unit}"))),
     };
-    let bytes = (value * multiplier) as u64 / 8;
-    if (1..65536).contains(&bytes) {
-        return Err(invalid(
-            "brutal bandwidth must be at least 65536 bytes per second",
-        ));
-    }
-    Ok(bytes)
+    Ok((value * multiplier) as u64 / 8)
 }
 
 impl Quic {
@@ -352,6 +346,13 @@ impl Quic {
         }
         let brutal_up = bandwidth(&self.brutal_up)?;
         let brutal_down = bandwidth(&self.brutal_down)?;
+        for (name, bytes) in [("BrutalUp", brutal_up), ("BrutalDown", brutal_down)] {
+            if (1..65536).contains(&bytes) {
+                return Err(invalid(format!(
+                    "{name} must be at least 65536 bytes per second"
+                )));
+            }
+        }
         let congestion = self.congestion.to_ascii_lowercase();
         match congestion.as_str() {
             "force-brutal" if brutal_up == 0 => return Err(invalid("force-brutal requires up")),

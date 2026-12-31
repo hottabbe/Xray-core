@@ -290,7 +290,7 @@ pub(super) struct Masque {
 struct MasqueWarp {
     private_key: String,
     public_key: String,
-    address: Vec<String>,
+    address: Option<Vec<String>>,
 }
 
 impl Masque {
@@ -306,8 +306,10 @@ impl Masque {
                 .map_err(|e| invalid(format!("invalid \"privateKey\" in \"warp\": {e}")))?;
             let public_key = super::masque_warp::parse_warp_public_key(&warp.public_key)
                 .map_err(|e| invalid(format!("invalid \"publicKey\" in \"warp\": {e}")))?;
-            let address =
-                super::masque_warp::parse_warp_addresses(&warp.address).map_err(invalid)?;
+            let address = super::masque_warp::parse_warp_addresses(
+                warp.address.as_deref().unwrap_or_default(),
+            )
+            .map_err(invalid)?;
             if host.is_empty() {
                 host = "cloudflareaccess.com".into();
             }

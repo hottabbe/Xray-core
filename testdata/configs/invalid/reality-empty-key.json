@@ -1,0 +1,15 @@
+{
+  "inbounds": [
+    {
+      "tag": "vless",
+      "protocol": "vless",
+      "settings": {"decryption": "none"},
+      "streamSettings": {
+        "security": "reality",
+        "realitySettings": {"target": "127.0.0.1:443", "serverNames": ["corpus.test"], "shortIds": [""]}
+      },
+      "listen": "127.0.0.1",
+      "port": 14443
+    }
+  ]
+}

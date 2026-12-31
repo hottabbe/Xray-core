@@ -1,0 +1,25 @@
+{
+  "outbounds": [
+    {
+      "tag": "wireguard",
+      "protocol": "wireguard",
+      "settings": {
+        "secretKey": "1212121212121212121212121212121212121212121212121212121212121212",
+        "address": ["192.0.2.1/32", "2001:db8::1/128"],
+        "noKernelTun": true,
+        "mtu": 1280,
+        "reserved": [0, 127, 255],
+        "peers": [
+          {
+            "publicKey": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+            "preSharedKey": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            "allowedIPs": ["192.0.2.2/32", "2001:db8::2/128"],
+            "keepAlive": 25,
+            "endpoint": "[2001:db8::2]:51820"
+          }
+        ],
+        "remoteDNS": ["192.0.2.2", "2001:db8::2"]
+      }
+    }
+  ]
+}

@@ -182,8 +182,8 @@ fn reverse(s: Settings, inbound: bool) -> Result<Option<vless::Reverse>> {
     }))
 }
 
-pub(super) fn vless_out(s: Settings, xdrive: bool) -> Result<TypedMessage> {
-    let mut multiplex = multiplex(s)?;
+pub(super) fn vless_out(s: Settings) -> Result<(vless::outbound::Config, vless::Account)> {
+    let multiplex = multiplex(s)?;
     let id = uuid(s)?;
     let flow = s.text("flow")?;
     if !matches!(flow, "" | VISION | "xtls-rprx-vision-udp443") {
@@ -207,39 +207,45 @@ pub(super) fn vless_out(s: Settings, xdrive: bool) -> Result<TypedMessage> {
         testpre: s.read("testpre")?,
         testseed: s.read("testseed")?,
     };
-    if xdrive {
-        if !flow.is_empty() {
+    let user = s.user(TypedMessage::pack(&account))?;
+    let config = vless::outbound::Config {
+        vnext: Some(s.server(Some(user))?),
+        multiplex,
+    };
+    Ok((config, account))
+}
+
+pub(super) fn apply_xdrive(
+    account: &vless::Account,
+    multiplex: &mut Option<vless::Multiplex>,
+) -> Result<()> {
+    if !account.flow.is_empty() {
+        return Err(invalid(
+            "the xdrive transport doesn't support VLESS \"flow\"",
+        ));
+    }
+    if account.encryption == "none" {
+        return Err(invalid(
+            "the xdrive transport needs VLESS \"encryption\", run \"xray vlessenc\" to get one",
+        ));
+    }
+    if account.reverse.is_none() {
+        let mux = multiplex.get_or_insert_with(|| vless::Multiplex {
+            max_inner_conns: 128,
+            ..Default::default()
+        });
+        if mux.xudp_proxy_udp443 == "skip" {
             return Err(invalid(
-                "the xdrive transport doesn't support VLESS \"flow\"",
-            ));
-        }
-        if account.encryption == "none" {
-            return Err(invalid(
-                "the xdrive transport needs VLESS \"encryption\", run \"xray vlessenc\" to get one",
-            ));
-        }
-        if account.reverse.is_none() {
-            let mux = multiplex.get_or_insert_with(|| vless::Multiplex {
-                max_inner_conns: 128,
-                ..Default::default()
-            });
-            if mux.xudp_proxy_udp443 == "skip" {
-                return Err(invalid(
-                    "the xdrive transport does not support \"xudpProxyUDP443\":\"skip\"",
-                ));
-            }
-        }
-        if account.testpre != 0 {
-            return Err(invalid(
-                "the xdrive transport doesn't support VLESS \"testpre\"",
+                "the xdrive transport does not support \"xudpProxyUDP443\":\"skip\"",
             ));
         }
     }
-    let user = s.user(TypedMessage::pack(&account))?;
-    Ok(TypedMessage::pack(&vless::outbound::Config {
-        vnext: Some(s.server(Some(user))?),
-        multiplex,
-    }))
+    if account.testpre != 0 {
+        return Err(invalid(
+            "the xdrive transport doesn't support VLESS \"testpre\"",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn vless_in(s: Settings, xdrive: bool) -> Result<TypedMessage> {

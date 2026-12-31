@@ -1,0 +1,10 @@
+{
+  "outbounds": [
+    {
+      "tag": "vless",
+      "protocol": "vless",
+      "settings": {"address": "corpus.test", "port": 443, "id": "m11-client", "encryption": "none"},
+      "streamSettings": {"network": "mkcp", "kcpSettings": {"mtu": 1200, "maxSendingWindow": 1199}}
+    }
+  ]
+}

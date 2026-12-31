@@ -272,7 +272,15 @@ pub(super) fn outbound(
         "socks" => upstream(s, false),
         "shadowsocks" => shadowsocks::outbound(s, false),
         "shadowsocks-2022" => shadowsocks::outbound(s, true),
-        "vless" => users::vless_out(s, xdrive),
+        "vless" => {
+            // Go validates XDrive after building the protocol handler. Keep
+            // transport errors outside the handler's diagnostic context.
+            let (mut config, account) = users::vless_out(s).context(&handler)?;
+            if xdrive {
+                users::apply_xdrive(&account, &mut config.multiplex)?;
+            }
+            Ok(TypedMessage::pack(&config))
+        }
         "vmess" => users::vmess_out(s),
         "trojan" => users::trojan_out(s),
         "wireguard" => devices::wireguard(s, true),

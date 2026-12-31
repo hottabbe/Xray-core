@@ -1,0 +1,25 @@
+{
+  "outbounds": [
+    {
+      "tag": "vless",
+      "protocol": "vless",
+      "settings": {"address": "corpus.test", "port": 443, "id": "m11-client", "encryption": "none"},
+      "streamSettings": {
+        "network": "hysteria",
+        "hysteriaSettings": {"version": 2, "auth": "fixture", "udpIdleTimeout": 90},
+        "security": "tls",
+        "tlsSettings": {"serverName": "corpus.test", "alpn": ["h3"]},
+        "finalmask": {
+          "quicParams": {
+            "congestion": "bbr",
+            "bbrProfile": "aggressive",
+            "disableChromeParrot": false,
+            "keepAlivePeriod": 10,
+            "maxIdleTimeout": 30,
+            "maxIncomingStreams": 128
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "outbounds": [
+    {
+      "tag": "vless",
+      "protocol": "vless",
+      "settings": {
+        "address": "corpus.test",
+        "port": 443,
+        "id": "m11-client",
+        "encryption": "mlkem768x25519plus.native.1rtt.hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+        "reverse": {"tag": "drive-reverse"}
+      },
+      "streamSettings": {
+        "security": "tls",
+        "tlsSettings": {"serverName": "corpus.test", "alpn": ["h3"]},
+        "network": "xdrive",
+        "xdriveSettings": {
+          "service": "google-drive",
+          "remoteFolder": "m11",
+          "secrets": ["fixture-id", "fixture-secret", "fixture-refresh"],
+          "segmentBytes": 262144,
+          "concurrency": 3,
+          "xmux": {"maxConcurrency": 4}
+        },
+        "finalmask": {"quicParams": {"congestion": "reno"}}
+      }
+    }
+  ]
+}

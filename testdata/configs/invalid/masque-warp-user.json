@@ -1,0 +1,15 @@
+{
+  "outbounds": [
+    {
+      "tag": "masque",
+      "protocol": "masque",
+      "settings": {"address": "corpus.test", "port": 443, "remoteDNS": ["192.0.2.53"]},
+      "streamSettings": {
+        "security": "tls",
+        "tlsSettings": {"serverName": "corpus.test", "alpn": ["h3"]},
+        "network": "masque",
+        "masqueSettings": {"user": "user@corpus.test", "pass": "fixture", "warp": {}}
+      }
+    }
+  ]
+}

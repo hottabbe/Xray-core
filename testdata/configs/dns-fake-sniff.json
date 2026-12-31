@@ -1,0 +1,25 @@
+{
+  "dns": {
+    "servers": [
+      {"address": "fakedns", "domains": ["domain:local.test"], "finalQuery": true},
+      "localhost"
+    ],
+    "hosts": {"full:test.local.test": "192.0.2.1"},
+    "queryStrategy": "UseIPv4"
+  },
+  "fakeDns": {"ipPool": "198.18.0.0/15", "poolSize": 1024},
+  "inbounds": [
+    {
+      "tag": "socks",
+      "protocol": "socks",
+      "settings": {"udp": true},
+      "listen": "127.0.0.1",
+      "port": 14443,
+      "sniffing": {
+        "enabled": true,
+        "destOverride": ["fakedns+others", "tls", "http"],
+        "routeOnly": true
+      }
+    }
+  ]
+}

@@ -1,0 +1,31 @@
+{
+  "api": {
+    "tag": "control",
+    "services": ["HandlerService", "StatsService", "RoutingService", "ReflectionService"]
+  },
+  "stats": {},
+  "policy": {
+    "levels": {"1": {"statsUserOnline": true, "statsUserUplink": true, "statsUserDownlink": true}}
+  },
+  "inbounds": [
+    {
+      "tag": "rpc",
+      "protocol": "dokodemo-door",
+      "settings": {"address": "127.0.0.1", "network": "tcp"},
+      "listen": "127.0.0.1",
+      "port": 10085
+    },
+    {
+      "tag": "vless",
+      "protocol": "vless",
+      "settings": {
+        "decryption": "none",
+        "users": [{"id": "m11-client", "email": "member@corpus.test", "level": 1}]
+      },
+      "listen": "127.0.0.1",
+      "port": 14443
+    }
+  ],
+  "outbounds": [{"protocol": "freedom", "tag": "direct"}],
+  "routing": {"rules": [{"type": "field", "inboundTag": ["rpc"], "outboundTag": "control"}]}
+}

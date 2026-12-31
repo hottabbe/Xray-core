@@ -1,0 +1,19 @@
+{
+  "outbounds": [
+    {
+      "tag": "wireguard",
+      "protocol": "wireguard",
+      "settings": {
+        "noKernelTun": true,
+        "peers": [
+          {
+            "publicKey": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+            "preSharedKey": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            "allowedIPs": ["192.0.2.2/32", "2001:db8::2/128"],
+            "keepAlive": 25
+          }
+        ]
+      }
+    }
+  ]
+}

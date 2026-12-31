@@ -1,0 +1,22 @@
+{
+  "outbounds": [
+    {
+      "tag": "vless",
+      "protocol": "vless",
+      "settings": {"address": "corpus.test", "port": 443, "id": "m11-client", "encryption": "none"},
+      "streamSettings": {
+        "network": "xhttp",
+        "xhttpSettings": {"path": "/auto", "mode": "auto"},
+        "tlsSettings": {"serverName": "unused.test"},
+        "security": "reality",
+        "realitySettings": {
+          "fingerprint": "yandex",
+          "serverName": "corpus.test",
+          "publicKey": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+          "shortId": "0123456789abcdef",
+          "spiderX": "/docs?p=4-8&c=1&t=2&i=10&r=20"
+        }
+      }
+    }
+  ]
+}

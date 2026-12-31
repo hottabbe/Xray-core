@@ -1,0 +1,9 @@
+{
+  "inbounds": [
+    {
+      "tag": "tun",
+      "protocol": "tun",
+      "settings": {"name": "m11tun", "autoSystemDnsToGateway": true}
+    }
+  ]
+}

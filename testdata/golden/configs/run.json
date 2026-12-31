@@ -1,5 +1,84 @@
 [
   {
+    "file": "api-control-inbound.json",
+    "test": {
+      "exit_code": 0,
+      "stdout": "Configuration OK.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "api": {
+        "services": [
+          "HandlerService",
+          "StatsService",
+          "RoutingService",
+          "ReflectionService"
+        ],
+        "tag": "control"
+      },
+      "inbounds": [
+        {
+          "listen": "127.0.0.1",
+          "port": 10085,
+          "protocol": "dokodemo-door",
+          "settings": {
+            "address": "127.0.0.1",
+            "network": "tcp"
+          },
+          "tag": "rpc"
+        },
+        {
+          "listen": "127.0.0.1",
+          "port": 14443,
+          "protocol": "vless",
+          "settings": {
+            "decryption": "none",
+            "users": [
+              {
+                "email": "member@corpus.test",
+                "id": "m11-client",
+                "level": 1
+              }
+            ]
+          },
+          "tag": "vless"
+        }
+      ],
+      "outbounds": [
+        {
+          "protocol": "freedom",
+          "tag": "direct"
+        }
+      ],
+      "policy": {
+        "levels": {
+          "1": {
+            "statsUserDownlink": true,
+            "statsUserOnline": true,
+            "statsUserUplink": true
+          }
+        }
+      },
+      "routing": {
+        "rules": [
+          {
+            "inboundTag": [
+              "rpc"
+            ],
+            "outboundTag": "control",
+            "type": "field"
+          }
+        ]
+      },
+      "stats": {}
+    }
+  },
+  {
     "file": "apps-services.jsonc",
     "test": {
       "exit_code": 0,
@@ -431,6 +510,82 @@
     }
   },
   {
+    "file": "chimera-route12-tickets.json",
+    "test": {
+      "exit_code": 0,
+      "stdout": "Configuration OK.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "observatory": {
+        "enableConcurrency": false,
+        "probeInterval": "1m0s",
+        "probeURL": "https://corpus.test/m11/probe/64k",
+        "subjectSelector": [
+          "vless"
+        ]
+      },
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "corpus.test",
+            "encryption": "none",
+            "id": "m11-client",
+            "port": 443
+          },
+          "streamSettings": {
+            "chimeraSettings": {
+              "breakerPipeline": true,
+              "host": "corpus.test",
+              "maxHeaderBytes": 0,
+              "mode": "chimera-16kb",
+              "openTimeoutMs": 3000,
+              "path": "/m11/",
+              "reuseTimeoutMs": 1000,
+              "route12": {
+                "bootstrapPort": 8443,
+                "direct": "resume-only",
+                "key": "1111111111111111111111111111111111111111111111111111111111111111",
+                "offer": "no-1.3-offer",
+                "requireSameName": true,
+                "sni": "corpus.test",
+                "ticketMaxAgeSeconds": 604800,
+                "ticketMaxUses": 1000000,
+                "version": 1
+              },
+              "tcpNotSentLowat": 262144,
+              "tls13Tunnel": false
+            },
+            "network": "chimera",
+            "port": 0,
+            "security": "tls",
+            "tlsSettings": {
+              "allowInsecure": false,
+              "alpn": [
+                "h2"
+              ],
+              "disableSystemRoot": false,
+              "enableSessionResumption": true,
+              "fingerprint": "yandex",
+              "maxVersion": "1.2",
+              "minVersion": "1.2",
+              "rejectUnknownSni": false,
+              "serverName": "corpus.test",
+              "useSystemCA": false
+            }
+          },
+          "tag": "vless"
+        }
+      ]
+    }
+  },
+  {
     "file": "chimera-tls13.json",
     "test": {
       "exit_code": 0,
@@ -549,6 +704,146 @@
             }
           },
           "tag": "vless-out"
+        }
+      ]
+    }
+  },
+  {
+    "file": "dns-encrypted-servers.json",
+    "test": {
+      "exit_code": 0,
+      "stdout": "Configuration OK.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "dns": {
+        "disableCache": false,
+        "disableFallback": false,
+        "disableFallbackIfMatch": false,
+        "enableParallelQuery": true,
+        "hosts": {
+          "Hosts": {
+            "domain:alias.test": {},
+            "full:dns.test": {}
+          }
+        },
+        "queryStrategy": "UseIP",
+        "serveExpiredTTL": 0,
+        "serveStale": false,
+        "servers": [
+          {
+            "address": "https+local://dns.test/dns-query",
+            "expectedIPs": [
+              "192.0.2.0/24"
+            ],
+            "finalQuery": false,
+            "port": 0,
+            "queryStrategy": "UseIPv4",
+            "skipFallback": false,
+            "tag": "doh",
+            "timeoutMs": 1500
+          },
+          {
+            "address": "quic+local://dns.test:853",
+            "disableCache": true,
+            "finalQuery": false,
+            "port": 0,
+            "queryStrategy": "UseIPv6",
+            "skipFallback": false,
+            "tag": "doq",
+            "timeoutMs": 0,
+            "unexpectedIPs": [
+              "2001:db8:1::/48"
+            ]
+          },
+          {
+            "address": "tls://dns.test:853",
+            "domains": [
+              "domain:fixture.test"
+            ],
+            "finalQuery": false,
+            "port": 0,
+            "skipFallback": true,
+            "tag": "dot",
+            "timeoutMs": 0
+          }
+        ],
+        "useSystemHosts": false
+      }
+    }
+  },
+  {
+    "file": "dns-fake-sniff.json",
+    "test": {
+      "exit_code": 0,
+      "stdout": "Configuration OK.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "dns": {
+        "disableCache": false,
+        "disableFallback": false,
+        "disableFallbackIfMatch": false,
+        "enableParallelQuery": false,
+        "hosts": {
+          "Hosts": {
+            "full:test.local.test": {}
+          }
+        },
+        "queryStrategy": "UseIPv4",
+        "serveExpiredTTL": 0,
+        "serveStale": false,
+        "servers": [
+          {
+            "address": "fakedns",
+            "domains": [
+              "domain:local.test"
+            ],
+            "finalQuery": true,
+            "port": 0,
+            "skipFallback": false,
+            "timeoutMs": 0
+          },
+          {
+            "address": "localhost",
+            "finalQuery": false,
+            "port": 0,
+            "skipFallback": false,
+            "timeoutMs": 0
+          }
+        ],
+        "useSystemHosts": false
+      },
+      "fakeDns": {},
+      "inbounds": [
+        {
+          "listen": "127.0.0.1",
+          "port": 14443,
+          "protocol": "socks",
+          "settings": {
+            "udp": true
+          },
+          "sniffing": {
+            "destOverride": [
+              "fakedns+others",
+              "tls",
+              "http"
+            ],
+            "enabled": true,
+            "metadataOnly": false,
+            "routeOnly": true
+          },
+          "tag": "socks"
         }
       ]
     }
@@ -794,6 +1089,55 @@
             "rewritePort": 8080
           },
           "tag": "forward"
+        }
+      ]
+    }
+  },
+  {
+    "file": "finalmask-proxy-filter.json",
+    "test": {
+      "exit_code": 0,
+      "stdout": "Configuration OK.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "inbounds": [
+        {
+          "listen": "127.0.0.1",
+          "port": 14443,
+          "protocol": "socks",
+          "settings": {
+            "auth": "noauth"
+          },
+          "streamSettings": {
+            "finalmask": {
+              "tcp": [
+                {
+                  "settings": {
+                    "allowedSourceIPs": [
+                      "127.0.0.0/8",
+                      "::1/128"
+                    ]
+                  },
+                  "type": "filter"
+                },
+                {
+                  "settings": {
+                    "version": 2
+                  },
+                  "type": "proxy-protocol"
+                }
+              ]
+            },
+            "network": "raw",
+            "port": 0
+          },
+          "tag": "socks"
         }
       ]
     }
@@ -1171,6 +1515,79 @@
     }
   },
   {
+    "file": "hysteria-brutal.json",
+    "test": {
+      "exit_code": 0,
+      "stdout": "Configuration OK.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "hysteria",
+          "settings": {
+            "address": "corpus.test",
+            "port": 443,
+            "version": 2
+          },
+          "streamSettings": {
+            "finalmask": {
+              "quicParams": {
+                "brutalDisableLossCompensation": true,
+                "brutalDown": "20 mbps",
+                "brutalUp": "10 mbps",
+                "congestion": "brutal",
+                "debug": false,
+                "disableChromeParrot": true,
+                "disableGSO": true,
+                "disablePathMTUDiscovery": true,
+                "disableStatelessReset": false,
+                "initConnectionReceiveWindow": 1048576,
+                "initStreamReceiveWindow": 131072,
+                "keepAlivePeriod": 0,
+                "maxConnectionReceiveWindow": 2097152,
+                "maxIdleTimeout": 0,
+                "maxIncomingStreams": 0,
+                "maxStreamReceiveWindow": 131072
+              }
+            },
+            "hysteriaSettings": {
+              "auth": "fixture",
+              "masquerade": {
+                "insecure": false,
+                "rewriteHost": false,
+                "statusCode": 0,
+                "xForwarded": false
+              },
+              "udpIdleTimeout": 90,
+              "version": 2
+            },
+            "network": "hysteria",
+            "port": 0,
+            "security": "tls",
+            "tlsSettings": {
+              "allowInsecure": false,
+              "alpn": [
+                "h3"
+              ],
+              "disableSystemRoot": false,
+              "enableSessionResumption": false,
+              "rejectUnknownSni": false,
+              "serverName": "corpus.test",
+              "useSystemCA": false
+            }
+          },
+          "tag": "hysteria"
+        }
+      ]
+    }
+  },
+  {
     "file": "hysteria-masque.json",
     "test": {
       "exit_code": 0,
@@ -1439,6 +1856,63 @@
     }
   },
   {
+    "file": "invalid/chimera-reuse-timeout.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/chimera-reuse-timeout.json] \u003e infra/conf: failed to build outbound config with tag vless \u003e infra/conf: failed to build stream settings for outbound detour \u003e infra/conf: Failed to build Chimera config. \u003e infra/conf: Failed to build Chimera config. \u003e transport/internet/chimera: chimera: reuseTimeoutMs must be 0 or 500..60000 and less than a configured openTimeoutMs",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "corpus.test",
+            "encryption": "none",
+            "id": "m11-client",
+            "port": 443
+          },
+          "streamSettings": {
+            "chimeraSettings": {
+              "breakerPipeline": false,
+              "host": "corpus.test",
+              "maxHeaderBytes": 0,
+              "mode": "chimera-16kb",
+              "openTimeoutMs": 2000,
+              "path": "/m11/",
+              "reuseTimeoutMs": 2000,
+              "tcpNotSentLowat": 0,
+              "tls13Tunnel": false
+            },
+            "network": "chimera",
+            "port": 0,
+            "security": "tls",
+            "tlsSettings": {
+              "allowInsecure": false,
+              "alpn": [
+                "h2"
+              ],
+              "disableSystemRoot": false,
+              "enableSessionResumption": true,
+              "fingerprint": "yandex",
+              "maxVersion": "1.2",
+              "minVersion": "1.2",
+              "rejectUnknownSni": false,
+              "serverName": "corpus.test",
+              "useSystemCA": false
+            }
+          },
+          "tag": "vless"
+        }
+      ]
+    }
+  },
+  {
     "file": "invalid/chimera-tls13-alpn.json",
     "test": {
       "exit_code": 23,
@@ -1530,6 +2004,40 @@
     }
   },
   {
+    "file": "invalid/dns-script-policy.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/dns-script-policy.json] \u003e infra/conf: failed to build DNS configuration \u003e infra/conf: DNS script cannot be used with disableFallback, disableFallbackIfMatch or enableParallelQuery",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "dns": {
+        "disableCache": false,
+        "disableFallback": false,
+        "disableFallbackIfMatch": false,
+        "enableParallelQuery": true,
+        "script": "0",
+        "serveExpiredTTL": 0,
+        "serveStale": false,
+        "servers": [
+          {
+            "address": "192.0.2.53",
+            "finalQuery": false,
+            "port": 0,
+            "skipFallback": false,
+            "timeoutMs": 0
+          }
+        ],
+        "useSystemHosts": false
+      }
+    }
+  },
+  {
     "file": "invalid/grpc-option-type.json",
     "test": {
       "exit_code": 23,
@@ -1609,6 +2117,173 @@
     }
   },
   {
+    "file": "invalid/hysteria-down-limit.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/hysteria-down-limit.json] \u003e infra/conf: failed to build outbound config with tag hysteria \u003e infra/conf: failed to build stream settings for outbound detour \u003e infra/conf: BrutalDown must be at least 65536 bytes per second",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "hysteria",
+          "settings": {
+            "address": "corpus.test",
+            "port": 443,
+            "version": 2
+          },
+          "streamSettings": {
+            "finalmask": {
+              "quicParams": {
+                "brutalDisableLossCompensation": false,
+                "brutalDown": "524280 bps",
+                "congestion": "brutal",
+                "debug": false,
+                "disableChromeParrot": false,
+                "disableGSO": false,
+                "disablePathMTUDiscovery": false,
+                "disableStatelessReset": false,
+                "initConnectionReceiveWindow": 0,
+                "initStreamReceiveWindow": 0,
+                "keepAlivePeriod": 0,
+                "maxConnectionReceiveWindow": 0,
+                "maxIdleTimeout": 0,
+                "maxIncomingStreams": 0,
+                "maxStreamReceiveWindow": 0
+              }
+            },
+            "hysteriaSettings": {
+              "auth": "fixture",
+              "masquerade": {
+                "insecure": false,
+                "rewriteHost": false,
+                "statusCode": 0,
+                "xForwarded": false
+              },
+              "udpIdleTimeout": 90,
+              "version": 2
+            },
+            "network": "hysteria",
+            "port": 0,
+            "security": "tls",
+            "tlsSettings": {
+              "allowInsecure": false,
+              "alpn": [
+                "h3"
+              ],
+              "disableSystemRoot": false,
+              "enableSessionResumption": false,
+              "rejectUnknownSni": false,
+              "serverName": "corpus.test",
+              "useSystemCA": false
+            }
+          },
+          "tag": "hysteria"
+        }
+      ]
+    }
+  },
+  {
+    "file": "invalid/hysteria-force-brutal.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/hysteria-force-brutal.json] \u003e infra/conf: failed to build outbound config with tag hysteria \u003e infra/conf: failed to build stream settings for outbound detour \u003e infra/conf: force-brutal requires up",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "hysteria",
+          "settings": {
+            "address": "corpus.test",
+            "port": 443,
+            "version": 2
+          },
+          "streamSettings": {
+            "finalmask": {
+              "quicParams": {
+                "brutalDisableLossCompensation": false,
+                "brutalDown": "2 mbps",
+                "congestion": "force-brutal",
+                "debug": false,
+                "disableChromeParrot": false,
+                "disableGSO": false,
+                "disablePathMTUDiscovery": false,
+                "disableStatelessReset": false,
+                "initConnectionReceiveWindow": 0,
+                "initStreamReceiveWindow": 0,
+                "keepAlivePeriod": 0,
+                "maxConnectionReceiveWindow": 0,
+                "maxIdleTimeout": 0,
+                "maxIncomingStreams": 0,
+                "maxStreamReceiveWindow": 0
+              }
+            },
+            "hysteriaSettings": {
+              "auth": "fixture",
+              "masquerade": {
+                "insecure": false,
+                "rewriteHost": false,
+                "statusCode": 0,
+                "xForwarded": false
+              },
+              "udpIdleTimeout": 90,
+              "version": 2
+            },
+            "network": "hysteria",
+            "port": 0,
+            "security": "tls",
+            "tlsSettings": {
+              "allowInsecure": false,
+              "alpn": [
+                "h3"
+              ],
+              "disableSystemRoot": false,
+              "enableSessionResumption": false,
+              "rejectUnknownSni": false,
+              "serverName": "corpus.test",
+              "useSystemCA": false
+            }
+          },
+          "tag": "hysteria"
+        }
+      ]
+    }
+  },
+  {
+    "file": "invalid/legacy-reverse.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/legacy-reverse.json] \u003e common/errors: The feature \"legacy reverse\" has been removed and migrated to \"VLESS Reverse Proxy\". Please update your config(s) according to release note and documentation.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "reverse": {
+        "bridges": [
+          {
+            "domain": "bridge.test",
+            "tag": "bridge"
+          }
+        ]
+      }
+    }
+  },
+  {
     "file": "invalid/masque-duplicate-user.json",
     "test": {
       "exit_code": 23,
@@ -1651,6 +2326,207 @@
     }
   },
   {
+    "file": "invalid/masque-mtu.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/masque-mtu.json] \u003e infra/conf: failed to build inbound config with tag masque \u003e infra/conf: failed to build inbound handler for protocol masque \u003e infra/conf: MASQUE: \"mtu\" must be between 1280 and 65535",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "inbounds": [
+        {
+          "listen": "127.0.0.1",
+          "port": 14443,
+          "protocol": "masque",
+          "settings": {
+            "address": [
+              "192.0.2.1/30"
+            ],
+            "mtu": 1279
+          },
+          "streamSettings": {
+            "masqueSettings": {
+              "xmux": {
+                "cMaxReuseTimes": 0,
+                "hKeepAlivePeriod": 0,
+                "hMaxRequestTimes": 0,
+                "hMaxReusableSecs": 0,
+                "maxConcurrency": 0,
+                "maxConnections": 0
+              }
+            },
+            "network": "masque",
+            "port": 0,
+            "security": "tls",
+            "tlsSettings": {
+              "allowInsecure": false,
+              "alpn": [
+                "h2"
+              ],
+              "disableSystemRoot": false,
+              "enableSessionResumption": false,
+              "rejectUnknownSni": false,
+              "serverName": "corpus.test",
+              "useSystemCA": false
+            }
+          },
+          "tag": "masque"
+        }
+      ]
+    }
+  },
+  {
+    "file": "invalid/masque-transport.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/masque-transport.json] \u003e infra/conf: failed to build outbound config with tag vless \u003e infra/conf: the masque transport can only be used by the masque outbound",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "corpus.test",
+            "encryption": "none",
+            "id": "m11-client",
+            "port": 443
+          },
+          "streamSettings": {
+            "masqueSettings": {
+              "host": "corpus.test",
+              "xmux": {
+                "cMaxReuseTimes": 0,
+                "hKeepAlivePeriod": 0,
+                "hMaxRequestTimes": 0,
+                "hMaxReusableSecs": 0,
+                "maxConcurrency": 0,
+                "maxConnections": 0
+              }
+            },
+            "network": "masque",
+            "port": 0,
+            "security": "tls",
+            "tlsSettings": {
+              "allowInsecure": false,
+              "alpn": [
+                "h2"
+              ],
+              "disableSystemRoot": false,
+              "enableSessionResumption": false,
+              "rejectUnknownSni": false,
+              "serverName": "corpus.test",
+              "useSystemCA": false
+            }
+          },
+          "tag": "vless"
+        }
+      ]
+    }
+  },
+  {
+    "file": "invalid/masque-warp-user.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/masque-warp-user.json] \u003e infra/conf: failed to build outbound config with tag masque \u003e infra/conf: failed to build stream settings for outbound detour \u003e infra/conf: Failed to build MASQUE config. \u003e infra/conf: \"user\" and \"pass\" can't be used with \"warp\"",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "masque",
+          "settings": {
+            "address": "corpus.test",
+            "port": 443,
+            "remoteDNS": [
+              "192.0.2.53"
+            ]
+          },
+          "streamSettings": {
+            "masqueSettings": {
+              "pass": "fixture",
+              "user": "user@corpus.test",
+              "warp": {},
+              "xmux": {
+                "cMaxReuseTimes": 0,
+                "hKeepAlivePeriod": 0,
+                "hMaxRequestTimes": 0,
+                "hMaxReusableSecs": 0,
+                "maxConcurrency": 0,
+                "maxConnections": 0
+              }
+            },
+            "network": "masque",
+            "port": 0,
+            "security": "tls",
+            "tlsSettings": {
+              "allowInsecure": false,
+              "alpn": [
+                "h3"
+              ],
+              "disableSystemRoot": false,
+              "enableSessionResumption": false,
+              "rejectUnknownSni": false,
+              "serverName": "corpus.test",
+              "useSystemCA": false
+            }
+          },
+          "tag": "masque"
+        }
+      ]
+    }
+  },
+  {
+    "file": "invalid/mkcp-window.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/mkcp-window.json] \u003e infra/conf: failed to build outbound config with tag vless \u003e infra/conf: failed to build stream settings for outbound detour \u003e infra/conf: Failed to build mKCP config. \u003e infra/conf: MaxSendingWindow must be at least 1200",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "corpus.test",
+            "encryption": "none",
+            "id": "m11-client",
+            "port": 443
+          },
+          "streamSettings": {
+            "kcpSettings": {
+              "maxSendingWindow": 1199,
+              "mtu": 1200
+            },
+            "network": "mkcp",
+            "port": 0
+          },
+          "tag": "vless"
+        }
+      ]
+    }
+  },
+  {
     "file": "invalid/multi-document.yaml",
     "test": {
       "exit_code": 23,
@@ -1674,6 +2550,337 @@
       "exit_code": 23,
       "stdout": "",
       "stderr": "infra/conf/serial: failed to decode config: \u0026{Name:testdata/configs/invalid/protocol-type.json Format:json} \u003e infra/conf/serial: failed to read config file at line 1 char 27 \u003e json: cannot unmarshal number into Go struct field Config.outbounds.0.protocol of type string"
+    }
+  },
+  {
+    "file": "invalid/reality-client-names.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/reality-client-names.json] \u003e infra/conf: failed to build outbound config with tag vless \u003e infra/conf: failed to build stream settings for outbound detour \u003e infra/conf: Failed to build REALITY config. \u003e infra/conf: non-empty \"serverNames\", please use \"serverName\" instead",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "corpus.test",
+            "encryption": "none",
+            "id": "m11-client",
+            "port": 443
+          },
+          "streamSettings": {
+            "port": 0,
+            "realitySettings": {
+              "fingerprint": "yandex",
+              "limitFallbackDownload": {
+                "AfterBytes": 0,
+                "BurstBytesPerSec": 0,
+                "BytesPerSec": 0
+              },
+              "limitFallbackUpload": {
+                "AfterBytes": 0,
+                "BurstBytesPerSec": 0,
+                "BytesPerSec": 0
+              },
+              "maxTimeDiff": 0,
+              "publicKey": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+              "serverName": "corpus.test",
+              "serverNames": [
+                "corpus.test"
+              ],
+              "shortId": "0123456789abcdef",
+              "show": false,
+              "spiderX": "/docs?p=4-8\u0026c=1\u0026t=2\u0026i=10\u0026r=20",
+              "xver": 0
+            },
+            "security": "reality"
+          },
+          "tag": "vless"
+        }
+      ]
+    }
+  },
+  {
+    "file": "invalid/reality-client-version.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/reality-client-version.json] \u003e infra/conf: failed to build inbound config with tag vless \u003e infra/conf: Failed to build REALITY config. \u003e infra/conf: \"maxClientVer[1]\" should be less than 256",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "inbounds": [
+        {
+          "listen": "127.0.0.1",
+          "port": 14443,
+          "protocol": "vless",
+          "settings": {
+            "decryption": "none"
+          },
+          "streamSettings": {
+            "port": 0,
+            "realitySettings": {
+              "dest": 18443,
+              "limitFallbackDownload": {
+                "AfterBytes": 0,
+                "BurstBytesPerSec": 0,
+                "BytesPerSec": 0
+              },
+              "limitFallbackUpload": {
+                "AfterBytes": 4096,
+                "BurstBytesPerSec": 98304,
+                "BytesPerSec": 65536
+              },
+              "maxClientVer": "26.256.1",
+              "maxTimeDiff": 0,
+              "minClientVer": "26.1",
+              "privateKey": "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo",
+              "serverNames": [
+                "corpus.test",
+                "alt.test"
+              ],
+              "shortIds": [
+                "",
+                "0123456789abcdef"
+              ],
+              "show": false,
+              "xver": 2
+            },
+            "security": "reality"
+          },
+          "tag": "vless"
+        }
+      ]
+    }
+  },
+  {
+    "file": "invalid/reality-empty-key.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/reality-empty-key.json] \u003e infra/conf: failed to build inbound config with tag vless \u003e infra/conf: Failed to build REALITY config. \u003e infra/conf: empty \"privateKey\"",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "inbounds": [
+        {
+          "listen": "127.0.0.1",
+          "port": 14443,
+          "protocol": "vless",
+          "settings": {
+            "decryption": "none"
+          },
+          "streamSettings": {
+            "port": 0,
+            "realitySettings": {
+              "limitFallbackDownload": {
+                "AfterBytes": 0,
+                "BurstBytesPerSec": 0,
+                "BytesPerSec": 0
+              },
+              "limitFallbackUpload": {
+                "AfterBytes": 0,
+                "BurstBytesPerSec": 0,
+                "BytesPerSec": 0
+              },
+              "maxTimeDiff": 0,
+              "serverNames": [
+                "corpus.test"
+              ],
+              "shortIds": [
+                ""
+              ],
+              "show": false,
+              "target": "127.0.0.1:443",
+              "xver": 0
+            },
+            "security": "reality"
+          },
+          "tag": "vless"
+        }
+      ]
+    }
+  },
+  {
+    "file": "invalid/reality-short-ids.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/reality-short-ids.json] \u003e infra/conf: failed to build inbound config with tag vless \u003e infra/conf: Failed to build REALITY config. \u003e infra/conf: empty \"shortIds\"",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "inbounds": [
+        {
+          "listen": "127.0.0.1",
+          "port": 14443,
+          "protocol": "vless",
+          "settings": {
+            "decryption": "none"
+          },
+          "streamSettings": {
+            "port": 0,
+            "realitySettings": {
+              "dest": 18443,
+              "limitFallbackDownload": {
+                "AfterBytes": 0,
+                "BurstBytesPerSec": 0,
+                "BytesPerSec": 0
+              },
+              "limitFallbackUpload": {
+                "AfterBytes": 4096,
+                "BurstBytesPerSec": 98304,
+                "BytesPerSec": 65536
+              },
+              "maxClientVer": "26.12.255",
+              "maxTimeDiff": 0,
+              "minClientVer": "26.1",
+              "privateKey": "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo",
+              "serverNames": [
+                "corpus.test",
+                "alt.test"
+              ],
+              "shortIds": [],
+              "show": false,
+              "xver": 2
+            },
+            "security": "reality"
+          },
+          "tag": "vless"
+        }
+      ]
+    }
+  },
+  {
+    "file": "invalid/reality-target.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/reality-target.json] \u003e infra/conf: failed to build outbound config with tag vless \u003e infra/conf: failed to build stream settings for outbound detour \u003e infra/conf: Failed to build REALITY config. \u003e infra/conf: please fill in a valid value for \"target\"",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "corpus.test",
+            "encryption": "none",
+            "id": "m11-client",
+            "port": 443
+          },
+          "streamSettings": {
+            "port": 0,
+            "realitySettings": {
+              "dest": "missing.test",
+              "limitFallbackDownload": {
+                "AfterBytes": 0,
+                "BurstBytesPerSec": 0,
+                "BytesPerSec": 0
+              },
+              "limitFallbackUpload": {
+                "AfterBytes": 0,
+                "BurstBytesPerSec": 0,
+                "BytesPerSec": 0
+              },
+              "maxTimeDiff": 0,
+              "show": false,
+              "xver": 0
+            },
+            "security": "reality"
+          },
+          "tag": "vless"
+        }
+      ]
+    }
+  },
+  {
+    "file": "invalid/route12-ticket-age.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/route12-ticket-age.json] \u003e infra/conf: failed to build outbound config with tag vless \u003e infra/conf: failed to build stream settings for outbound detour \u003e infra/conf: Failed to build Chimera config. \u003e infra/conf: Failed to build Chimera config. \u003e transport/internet/chimera: chimera: invalid route12 ticket limits",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "corpus.test",
+            "encryption": "none",
+            "id": "m11-client",
+            "port": 443
+          },
+          "streamSettings": {
+            "chimeraSettings": {
+              "breakerPipeline": false,
+              "host": "corpus.test",
+              "maxHeaderBytes": 0,
+              "openTimeoutMs": 0,
+              "path": "/m11/",
+              "reuseTimeoutMs": 0,
+              "route12": {
+                "bootstrapPort": 8443,
+                "direct": "resume-only",
+                "key": "1111111111111111111111111111111111111111111111111111111111111111",
+                "offer": "no-1.3-offer",
+                "requireSameName": true,
+                "sni": "corpus.test",
+                "ticketMaxAgeSeconds": 604801,
+                "ticketMaxUses": 1000000,
+                "version": 1
+              },
+              "tcpNotSentLowat": 0,
+              "tls13Tunnel": false
+            },
+            "network": "chimera",
+            "port": 0,
+            "security": "tls",
+            "tlsSettings": {
+              "allowInsecure": false,
+              "alpn": [
+                "h2"
+              ],
+              "disableSystemRoot": false,
+              "enableSessionResumption": true,
+              "fingerprint": "yandex",
+              "maxVersion": "1.2",
+              "minVersion": "1.2",
+              "rejectUnknownSni": false,
+              "serverName": "corpus.test",
+              "useSystemCA": false
+            }
+          },
+          "tag": "vless"
+        }
+      ]
     }
   },
   {
@@ -1783,6 +2990,52 @@
     }
   },
   {
+    "file": "invalid/ss2022-user-cipher.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/ss2022-user-cipher.json] \u003e infra/conf: failed to build inbound config with tag shadowsocks \u003e infra/conf: failed to build inbound handler for protocol shadowsocks \u003e infra/conf: shadowsocks 2022 (multi-user): users must have empty method",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "inbounds": [
+        {
+          "listen": "127.0.0.1",
+          "port": 14443,
+          "protocol": "shadowsocks",
+          "settings": {
+            "method": "2022-blake3-aes-128-gcm",
+            "password": "AAECAwQFBgcICQoLDA0ODw==",
+            "users": [
+              {
+                "method": "aes-128-gcm",
+                "password": "EBESExQVFhcYGRobHB0eHw=="
+              }
+            ]
+          },
+          "tag": "shadowsocks"
+        }
+      ]
+    }
+  },
+  {
+    "file": "invalid/stream-port-overflow.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/stream-port-overflow.json] \u003e infra/conf/serial: failed to decode config: \u0026{Name:testdata/configs/invalid/stream-port-overflow.json Format:json} \u003e infra/conf/serial: failed to read config file at line 7 char 62 \u003e json: cannot unmarshal number 65536 into Go struct field Config.outbounds.0.streamSettings.port of type uint16",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 23,
+      "stdout": "",
+      "stderr": "infra/conf/serial: failed to decode config: \u0026{Name:testdata/configs/invalid/stream-port-overflow.json Format:json} \u003e infra/conf/serial: failed to read config file at line 7 char 62 \u003e json: cannot unmarshal number 65536 into Go struct field Config.outbounds.0.streamSettings.port of type uint16"
+    }
+  },
+  {
     "file": "invalid/tls-cert-missing.json",
     "test": {
       "exit_code": 23,
@@ -1834,6 +3087,48 @@
             }
           },
           "tag": "vless-in"
+        }
+      ]
+    }
+  },
+  {
+    "file": "invalid/tls-from-mitm.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/tls-from-mitm.json] \u003e infra/conf: failed to build outbound config with tag vless \u003e infra/conf: failed to build stream settings for outbound detour \u003e infra/conf: Failed to build TLS config. \u003e infra/conf: only one element is allowed in \"alpn\" when using \"fromMitm\" in it",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "corpus.test",
+            "encryption": "none",
+            "id": "m11-client",
+            "port": 443
+          },
+          "streamSettings": {
+            "port": 0,
+            "security": "tls",
+            "tlsSettings": {
+              "allowInsecure": false,
+              "alpn": [
+                "h2",
+                "fromMitm"
+              ],
+              "disableSystemRoot": false,
+              "enableSessionResumption": false,
+              "rejectUnknownSni": false,
+              "useSystemCA": false
+            }
+          },
+          "tag": "vless"
         }
       ]
     }
@@ -1891,6 +3186,49 @@
             }
           },
           "tag": "vless-in"
+        }
+      ]
+    }
+  },
+  {
+    "file": "invalid/tls-pin-length.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/tls-pin-length.json] \u003e infra/conf: failed to build outbound config with tag vless \u003e infra/conf: failed to build stream settings for outbound detour \u003e infra/conf: Failed to build TLS config. \u003e infra/conf: incorrect pinnedPeerCertSha256 length: AB:CD:EF",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "corpus.test",
+            "encryption": "none",
+            "id": "m11-client",
+            "port": 443
+          },
+          "streamSettings": {
+            "port": 0,
+            "security": "tls",
+            "tlsSettings": {
+              "allowInsecure": false,
+              "alpn": [
+                "h2"
+              ],
+              "disableSystemRoot": false,
+              "enableSessionResumption": false,
+              "pinnedPeerCertSha256": "AB:CD:EF",
+              "rejectUnknownSni": false,
+              "serverName": "corpus.test",
+              "useSystemCA": false
+            }
+          },
+          "tag": "vless"
         }
       ]
     }
@@ -2006,6 +3344,31 @@
     }
   },
   {
+    "file": "invalid/tun-dns-no-gateway.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/tun-dns-no-gateway.json] \u003e infra/conf: failed to build inbound config with tag tun \u003e infra/conf: failed to build inbound handler for protocol tun \u003e infra/conf: autoSystemDnsToGateway needs gateway to be set",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "inbounds": [
+        {
+          "protocol": "tun",
+          "settings": {
+            "autoSystemDnsToGateway": true,
+            "name": "m11tun"
+          },
+          "tag": "tun"
+        }
+      ]
+    }
+  },
+  {
     "file": "invalid/unknown-network.json",
     "test": {
       "exit_code": 23,
@@ -2095,6 +3458,173 @@
     }
   },
   {
+    "file": "invalid/vless-encryption-key.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/vless-encryption-key.json] \u003e infra/conf: failed to build outbound config with tag vless \u003e infra/conf: failed to build outbound handler for protocol vless \u003e infra/conf: VLESS users: invalid \"encryption\" key segment",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "corpus.test",
+            "encryption": "mlkem768x25519plus.random.1rtt.ABCDEFGHIJKLMNOPQRST",
+            "id": "m11-client",
+            "port": 443
+          },
+          "tag": "vless"
+        }
+      ]
+    }
+  },
+  {
+    "file": "invalid/vless-fallback-decryption.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/vless-fallback-decryption.json] \u003e infra/conf: failed to build inbound config with tag vless \u003e infra/conf: failed to build inbound handler for protocol vless \u003e infra/conf: VLESS settings: \"fallbacks\" can not be used together with \"decryption\"",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "inbounds": [
+        {
+          "listen": "127.0.0.1",
+          "port": 14443,
+          "protocol": "vless",
+          "settings": {
+            "decryption": "mlkem768x25519plus.native.60s.dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo",
+            "fallbacks": [
+              {
+                "dest": 8080
+              }
+            ]
+          },
+          "tag": "vless"
+        }
+      ]
+    }
+  },
+  {
+    "file": "invalid/vless-inbound-udp443.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/vless-inbound-udp443.json] \u003e infra/conf: failed to build inbound config with tag vless \u003e infra/conf: failed to build inbound handler for protocol vless \u003e infra/conf: VLESS users: \"flow\" doesn't support \"xtls-rprx-vision-udp443\" in this version",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "inbounds": [
+        {
+          "listen": "127.0.0.1",
+          "port": 14443,
+          "protocol": "vless",
+          "settings": {
+            "decryption": "none",
+            "users": [
+              {
+                "flow": "xtls-rprx-vision-udp443",
+                "id": "m11-client"
+              }
+            ]
+          },
+          "tag": "vless"
+        }
+      ]
+    }
+  },
+  {
+    "file": "invalid/vless-reverse-tag.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/vless-reverse-tag.json] \u003e infra/conf: failed to build outbound config with tag vless \u003e infra/conf: failed to build outbound handler for protocol vless \u003e infra/conf: VLESS reverse: \"tag\" can't be empty",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "corpus.test",
+            "encryption": "none",
+            "id": "m11-client",
+            "port": 443,
+            "reverse": {}
+          },
+          "streamSettings": {
+            "port": 0,
+            "security": "tls",
+            "tlsSettings": {
+              "allowInsecure": false,
+              "alpn": [
+                "h2"
+              ],
+              "disableSystemRoot": false,
+              "enableSessionResumption": false,
+              "rejectUnknownSni": false,
+              "serverName": "corpus.test",
+              "useSystemCA": false
+            }
+          },
+          "tag": "vless"
+        }
+      ]
+    }
+  },
+  {
+    "file": "invalid/vmess-vnext.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/vmess-vnext.json] \u003e infra/conf: failed to build outbound config with tag vmess \u003e infra/conf: failed to build outbound handler for protocol vmess \u003e common/errors: The feature VMess outbound \"settings.vnext\" has been removed and migrated to flat \"settings\" (\"address\", \"port\", ... directly in \"settings\"). Please update your config(s) according to release note and documentation.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "vmess",
+          "settings": {
+            "vnext": [
+              {
+                "address": "corpus.test",
+                "port": 443,
+                "users": [
+                  {
+                    "id": "m11-old"
+                  }
+                ]
+              }
+            ]
+          },
+          "tag": "vmess"
+        }
+      ]
+    }
+  },
+  {
     "file": "invalid/wireguard-dns-address.json",
     "test": {
       "exit_code": 23,
@@ -2117,6 +3647,526 @@
             "secretKey": "1212121212121212121212121212121212121212121212121212121212121212"
           },
           "tag": "wireguard-out"
+        }
+      ]
+    }
+  },
+  {
+    "file": "invalid/wireguard-key.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/wireguard-key.json] \u003e infra/conf: failed to build outbound config with tag wireguard \u003e infra/conf: failed to build outbound handler for protocol wireguard \u003e infra/conf: invalid WireGuard secret key: %winfra/conf: key must not be empty",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "wireguard",
+          "settings": {
+            "noKernelTun": true,
+            "peers": [
+              {
+                "allowedIPs": [
+                  "192.0.2.2/32",
+                  "2001:db8::2/128"
+                ],
+                "keepAlive": 25,
+                "preSharedKey": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+                "publicKey": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
+              }
+            ]
+          },
+          "tag": "wireguard"
+        }
+      ]
+    }
+  },
+  {
+    "file": "invalid/wireguard-reserved.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/wireguard-reserved.json] \u003e infra/conf: failed to build outbound config with tag wireguard \u003e infra/conf: failed to build outbound handler for protocol wireguard \u003e infra/conf: \"reserved\" should be empty or 3 bytes",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "wireguard",
+          "settings": {
+            "reserved": [
+              1,
+              2
+            ],
+            "secretKey": "1212121212121212121212121212121212121212121212121212121212121212"
+          },
+          "tag": "wireguard"
+        }
+      ]
+    }
+  },
+  {
+    "file": "invalid/xdrive-flow.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/xdrive-flow.json] \u003e infra/conf: failed to build outbound config with tag vless \u003e infra/conf: the xdrive transport doesn't support VLESS \"flow\"",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "corpus.test",
+            "encryption": "mlkem768x25519plus.native.1rtt.hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+            "flow": "xtls-rprx-vision",
+            "id": "m11-client",
+            "port": 443
+          },
+          "streamSettings": {
+            "network": "xdrive",
+            "port": 0,
+            "xdriveSettings": {
+              "concurrency": 0,
+              "eagerWindowMs": 0,
+              "flushIntervalMs": 0,
+              "holeTimeoutMs": 0,
+              "maxPollIntervalMs": 0,
+              "pollIntervalMs": 0,
+              "remoteFolder": "fixture",
+              "segmentBytes": 0,
+              "service": "local",
+              "sessionTtlSeconds": 0,
+              "xmux": {
+                "cMaxReuseTimes": 0,
+                "hKeepAlivePeriod": 0,
+                "hMaxRequestTimes": 0,
+                "hMaxReusableSecs": 0,
+                "maxConcurrency": 0,
+                "maxConnections": 0
+              }
+            }
+          },
+          "tag": "vless"
+        }
+      ]
+    }
+  },
+  {
+    "file": "invalid/xdrive-s3-details.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/xdrive-s3-details.json] \u003e infra/conf: failed to build outbound config with tag vless \u003e infra/conf: failed to build stream settings for outbound detour \u003e infra/conf: Failed to build XDRIVE config. \u003e infra/conf: service \"s3\" needs an \"s3\" object",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "corpus.test",
+            "encryption": "mlkem768x25519plus.native.1rtt.hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+            "id": "m11-client",
+            "port": 443
+          },
+          "streamSettings": {
+            "network": "xdrive",
+            "port": 0,
+            "security": "tls",
+            "tlsSettings": {
+              "allowInsecure": false,
+              "alpn": [
+                "h2"
+              ],
+              "disableSystemRoot": false,
+              "enableSessionResumption": false,
+              "rejectUnknownSni": false,
+              "serverName": "corpus.test",
+              "useSystemCA": false
+            },
+            "xdriveSettings": {
+              "concurrency": 0,
+              "eagerWindowMs": 0,
+              "flushIntervalMs": 0,
+              "holeTimeoutMs": 0,
+              "maxPollIntervalMs": 0,
+              "pollIntervalMs": 0,
+              "remoteFolder": "m11",
+              "secrets": [
+                "fixture-id",
+                "fixture-value"
+              ],
+              "segmentBytes": 0,
+              "service": "s3",
+              "sessionTtlSeconds": 0,
+              "xmux": {
+                "cMaxReuseTimes": 0,
+                "hKeepAlivePeriod": 0,
+                "hMaxRequestTimes": 0,
+                "hMaxReusableSecs": 0,
+                "maxConcurrency": 0,
+                "maxConnections": 0
+              }
+            }
+          },
+          "tag": "vless"
+        }
+      ]
+    }
+  },
+  {
+    "file": "invalid/xhttp-brutal.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/xhttp-brutal.json] \u003e infra/conf: failed to build outbound config with tag vless \u003e infra/conf: failed to build stream settings for outbound detour \u003e infra/conf: XHTTP: \"brutal\" is for Hysteria, use \"force-brutal\", \"bbr\" or \"reno\"",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "corpus.test",
+            "encryption": "none",
+            "id": "m11-client",
+            "port": 443
+          },
+          "streamSettings": {
+            "finalmask": {
+              "quicParams": {
+                "brutalDisableLossCompensation": false,
+                "brutalUp": "2 mbps",
+                "congestion": "brutal",
+                "debug": false,
+                "disableChromeParrot": false,
+                "disableGSO": false,
+                "disablePathMTUDiscovery": false,
+                "disableStatelessReset": false,
+                "initConnectionReceiveWindow": 0,
+                "initStreamReceiveWindow": 0,
+                "keepAlivePeriod": 0,
+                "maxConnectionReceiveWindow": 0,
+                "maxIdleTimeout": 0,
+                "maxIncomingStreams": 0,
+                "maxStreamReceiveWindow": 0
+              }
+            },
+            "network": "xhttp",
+            "port": 0,
+            "security": "tls",
+            "tlsSettings": {
+              "allowInsecure": false,
+              "alpn": [
+                "h3"
+              ],
+              "disableSystemRoot": false,
+              "enableSessionResumption": false,
+              "rejectUnknownSni": false,
+              "serverName": "corpus.test",
+              "useSystemCA": false
+            },
+            "xhttpSettings": {
+              "mode": "stream-up",
+              "noGRPCHeader": false,
+              "noSSEHeader": false,
+              "scMaxBufferedPosts": 0,
+              "scMaxEachPostBytes": 0,
+              "scMinPostsIntervalMs": 0,
+              "scStreamUpServerSecs": 0,
+              "serverMaxHeaderBytes": 0,
+              "sessionIDLength": 0,
+              "uplinkChunkSize": 0,
+              "xPaddingBytes": 0,
+              "xPaddingObfsMode": false,
+              "xmux": {
+                "cMaxReuseTimes": 0,
+                "hKeepAlivePeriod": 0,
+                "hMaxRequestTimes": 0,
+                "hMaxReusableSecs": 0,
+                "maxConcurrency": 0,
+                "maxConnections": 0
+              }
+            }
+          },
+          "tag": "vless"
+        }
+      ]
+    }
+  },
+  {
+    "file": "invalid/xhttp-session-space.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/xhttp-session-space.json] \u003e infra/conf: failed to build outbound config with tag vless \u003e infra/conf: failed to build stream settings for outbound detour \u003e infra/conf: Failed to build XHTTP config. \u003e infra/conf: sessionIDTable or sessionIDLength is too small",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "corpus.test",
+            "encryption": "none",
+            "id": "m11-client",
+            "port": 443
+          },
+          "streamSettings": {
+            "network": "xhttp",
+            "port": 0,
+            "security": "tls",
+            "tlsSettings": {
+              "allowInsecure": false,
+              "alpn": [
+                "h2"
+              ],
+              "disableSystemRoot": false,
+              "enableSessionResumption": false,
+              "rejectUnknownSni": false,
+              "serverName": "corpus.test",
+              "useSystemCA": false
+            },
+            "xhttpSettings": {
+              "noGRPCHeader": false,
+              "noSSEHeader": false,
+              "scMaxBufferedPosts": 0,
+              "scMaxEachPostBytes": 0,
+              "scMinPostsIntervalMs": 0,
+              "scStreamUpServerSecs": 0,
+              "serverMaxHeaderBytes": 0,
+              "sessionIDLength": "4-6",
+              "sessionIDTable": "hex",
+              "uplinkChunkSize": 0,
+              "xPaddingBytes": 0,
+              "xPaddingObfsMode": false,
+              "xmux": {
+                "cMaxReuseTimes": 0,
+                "hKeepAlivePeriod": 0,
+                "hMaxRequestTimes": 0,
+                "hMaxReusableSecs": 0,
+                "maxConcurrency": 0,
+                "maxConnections": 0
+              }
+            }
+          },
+          "tag": "vless"
+        }
+      ]
+    }
+  },
+  {
+    "file": "invalid/xhttp-single-download.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/xhttp-single-download.json] \u003e infra/conf: failed to build outbound config with tag vless \u003e infra/conf: failed to build stream settings for outbound detour \u003e infra/conf: Failed to build XHTTP config. \u003e infra/conf: Can not use \"downloadSettings\" in \"stream-one\" mode.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "corpus.test",
+            "encryption": "none",
+            "id": "m11-client",
+            "port": 443
+          },
+          "streamSettings": {
+            "network": "xhttp",
+            "port": 0,
+            "security": "tls",
+            "tlsSettings": {
+              "allowInsecure": false,
+              "alpn": [
+                "h2"
+              ],
+              "disableSystemRoot": false,
+              "enableSessionResumption": false,
+              "rejectUnknownSni": false,
+              "serverName": "corpus.test",
+              "useSystemCA": false
+            },
+            "xhttpSettings": {
+              "downloadSettings": {
+                "address": "down.test",
+                "network": "xhttp",
+                "port": 8443,
+                "security": "tls",
+                "sockopt": {
+                  "acceptProxyProtocol": false,
+                  "mark": 0,
+                  "penetrate": true,
+                  "tcpKeepAliveIdle": 0,
+                  "tcpKeepAliveInterval": 0,
+                  "tcpMaxSeg": 0,
+                  "tcpMptcp": false,
+                  "tcpUserTimeout": 0,
+                  "tcpWindowClamp": 0,
+                  "v6only": false
+                },
+                "tlsSettings": {
+                  "allowInsecure": false,
+                  "alpn": [
+                    "h2"
+                  ],
+                  "disableSystemRoot": false,
+                  "enableSessionResumption": false,
+                  "rejectUnknownSni": false,
+                  "serverName": "down.test",
+                  "useSystemCA": false
+                },
+                "xhttpSettings": {
+                  "h2Params": {
+                    "MaxReadFrameSize": 32768,
+                    "MaxReceiveBufferPerStream": 131072,
+                    "SendPingTimeout": 30000000000
+                  },
+                  "host": "down.test",
+                  "mode": "stream-one",
+                  "noGRPCHeader": false,
+                  "noSSEHeader": false,
+                  "path": "/get",
+                  "scMaxBufferedPosts": 0,
+                  "scMaxEachPostBytes": 0,
+                  "scMinPostsIntervalMs": 0,
+                  "scStreamUpServerSecs": 0,
+                  "serverMaxHeaderBytes": 0,
+                  "sessionIDLength": 0,
+                  "uplinkChunkSize": 0,
+                  "xPaddingBytes": 0,
+                  "xPaddingObfsMode": false,
+                  "xmux": {
+                    "cMaxReuseTimes": 0,
+                    "hKeepAlivePeriod": 0,
+                    "hMaxRequestTimes": 0,
+                    "hMaxReusableSecs": 0,
+                    "maxConcurrency": 0,
+                    "maxConnections": 2
+                  }
+                }
+              },
+              "mode": "stream-one",
+              "noGRPCHeader": false,
+              "noSSEHeader": false,
+              "scMaxBufferedPosts": 0,
+              "scMaxEachPostBytes": 0,
+              "scMinPostsIntervalMs": 0,
+              "scStreamUpServerSecs": 0,
+              "serverMaxHeaderBytes": 0,
+              "sessionIDLength": 0,
+              "uplinkChunkSize": 0,
+              "xPaddingBytes": 0,
+              "xPaddingObfsMode": false,
+              "xmux": {
+                "cMaxReuseTimes": 0,
+                "hKeepAlivePeriod": 0,
+                "hMaxRequestTimes": 0,
+                "hMaxReusableSecs": 0,
+                "maxConcurrency": 0,
+                "maxConnections": 0
+              }
+            }
+          },
+          "tag": "vless"
+        }
+      ]
+    }
+  },
+  {
+    "file": "invalid/xhttp-upload-placement.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to load config files: [testdata/configs/invalid/xhttp-upload-placement.json] \u003e infra/conf: failed to build outbound config with tag vless \u003e infra/conf: failed to build stream settings for outbound detour \u003e infra/conf: Failed to build XHTTP config. \u003e infra/conf: UplinkDataPlacement can be cookie only in packet-up mode",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "corpus.test",
+            "encryption": "none",
+            "id": "m11-client",
+            "port": 443
+          },
+          "streamSettings": {
+            "network": "xhttp",
+            "port": 0,
+            "security": "tls",
+            "tlsSettings": {
+              "allowInsecure": false,
+              "alpn": [
+                "h2"
+              ],
+              "disableSystemRoot": false,
+              "enableSessionResumption": false,
+              "rejectUnknownSni": false,
+              "serverName": "corpus.test",
+              "useSystemCA": false
+            },
+            "xhttpSettings": {
+              "mode": "stream-up",
+              "noGRPCHeader": false,
+              "noSSEHeader": false,
+              "scMaxBufferedPosts": 0,
+              "scMaxEachPostBytes": 0,
+              "scMinPostsIntervalMs": 0,
+              "scStreamUpServerSecs": 0,
+              "serverMaxHeaderBytes": 0,
+              "sessionIDLength": 0,
+              "uplinkChunkSize": 0,
+              "uplinkDataPlacement": "cookie",
+              "xPaddingBytes": 0,
+              "xPaddingObfsMode": false,
+              "xmux": {
+                "cMaxReuseTimes": 0,
+                "hKeepAlivePeriod": 0,
+                "hMaxRequestTimes": 0,
+                "hMaxReusableSecs": 0,
+                "maxConcurrency": 0,
+                "maxConnections": 0
+              }
+            }
+          },
+          "tag": "vless"
         }
       ]
     }
@@ -2184,6 +4234,36 @@
       "exit_code": 23,
       "stdout": "",
       "stderr": "infra/conf/serial: failed to decode config: \u0026{Name:testdata/configs/invalid/yaml-port-type.yaml Format:yaml} \u003e infra/conf/serial: failed to read config file at line 1 char 4 \u003e infra/conf: invalid port: true \u003e json: cannot unmarshal bool into Go value of type uint32"
+    }
+  },
+  {
+    "file": "json-duplicate-scalar.json",
+    "test": {
+      "exit_code": 0,
+      "stdout": "Configuration OK.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "freedom",
+          "settings": {
+            "vendor": {
+              "items": [
+                3,
+                1,
+                2
+              ]
+            }
+          },
+          "tag": "last"
+        }
+      ]
     }
   },
   {
@@ -2392,6 +4472,115 @@
     }
   },
   {
+    "file": "masque-warp-xmux.json",
+    "test": {
+      "exit_code": 0,
+      "stdout": "Configuration OK.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "masque",
+          "settings": {
+            "address": "corpus.test",
+            "port": 443,
+            "remoteDNS": [
+              "192.0.2.53"
+            ]
+          },
+          "streamSettings": {
+            "masqueSettings": {
+              "host": "corpus.test",
+              "warp": {
+                "address": [
+                  "192.0.2.2/32",
+                  "2001:db8::2/128"
+                ],
+                "privateKey": "MHcCAQEEIAEjRWeJq83vASNFZ4mrze8BI0VniavN7wEjRWeJq83voAoGCCqGSM49AwEHoUQDQgAE2M0S6lxn8vigDBEkiT7c+mdUxNbO3mvhO98ilcgQqX+lqJ0tKjYMDKmk1sfJ7Uso0+GZ1mJ/LmltaJwxClsPSA==",
+                "publicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE2M0S6lxn8vigDBEkiT7c+mdUxNbO3mvhO98ilcgQqX+lqJ0tKjYMDKmk1sfJ7Uso0+GZ1mJ/LmltaJwxClsPSA=="
+              },
+              "xmux": {
+                "cMaxReuseTimes": "5-8",
+                "hKeepAlivePeriod": 0,
+                "hMaxRequestTimes": 0,
+                "hMaxReusableSecs": "300-600",
+                "maxConcurrency": 0,
+                "maxConnections": 2
+              }
+            },
+            "network": "masque",
+            "port": 0,
+            "security": "tls",
+            "tlsSettings": {
+              "allowInsecure": false,
+              "alpn": [
+                "h3"
+              ],
+              "disableSystemRoot": false,
+              "enableSessionResumption": false,
+              "rejectUnknownSni": false,
+              "serverName": "corpus.test",
+              "useSystemCA": false
+            }
+          },
+          "tag": "masque"
+        }
+      ]
+    }
+  },
+  {
+    "file": "mkcp-legacy-mask.json",
+    "test": {
+      "exit_code": 0,
+      "stdout": "Configuration OK.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "127.0.0.1",
+            "encryption": "none",
+            "id": "m11-client",
+            "port": 443
+          },
+          "streamSettings": {
+            "finalmask": {
+              "udp": [
+                {
+                  "settings": {
+                    "header": "srtp"
+                  },
+                  "type": "mkcp-legacy"
+                }
+              ]
+            },
+            "kcpSettings": {
+              "maxSendingWindow": 5120,
+              "mtu": 1280,
+              "tti": 10
+            },
+            "network": "mkcp",
+            "port": 0
+          },
+          "tag": "vless"
+        }
+      ]
+    }
+  },
+  {
     "file": "mkcp-salamander.json",
     "test": {
       "exit_code": 0,
@@ -2436,6 +4625,207 @@
             "port": 0
           },
           "tag": "vless-out"
+        }
+      ]
+    }
+  },
+  {
+    "file": "reality-grpc-yandex.json",
+    "test": {
+      "exit_code": 0,
+      "stdout": "Configuration OK.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "inbounds": [
+        {
+          "listen": "127.0.0.1",
+          "port": 443,
+          "protocol": "vless",
+          "settings": {
+            "decryption": "none",
+            "users": [
+              {
+                "id": "m11-client"
+              }
+            ]
+          },
+          "streamSettings": {
+            "grpcSettings": {
+              "authority": "corpus.test",
+              "health_check_timeout": 0,
+              "idle_timeout": 0,
+              "initial_windows_size": 0,
+              "multiMode": true,
+              "permit_without_stream": false,
+              "serviceName": "m11"
+            },
+            "network": "grpc",
+            "port": 0,
+            "realitySettings": {
+              "dest": 18443,
+              "limitFallbackDownload": {
+                "AfterBytes": 0,
+                "BurstBytesPerSec": 0,
+                "BytesPerSec": 0
+              },
+              "limitFallbackUpload": {
+                "AfterBytes": 4096,
+                "BurstBytesPerSec": 98304,
+                "BytesPerSec": 65536
+              },
+              "maxClientVer": "26.12.255",
+              "maxTimeDiff": 0,
+              "minClientVer": "26.1",
+              "privateKey": "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo",
+              "serverNames": [
+                "corpus.test",
+                "alt.test"
+              ],
+              "shortIds": [
+                "",
+                "0123456789abcdef"
+              ],
+              "show": false,
+              "xver": 2
+            },
+            "security": "reality"
+          },
+          "tag": "vless"
+        }
+      ],
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "corpus.test",
+            "encryption": "none",
+            "id": "m11-client",
+            "port": 443
+          },
+          "streamSettings": {
+            "grpcSettings": {
+              "authority": "corpus.test",
+              "health_check_timeout": 0,
+              "idle_timeout": 0,
+              "initial_windows_size": 0,
+              "multiMode": true,
+              "permit_without_stream": false,
+              "serviceName": "m11"
+            },
+            "network": "grpc",
+            "port": 0,
+            "realitySettings": {
+              "fingerprint": "yandex",
+              "limitFallbackDownload": {
+                "AfterBytes": 0,
+                "BurstBytesPerSec": 0,
+                "BytesPerSec": 0
+              },
+              "limitFallbackUpload": {
+                "AfterBytes": 0,
+                "BurstBytesPerSec": 0,
+                "BytesPerSec": 0
+              },
+              "maxTimeDiff": 0,
+              "publicKey": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+              "serverName": "corpus.test",
+              "shortId": "0123456789abcdef",
+              "show": false,
+              "spiderX": "/docs?p=4-8\u0026c=1\u0026t=2\u0026i=10\u0026r=20",
+              "xver": 0
+            },
+            "security": "reality"
+          },
+          "tag": "vless"
+        }
+      ]
+    }
+  },
+  {
+    "file": "reality-xhttp-security.json",
+    "test": {
+      "exit_code": 0,
+      "stdout": "Configuration OK.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "corpus.test",
+            "encryption": "none",
+            "id": "m11-client",
+            "port": 443
+          },
+          "streamSettings": {
+            "network": "xhttp",
+            "port": 0,
+            "realitySettings": {
+              "fingerprint": "yandex",
+              "limitFallbackDownload": {
+                "AfterBytes": 0,
+                "BurstBytesPerSec": 0,
+                "BytesPerSec": 0
+              },
+              "limitFallbackUpload": {
+                "AfterBytes": 0,
+                "BurstBytesPerSec": 0,
+                "BytesPerSec": 0
+              },
+              "maxTimeDiff": 0,
+              "publicKey": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+              "serverName": "corpus.test",
+              "shortId": "0123456789abcdef",
+              "show": false,
+              "spiderX": "/docs?p=4-8\u0026c=1\u0026t=2\u0026i=10\u0026r=20",
+              "xver": 0
+            },
+            "security": "reality",
+            "tlsSettings": {
+              "allowInsecure": false,
+              "disableSystemRoot": false,
+              "enableSessionResumption": false,
+              "rejectUnknownSni": false,
+              "serverName": "unused.test",
+              "useSystemCA": false
+            },
+            "xhttpSettings": {
+              "mode": "auto",
+              "noGRPCHeader": false,
+              "noSSEHeader": false,
+              "path": "/auto",
+              "scMaxBufferedPosts": 0,
+              "scMaxEachPostBytes": 0,
+              "scMinPostsIntervalMs": 0,
+              "scStreamUpServerSecs": 0,
+              "serverMaxHeaderBytes": 0,
+              "sessionIDLength": 0,
+              "uplinkChunkSize": 0,
+              "xPaddingBytes": 0,
+              "xPaddingObfsMode": false,
+              "xmux": {
+                "cMaxReuseTimes": 0,
+                "hKeepAlivePeriod": 0,
+                "hMaxRequestTimes": 0,
+                "hMaxReusableSecs": 0,
+                "maxConcurrency": 0,
+                "maxConnections": 0
+              }
+            }
+          },
+          "tag": "vless"
         }
       ]
     }
@@ -2768,6 +5158,43 @@
     }
   },
   {
+    "file": "ss-chacha-2022.json",
+    "test": {
+      "exit_code": 0,
+      "stdout": "Configuration OK.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "shadowsocks",
+          "settings": {
+            "address": "corpus.test",
+            "method": "chacha20-ietf-poly1305",
+            "password": "fixture",
+            "port": 443
+          },
+          "tag": "legacy"
+        },
+        {
+          "protocol": "shadowsocks",
+          "settings": {
+            "address": "corpus.test",
+            "method": "2022-blake3-chacha20-poly1305",
+            "password": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            "port": 443
+          },
+          "tag": "modern"
+        }
+      ]
+    }
+  },
+  {
     "file": "stream-proxies.json",
     "test": {
       "exit_code": 0,
@@ -2988,6 +5415,234 @@
     }
   },
   {
+    "file": "tls-ech-static.json",
+    "test": {
+      "exit_code": 0,
+      "stdout": "Configuration OK.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "env": {
+        "xray.location.cert": "testdata/configs/fixtures"
+      },
+      "inbounds": [
+        {
+          "listen": "127.0.0.1",
+          "port": 14443,
+          "protocol": "vless",
+          "settings": {
+            "decryption": "none",
+            "users": [
+              {
+                "id": "m11-client"
+              }
+            ]
+          },
+          "streamSettings": {
+            "port": 0,
+            "security": "tls",
+            "tlsSettings": {
+              "allowInsecure": false,
+              "alpn": [
+                "h2"
+              ],
+              "certificates": [
+                {
+                  "buildChain": false,
+                  "certificateFile": "corpus-cert.pem",
+                  "keyFile": "corpus-key.pem",
+                  "ocspStapling": 0,
+                  "oneTimeLoading": false
+                }
+              ],
+              "disableSystemRoot": false,
+              "echServerKeys": "ACB3B20KcxilfTwWwXJRsmZF30wvh+vAmSqxd/ulHbksKgA+/g0AOioAIAAghSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmoABAABAAEgC3B1YmxpYy50ZXN0AAA=",
+              "enableSessionResumption": false,
+              "minVersion": "1.3",
+              "rejectUnknownSni": false,
+              "useSystemCA": false
+            }
+          },
+          "tag": "vless"
+        }
+      ],
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "corpus.test",
+            "encryption": "none",
+            "id": "m11-client",
+            "port": 443
+          },
+          "streamSettings": {
+            "port": 0,
+            "security": "tls",
+            "tlsSettings": {
+              "allowInsecure": false,
+              "alpn": [
+                "h2"
+              ],
+              "certificates": [
+                {
+                  "buildChain": false,
+                  "certificateFile": "corpus-cert.pem",
+                  "ocspStapling": 0,
+                  "oneTimeLoading": true,
+                  "usage": "verify"
+                }
+              ],
+              "disableSystemRoot": true,
+              "echConfigList": "AD7+DQA6KgAgACCFIPAJiTCnVHSLfdy0PvdaDb86DSY4GvTrpKmOqptOagAEAAEAASALcHVibGljLnRlc3QAAA==",
+              "enableSessionResumption": false,
+              "minVersion": "1.3",
+              "rejectUnknownSni": false,
+              "serverName": "corpus.test",
+              "useSystemCA": false,
+              "verifyPeerCertByName": "corpus.test, alt.test"
+            }
+          },
+          "tag": "vless"
+        }
+      ]
+    }
+  },
+  {
+    "file": "tproxy-redirect.json",
+    "test": {
+      "exit_code": 0,
+      "stdout": "Configuration OK.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "inbounds": [
+        {
+          "listen": "127.0.0.1",
+          "port": 12345,
+          "protocol": "dokodemo-door",
+          "settings": {
+            "followRedirect": true,
+            "network": "tcp,udp"
+          },
+          "streamSettings": {
+            "port": 0,
+            "sockopt": {
+              "acceptProxyProtocol": false,
+              "mark": 2,
+              "penetrate": false,
+              "tcpKeepAliveIdle": 90,
+              "tcpKeepAliveInterval": 30,
+              "tcpMaxSeg": 0,
+              "tcpMptcp": false,
+              "tcpUserTimeout": 0,
+              "tcpWindowClamp": 0,
+              "tproxy": "tproxy",
+              "v6only": false
+            }
+          },
+          "tag": "tproxy"
+        },
+        {
+          "listen": "127.0.0.1",
+          "port": 12346,
+          "protocol": "dokodemo-door",
+          "settings": {
+            "followRedirect": true,
+            "network": "tcp"
+          },
+          "streamSettings": {
+            "port": 0,
+            "sockopt": {
+              "acceptProxyProtocol": false,
+              "mark": 2,
+              "penetrate": false,
+              "tcpKeepAliveIdle": 90,
+              "tcpKeepAliveInterval": 30,
+              "tcpMaxSeg": 0,
+              "tcpMptcp": false,
+              "tcpUserTimeout": 0,
+              "tcpWindowClamp": 0,
+              "tproxy": "redirect",
+              "v6only": false
+            }
+          },
+          "tag": "redirect"
+        }
+      ],
+      "outbounds": [
+        {
+          "protocol": "freedom",
+          "settings": {},
+          "streamSettings": {
+            "port": 0,
+            "sockopt": {
+              "acceptProxyProtocol": false,
+              "interface": "lo",
+              "mark": 1,
+              "penetrate": false,
+              "tcpFastOpen": true,
+              "tcpKeepAliveIdle": 0,
+              "tcpKeepAliveInterval": 0,
+              "tcpMaxSeg": 1360,
+              "tcpMptcp": false,
+              "tcpUserTimeout": 10000,
+              "tcpWindowClamp": 0,
+              "v6only": false
+            }
+          },
+          "tag": "freedom"
+        }
+      ]
+    }
+  },
+  {
+    "file": "trojan-h2-path.json",
+    "test": {
+      "exit_code": 0,
+      "stdout": "Configuration OK.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "inbounds": [
+        {
+          "listen": "127.0.0.1",
+          "port": 14443,
+          "protocol": "trojan",
+          "settings": {
+            "fallbacks": [
+              {
+                "alpn": "h2",
+                "dest": 8080,
+                "path": "/http"
+              }
+            ],
+            "users": [
+              {
+                "password": "fixture"
+              }
+            ]
+          },
+          "tag": "trojan-fallback"
+        }
+      ]
+    }
+  },
+  {
     "file": "trojan-inline-tls.json",
     "test": {
       "exit_code": 0,
@@ -3070,6 +5725,56 @@
     }
   },
   {
+    "file": "trojan-upgrade.json",
+    "test": {
+      "exit_code": 0,
+      "stdout": "Configuration OK.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "trojan",
+          "settings": {
+            "address": "corpus.test",
+            "password": "fixture",
+            "port": 443
+          },
+          "streamSettings": {
+            "httpupgradeSettings": {
+              "acceptProxyProtocol": false,
+              "headers": {
+                "X-Corpus": "m11"
+              },
+              "host": "corpus.test",
+              "path": "/upload?ed=512"
+            },
+            "network": "httpupgrade",
+            "port": 0,
+            "security": "tls",
+            "tlsSettings": {
+              "allowInsecure": false,
+              "alpn": [
+                "http/1.1"
+              ],
+              "disableSystemRoot": false,
+              "enableSessionResumption": false,
+              "rejectUnknownSni": false,
+              "serverName": "corpus.test",
+              "useSystemCA": false
+            }
+          },
+          "tag": "trojan"
+        }
+      ]
+    }
+  },
+  {
     "file": "tun-auto-system.json",
     "test": {
       "exit_code": 0,
@@ -3108,6 +5813,42 @@
             "name": "oracle-tun"
           },
           "tag": "tun-in"
+        }
+      ]
+    }
+  },
+  {
+    "file": "tun-linux-split.json",
+    "test": {
+      "exit_code": 0,
+      "stdout": "Configuration OK.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "inbounds": [
+        {
+          "protocol": "tun",
+          "settings": {
+            "autoOutboundsInterface": "lo",
+            "autoSystemDnsToGateway": true,
+            "autoSystemRoutingTable": [
+              "198.51.100.0/24",
+              "2001:db8:1::/48"
+            ],
+            "gateway": [
+              "192.0.2.1/30",
+              "2001:db8::1/126"
+            ],
+            "mtu": 1280,
+            "name": "m11tun",
+            "userLevel": 1
+          },
+          "tag": "tun"
         }
       ]
     }
@@ -3192,6 +5933,120 @@
           "settings": {
             "oracleUnknown": 123
           }
+        }
+      ]
+    }
+  },
+  {
+    "file": "vless-encryption-vision-mux.json",
+    "test": {
+      "exit_code": 0,
+      "stdout": "Configuration OK.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "corpus.test",
+            "encryption": "mlkem768x25519plus.xorpub.0rtt.hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+            "flow": "xtls-rprx-vision-udp443",
+            "id": "m11-client",
+            "multiplex": {
+              "maxInnerConns": 8,
+              "maxReuseTimes": 30,
+              "xudpMaxInnerConns": 4,
+              "xudpMaxReuseTimes": 8,
+              "xudpProxyUDP443": "allow"
+            },
+            "port": 443,
+            "testseed": [
+              900,
+              500,
+              900,
+              256
+            ]
+          },
+          "tag": "vless"
+        }
+      ]
+    }
+  },
+  {
+    "file": "vless-hysteria-bbr.json",
+    "test": {
+      "exit_code": 0,
+      "stdout": "Configuration OK.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "corpus.test",
+            "encryption": "none",
+            "id": "m11-client",
+            "port": 443
+          },
+          "streamSettings": {
+            "finalmask": {
+              "quicParams": {
+                "bbrProfile": "aggressive",
+                "brutalDisableLossCompensation": false,
+                "congestion": "bbr",
+                "debug": false,
+                "disableChromeParrot": false,
+                "disableGSO": false,
+                "disablePathMTUDiscovery": false,
+                "disableStatelessReset": false,
+                "initConnectionReceiveWindow": 0,
+                "initStreamReceiveWindow": 0,
+                "keepAlivePeriod": 10,
+                "maxConnectionReceiveWindow": 0,
+                "maxIdleTimeout": 30,
+                "maxIncomingStreams": 128,
+                "maxStreamReceiveWindow": 0
+              }
+            },
+            "hysteriaSettings": {
+              "auth": "fixture",
+              "masquerade": {
+                "insecure": false,
+                "rewriteHost": false,
+                "statusCode": 0,
+                "xForwarded": false
+              },
+              "udpIdleTimeout": 90,
+              "version": 2
+            },
+            "network": "hysteria",
+            "port": 0,
+            "security": "tls",
+            "tlsSettings": {
+              "allowInsecure": false,
+              "alpn": [
+                "h3"
+              ],
+              "disableSystemRoot": false,
+              "enableSessionResumption": false,
+              "rejectUnknownSni": false,
+              "serverName": "corpus.test",
+              "useSystemCA": false
+            }
+          },
+          "tag": "vless"
         }
       ]
     }
@@ -3358,6 +6213,109 @@
             "security": "reality"
           },
           "tag": "vless-out"
+        }
+      ]
+    }
+  },
+  {
+    "file": "vless-vision-reverse.json",
+    "test": {
+      "exit_code": 0,
+      "stdout": "Configuration OK.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "env": {
+        "xray.location.cert": "testdata/configs/fixtures"
+      },
+      "inbounds": [
+        {
+          "listen": "127.0.0.1",
+          "port": 14443,
+          "protocol": "vless",
+          "settings": {
+            "decryption": "none",
+            "users": [
+              {
+                "email": "portal@corpus.test",
+                "flow": "xtls-rprx-vision",
+                "id": "m11-client",
+                "reverse": {
+                  "tag": "portal"
+                }
+              }
+            ]
+          },
+          "streamSettings": {
+            "port": 0,
+            "security": "tls",
+            "tlsSettings": {
+              "allowInsecure": false,
+              "alpn": [
+                "h2"
+              ],
+              "certificates": [
+                {
+                  "buildChain": false,
+                  "certificateFile": "corpus-cert.pem",
+                  "keyFile": "corpus-key.pem",
+                  "ocspStapling": 0,
+                  "oneTimeLoading": false
+                }
+              ],
+              "disableSystemRoot": false,
+              "enableSessionResumption": false,
+              "minVersion": "1.3",
+              "rejectUnknownSni": false,
+              "useSystemCA": false
+            }
+          },
+          "tag": "vless"
+        }
+      ],
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "corpus.test",
+            "encryption": "none",
+            "flow": "xtls-rprx-vision",
+            "id": "m11-client",
+            "port": 443,
+            "reverse": {
+              "sniffing": {
+                "destOverride": [
+                  "http",
+                  "tls"
+                ],
+                "enabled": true,
+                "routeOnly": true
+              },
+              "tag": "bridge"
+            }
+          },
+          "streamSettings": {
+            "port": 0,
+            "security": "tls",
+            "tlsSettings": {
+              "allowInsecure": false,
+              "alpn": [
+                "h2"
+              ],
+              "disableSystemRoot": false,
+              "enableSessionResumption": false,
+              "minVersion": "1.3",
+              "rejectUnknownSni": false,
+              "serverName": "corpus.test",
+              "useSystemCA": false
+            }
+          },
+          "tag": "vless"
         }
       ]
     }
@@ -3533,6 +6491,177 @@
     }
   },
   {
+    "file": "vmess-ws-mux.json",
+    "test": {
+      "exit_code": 0,
+      "stdout": "Configuration OK.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "vmess",
+          "settings": {
+            "address": "corpus.test",
+            "experiments": "AuthenticatedLength",
+            "id": "m11-vmess",
+            "multiplex": {
+              "maxInnerConns": 4,
+              "xudpMaxInnerConns": 2,
+              "xudpProxyUDP443": "reject"
+            },
+            "port": 443,
+            "security": "chacha20-poly1305"
+          },
+          "streamSettings": {
+            "network": "ws",
+            "port": 0,
+            "security": "tls",
+            "tlsSettings": {
+              "allowInsecure": false,
+              "alpn": [
+                "http/1.1"
+              ],
+              "disableSystemRoot": false,
+              "enableSessionResumption": false,
+              "rejectUnknownSni": false,
+              "serverName": "corpus.test",
+              "useSystemCA": false
+            },
+            "wsSettings": {
+              "acceptProxyProtocol": false,
+              "heartbeatPeriod": 15,
+              "host": "corpus.test",
+              "path": "/vm?ed=1024"
+            }
+          },
+          "tag": "vmess"
+        }
+      ]
+    }
+  },
+  {
+    "file": "wireguard-peer-users.json",
+    "test": {
+      "exit_code": 0,
+      "stdout": "Configuration OK.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "api": {
+        "listen": "127.0.0.1:10085",
+        "services": [
+          "HandlerService"
+        ],
+        "tag": "control"
+      },
+      "inbounds": [
+        {
+          "listen": "127.0.0.1",
+          "port": 14443,
+          "protocol": "wireguard",
+          "settings": {
+            "address": [
+              "192.0.2.1/32",
+              "2001:db8::1/128"
+            ],
+            "mtu": 1280,
+            "noKernelTun": true,
+            "peers": [
+              {
+                "allowedIPs": [
+                  "192.0.2.2/32",
+                  "2001:db8::2/128"
+                ],
+                "email": "first@corpus.test",
+                "keepAlive": 25,
+                "level": 1,
+                "preSharedKey": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+                "publicKey": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
+              },
+              {
+                "allowedIPs": [
+                  "198.51.100.0/24"
+                ],
+                "email": "second@corpus.test",
+                "level": 2,
+                "publicKey": "3434343434343434343434343434343434343434343434343434343434343434"
+              }
+            ],
+            "reserved": [
+              0,
+              127,
+              255
+            ],
+            "secretKey": "1212121212121212121212121212121212121212121212121212121212121212"
+          },
+          "tag": "wireguard"
+        }
+      ]
+    }
+  },
+  {
+    "file": "wireguard-psk-dns.json",
+    "test": {
+      "exit_code": 0,
+      "stdout": "Configuration OK.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "wireguard",
+          "settings": {
+            "address": [
+              "192.0.2.1/32",
+              "2001:db8::1/128"
+            ],
+            "mtu": 1280,
+            "noKernelTun": true,
+            "peers": [
+              {
+                "allowedIPs": [
+                  "192.0.2.2/32",
+                  "2001:db8::2/128"
+                ],
+                "endpoint": "[2001:db8::2]:51820",
+                "keepAlive": 25,
+                "preSharedKey": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+                "publicKey": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
+              }
+            ],
+            "remoteDNS": [
+              "192.0.2.2",
+              "2001:db8::2"
+            ],
+            "reserved": [
+              0,
+              127,
+              255
+            ],
+            "secretKey": "1212121212121212121212121212121212121212121212121212121212121212"
+          },
+          "tag": "wireguard"
+        }
+      ]
+    }
+  },
+  {
     "file": "wireguard-server.json",
     "test": {
       "exit_code": 0,
@@ -3618,6 +6747,95 @@
     }
   },
   {
+    "file": "xdrive-google-h3.json",
+    "test": {
+      "exit_code": 0,
+      "stdout": "Configuration OK.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "corpus.test",
+            "encryption": "mlkem768x25519plus.native.1rtt.hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+            "id": "m11-client",
+            "port": 443,
+            "reverse": {
+              "tag": "drive-reverse"
+            }
+          },
+          "streamSettings": {
+            "finalmask": {
+              "quicParams": {
+                "brutalDisableLossCompensation": false,
+                "congestion": "reno",
+                "debug": false,
+                "disableChromeParrot": false,
+                "disableGSO": false,
+                "disablePathMTUDiscovery": false,
+                "disableStatelessReset": false,
+                "initConnectionReceiveWindow": 0,
+                "initStreamReceiveWindow": 0,
+                "keepAlivePeriod": 0,
+                "maxConnectionReceiveWindow": 0,
+                "maxIdleTimeout": 0,
+                "maxIncomingStreams": 0,
+                "maxStreamReceiveWindow": 0
+              }
+            },
+            "network": "xdrive",
+            "port": 0,
+            "security": "tls",
+            "tlsSettings": {
+              "allowInsecure": false,
+              "alpn": [
+                "h3"
+              ],
+              "disableSystemRoot": false,
+              "enableSessionResumption": false,
+              "rejectUnknownSni": false,
+              "serverName": "corpus.test",
+              "useSystemCA": false
+            },
+            "xdriveSettings": {
+              "concurrency": 3,
+              "eagerWindowMs": 0,
+              "flushIntervalMs": 0,
+              "holeTimeoutMs": 0,
+              "maxPollIntervalMs": 0,
+              "pollIntervalMs": 0,
+              "remoteFolder": "m11",
+              "secrets": [
+                "fixture-id",
+                "fixture-secret",
+                "fixture-refresh"
+              ],
+              "segmentBytes": 262144,
+              "service": "google-drive",
+              "sessionTtlSeconds": 0,
+              "xmux": {
+                "cMaxReuseTimes": 0,
+                "hKeepAlivePeriod": 0,
+                "hMaxRequestTimes": 0,
+                "hMaxReusableSecs": 0,
+                "maxConcurrency": 4,
+                "maxConnections": 0
+              }
+            }
+          },
+          "tag": "vless"
+        }
+      ]
+    }
+  },
+  {
     "file": "xdrive-s3.json",
     "test": {
       "exit_code": 0,
@@ -3679,6 +6897,87 @@
     }
   },
   {
+    "file": "xdrive-template-h2.json",
+    "test": {
+      "exit_code": 0,
+      "stdout": "Configuration OK.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "192.0.2.10",
+            "encryption": "mlkem768x25519plus.native.1rtt.hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+            "id": "m11-client",
+            "port": 443
+          },
+          "streamSettings": {
+            "network": "xdrive",
+            "port": 0,
+            "security": "tls",
+            "tlsSettings": {
+              "allowInsecure": false,
+              "alpn": [
+                "h2"
+              ],
+              "disableSystemRoot": false,
+              "enableSessionResumption": false,
+              "rejectUnknownSni": false,
+              "serverName": "corpus.test",
+              "useSystemCA": false
+            },
+            "xdriveSettings": {
+              "concurrency": 2,
+              "eagerWindowMs": 100,
+              "flushIntervalMs": 40,
+              "holeTimeoutMs": 4000,
+              "maxPollIntervalMs": 400,
+              "pollIntervalMs": 50,
+              "remoteFolder": "m11",
+              "segmentBytes": 65536,
+              "service": "template",
+              "sessionTtlSeconds": 60,
+              "template": {
+                "delete": {
+                  "method": "DELETE",
+                  "url": "https://objects.test/files/{name}"
+                },
+                "flatten": true,
+                "get": {
+                  "url": "https://objects.test/files/{name}"
+                },
+                "list": {
+                  "namesRegex": "\"key\":\"([^\"]+)\"",
+                  "url": "https://objects.test/list/{prefix}"
+                },
+                "put": {
+                  "method": "PUT",
+                  "url": "https://objects.test/files/{name}"
+                }
+              },
+              "xmux": {
+                "cMaxReuseTimes": "4-8",
+                "hKeepAlivePeriod": 0,
+                "hMaxRequestTimes": 0,
+                "hMaxReusableSecs": 0,
+                "maxConcurrency": 0,
+                "maxConnections": 2
+              }
+            }
+          },
+          "tag": "vless"
+        }
+      ]
+    }
+  },
+  {
     "file": "xdrive.json",
     "test": {
       "exit_code": 0,
@@ -3728,6 +7027,249 @@
             }
           },
           "tag": "drive"
+        }
+      ]
+    }
+  },
+  {
+    "file": "xhttp-extra-headers.json",
+    "test": {
+      "exit_code": 0,
+      "stdout": "Configuration OK.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "corpus.test",
+            "encryption": "none",
+            "id": "m11-client",
+            "port": 443
+          },
+          "streamSettings": {
+            "network": "xhttp",
+            "port": 0,
+            "security": "tls",
+            "tlsSettings": {
+              "allowInsecure": false,
+              "alpn": [
+                "h2"
+              ],
+              "disableSystemRoot": false,
+              "enableSessionResumption": false,
+              "rejectUnknownSni": false,
+              "serverName": "corpus.test",
+              "useSystemCA": false
+            },
+            "xhttpSettings": {
+              "extra": {
+                "h2Params": {
+                  "MaxReceiveBufferPerConnection": 1048576
+                },
+                "scMaxBufferedPosts": 12,
+                "sessionIDLength": "10-14",
+                "sessionIDTable": "Base62",
+                "uplinkChunkSize": "512-768",
+                "uplinkDataPlacement": "header",
+                "xPaddingHeader": "X-Size",
+                "xPaddingPlacement": "header",
+                "xmux": {
+                  "cMaxReuseTimes": 32,
+                  "hKeepAlivePeriod": 20,
+                  "maxConnections": 2
+                }
+              },
+              "mode": "packet-up",
+              "noGRPCHeader": false,
+              "noSSEHeader": false,
+              "path": "/post",
+              "scMaxBufferedPosts": 0,
+              "scMaxEachPostBytes": 0,
+              "scMinPostsIntervalMs": 0,
+              "scStreamUpServerSecs": 0,
+              "serverMaxHeaderBytes": 0,
+              "sessionIDLength": 0,
+              "uplinkChunkSize": 0,
+              "xPaddingBytes": 0,
+              "xPaddingObfsMode": false,
+              "xmux": {
+                "cMaxReuseTimes": 0,
+                "hKeepAlivePeriod": 0,
+                "hMaxRequestTimes": 0,
+                "hMaxReusableSecs": 0,
+                "maxConcurrency": 0,
+                "maxConnections": 0
+              }
+            }
+          },
+          "tag": "vless"
+        }
+      ]
+    }
+  },
+  {
+    "file": "xhttp-h3-download-h2.json",
+    "test": {
+      "exit_code": 0,
+      "stdout": "Configuration OK.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "corpus.test",
+            "encryption": "none",
+            "id": "m11-client",
+            "port": 443
+          },
+          "streamSettings": {
+            "finalmask": {
+              "quicParams": {
+                "bbrProfile": "conservative",
+                "brutalDisableLossCompensation": false,
+                "congestion": "bbr",
+                "debug": false,
+                "disableChromeParrot": false,
+                "disableGSO": true,
+                "disablePathMTUDiscovery": false,
+                "disableStatelessReset": false,
+                "initConnectionReceiveWindow": 0,
+                "initStreamReceiveWindow": 0,
+                "keepAlivePeriod": 0,
+                "maxConnectionReceiveWindow": 0,
+                "maxIdleTimeout": 0,
+                "maxIncomingStreams": 0,
+                "maxStreamReceiveWindow": 0
+              }
+            },
+            "network": "xhttp",
+            "port": 0,
+            "security": "tls",
+            "sockopt": {
+              "acceptProxyProtocol": false,
+              "mark": 0,
+              "penetrate": false,
+              "tcpKeepAliveIdle": 90,
+              "tcpKeepAliveInterval": 0,
+              "tcpMaxSeg": 0,
+              "tcpMptcp": false,
+              "tcpUserTimeout": 0,
+              "tcpWindowClamp": 0,
+              "v6only": false
+            },
+            "tlsSettings": {
+              "allowInsecure": false,
+              "alpn": [
+                "h3"
+              ],
+              "disableSystemRoot": false,
+              "enableSessionResumption": false,
+              "rejectUnknownSni": false,
+              "serverName": "corpus.test",
+              "useSystemCA": false
+            },
+            "xhttpSettings": {
+              "downloadSettings": {
+                "address": "down.test",
+                "network": "xhttp",
+                "port": 8443,
+                "security": "tls",
+                "sockopt": {
+                  "acceptProxyProtocol": false,
+                  "mark": 0,
+                  "penetrate": true,
+                  "tcpKeepAliveIdle": 0,
+                  "tcpKeepAliveInterval": 0,
+                  "tcpMaxSeg": 0,
+                  "tcpMptcp": false,
+                  "tcpUserTimeout": 0,
+                  "tcpWindowClamp": 0,
+                  "v6only": false
+                },
+                "tlsSettings": {
+                  "allowInsecure": false,
+                  "alpn": [
+                    "h2"
+                  ],
+                  "disableSystemRoot": false,
+                  "enableSessionResumption": false,
+                  "rejectUnknownSni": false,
+                  "serverName": "down.test",
+                  "useSystemCA": false
+                },
+                "xhttpSettings": {
+                  "h2Params": {
+                    "MaxReadFrameSize": 32768,
+                    "MaxReceiveBufferPerStream": 131072,
+                    "SendPingTimeout": 30000000000
+                  },
+                  "host": "down.test",
+                  "mode": "stream-one",
+                  "noGRPCHeader": false,
+                  "noSSEHeader": false,
+                  "path": "/get",
+                  "scMaxBufferedPosts": 0,
+                  "scMaxEachPostBytes": 0,
+                  "scMinPostsIntervalMs": 0,
+                  "scStreamUpServerSecs": 0,
+                  "serverMaxHeaderBytes": 0,
+                  "sessionIDLength": 0,
+                  "uplinkChunkSize": 0,
+                  "xPaddingBytes": 0,
+                  "xPaddingObfsMode": false,
+                  "xmux": {
+                    "cMaxReuseTimes": 0,
+                    "hKeepAlivePeriod": 0,
+                    "hMaxRequestTimes": 0,
+                    "hMaxReusableSecs": 0,
+                    "maxConcurrency": 0,
+                    "maxConnections": 2
+                  }
+                }
+              },
+              "mode": "packet-up",
+              "noGRPCHeader": false,
+              "noSSEHeader": false,
+              "path": "/put",
+              "scMaxBufferedPosts": 0,
+              "scMaxEachPostBytes": 0,
+              "scMinPostsIntervalMs": 0,
+              "scStreamUpServerSecs": 0,
+              "seqPlacement": "query",
+              "serverMaxHeaderBytes": 0,
+              "sessionIDKey": "X-Corpus",
+              "sessionIDLength": 0,
+              "sessionIDPlacement": "header",
+              "uplinkChunkSize": 0,
+              "xPaddingBytes": "32-96",
+              "xPaddingMethod": "tokenish",
+              "xPaddingObfsMode": false,
+              "xPaddingPlacement": "cookie",
+              "xmux": {
+                "cMaxReuseTimes": 0,
+                "hKeepAlivePeriod": 0,
+                "hMaxRequestTimes": "200-300",
+                "hMaxReusableSecs": 0,
+                "maxConcurrency": "2-5",
+                "maxConnections": 0
+              }
+            }
+          },
+          "tag": "vless"
         }
       ]
     }

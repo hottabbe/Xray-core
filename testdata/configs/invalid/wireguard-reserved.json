@@ -1,0 +1,12 @@
+{
+  "outbounds": [
+    {
+      "tag": "wireguard",
+      "protocol": "wireguard",
+      "settings": {
+        "secretKey": "1212121212121212121212121212121212121212121212121212121212121212",
+        "reserved": [1, 2]
+      }
+    }
+  ]
+}

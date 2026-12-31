@@ -1,5 +1,9 @@
 use serde::Deserialize;
 use xrustcore_net::{Address, AddressError, Destination, Network, Port};
+use xrustcore_proxy::hysteria::udp::UdpMessage;
+use xrustcore_proxy::vless::vision::{
+    OsRandom, PaddingCommand, TestSeed, TrafficState, UnpadEvent, xtls_padding, xtls_unpadding,
+};
 use xrustcore_proxy::vless::{
     Addons, MAX_UDP_PAYLOAD, RequestCommand, RequestHeader, ResponseHeader, Uuid, VLESS_VERSION,
     VlessError, XRV_FLOW, decode_request_header, decode_response_header, decode_udp_packet,
@@ -7,11 +11,13 @@ use xrustcore_proxy::vless::{
 };
 
 #[derive(Deserialize)]
-struct Vector {
+struct Vector<T> {
     name: String,
-    input: Input,
+    input: T,
     hex: String,
 }
+
+const VECTORS: &str = include_str!("../../../../testdata/golden/wire/vectors.json");
 
 #[derive(Deserialize)]
 struct Input {
@@ -21,6 +27,8 @@ struct Input {
     flow: Option<String>,
     destination: Option<String>,
     payloads_hex: Option<Vec<String>>,
+    payload_hex: Option<String>,
+    testseed: Option<[u32; 4]>,
 }
 
 fn hex_bytes(text: &str) -> Vec<u8> {
@@ -53,14 +61,11 @@ fn decode_udp_stream(input: &[u8]) -> Result<Vec<Vec<u8>>, VlessError> {
 
 #[test]
 fn golden_vless_vectors_match_go_oracle() {
-    let vectors: Vec<Vector> = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../testdata/golden/wire/vectors.json"
-    )))
-    .unwrap();
+    let vectors: Vec<Vector<Input>> = serde_json::from_str(VECTORS).unwrap();
     let mut requests = 0;
     let mut responses = 0;
     let mut udp = 0;
+    let mut vision = 0;
 
     for vector in vectors {
         if !vector.name.starts_with("vless/") {
@@ -157,6 +162,9 @@ fn golden_vless_vectors_match_go_oracle() {
                     vector.name
                 );
             }
+        } else if vector.name.starts_with("vless/vision/") {
+            vision += 1;
+            check_vision(input, &expected);
         } else if vector.name.starts_with("vless/udp/") {
             udp += 1;
             let payloads: Vec<Vec<u8>> = input
@@ -209,9 +217,103 @@ fn golden_vless_vectors_match_go_oracle() {
         }
     }
 
-    assert_eq!(requests, 4);
+    assert_eq!(requests, 7);
     assert_eq!(responses, 1);
     assert_eq!(udp, 1);
+    assert_eq!(vision, 2);
+}
+
+fn check_vision(input: Input, expected: &[u8]) {
+    let uuid = Uuid::parse(input.uuid.as_deref().unwrap())
+        .unwrap()
+        .into_bytes();
+    let command = PaddingCommand::try_from(input.command.unwrap()).unwrap();
+    let seed = TestSeed::new(input.testseed.unwrap());
+    let content = hex_bytes(input.payload_hex.as_deref().unwrap());
+    let mut slot = Some(uuid);
+    let mut wire = xtls_padding(
+        &[],
+        PaddingCommand::Continue,
+        Some(&mut slot),
+        true,
+        &seed,
+        &mut OsRandom,
+    )
+    .unwrap();
+    assert!(slot.is_none());
+    wire.extend(
+        xtls_padding(
+            &content,
+            command,
+            Some(&mut slot),
+            false,
+            &seed,
+            &mut OsRandom,
+        )
+        .unwrap(),
+    );
+    assert_eq!(wire, expected);
+
+    // Both transitions must preserve a raw tail coalesced with the last block.
+    let mut state = TrafficState::new(uuid);
+    let decoded = xtls_unpadding(&mut state, &[expected, b"tail"].concat(), true);
+    let event = match command {
+        PaddingCommand::End => UnpadEvent::End,
+        PaddingCommand::Direct => UnpadEvent::SwitchToDirect,
+        PaddingCommand::Continue => panic!("missing terminal command"),
+    };
+    assert_eq!(decoded.events, [UnpadEvent::Continue, event]);
+    assert_eq!(decoded.content, [content.as_slice(), b"tail"].concat());
+}
+
+#[test]
+fn golden_hysteria_datagrams_match_go_oracle() {
+    #[derive(Deserialize)]
+    struct Datagram {
+        session_id: u32,
+        packet_id: u16,
+        frag_id: u8,
+        frag_count: u8,
+        addr: String,
+        payload_hex: String,
+    }
+
+    let vectors: Vec<Vector<serde_json::Value>> = serde_json::from_str(VECTORS).unwrap();
+    let mut count = 0;
+    for vector in vectors
+        .iter()
+        .filter(|v| v.name.starts_with("hysteria/udp/"))
+    {
+        count += 1;
+        let input = Datagram::deserialize(&vector.input).unwrap();
+        let data = hex_bytes(&input.payload_hex);
+        let message = UdpMessage {
+            session_id: input.session_id,
+            packet_id: input.packet_id,
+            frag_id: input.frag_id,
+            frag_count: input.frag_count,
+            addr: &input.addr,
+            data: &data,
+        };
+        let expected = hex_bytes(&vector.hex);
+        let mut wire = Vec::new();
+        message.encode(&mut wire).unwrap();
+        assert_eq!(wire, expected, "encode {}", vector.name);
+        assert_eq!(
+            UdpMessage::decode(&expected).unwrap(),
+            message,
+            "decode {}",
+            vector.name
+        );
+        for end in 0..=expected.len() - data.len() {
+            assert!(
+                UdpMessage::decode(&expected[..end]).is_err(),
+                "{} prefix {end}",
+                vector.name
+            );
+        }
+    }
+    assert_eq!(count, 3);
 }
 
 #[test]

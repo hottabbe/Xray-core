@@ -706,6 +706,73 @@ fn reality_build_rejects_bad_keys_ids_versions_and_carriers() {
 }
 
 #[test]
+fn warp_address_preserves_nil_vs_empty_before_build_validation() {
+    let mut raw = fixture("invalid/masque-warp-user.json");
+    for (value, expected) in [
+        (Value::Null, json!({})),
+        (json!([]), json!({"address": []})),
+    ] {
+        raw.as_json_mut().unwrap()["outbounds"][0]["streamSettings"]["masqueSettings"]["warp"]["address"] =
+            value;
+        let dump = dump_config(&raw).unwrap();
+        assert_eq!(
+            dump["outbounds"][0]["streamSettings"]["masqueSettings"]["warp"],
+            expected
+        );
+        assert!(build_config(&raw).is_err());
+    }
+}
+
+#[test]
+fn reality_reports_the_first_invalid_client_field() {
+    let mut raw = fixture("invalid/reality-client-names.json");
+    let settings =
+        &mut raw.as_json_mut().unwrap()["outbounds"][0]["streamSettings"]["realitySettings"];
+    settings["shortIds"] = json!(["ab"]);
+    settings["publicKey"] = json!("");
+    for (key, value, reason) in [
+        (
+            "serverNames",
+            json!(["entry.test"]),
+            r#"please use "serverName" instead"#,
+        ),
+        ("serverNames", json!([]), r#"empty "password""#),
+        (
+            "publicKey",
+            json!("A".repeat(43)),
+            r#"please use "shortId" instead"#,
+        ),
+    ] {
+        raw.as_json_mut().unwrap()["outbounds"][0]["streamSettings"]["realitySettings"][key] =
+            value;
+        let error = build_config(&raw).unwrap_err().to_string();
+        assert!(error.ends_with(reason), "{error}");
+    }
+}
+
+#[test]
+fn brutal_bandwidth_limits_are_in_bytes_per_second() {
+    let mut raw = fixture("invalid/hysteria-down-limit.json");
+    let quic = &mut raw.as_json_mut().unwrap()["outbounds"][0]["streamSettings"]["finalmask"]["quicParams"];
+    quic["brutalDown"] = json!("524288 bps");
+    quic["brutalUp"] = json!("524280 bps");
+    let error = build_config(&raw).unwrap_err().to_string();
+    assert!(
+        error.ends_with("BrutalUp must be at least 65536 bytes per second"),
+        "{error}"
+    );
+    raw.as_json_mut().unwrap()["outbounds"][0]["streamSettings"]["finalmask"]["quicParams"]["brutalUp"] =
+        json!("524288 bps");
+    let cfg = build_config(&raw).unwrap();
+    let quic = sender(&cfg, 0)
+        .stream_settings
+        .unwrap()
+        .quic_params
+        .unwrap();
+    assert_eq!((quic.brutal_up, quic.brutal_down), (65536, 65536));
+}
+
+#[test]
 fn xdrive_requires_encrypted_vless_and_auto_enables_multiplex() {
     let mut raw = fixture("xdrive.json");
     raw.as_json_mut().unwrap()["outbounds"][0]["settings"]["multiplex"] = Value::Null;
@@ -717,12 +784,16 @@ fn xdrive_requires_encrypted_vless_and_auto_enables_multiplex() {
         account.encryption,
         "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
     );
+    raw.as_json_mut().unwrap()["outbounds"][0]["settings"]["reverse"] = json!({"tag":"bridge"});
+    let config = build_config(&raw).unwrap();
+    let proxy: vless::outbound::Config = unpack(&config.outbound[0].proxy_settings);
+    assert!(proxy.multiplex.is_none());
     raw.as_json_mut().unwrap()["outbounds"][0]["settings"]["encryption"] = json!("none");
+    let error = build_config(&raw).unwrap_err().to_string();
+    assert!(error.contains("needs VLESS"), "{error}");
     assert!(
-        build_config(&raw)
-            .unwrap_err()
-            .to_string()
-            .contains("needs VLESS")
+        !error.contains("failed to build outbound handler"),
+        "{error}"
     );
 }
 

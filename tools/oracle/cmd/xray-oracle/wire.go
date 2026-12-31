@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"fmt"
+	"strings"
 
 	xbase64 "github.com/xtls/xray-core/common/base64"
 	"github.com/xtls/xray-core/common/buf"
@@ -12,6 +14,8 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/uuid"
 	"github.com/xtls/xray-core/common/xudp"
+	"github.com/xtls/xray-core/proxy"
+	"github.com/xtls/xray-core/proxy/hysteria"
 	"github.com/xtls/xray-core/proxy/vless"
 	vlessenc "github.com/xtls/xray-core/proxy/vless/encoding"
 	"github.com/xtls/xray-core/proxy/vless/multiplex"
@@ -29,6 +33,7 @@ func wireVectors() ([]vector, error) {
 	var vectors []vector
 	for _, generate := range []func() ([]vector, error){
 		addressVectors, vlessVectors, muxVectors, utilityVectors, vmessChunkVectors,
+		visionVectors, hysteriaVectors,
 	} {
 		batch, err := generate()
 		if err != nil {
@@ -85,8 +90,9 @@ func addressVectors() ([]vector, error) {
 	return vectors, nil
 }
 
+const userID = "7ac4c931-134f-4380-930d-e3b003600b29"
+
 func vlessVectors() ([]vector, error) {
-	const userID = "7ac4c931-134f-4380-930d-e3b003600b29"
 	id, err := uuid.ParseString(userID)
 	if err != nil {
 		return nil, err
@@ -103,6 +109,9 @@ func vlessVectors() ([]vector, error) {
 		{"udp-ipv4", protocol.RequestCommandUDP, net.UDPDestination(net.ParseAddress("192.0.2.53"), 53), ""},
 		{"tcp-ipv6", protocol.RequestCommandTCP, net.TCPDestination(net.ParseAddress("2001:db8::1"), 8443), ""},
 		{"mux", protocol.RequestCommandMux, net.Destination{}, ""},
+		{"mux-vision", protocol.RequestCommandMux, net.Destination{}, vless.XRV},
+		{"reverse", protocol.RequestCommandRvs, net.Destination{}, ""},
+		{"reverse-vision", protocol.RequestCommandRvs, net.Destination{}, vless.XRV},
 	} {
 		header := &protocol.RequestHeader{
 			Version: vlessenc.Version, User: user, Command: request.command,
@@ -137,6 +146,77 @@ func vlessVectors() ([]vector, error) {
 		Name: "vless/udp/two-packets", Input: map[string]any{"payloads_hex": []string{hex.EncodeToString(packets[0]), hex.EncodeToString(packets[1])}},
 		Hex: hex.EncodeToString(encoded.Bytes()),
 	})
+	return vectors, nil
+}
+
+func visionVectors() ([]vector, error) {
+	id, err := uuid.ParseString(userID)
+	if err != nil {
+		return nil, err
+	}
+	// Both random ranges are [0,1). Exercise long and short padding without
+	// replacing the RNG. Only the first block carries the UUID.
+	seed := []uint32{16, 1, 16, 1}
+	var vectors []vector
+	for _, item := range []struct {
+		name    string
+		command byte
+		payload []byte
+	}{
+		{"end", proxy.CommandPaddingEnd, []byte("oracle")},
+		{"direct", proxy.CommandPaddingDirect, []byte{0x17, 3, 3, 0, 2, 0xab, 0xcd}},
+	} {
+		user := id.Bytes()
+		first := proxy.XtlsPadding(nil, proxy.CommandPaddingContinue, &user, true, context.Background(), seed)
+		last := proxy.XtlsPadding(buf.FromBytes(item.payload), item.command, &user, false, context.Background(), seed)
+		wire := hex.EncodeToString(first.Bytes()) + hex.EncodeToString(last.Bytes())
+		first.Release()
+		last.Release()
+		vectors = append(vectors, vector{
+			Name: "vless/vision/continue-" + item.name,
+			Input: map[string]any{
+				"uuid": userID, "testseed": seed, "command": item.command, "payload_hex": hex.EncodeToString(item.payload),
+			},
+			Hex: wire,
+		})
+	}
+	return vectors, nil
+}
+
+func hysteriaVectors() ([]vector, error) {
+	// Serialize leaves the first four bytes for the transport to fill in.
+	// Use a fresh zeroed slice and session 0 (proxy-level datagrams).
+	var vectors []vector
+	for _, item := range []struct {
+		name string
+		msg  hysteria.UDPMessage
+	}{
+		{"ipv6", hysteria.UDPMessage{Addr: "[2001:db8::1]:53", FragCount: 1, Data: []byte{0, 0xff}}},
+		{"addr-64", hysteria.UDPMessage{Addr: strings.Repeat("a", 55) + ".test:443", FragCount: 1, Data: []byte("quic")}},
+		{"last-fragment", hysteria.UDPMessage{Addr: "192.0.2.1:123", PacketID: 0xabcd, FragID: 2, FragCount: 3, Data: []byte("tail")}},
+	} {
+		m := item.msg
+		wire := make([]byte, m.Size())
+		if m.Serialize(wire) != len(wire) {
+			return nil, fmt.Errorf("Hysteria %s: unexpected datagram size", item.name)
+		}
+		got, err := hysteria.ParseUDPMessage(wire)
+		if err != nil {
+			return nil, err
+		}
+		if got.SessionID != m.SessionID || got.PacketID != m.PacketID || got.FragID != m.FragID ||
+			got.FragCount != m.FragCount || got.Addr != m.Addr || !bytes.Equal(got.Data, m.Data) {
+			return nil, fmt.Errorf("Hysteria %s: round trip failed", item.name)
+		}
+		vectors = append(vectors, vector{
+			Name: "hysteria/udp/" + item.name,
+			Input: map[string]any{
+				"session_id": m.SessionID, "packet_id": m.PacketID, "frag_id": m.FragID, "frag_count": m.FragCount,
+				"addr": m.Addr, "payload_hex": hex.EncodeToString(m.Data),
+			},
+			Hex: hex.EncodeToString(wire),
+		})
+	}
 	return vectors, nil
 }
 

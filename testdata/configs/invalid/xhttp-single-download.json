@@ -1,0 +1,36 @@
+{
+  "outbounds": [
+    {
+      "tag": "vless",
+      "protocol": "vless",
+      "settings": {"address": "corpus.test", "port": 443, "id": "m11-client", "encryption": "none"},
+      "streamSettings": {
+        "network": "xhttp",
+        "xhttpSettings": {
+          "mode": "stream-one",
+          "downloadSettings": {
+            "network": "xhttp",
+            "xhttpSettings": {
+              "path": "/get",
+              "mode": "stream-one",
+              "host": "down.test",
+              "h2Params": {
+                "MaxReadFrameSize": 32768,
+                "MaxReceiveBufferPerStream": 131072,
+                "SendPingTimeout": 30000000000
+              },
+              "xmux": {"maxConnections": 2}
+            },
+            "security": "tls",
+            "tlsSettings": {"serverName": "down.test", "alpn": ["h2"]},
+            "address": "down.test",
+            "port": 8443,
+            "sockopt": {"penetrate": true}
+          }
+        },
+        "security": "tls",
+        "tlsSettings": {"serverName": "corpus.test", "alpn": ["h2"]}
+      }
+    }
+  ]
+}

@@ -123,6 +123,36 @@
     "hex": "007ac4c931134f4380930de3b003600b290003"
   },
   {
+    "name": "vless/request/mux-vision",
+    "input": {
+      "command": 3,
+      "flow": "xtls-rprx-vision",
+      "uuid": "7ac4c931-134f-4380-930d-e3b003600b29",
+      "version": 0
+    },
+    "hex": "007ac4c931134f4380930de3b003600b29120a1078746c732d727072782d766973696f6e03"
+  },
+  {
+    "name": "vless/request/reverse",
+    "input": {
+      "command": 4,
+      "flow": "",
+      "uuid": "7ac4c931-134f-4380-930d-e3b003600b29",
+      "version": 0
+    },
+    "hex": "007ac4c931134f4380930de3b003600b290004"
+  },
+  {
+    "name": "vless/request/reverse-vision",
+    "input": {
+      "command": 4,
+      "flow": "xtls-rprx-vision",
+      "uuid": "7ac4c931-134f-4380-930d-e3b003600b29",
+      "version": 0
+    },
+    "hex": "007ac4c931134f4380930de3b003600b29120a1078746c732d727072782d766973696f6e04"
+  },
+  {
     "name": "vless/response/no-addons",
     "input": {
       "flow": "",
@@ -317,5 +347,71 @@
       ]
     },
     "hex": "98481947da85e670"
+  },
+  {
+    "name": "vless/vision/continue-end",
+    "input": {
+      "command": 1,
+      "payload_hex": "6f7261636c65",
+      "testseed": [
+        16,
+        1,
+        16,
+        1
+      ],
+      "uuid": "7ac4c931-134f-4380-930d-e3b003600b29"
+    },
+    "hex": "7ac4c931134f4380930de3b003600b2900000000100000000000000000000000000000000001000600006f7261636c65"
+  },
+  {
+    "name": "vless/vision/continue-direct",
+    "input": {
+      "command": 2,
+      "payload_hex": "1703030002abcd",
+      "testseed": [
+        16,
+        1,
+        16,
+        1
+      ],
+      "uuid": "7ac4c931-134f-4380-930d-e3b003600b29"
+    },
+    "hex": "7ac4c931134f4380930de3b003600b2900000000100000000000000000000000000000000002000700001703030002abcd"
+  },
+  {
+    "name": "hysteria/udp/ipv6",
+    "input": {
+      "addr": "[2001:db8::1]:53",
+      "frag_count": 1,
+      "frag_id": 0,
+      "packet_id": 0,
+      "payload_hex": "00ff",
+      "session_id": 0
+    },
+    "hex": "0000000000000001105b323030313a6462383a3a315d3a353300ff"
+  },
+  {
+    "name": "hysteria/udp/addr-64",
+    "input": {
+      "addr": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.test:443",
+      "frag_count": 1,
+      "frag_id": 0,
+      "packet_id": 0,
+      "payload_hex": "71756963",
+      "session_id": 0
+    },
+    "hex": "00000000000000014040616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161612e746573743a34343371756963"
+  },
+  {
+    "name": "hysteria/udp/last-fragment",
+    "input": {
+      "addr": "192.0.2.1:123",
+      "frag_count": 3,
+      "frag_id": 2,
+      "packet_id": 43981,
+      "payload_hex": "7461696c",
+      "session_id": 0
+    },
+    "hex": "00000000abcd02030d3139322e302e322e313a3132337461696c"
   }
 ]

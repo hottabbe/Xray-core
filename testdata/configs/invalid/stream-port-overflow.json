@@ -1,0 +1,10 @@
+{
+  "outbounds": [
+    {
+      "tag": "freedom",
+      "protocol": "freedom",
+      "settings": {},
+      "streamSettings": {"address": "127.0.0.1", "port": 65536}
+    }
+  ]
+}

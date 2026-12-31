@@ -1,0 +1,23 @@
+{
+  "outbounds": [
+    {
+      "tag": "masque",
+      "protocol": "masque",
+      "settings": {"address": "corpus.test", "port": 443, "remoteDNS": ["192.0.2.53"]},
+      "streamSettings": {
+        "security": "tls",
+        "tlsSettings": {"serverName": "corpus.test", "alpn": ["h3"]},
+        "network": "masque",
+        "masqueSettings": {
+          "host": "corpus.test",
+          "warp": {
+            "privateKey": "MHcCAQEEIAEjRWeJq83vASNFZ4mrze8BI0VniavN7wEjRWeJq83voAoGCCqGSM49AwEHoUQDQgAE2M0S6lxn8vigDBEkiT7c+mdUxNbO3mvhO98ilcgQqX+lqJ0tKjYMDKmk1sfJ7Uso0+GZ1mJ/LmltaJwxClsPSA==",
+            "publicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE2M0S6lxn8vigDBEkiT7c+mdUxNbO3mvhO98ilcgQqX+lqJ0tKjYMDKmk1sfJ7Uso0+GZ1mJ/LmltaJwxClsPSA==",
+            "address": ["192.0.2.2/32", "2001:db8::2/128"]
+          },
+          "xmux": {"maxConnections": 2, "cMaxReuseTimes": "5-8", "hMaxReusableSecs": "300-600"}
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "inbounds": [
+    {
+      "tag": "vless",
+      "protocol": "vless",
+      "settings": {
+        "decryption": "mlkem768x25519plus.native.60s.dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo",
+        "fallbacks": [{"dest": 8080}]
+      },
+      "listen": "127.0.0.1",
+      "port": 14443
+    }
+  ]
+}

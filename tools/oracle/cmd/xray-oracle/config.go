@@ -91,42 +91,67 @@ func (e *unexpectedConfig) Error() string {
 func captureConfigs(root string, corpus []configCase, binary string) ([]configGolden, error) {
 	configs := make([]configGolden, 0, len(corpus))
 	for _, entry := range corpus {
-		test, err := runConfig(root, binary, entry.File, "-test", "-config")
+		golden, err := captureReference(root, binary, entry, "-config")
 		if err != nil {
 			return nil, err
-		}
-		if err := checkReferenceTest(entry, test); err != nil {
-			return nil, err
-		}
-
-		dump, err := runConfig(root, binary, entry.File, "-dump", "-config")
-		if err != nil {
-			return nil, err
-		}
-		golden := configGolden{File: entry.File, Test: test, Dump: dump}
-		switch dump.ExitCode {
-		case 0:
-			decoder := json.NewDecoder(strings.NewReader(dump.Stdout))
-			decoder.UseNumber()
-			var object map[string]any
-			if err := decoder.Decode(&object); err != nil || object == nil || !json.Valid([]byte(dump.Stdout)) {
-				return nil, fmt.Errorf("%s: -dump produced invalid JSON object: %q", entry.File, dump.Stdout)
-			}
-			golden.MergedJSON, err = json.Marshal(object)
-			if err != nil {
-				return nil, fmt.Errorf("%s: encode merged JSON: %w", entry.File, err)
-			}
-			golden.Dump.Stdout = ""
-		case 23:
-			if dump.Stderr == "" || entry.Expected == "pass" {
-				return nil, fmt.Errorf("%s: unexpected -dump failure: %+v", entry.File, dump)
-			}
-		default:
-			return nil, fmt.Errorf("%s: unsupported -dump result: %+v", entry.File, dump)
 		}
 		configs = append(configs, golden)
 	}
 	return configs, nil
+}
+
+func captureCase(root, binary, file, option string) (configGolden, error) {
+	test, err := runConfig(root, binary, file, "-test", option)
+	if err != nil {
+		return configGolden{}, err
+	}
+	dump, err := runConfig(root, binary, file, "-dump", option)
+	if err != nil {
+		return configGolden{}, err
+	}
+	result := configGolden{File: file, Test: test, Dump: dump}
+	if dump.ExitCode == 0 {
+		// Keep malformed stdout verbatim so an invalid candidate dump is a
+		// mismatch, even if its exit code and diagnostics match the reference.
+		if data, err := canonicalDump(dump.Stdout); err == nil {
+			result.MergedJSON = data
+			result.Dump.Stdout = ""
+		}
+	}
+	return result, nil
+}
+
+func captureReference(root, binary string, entry configCase, option string) (configGolden, error) {
+	golden, err := captureCase(root, binary, entry.File, option)
+	if err != nil {
+		return golden, err
+	}
+	if err := checkReferenceTest(entry, golden.Test); err != nil {
+		return golden, err
+	}
+	switch dump := golden.Dump; dump.ExitCode {
+	case 0:
+		if golden.MergedJSON == nil {
+			return golden, fmt.Errorf("%s: -dump produced invalid JSON object: %q", entry.File, dump.Stdout)
+		}
+	case 23:
+		if dump.Stderr == "" || entry.Expected == "pass" {
+			return golden, fmt.Errorf("%s: unexpected -dump failure: %+v", entry.File, dump)
+		}
+	default:
+		return golden, fmt.Errorf("%s: unsupported -dump result: %+v", entry.File, dump)
+	}
+	return golden, nil
+}
+
+func canonicalDump(stdout string) (json.RawMessage, error) {
+	decoder := json.NewDecoder(strings.NewReader(stdout))
+	decoder.UseNumber()
+	var object map[string]any
+	if err := decoder.Decode(&object); err != nil || object == nil || !json.Valid([]byte(stdout)) {
+		return nil, errors.New("expected a single JSON object")
+	}
+	return json.Marshal(object)
 }
 
 func checkReferenceTest(entry configCase, result commandResult) error {
@@ -184,6 +209,10 @@ var (
 	optionalLog = regexp.MustCompile(`^(?:\[Info\] infra/conf/serial: Reading config: &\{Name:.* Format:[a-z]+\}|\[Warning\] proxy/wireguard: Using built-in TCP/IP stack|\[Warning\] common/errors: The feature (?:WebSocket transport|gRPC transport|VMess|Trojan|Shadowsocks) \(.* is deprecated, not recommended for using and might be removed\..*)$`)
 )
 
+// This exact HTTPUpgrade deprecation is also emitted asynchronously. Don't
+// discard other warnings about the same transport (notably header errors).
+const upgradeDeprecation = "[Warning] common/errors: The feature HTTPUpgrade transport (with ALPN http/1.1, etc.) is deprecated, not recommended for using and might be removed. Please migrate to XHTTP H2 & H3 as soon as possible."
+
 func normalizeOutput(output, root string) string {
 	output = strings.ReplaceAll(output, "\r\n", "\n")
 	lines := strings.Split(output, "\n")
@@ -193,7 +222,7 @@ func normalizeOutput(output, root string) string {
 	normalized := make([]string, 0, len(lines))
 	for _, line := range lines {
 		line = logTimestamp.ReplaceAllString(line, "")
-		if optionalLog.MatchString(line) {
+		if optionalLog.MatchString(line) || line == upgradeDeprecation {
 			continue
 		}
 		// Relative config arguments are preferred; canonicalize diagnostics that
@@ -214,21 +243,19 @@ func diffCorpus(root string, corpus []configCase, goName, candidateName string) 
 		return reportError(err)
 	}
 	mismatches := 0
+	asText := cmp.Transformer("JSON", func(data json.RawMessage) string { return string(data) })
 	for _, entry := range corpus {
-		want, err := runConfig(root, reference, entry.File, "-test", "-c")
+		want, err := captureReference(root, reference, entry, "-c")
 		if err != nil {
 			return reportError(err)
 		}
-		if err := checkReferenceTest(entry, want); err != nil {
-			return reportError(err)
-		}
-		got, err := runConfig(root, candidate, entry.File, "-test", "-c")
+		got, err := captureCase(root, candidate, entry.File, "-c")
 		if err != nil {
 			return reportError(err)
 		}
-		if want != got {
+		if diff := cmp.Diff(want, got, asText); diff != "" {
 			mismatches++
-			fmt.Printf("%s (%s): mismatch (-Go +candidate)\n%s", entry.File, entry.Format, cmp.Diff(want, got))
+			fmt.Printf("%s (%s): mismatch (-Go +candidate)\n%s", entry.File, entry.Format, diff)
 		}
 	}
 	fmt.Printf("diff: %d configs, %d matches, %d mismatches\n", len(corpus), len(corpus)-mismatches, mismatches)

@@ -1,0 +1,10 @@
+{
+  "outbounds": [
+    {
+      "tag": "vless",
+      "protocol": "vless",
+      "settings": {"address": "corpus.test", "port": 443, "id": "m11-client", "encryption": "none"},
+      "streamSettings": {"security": "reality", "realitySettings": {"dest": "missing.test"}}
+    }
+  ]
+}

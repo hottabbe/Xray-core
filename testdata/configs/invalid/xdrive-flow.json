@@ -1,0 +1,19 @@
+{
+  "outbounds": [
+    {
+      "tag": "vless",
+      "protocol": "vless",
+      "settings": {
+        "address": "corpus.test",
+        "port": 443,
+        "id": "m11-client",
+        "encryption": "mlkem768x25519plus.native.1rtt.hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+        "flow": "xtls-rprx-vision"
+      },
+      "streamSettings": {
+        "network": "xdrive",
+        "xdriveSettings": {"service": "local", "remoteFolder": "fixture"}
+      }
+    }
+  ]
+}

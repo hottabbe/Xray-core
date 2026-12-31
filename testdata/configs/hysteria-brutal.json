@@ -1,0 +1,30 @@
+{
+  "outbounds": [
+    {
+      "tag": "hysteria",
+      "protocol": "hysteria",
+      "settings": {"address": "corpus.test", "port": 443, "version": 2},
+      "streamSettings": {
+        "network": "hysteria",
+        "hysteriaSettings": {"version": 2, "auth": "fixture", "udpIdleTimeout": 90},
+        "security": "tls",
+        "tlsSettings": {"serverName": "corpus.test", "alpn": ["h3"]},
+        "finalmask": {
+          "quicParams": {
+            "congestion": "brutal",
+            "brutalUp": "10 mbps",
+            "brutalDown": "20 mbps",
+            "brutalDisableLossCompensation": true,
+            "disableChromeParrot": true,
+            "disableGSO": true,
+            "disablePathMTUDiscovery": true,
+            "initStreamReceiveWindow": 131072,
+            "maxStreamReceiveWindow": 131072,
+            "initConnectionReceiveWindow": 1048576,
+            "maxConnectionReceiveWindow": 2097152
+          }
+        }
+      }
+    }
+  ]
+}

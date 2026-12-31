@@ -1,0 +1,29 @@
+{
+  "outbounds": [
+    {
+      "tag": "vless",
+      "protocol": "vless",
+      "settings": {"address": "corpus.test", "port": 443, "id": "m11-client", "encryption": "none"},
+      "streamSettings": {
+        "network": "xhttp",
+        "xhttpSettings": {
+          "mode": "packet-up",
+          "path": "/post",
+          "extra": {
+            "sessionIDTable": "Base62",
+            "sessionIDLength": "10-14",
+            "uplinkDataPlacement": "header",
+            "uplinkChunkSize": "512-768",
+            "xPaddingPlacement": "header",
+            "xPaddingHeader": "X-Size",
+            "scMaxBufferedPosts": 12,
+            "h2Params": {"MaxReceiveBufferPerConnection": 1048576},
+            "xmux": {"maxConnections": 2, "cMaxReuseTimes": 32, "hKeepAlivePeriod": 20}
+          }
+        },
+        "security": "tls",
+        "tlsSettings": {"serverName": "corpus.test", "alpn": ["h2"]}
+      }
+    }
+  ]
+}

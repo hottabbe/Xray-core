@@ -1,9 +1,10 @@
-# Корпус совместимости конфигов M0/M1
+# Корпус совместимости конфигов M0/M1/M11
 
-В `manifest.json` перечислены 72 сценария: 45 приняты Go Xray+Hray,
-27 отвергнуты. Формат определяется по расширению. Успешный `-dump`
-сравнивается с golden как JSON; диагностические строки и коды возврата
-проверяются для обоих режимов.
+В `manifest.json` перечислены **132 сценария**. Go Xray+Hray принимает
+72, отвергает 60. У 50 отказов ошибка возникает только при сборке, у 10 —
+уже при декодировании. Поэтому успешных `-dump` **122**. Формат определяется
+по расширению. Оракул сравнивает JSON успешного `-dump`, диагностические
+строки и коды возврата обоих режимов. `expected` относится к `-test`.
 
 | Категория | Что проверяется |
 |---|---|
@@ -12,6 +13,20 @@
 | Hray | Chimera/Route12 resume-only, full-or-resume и tls13-full; `tls13Tunnel`, `chimera-16kb`, тайминги и pipeline, `standard`/`max-chat`/`max-feed`, статические страницы и редирект, URL probe, `hrayNoUdpMux`, `xray.hray.*`, ограничения TLS 1.2-only. |
 | Приложения | log, DNS/FakeDNS, routing с GeoIP/GeoSite/ext/attrs и balancers, policy, stats, API, metrics, observatory/burstObservatory, geodata и version. |
 | Синтаксис и ошибки | JSON/JSONC (три формы комментариев, оба вида хвостовой запятой запрещены), YAML (включая alias и запрет нескольких документов), TOML; неверные типы, протоколы, сеть, security, отсутствующие PEM, конфликты настроек Hray/XHTTP. |
+
+M11 добавляет 60 сценариев (27 pass, 33 fail), в частности:
+
+- REALITY gRPC/Yandex и XHTTP, поля клиента и сервера, TLS 1.3 ECH с
+  парой ключей и явным CA, ограничения ALPN и pins. При `security: reality`
+  присутствие `tlsSettings` допустимо: второй слой TLS не создаётся.
+- VLESS Vision + Encryption/Mux/XUDP и Reverse, legacy reverse/vnext,
+  VMess/WS, Trojan/HTTPUpgrade, SS/SS2022, Hysteria как прокси и транспорт,
+  BBR/Brutal, ChromeParrot, mKCP и FinalMask.
+- DoH/DoQ, Hosts, FakeDNS, TUN system routing/DNS, TProxy/REDIRECT,
+  WireGuard PSK/peers, MASQUE WARP и XMUX, маршрутизация к API.
+- XHTTP H3 с H2 downlink, `extra`, padding, ограничения session ID и
+  placement, XDrive template/Drive и ошибки local/S3, Route12 ticket limits,
+  Breaker и probe URL, дублирующийся скаляр JSON и переполнение `uint16`.
 
 Корпус использует синтетические данные, локальные и зарезервированные адреса,
 домены `.test`. В `fixtures/` лежат:
@@ -27,6 +42,10 @@
   `xray.location.cert` в своём `env`; Go Build читает файлы.
 - `chimera-site/` — две синтетические HTML-страницы для настроек статики.
 
+`tls-ech-static.json` использует общедоступный тестовый вектор X25519
+RFC 7748 из `vless-reality.json`; WARP в `masque-warp-xmux.json` —
+та же синтетическая пара P-256, что в `xrustcore-config/tests/masque.rs`.
+
 Запускайте команды из корня репозитория. Оракул автоматически задаёт
 `XRAY_LOCATION_ASSET`. При ручном запуске используйте
 `XRAY_LOCATION_ASSET="$PWD/testdata/configs/fixtures"`.
@@ -38,9 +57,15 @@
 Ошибка `-test` не обязательно означает ошибку `-dump`; например, конфиг
 с неизвестным outbound protocol разбирается, но не собирается.
 
-Один пункт манифеста — один файл. Слияние YAML/TOML/JSONC проверяется
-отдельными интеграционными тестами CLI. Сборка legacy blackhole и выбор
-активного HTTPUpgrade проверяются в Rust-тестах схемы: эти варианты Go
-иногда дописывают асинхронное предупреждение при `run -test`.
+Один пункт манифеста — один файл; незарегистрированные файлы не запускаются.
+Слияние YAML/TOML/JSONC проверяется отдельными интеграционными тестами CLI.
+`json-duplicate-scalar.json` содержит намеренный повтор ключа: не прогоняйте
+его через форматтер, удаляющий дубликаты.
+
+Граница: принятие схемы не подтверждает работу DNS, ОС, облака или
+рукопожатия. В частности, Go принимает строку `tls://` в DNS, но DoT
+реализует только XRustCore. REALITY поверх WS/HTTPUpgrade — расширение
+Rust вне общего корпуса. `route12d -check` проверяется отдельно в
+`rust/crates/xrustcore-route12d/tests/interop_go.rs`.
 
 Генерация и сравнение: [инструкция оракула](../../tools/oracle/README.md).

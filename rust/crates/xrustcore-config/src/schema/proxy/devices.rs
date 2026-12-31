@@ -135,8 +135,9 @@ fn wg_key(text: &str) -> Result<String> {
 pub(super) fn wireguard(s: Settings, is_client: bool) -> Result<TypedMessage> {
     let secret_key = wg_key(s.text("secretKey")?)?;
     if secret_key.is_empty() {
+        // infra/conf/wireguard.go uses errors.New (concatenation, not Errorf).
         return Err(invalid(
-            "invalid WireGuard secret key: key must not be empty",
+            "invalid WireGuard secret key: %winfra/conf: key must not be empty",
         ));
     }
     let endpoint = s
