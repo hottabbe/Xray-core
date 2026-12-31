@@ -85,8 +85,6 @@ async fn go_and_rust_cli_mutate_live_runtime_and_read_its_online_stats() {
                 "log":{"loglevel":"none"},"stats":{},
                 "policy":{"levels":{"4":{"statsUserOnline":true,"statsUserUplink":true,"statsUserDownlink":true}}},
                 "api":{"tag":"api","listen":api,"services":["HandlerService","StatsService","RoutingService"]},
-                "inbounds":[{"tag":"in","protocol":"trojan","listen":"127.0.0.1","port":proxy.port(),
-                    "settings":{"users":[{"email":"base","password":"base-password"}]}}],
                 "outbounds":[{"tag":"blocked","protocol":"blackhole"}],
                 "routing":{"balancers":[{"tag":"pool","selector":["blocked"]}],
                     "rules":[{"inboundTag":["in"],"balancerTag":"pool"}]}
@@ -102,7 +100,10 @@ async fn go_and_rust_cli_mutate_live_runtime_and_read_its_online_stats() {
             // Go's CLI uses a blocking gRPC dial, on either runtime.
             let ready = run_on(&api, &go, &["statsquery", "-t=5"], "").await;
             assert!(ready.status.success(), "{ready:?}");
+            let inbound = json!({"inbounds":[{"tag":"in","protocol":"trojan","listen":"127.0.0.1",
+                "port":proxy.port(), "settings":{"users":[{"email":"base","password":"base-password"}]}}]}).to_string();
             for (args, input) in [
+                (&["adi", "stdin:"][..], inbound.as_str()),
                 (&["adu", "stdin:"][..], USERS),
                 (&["ado", "stdin:"], r#"{"outbounds":[{"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]}"#),
                 (&["bo", "-b=pool", "direct"], ""),
@@ -127,11 +128,13 @@ async fn go_and_rust_cli_mutate_live_runtime_and_read_its_online_stats() {
             let users = run_on(&api, api_binary, &["statsonlineiplist", "-all", "-include-traffic"], "").await;
             assert!(users.status.success(), "{users:?}");
             assert_eq!(serde_json::from_slice::<Value>(&users.stdout).unwrap()["users"][0]["traffic"]["uplink"], 4);
-            drop(stream);
-            for args in [&["rmu", "-tag=in", "a@x"][..], &["rmo", "direct"], &["bo", "-b=pool", "-r"]] {
+            for args in [&["rmu", "-tag=in", "a@x"][..], &["rmi", "in"], &["rmo", "direct"], &["bo", "-b=pool", "-r"]] {
                 let result = run_on(&api, api_binary, args, "").await;
                 assert!(result.status.success(), "{args:?} {result:?}");
             }
+            assert_eq!(stream.read(&mut payload).await.unwrap(), 0);
+            assert!(tokio::net::TcpStream::connect(proxy).await.is_err());
+            TcpListener::bind(proxy).await.unwrap();
             server.kill().await.unwrap();
         }
         target_worker.await.unwrap();

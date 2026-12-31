@@ -51,7 +51,7 @@ use xrustcore_proxy::{
         connect_vless,
         encryption::{Client, EncryptionError},
         mux::connect_vless_mux_optimistic,
-        reverse::{INTERNAL_DOMAIN, PublicPortal},
+        reverse::INTERNAL_DOMAIN,
         vision::Flow,
         xudp::connect_vless_xudp,
     },
@@ -75,7 +75,7 @@ use crate::{
     hray::{FlowLog, WARM_TIMEOUT, WarmPool, retry_transport},
     log::RuntimeLogger,
     mux_pool::Multiplex,
-    reverse::ReverseWorker,
+    reverse::{ReversePortal, ReverseWorker},
     routing::RoutingState,
     sniff::{Sniffed, Sniffing, inspect_tcp, sniff_udp},
     stats::{Traffic, UserSession, UserStats},
@@ -91,8 +91,9 @@ pub(crate) enum OutboundHandler {
         stream: Arc<MemoryStreamConfig>,
         allow_reverse: bool,
     },
-    ReversePortal(Arc<PublicPortal>),
+    ReversePortal(Arc<ReversePortal>),
     Vless(Box<VlessOutbound>),
+    VlessReverse(Box<VlessOutbound>),
     Vmess(Box<VmessOutbound>),
     Trojan(Box<TrojanOutbound>),
     Hysteria(Box<HysteriaOutbound>),
@@ -793,6 +794,34 @@ pub(crate) struct Outbound {
 }
 
 impl Outbound {
+    pub(crate) fn start_reverse(
+        &self,
+        dispatcher: &Arc<Dispatcher>,
+        logger: Arc<RuntimeLogger>,
+        cancel: &CancellationToken,
+    ) {
+        if let OutboundHandler::VlessReverse(vless) = &self.handler
+            && let Some(worker) = &vless.reverse
+        {
+            worker.start(
+                dispatcher.clone(),
+                logger,
+                vless.stream.clone(),
+                vless.strategy,
+                cancel.child_token(),
+            );
+        }
+    }
+
+    pub(crate) async fn stop_reverse(&self) -> Result<(), ProxyError> {
+        if let OutboundHandler::VlessReverse(vless) = &self.handler
+            && let Some(worker) = &vless.reverse
+        {
+            worker.shutdown().await?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn start_warm(&self, dispatcher: &Arc<Dispatcher>, logger: Arc<RuntimeLogger>) {
         let OutboundHandler::Vless(vless) = &self.handler else {
             return;
@@ -1029,7 +1058,8 @@ impl Dispatcher {
         self.xudp.close();
         for outbound in &self.routing.snapshot().outbounds {
             match &outbound.handler {
-                OutboundHandler::Vless(vless) => {
+                OutboundHandler::Vless(vless) | OutboundHandler::VlessReverse(vless) => {
+                    let _ = outbound.stop_reverse().await;
                     if let Some(pool) = &vless.warm {
                         pool.shutdown().await;
                     }
@@ -1475,7 +1505,7 @@ impl RoutedConnector {
                     source: Some(source.clone()),
                     local: self.inbound.local.clone(),
                 });
-                match portal.open_stream(target, endpoints).await {
+                match portal.open_stream(&outbound.tag, target, endpoints).await {
                     Ok(inner) => {
                         self.log(original, outbound, AccessStatus::Accepted, None);
                         Box::new(ProxyOutboundStream {
@@ -1499,7 +1529,7 @@ impl RoutedConnector {
                 self.log(original, outbound, AccessStatus::Accepted, None);
                 dns.tcp(self.clone(), target)
             }
-            OutboundHandler::Vless(vless) => {
+            OutboundHandler::Vless(vless) | OutboundHandler::VlessReverse(vless) => {
                 self.log(original, outbound, AccessStatus::Accepted, None);
                 let flow = FlowLog::new(self.logger.clone(), target.clone(), vless.server.clone());
                 let stream = if let Some(pool) = vless.mux.as_ref().and_then(|mux| mux.tcp.as_ref())
@@ -1823,7 +1853,7 @@ impl RoutedConnector {
                     self.log_from(&inbound, &original, outbound, AccessStatus::Accepted, None);
                     Ok(Some(session))
                 }
-                OutboundHandler::Vless(vless) => {
+                OutboundHandler::Vless(vless) | OutboundHandler::VlessReverse(vless) => {
                     let flow =
                         FlowLog::new(self.logger.clone(), target.clone(), vless.server.clone());
                     let pool = match &vless.mux {

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     io,
     net::{Ipv6Addr, SocketAddr},
     sync::Arc,
@@ -30,19 +30,21 @@ use xrustcore_net::{Address, Destination, Network, Port};
 use xrustcore_proto::xray::{
     app::{self, commander, router::routing_rule::TargetTag},
     common::{net::Network as ProtoNetwork, protocol::User},
-    core::{Config, InboundHandlerConfig, OutboundHandlerConfig},
+    core::{InboundHandlerConfig, OutboundHandlerConfig},
 };
+use xrustcore_proxy::vless::reverse::PublicPortal;
 use xrustcore_router::RouteContext;
 use xrustcore_session::{Content, Inbound};
 
 use crate::{
     RuntimeError, SettingsResult,
-    config::{parse_ip, parse_outbound},
+    config::{parse_inbound, parse_ip, parse_outbound},
     dispatch::{Dispatcher, Outbound, OutboundHandler},
     geo::GeoAssets,
-    inbound::InboundConfig,
+    inbound::{ActiveInbound, InboundConfig, InboundManager},
     log::RuntimeLogger,
     observatory::observation_result,
+    reverse::ReversePortal,
     stats::Traffic,
     tagged::TaggedIo,
 };
@@ -169,8 +171,7 @@ impl CommanderConfig {
 
     pub(crate) fn build(
         self,
-        config: &Config,
-        inbounds: &[Arc<InboundConfig>],
+        inbounds: Arc<InboundManager>,
         settings: HandlerSettings,
         log: Arc<RuntimeLogger>,
         dispatcher: Arc<Dispatcher>,
@@ -192,8 +193,7 @@ impl CommanderConfig {
         }
         if enabled(Service::Handler) {
             server.handlers = Some(Arc::new(Handlers {
-                inbounds: config.inbound.clone(),
-                active_inbounds: inbounds.to_vec(),
+                inbounds,
                 dispatcher: dispatcher.clone(),
                 settings: Arc::new(settings),
                 logger: log.clone(),
@@ -245,9 +245,26 @@ enum Incoming {
 }
 
 #[cfg(unix)]
-struct SocketPath {
+pub(crate) struct SocketPath {
     path: PathBuf,
     created: fs::Metadata,
+}
+
+#[cfg(unix)]
+impl SocketPath {
+    pub(crate) fn capture(path: &str) -> io::Result<Option<Self>> {
+        if !path.starts_with('/') {
+            return Ok(None);
+        }
+        let created = fs::symlink_metadata(path)?;
+        if !created.file_type().is_socket() {
+            return Err(io::Error::other("Unix socket path changed during bind"));
+        }
+        Ok(Some(Self {
+            created,
+            path: path.into(),
+        }))
+    }
 }
 
 #[cfg(unix)]
@@ -288,18 +305,7 @@ impl Commander {
             Listen::Unix(path) => {
                 let listener = xrustcore_net::listen_unix(&path)
                     .map_err(|error| format!("could not bind API listen {path:?}: {error}"))?;
-                let cleanup = if path.starts_with('/') {
-                    let created = fs::symlink_metadata(&path)?;
-                    if !created.file_type().is_socket() {
-                        return Err("API Unix socket path changed during bind".into());
-                    }
-                    Some(SocketPath {
-                        created,
-                        path: path.into(),
-                    })
-                } else {
-                    None
-                };
+                let cleanup = SocketPath::capture(&path)?;
                 (Incoming::Unix(listener, cleanup), None)
             }
             Listen::Tagged => {
@@ -356,9 +362,9 @@ impl Connected for TaggedIo {
     fn connect_info(&self) {}
 }
 
+#[derive(Clone)]
 struct Handlers {
-    inbounds: Vec<InboundHandlerConfig>,
-    active_inbounds: Vec<Arc<InboundConfig>>,
+    inbounds: Arc<InboundManager>,
     dispatcher: Arc<Dispatcher>,
     settings: Arc<HandlerSettings>,
     logger: Arc<RuntimeLogger>,
@@ -369,33 +375,296 @@ pub(crate) struct HandlerSettings {
     pub(crate) policy: Option<app::policy::Config>,
     pub(crate) system: app::policy::system_policy::Stats,
     pub(crate) env: xrustcore_util::PlatformEnv,
+    pub(crate) dns_may_use_system_resolver: bool,
     pub(crate) observations: Vec<Arc<ObservationStore>>,
 }
 
 impl Handlers {
-    fn inbound(&self, tag: &str) -> ApiResult<&InboundConfig> {
-        self.active_inbounds
+    /// Once an edit starts, complete its publication or cleanup even if the
+    /// caller disconnects. Shutdown takes the same lock after cancellation.
+    async fn edit<F>(
+        &self,
+        action: impl FnOnce(Self, CancellationToken) -> F + Send + 'static,
+    ) -> ApiResult<()>
+    where
+        F: Future<Output = ApiResult<()>> + Send + 'static,
+    {
+        let edit = self.inbounds.edits.clone().lock_owned().await;
+        let cancel = self.running()?.clone();
+        let handlers = self.clone();
+        tokio::spawn(async move {
+            let _edit = edit;
+            action(handlers, cancel).await
+        })
+        .await
+        .map_err(|_| Status::internal("handler update task failed"))?
+    }
+
+    fn inbound(&self, tag: &str) -> ApiResult<Arc<InboundConfig>> {
+        self.inbounds
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .find(|inbound| inbound.tag == tag)
-            .map(Arc::as_ref)
+            .find(|inbound| inbound.config.tag == tag)
+            .map(|inbound| inbound.inbound.clone())
             .ok_or_else(|| Status::not_found("unknown inbound tag"))
+    }
+
+    fn running(&self) -> ApiResult<&CancellationToken> {
+        self.inbounds
+            .running
+            .get()
+            .filter(|cancel| !cancel.is_cancelled())
+            .ok_or_else(|| Status::unavailable("runtime is stopping"))
+    }
+
+    async fn bind_inbound(
+        &self,
+        config: InboundHandlerConfig,
+        cancel: CancellationToken,
+    ) -> ApiResult<()> {
+        let cancel = cancel.child_token();
+        if !config.tag.is_empty() && self.inbound(&config.tag).is_ok() {
+            return Err(Status::already_exists("inbound tag already exists"));
+        }
+        let settings = self.settings.clone();
+        let (config, mut inbound) = tokio::task::spawn_blocking(move || {
+            let inbound = parse_inbound(
+                &config,
+                settings.policy.as_ref(),
+                None,
+                &settings.system,
+                &mut GeoAssets::new(&settings.env),
+                &settings.env,
+                settings.dns_may_use_system_resolver,
+            )
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            Ok::<_, Status>((config, Arc::new(inbound)))
+        })
+        .await
+        .map_err(|_| Status::internal("inbound build task failed"))??;
+        if inbound.protocol.snapshot().requires_startup_platform() {
+            return Err(Status::failed_precondition(
+                "TUN requires startup platform setup",
+            ));
+        }
+        let bound = inbound
+            .bind(&self.dispatcher, &self.logger, None, &cancel)
+            .await
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        let portals = inbound.protocol.reverse_portals();
+        let handlers = self.clone();
+        let registered = tokio::task::spawn_blocking(move || {
+            handlers.running()?;
+            handlers.attach_portals(&portals)
+        })
+        .await
+        .unwrap_or_else(|_| Err(Status::internal("reverse portal add task failed")));
+        if let Err(error) = registered {
+            cancel.cancel();
+            bound.close().await;
+            return Err(error);
+        }
+        // Transport listeners can retain the inbound for live authentication.
+        // Publish counters on their shared config only after every bind succeeds.
+        Arc::make_mut(&mut inbound).traffic = Traffic::inbound(
+            self.settings.stats.as_deref(),
+            &config.tag,
+            &self.settings.system,
+        );
+        self.inbounds
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(ActiveInbound::start(
+                config,
+                inbound,
+                bound,
+                self.dispatcher.clone(),
+                self.logger.clone(),
+                cancel,
+            ));
+        Ok(())
+    }
+
+    async fn close_inbound(&self, tag: &str) -> ApiResult<()> {
+        let inbound = self
+            .inbound(tag)
+            .map_err(|_| Status::unknown("not enough information for making a decision"))?;
+        if inbound.protocol.snapshot().requires_startup_platform() {
+            return Err(Status::failed_precondition(
+                "TUN is owned by startup platform setup",
+            ));
+        }
+        let portals = inbound.protocol.reverse_portals();
+        let handlers = self.clone();
+        tokio::task::spawn_blocking(move || handlers.detach_portals(&portals))
+            .await
+            .map_err(|_| Status::internal("reverse portal remove task failed"))??;
+        let inbound = {
+            let mut entries = self
+                .inbounds
+                .active
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let index = entries
+                .iter()
+                .position(|entry| Arc::ptr_eq(&entry.inbound, &inbound))
+                .ok_or_else(|| Status::internal("inbound disappeared during removal"))?;
+            entries[index].cancel();
+            entries.remove(index)
+        };
+        inbound
+            .close()
+            .await
+            .map_err(|error| Status::internal(error.to_string()))
+    }
+
+    fn attach_portals(&self, portals: &[Arc<PublicPortal>]) -> ApiResult<()> {
+        if portals.is_empty() {
+            return Ok(());
+        }
+        let snapshot = self.dispatcher.routing.snapshot();
+        let mut groups = BTreeMap::new();
+        for portal in portals {
+            let tag = portal.tag();
+            if groups.contains_key(tag) {
+                continue;
+            }
+            let group = match snapshot.tagged(tag).map(|outbound| &outbound.handler) {
+                Some(OutboundHandler::ReversePortal(portal)) => portal.clone(),
+                Some(_) => {
+                    return Err(Status::already_exists(format!(
+                        "reverse portal conflicts with outbound {tag:?}"
+                    )));
+                }
+                None if snapshot.default.is_none() => {
+                    return Err(Status::failed_precondition(
+                        "VLESS reverse requires a default outbound",
+                    ));
+                }
+                None => Arc::default(),
+            };
+            groups.insert(tag, group);
+        }
+        let mut added = Vec::new();
+        for (&tag, group) in &groups {
+            if snapshot.tagged(tag).is_none() {
+                if let Err(error) = self.register_portal(tag, group.clone()) {
+                    for tag in added {
+                        self.unregister_portal(tag)?;
+                    }
+                    return Err(error);
+                }
+                added.push(tag);
+            }
+        }
+        for portal in portals {
+            groups[portal.tag()].attach(portal.clone());
+        }
+        Ok(())
+    }
+
+    fn detach_portals(&self, portals: &[Arc<PublicPortal>]) -> ApiResult<()> {
+        let snapshot = self.dispatcher.routing.snapshot();
+        let groups: BTreeMap<_, _> = portals
+            .iter()
+            .filter_map(|portal| {
+                let tag = portal.tag();
+                let OutboundHandler::ReversePortal(group) = &snapshot.tagged(tag)?.handler else {
+                    return None;
+                };
+                Some((tag, group))
+            })
+            .collect();
+        let mut removed = Vec::new();
+        for (&tag, group) in &groups {
+            if group.all_in(portals) {
+                if let Err(error) = self.unregister_portal(tag) {
+                    for (tag, group) in removed {
+                        self.register_portal(tag, group)?;
+                    }
+                    return Err(error);
+                }
+                removed.push((tag, (*group).clone()));
+            }
+        }
+        for portal in portals {
+            if let Some(group) = groups.get(portal.tag()) {
+                group.detach(portal);
+            } else {
+                portal.close();
+            }
+        }
+        Ok(())
+    }
+
+    fn register_portal(&self, tag: &str, portal: Arc<ReversePortal>) -> ApiResult<()> {
+        self.dispatcher.routing.add_outbound(
+            OutboundHandlerConfig {
+                tag: tag.into(),
+                ..Default::default()
+            },
+            || {
+                Ok(Outbound {
+                    tag: tag.into(),
+                    handler: OutboundHandler::ReversePortal(portal),
+                    traffic: Traffic::disabled(),
+                })
+            },
+            |outbound| {
+                outbound.traffic =
+                    Traffic::outbound(self.settings.stats.as_deref(), tag, &self.settings.system)
+            },
+        )
+    }
+
+    fn unregister_portal(&self, tag: &str) -> ApiResult<()> {
+        self.dispatcher
+            .routing
+            .remove_outbound(tag, || {
+                for store in &self.settings.observations {
+                    store.remove(tag);
+                }
+            })
+            .map(|_| ())
     }
 }
 
 #[async_trait]
 impl HandlerBackend for Handlers {
+    async fn add_inbound(&self, config: InboundHandlerConfig) -> ApiResult<()> {
+        self.edit(
+            move |handlers, cancel| async move { handlers.bind_inbound(config, cancel).await },
+        )
+        .await
+    }
+
+    async fn remove_inbound(&self, tag: &str) -> ApiResult<()> {
+        let tag = tag.to_owned();
+        self.edit(move |handlers, _| async move { handlers.close_inbound(&tag).await })
+            .await
+    }
+
     async fn list_inbounds(&self, only_tags: bool) -> ApiResult<Vec<InboundHandlerConfig>> {
-        if only_tags {
-            return Ok(self
-                .inbounds
-                .iter()
-                .map(|inbound| InboundHandlerConfig {
-                    tag: inbound.tag.clone(),
-                    ..Default::default()
-                })
-                .collect());
-        }
-        Ok(self.inbounds.clone())
+        Ok(self
+            .inbounds
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|inbound| {
+                if only_tags {
+                    InboundHandlerConfig {
+                        tag: inbound.config.tag.clone(),
+                        ..Default::default()
+                    }
+                } else {
+                    inbound.config.clone()
+                }
+            })
+            .collect())
     }
 
     async fn list_outbounds(&self) -> ApiResult<Vec<OutboundHandlerConfig>> {
@@ -411,53 +680,115 @@ impl HandlerBackend for Handlers {
     }
 
     async fn add_user(&self, tag: &str, user: User) -> ApiResult<()> {
-        self.inbound(tag)?.add_user(user)
+        let tag = tag.to_owned();
+        self.edit(move |handlers, _| async move {
+            let inbound = handlers.inbound(&tag)?;
+            tokio::task::spawn_blocking(move || {
+                inbound.add_user(user, |portals| handlers.attach_portals(portals))
+            })
+            .await
+            .map_err(|_| Status::internal("inbound user add task failed"))?
+        })
+        .await
     }
 
     async fn remove_user(&self, tag: &str, email: &str) -> ApiResult<()> {
-        self.inbound(tag)?.remove_user(email)
+        let (tag, email) = (tag.to_owned(), email.to_owned());
+        self.edit(move |handlers, _| async move {
+            let inbound = handlers.inbound(&tag)?;
+            tokio::task::spawn_blocking(move || {
+                inbound.remove_user(&email, |portals| handlers.detach_portals(portals))
+            })
+            .await
+            .map_err(|_| Status::internal("inbound user remove task failed"))?
+        })
+        .await
     }
 
     async fn add_outbound(&self, config: OutboundHandlerConfig) -> ApiResult<()> {
-        let dispatcher = self.dispatcher.clone();
-        let settings = self.settings.clone();
-        let logger = self.logger.clone();
-        tokio::task::spawn_blocking(move || {
-            dispatcher.routing.add_outbound(config.clone(), || {
-                let outbound = parse_outbound(&config, settings.policy.as_ref(), None, &settings.system,
-                    &mut GeoAssets::new(&settings.env), &settings.env)
-                    .map_err(|error| Status::invalid_argument(error.to_string()))?;
-                if matches!(&outbound.handler, OutboundHandler::Vless(vless) if vless.reverse.is_some()) {
-                    return Err(Status::unimplemented("dynamic VLESS reverse outbound"));
-                }
-                Ok(outbound)
-            }, |outbound| {
-                outbound.traffic = Traffic::outbound(settings.stats.as_deref(), &outbound.tag, &settings.system);
-                outbound.start_warm(&dispatcher, logger);
+        self.edit(move |handlers, cancel| async move {
+            let dispatcher = handlers.dispatcher.clone();
+            let settings = handlers.settings.clone();
+            let logger = handlers.logger.clone();
+            tokio::task::spawn_blocking(move || {
+                dispatcher.routing.add_outbound(
+                    config.clone(),
+                    || {
+                        parse_outbound(
+                            &config,
+                            settings.policy.as_ref(),
+                            None,
+                            &settings.system,
+                            &mut GeoAssets::new(&settings.env),
+                            &settings.env,
+                        )
+                        .map_err(|error| Status::invalid_argument(error.to_string()))
+                    },
+                    |outbound| {
+                        outbound.traffic = Traffic::outbound(
+                            settings.stats.as_deref(),
+                            &outbound.tag,
+                            &settings.system,
+                        );
+                        outbound.start_warm(&dispatcher, logger.clone());
+                        outbound.start_reverse(&dispatcher, logger, &cancel);
+                    },
+                )
             })
-        }).await.map_err(|_| Status::internal("outbound update task failed"))?
+            .await
+            .map_err(|_| Status::internal("outbound add task failed"))?
+        })
+        .await
     }
 
     async fn remove_outbound(&self, tag: &str) -> ApiResult<()> {
-        let routing = self.dispatcher.routing.clone();
-        let settings = self.settings.clone();
         let tag = tag.to_owned();
-        let removed = tokio::task::spawn_blocking(move || {
-            routing.remove_outbound(&tag, || {
-                for store in &settings.observations {
-                    store.remove(&tag);
+        self.edit(move |handlers, _| async move {
+            let routing = handlers.dispatcher.routing.clone();
+            let settings = handlers.settings.clone();
+            let removed = tokio::task::spawn_blocking(move || {
+                if matches!(
+                    routing
+                        .snapshot()
+                        .tagged(&tag)
+                        .map(|outbound| &outbound.handler),
+                    Some(OutboundHandler::ReversePortal(_))
+                ) {
+                    return Err(Status::failed_precondition(
+                        "remove the VLESS reverse users or their inbound",
+                    ));
                 }
+                routing.remove_outbound(&tag, || {
+                    for store in &settings.observations {
+                        store.remove(&tag);
+                    }
+                })
             })
+            .await
+            .map_err(|_| Status::internal("outbound remove task failed"))??;
+            if let Some(outbound) = removed {
+                outbound
+                    .stop_reverse()
+                    .await
+                    .map_err(|error| Status::internal(error.to_string()))?;
+                if let Some(warm) = outbound.warm() {
+                    warm.shutdown().await;
+                }
+                if let OutboundHandler::WireGuard(client) = &outbound.handler {
+                    client.shutdown().await;
+                }
+            }
+            Ok(())
         })
         .await
-        .map_err(|_| Status::internal("outbound update task failed"))??;
-        if let Some(warm) = removed.as_deref().and_then(Outbound::warm) {
-            warm.shutdown().await;
-        }
-        if let Some(OutboundHandler::WireGuard(client)) = removed.as_deref().map(|o| &o.handler) {
-            client.shutdown().await;
-        }
-        Ok(())
+    }
+
+    async fn alter_outbound(
+        &self,
+        _tag: &str,
+        _operation: xrustcore_proto::TypedMessage,
+    ) -> ApiResult<()> {
+        Err(Status::invalid_argument("not an outbound operation"))
     }
 }
 

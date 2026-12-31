@@ -3,7 +3,7 @@ use std::{net::SocketAddr, time::Duration};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpListener, TcpSocket, TcpStream},
+    net::{TcpListener, TcpSocket, TcpStream, UdpSocket},
     sync::mpsc,
     time::{sleep, timeout},
 };
@@ -15,9 +15,9 @@ use tonic_reflection::pb::v1::{
 use xrustcore_api::{
     ApiClient,
     handler::{
-        AddOutboundRequest, AddUserOperation, AlterInboundRequest, GetInboundUserRequest,
-        ListInboundsRequest, ListOutboundsRequest, RemoveInboundRequest, RemoveOutboundRequest,
-        RemoveUserOperation,
+        AddInboundRequest, AddOutboundRequest, AddUserOperation, AlterInboundRequest,
+        AlterOutboundRequest, GetInboundUserRequest, ListInboundsRequest, ListOutboundsRequest,
+        RemoveInboundRequest, RemoveOutboundRequest, RemoveUserOperation,
     },
     logger::RestartLoggerRequest,
     observatory::GetOutboundStatusRequest,
@@ -163,9 +163,6 @@ async fn live_services_read_runtime_state_and_rotate_the_access_log() {
         assert_eq!(api.handler.get_inbound_users_count(user.clone()).await.unwrap().into_inner().count, 2);
         user.tag = "tunnel".into();
         assert_eq!(api.handler.get_inbound_users(user).await.unwrap_err().code(), Code::FailedPrecondition);
-        let error = api.handler.remove_inbound(RemoveInboundRequest { tag:"tunnel".into() }).await.unwrap_err();
-        assert_eq!(error.code(), Code::Unimplemented);
-
         std::fs::rename(&access_log, &rotated).unwrap();
         std::fs::create_dir(&access_log).unwrap();
         assert_eq!(api.logger.restart_logger(RestartLoggerRequest {}).await.unwrap_err().code(), Code::Internal);
@@ -194,6 +191,150 @@ async fn live_services_read_runtime_state_and_rotate_the_access_log() {
         assert_eq!(api.routing.list_rule(ListRuleRequest {}).await.unwrap_err().code(), Code::Unimplemented);
         runtime.shutdown().await.unwrap();
     }).await.unwrap();
+}
+
+fn add_inbound(config: Value) -> AddInboundRequest {
+    let built = build_config_with_env(&ConfigValue::Json(json!({"inbounds": [config]}))).unwrap();
+    AddInboundRequest {
+        inbound: built.config.inbound.into_iter().next(),
+    }
+}
+
+#[tokio::test]
+async fn live_inbound_bind_rollback_and_removal_preserve_other_listeners() {
+    timeout(LIMIT, async {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = origin.local_addr().unwrap();
+        let runtime = runtime(json!({
+            "api":{"tag":"api","listen":"127.0.0.1:0","services":["HandlerService"]},
+            "inbounds":[tunnel("existing", 0, target)],
+            "outbounds":[{"tag":"blocked","protocol":"blackhole"},{"tag":"direct","protocol":"freedom"}],
+            "routing":{"rules":[{"inboundTag":["existing", "new"],"outboundTag":"direct"}]},
+            "stats":{}, "policy":{"system":{"statsInboundUplink":true}}
+        })).unwrap();
+        runtime.start().await.unwrap();
+        let existing = runtime.local_addrs()[0].addr;
+        let mut api = client(runtime.api_addrs()[0]).await;
+        let mut invalid = add_inbound(tunnel("new", 0, target));
+        invalid.inbound.as_mut().unwrap().receiver_settings = None;
+        assert_eq!(api.handler.add_inbound(invalid).await.unwrap_err().code(), Code::InvalidArgument);
+
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let udp = UdpSocket::bind(addr).await.unwrap();
+        drop(tcp);
+        let mut both = tunnel("new", addr.port(), target);
+        both["settings"]["network"] = json!("tcp,udp");
+        assert_eq!(api.handler.add_inbound(add_inbound(both.clone())).await.unwrap_err().code(), Code::FailedPrecondition);
+        TcpListener::bind(addr).await.unwrap();
+        assert_eq!(runtime.local_addrs().len(), 1);
+        assert!(runtime.stats().unwrap().get("inbound>>>new>>>traffic>>>uplink").is_none());
+        drop(udp);
+
+        let mut other = api.handler.clone();
+        let (one, two) = tokio::join!(
+            api.handler.add_inbound(add_inbound(both.clone())),
+            other.add_inbound(add_inbound(both)),
+        );
+        assert!(one.is_ok() || two.is_ok());
+        assert_eq!(one.err().or_else(|| two.err()).unwrap().code(), Code::AlreadyExists);
+        assert_eq!(runtime.local_addrs().len(), 3);
+        traffic(addr, &origin).await;
+        let mut active = TcpStream::connect(addr).await.unwrap();
+        let (mut remote, _) = origin.accept().await.unwrap();
+        active.write_all(b"working").await.unwrap();
+        remote.read_exact(&mut [0; 7]).await.unwrap();
+
+        let remove = RemoveInboundRequest { tag: "new".into() };
+        api.handler.remove_inbound(remove.clone()).await.unwrap();
+        assert_eq!(active.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(remote.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(api.handler.remove_inbound(remove).await.unwrap_err().code(), Code::Unknown);
+        assert_eq!(runtime.local_addrs().len(), 1);
+        let tags = api.handler.list_inbounds(ListInboundsRequest { is_only_tags: true })
+            .await.unwrap().into_inner().inbounds;
+        assert_eq!(tags.iter().map(|inbound| inbound.tag.as_str()).collect::<Vec<_>>(), ["existing"]);
+        assert!(TcpStream::connect(addr).await.is_err());
+        TcpListener::bind(addr).await.unwrap();
+        UdpSocket::bind(addr).await.unwrap();
+        traffic(existing, &origin).await;
+        runtime.shutdown().await.unwrap();
+    }).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_unix_inbound_relays_and_unlinks_its_path() {
+    timeout(LIMIT, async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("proxy.sock");
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let runtime = runtime(json!({
+            "api":{"tag":"api","listen":"127.0.0.1:0","services":["HandlerService"]},
+            "outbounds":[{"protocol":"freedom"}]
+        }))
+        .unwrap();
+        runtime.start().await.unwrap();
+        let mut api = client(runtime.api_addrs()[0]).await;
+        let mut config = tunnel("unix", 0, origin.local_addr().unwrap());
+        config["listen"] = json!(path);
+        api.handler
+            .add_inbound(add_inbound(config.clone()))
+            .await
+            .unwrap();
+        let mut stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+        stream.write_all(b"ping").await.unwrap();
+        let (mut server, _) = origin.accept().await.unwrap();
+        let mut bytes = [0; 4];
+        server.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"ping");
+        server.write_all(b"pong").await.unwrap();
+        stream.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"pong");
+        api.handler
+            .remove_inbound(RemoveInboundRequest { tag: "unix".into() })
+            .await
+            .unwrap();
+        assert!(!path.exists());
+        api.handler.add_inbound(add_inbound(config)).await.unwrap();
+        runtime.shutdown().await.unwrap();
+        assert!(!path.exists());
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires /dev/net/tun and CAP_NET_ADMIN"]
+async fn live_tun_inbound_owns_its_native_device() {
+    timeout(LIMIT, async {
+        let runtime = runtime(json!({
+            "api":{"tag":"api","listen":"127.0.0.1:0","services":["HandlerService"]},
+            "outbounds":[{"protocol":"blackhole"}]
+        }))
+        .unwrap();
+        runtime.start().await.unwrap();
+        let name = format!("xrt{}", std::process::id());
+        let device = std::path::Path::new("/sys/class/net").join(&name);
+        assert!(!device.exists());
+        let mut api = client(runtime.api_addrs()[0]).await;
+        api.handler
+            .add_inbound(add_inbound(json!({
+                "tag":"tun", "protocol":"tun", "settings":{"name":name}
+            })))
+            .await
+            .unwrap();
+        assert!(device.exists());
+        api.handler
+            .remove_inbound(RemoveInboundRequest { tag: "tun".into() })
+            .await
+            .unwrap();
+        assert!(!device.exists());
+        runtime.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -306,6 +447,12 @@ async fn live_outbounds_overrides_and_routing_stream_share_a_snapshot() {
         api.routing.override_balancer_target(override_target("candidate-new")).await.unwrap();
         let report = api.routing.get_balancer_info(info("pool")).await.unwrap().into_inner().balancer.unwrap();
         assert_eq!(report.r#override.unwrap().target, "candidate-new");
+        for operation in [None, Some(TypedMessage::pack(&RemoveUserOperation {
+            email: "someone".into(),
+        }))] {
+            let request = AlterOutboundRequest { tag: "candidate-new".into(), operation };
+            assert_eq!(api.handler.alter_outbound(request).await.unwrap_err().code(), Code::InvalidArgument);
+        }
         assert_eq!(TcpStream::connect(proxy).await.unwrap().read(&mut [0]).await.unwrap(), 0);
         assert_eq!(events.message().await.unwrap().unwrap().outbound_tag, "candidate-new");
 
@@ -501,12 +648,8 @@ async fn authenticated_socks_and_http_logins_are_used_as_user_stats_labels() {
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = origin.local_addr().unwrap().to_string().parse::<Destination>().unwrap();
         let proxy = runtime(json!({
-            "api":{"tag":"api","listen":"127.0.0.1:0","services":["StatsService","RoutingService"]},
+            "api":{"tag":"api","listen":"127.0.0.1:0","services":["HandlerService","StatsService","RoutingService"]},
             "stats":{}, "policy":{"levels":{"7":{"statsUserOnline":true,"statsUserUplink":true}}},
-            "inbounds":[{"tag":"socks","listen":"127.0.0.1","port":0,"protocol":"socks",
-                    "settings":{"auth":"password","accounts":[{"user":USER,"pass":ADDED_PASSWORD}],"userLevel":7}},
-                {"tag":"http","listen":"127.0.0.1","port":0,"protocol":"http",
-                    "settings":{"accounts":[{"user":USER,"pass":ADDED_PASSWORD}],"userLevel":7}}],
             "outbounds":[{"tag":"direct","protocol":"freedom"}]
         })).unwrap();
         proxy.start().await.unwrap();
@@ -518,6 +661,12 @@ async fn authenticated_socks_and_http_logins_are_used_as_user_stats_labels() {
             }
         });
         let mut api = client(proxy.api_addrs()[0]).await;
+        for protocol in ["socks", "http"] {
+            api.handler.add_inbound(add_inbound(json!({
+                "tag":protocol,"listen":"127.0.0.1","port":0,"protocol":protocol,
+                "settings":{"auth":"password","accounts":[{"user":USER,"pass":ADDED_PASSWORD}],"userLevel":7}
+            }))).await.unwrap();
+        }
         let mut events = api.routing.subscribe_routing_stats(SubscribeRoutingStatsRequest {
             field_selectors: vec!["user".into()],
         }).await.unwrap().into_inner();
@@ -562,12 +711,14 @@ async fn live_user_mutations_and_online_stats_use_authenticated_sessions() {
             let config = runtime(json!({
                 "api":{"tag":"api","listen":"127.0.0.1:0","services":["HandlerService","StatsService"]},
                 "stats":{}, "policy":{"levels":{"7":{"statsUserOnline":true,"statsUserUplink":true,"statsUserDownlink":true}}},
-                "inbounds":[{"tag":"users","listen":"127.0.0.1","port":0,"protocol":protocol,"settings":settings}],
                 "outbounds":[{"protocol":"freedom"}]
             })).unwrap();
             config.start().await.unwrap();
-            let proxy = config.local_addrs()[0].addr;
             let mut api = client(config.api_addrs()[0]).await;
+            api.handler.add_inbound(add_inbound(json!({
+                "tag":"users","listen":"127.0.0.1","port":0,"protocol":protocol,"settings":settings
+            }))).await.unwrap();
+            let proxy = config.local_addrs()[0].addr;
             let online_name = format!("user>>>{USER}>>>online");
             let request = GetStatsRequest { name: online_name.clone(), reset: true };
             assert_eq!(api.stats.get_stats_online(request.clone()).await.unwrap_err().code(), Code::NotFound);

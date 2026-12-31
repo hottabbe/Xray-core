@@ -11,7 +11,7 @@ use xrustcore_proto::{
 };
 use xrustcore_proxy::{
     hysteria::HysteriaUser, masque::MasqueUser, shadowsocks::ShadowsocksServerConfig,
-    trojan::TrojanServerConfig, vmess::VmessServerConfig,
+    trojan::TrojanServerConfig, vless::reverse::PublicPortal, vmess::VmessServerConfig,
 };
 use xrustcore_transport::{HysteriaIdentity, ListenContext, TransportSettings};
 
@@ -19,6 +19,7 @@ use crate::{
     SettingsResult,
     config::{parse_inbound_vless_user, validate_vision_transport},
     inbound::{InboundConfig, Protocol},
+    reverse::account_portal,
 };
 
 pub(crate) struct LiveProtocol {
@@ -61,6 +62,13 @@ impl LiveProtocol {
             .unwrap_or_else(|e| e.into_inner())
             .protocol
             .clone()
+    }
+
+    pub(crate) fn reverse_portals(&self) -> Vec<Arc<PublicPortal>> {
+        match self.snapshot().as_ref() {
+            Protocol::Vless { server, .. } => server.reverse_portals.values().cloned().collect(),
+            _ => Vec::new(),
+        }
     }
 
     pub(crate) fn users(&self, email: &str) -> Result<Vec<User>, Status> {
@@ -127,7 +135,11 @@ fn same_email(protocol: &Protocol, user: &User, email: &str) -> bool {
 }
 
 impl InboundConfig {
-    pub(crate) fn add_user(&self, user: User) -> Result<(), Status> {
+    pub(crate) fn add_user(
+        &self,
+        user: User,
+        attach: impl FnOnce(&[Arc<PublicPortal>]) -> Result<(), Status>,
+    ) -> Result<(), Status> {
         let mut active = self
             .protocol
             .current
@@ -135,6 +147,11 @@ impl InboundConfig {
             .unwrap_or_else(|e| e.into_inner());
         let mut next = active.protocol.as_ref().clone();
         let users = active.users.as_mut().ok_or_else(unsupported)?;
+        if matches!(next, Protocol::WireGuard(_)) {
+            return Err(Status::failed_precondition(
+                "live WireGuard peer changes are unsupported",
+            ));
+        }
         if !matches!(next, Protocol::Shadowsocks(_) | Protocol::Hysteria(_))
             && !user.email.is_empty()
             && users
@@ -146,10 +163,33 @@ impl InboundConfig {
                 user.email
             )));
         }
-        if let Some(index) = self
-            .insert_user(&mut next, &user)
-            .map_err(|error| Status::invalid_argument(error.to_string()))?
+        let index = if let Protocol::Vless {
+            server, decryption, ..
+        } = &mut next
         {
+            let (mut parsed, account) = parse_inbound_vless_user(user.clone()).map_err(invalid)?;
+            if parsed.flow.is_some() {
+                if self.stream.protocol_name == "xdrive" {
+                    return Err(Status::invalid_argument(
+                        "the xdrive transport doesn't support VLESS flow",
+                    ));
+                }
+                validate_vision_transport(&self.stream, decryption.is_some()).map_err(invalid)?;
+            }
+            if let Some(portal) = account_portal(&mut parsed, &account).map_err(invalid)? {
+                let key = parsed.id.to_string();
+                if server.reverse_portals.contains_key(&key) {
+                    return Err(Status::already_exists("duplicate VLESS reverse account ID"));
+                }
+                attach(std::slice::from_ref(&portal))?;
+                server.reverse_portals.insert(key, portal);
+            }
+            server.users.push(parsed);
+            None
+        } else {
+            self.insert_user(&mut next, &user).map_err(invalid)?
+        };
+        if let Some(index) = index {
             users[index] = user;
         } else {
             users.push(user);
@@ -160,21 +200,6 @@ impl InboundConfig {
 
     fn insert_user(&self, protocol: &mut Protocol, user: &User) -> SettingsResult<Option<usize>> {
         match protocol {
-            Protocol::Vless {
-                server, decryption, ..
-            } => {
-                let (user, account) = parse_inbound_vless_user(user.clone())?;
-                if account.reverse.is_some() {
-                    return Err("dynamic VLESS reverse users are unsupported".into());
-                }
-                if user.flow.is_some() {
-                    if self.stream.protocol_name == "xdrive" {
-                        return Err("the xdrive transport doesn't support VLESS flow".into());
-                    }
-                    validate_vision_transport(&self.stream, decryption.is_some())?;
-                }
-                server.users.push(user);
-            }
             Protocol::Vmess(server) => {
                 let parsed = VmessServerConfig::try_from(vmess::inbound::Config {
                     user: vec![user.clone()],
@@ -220,7 +245,11 @@ impl InboundConfig {
         Ok(None)
     }
 
-    pub(crate) fn remove_user(&self, email: &str) -> Result<(), Status> {
+    pub(crate) fn remove_user(
+        &self,
+        email: &str,
+        detach: impl FnOnce(&[Arc<PublicPortal>]) -> Result<(), Status>,
+    ) -> Result<(), Status> {
         if email.is_empty() {
             return Err(Status::invalid_argument("Email must not be empty."));
         }
@@ -231,6 +260,11 @@ impl InboundConfig {
             .unwrap_or_else(|e| e.into_inner());
         let mut next = active.protocol.as_ref().clone();
         let users = active.users.as_mut().ok_or_else(unsupported)?;
+        if matches!(next, Protocol::WireGuard(_)) {
+            return Err(Status::failed_precondition(
+                "live WireGuard peer changes are unsupported",
+            ));
+        }
         let Some(index) = users.iter().position(|user| same_email(&next, user, email)) else {
             return if matches!(next, Protocol::Hysteria(_)) {
                 Ok(())
@@ -240,7 +274,12 @@ impl InboundConfig {
         };
         match &mut next {
             Protocol::Vless { server, .. } => {
-                server.users.remove(index);
+                let user = server.users.remove(index);
+                if let Some(tag) = user.reverse_tag
+                    && let Some(portal) = server.reverse_portals.remove(&tag)
+                {
+                    detach(std::slice::from_ref(&portal))?;
+                }
             }
             Protocol::Vmess(server) => {
                 server.users.remove(index);
@@ -293,4 +332,8 @@ impl InboundConfig {
         }));
         Ok(())
     }
+}
+
+fn invalid(error: Box<dyn std::error::Error + Send + Sync>) -> Status {
+    Status::invalid_argument(error.to_string())
 }

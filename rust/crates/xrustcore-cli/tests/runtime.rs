@@ -162,8 +162,11 @@ async fn api_commands_manage_a_live_runtime() {
             assert!(stdout.contains(expected), "{command}: {stdout}");
         }
         let mutation = run("rmi", &["proxy"]).output().await.unwrap();
+        assert!(mutation.status.success(), "{mutation:?}");
+        assert!(runtime.local_addrs().is_empty());
+        let mutation = run("rmi", &["proxy"]).output().await.unwrap();
         assert_eq!(mutation.status.code(), Some(1), "{mutation:?}");
-        assert!(str::from_utf8(&mutation.stderr).unwrap().contains("Unimplemented"), "{mutation:?}");
+        assert!(str::from_utf8(&mutation.stderr).unwrap().contains("Unknown"), "{mutation:?}");
         runtime.shutdown().await.unwrap();
         let refused = run("statssys", &[]).output().await.unwrap();
         assert_eq!(refused.status.code(), Some(1));

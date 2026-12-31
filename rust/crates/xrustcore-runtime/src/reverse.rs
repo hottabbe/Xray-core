@@ -1,14 +1,28 @@
-use std::sync::Arc;
+use std::{
+    io,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll},
+};
 
-use tokio::{io::AsyncRead, time::timeout};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    time::timeout,
+};
 use xrustcore_core::{CancellationToken, async_trait};
+use xrustcore_mux::FrameEndpoints;
 use xrustcore_net::Destination;
+use xrustcore_proto::xray::proxy::vless::Account;
 use xrustcore_proto::xray::transport::internet::DomainStrategy;
 use xrustcore_proxy::{
     BoxStream, Connector, ProxyError,
     vless::{
+        VlessUser,
         encryption::Client,
-        reverse::{IntranetConfig, IntranetDispatcher, IntranetWorker, ReverseRequest},
+        reverse::{
+            IntranetConfig, IntranetDispatcher, IntranetHandle, IntranetWorker, PublicPortal,
+            ReverseError, ReverseRequest, ReverseSessionStream,
+        },
     },
 };
 use xrustcore_session::Inbound;
@@ -22,14 +36,209 @@ use crate::{
     stats::Traffic,
 };
 
+pub(crate) fn account_portal(
+    user: &mut VlessUser,
+    account: &Account,
+) -> crate::SettingsResult<Option<Arc<PublicPortal>>> {
+    let Some(reverse) = &account.reverse else {
+        return Ok(None);
+    };
+    let portal = Arc::new(PublicPortal::from_proto(reverse)?);
+    user.reverse_tag = Some(user.id.to_string());
+    Ok(Some(portal))
+}
+
+/// One routed outbound tag can have carriers owned by several users. Each
+/// account owns its own portal so revoking it cannot close another account's
+/// carriers, even when they share the same tag.
+#[derive(Default)]
+pub(crate) struct ReversePortal {
+    accounts: Mutex<Vec<PortalAccount>>,
+}
+
+struct PortalAccount {
+    portal: Arc<PublicPortal>,
+    cancel: CancellationToken,
+}
+
+impl PortalAccount {
+    fn close(&self) {
+        self.cancel.cancel();
+        self.portal.close();
+    }
+}
+
+impl ReversePortal {
+    pub(crate) fn attach(&self, portal: Arc<PublicPortal>) {
+        self.accounts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(PortalAccount {
+                portal,
+                cancel: CancellationToken::new(),
+            });
+    }
+
+    pub(crate) fn detach(&self, portal: &Arc<PublicPortal>) {
+        self.accounts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|account| {
+                if Arc::ptr_eq(portal, &account.portal) {
+                    account.close();
+                    false
+                } else {
+                    true
+                }
+            });
+    }
+
+    pub(crate) fn all_in(&self, portals: &[Arc<PublicPortal>]) -> bool {
+        self.accounts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .all(|account| {
+                portals
+                    .iter()
+                    .any(|portal| Arc::ptr_eq(&account.portal, portal))
+            })
+    }
+
+    pub(crate) fn close(&self) {
+        for portal in self
+            .accounts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+        {
+            portal.close();
+        }
+    }
+
+    pub(crate) async fn open_stream(
+        &self,
+        tag: &str,
+        target: Destination,
+        endpoints: Option<FrameEndpoints>,
+    ) -> Result<RevocableStream, ProxyError> {
+        let mut candidates: Vec<_> = self
+            .accounts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(|account| {
+                let stats = account.portal.stats();
+                (stats.workers != 0)
+                    .then(|| (stats, account.portal.clone(), account.cancel.clone()))
+            })
+            .collect();
+        candidates.sort_by_key(|(stats, _, _)| {
+            (
+                stats.workers == stats.draining_workers,
+                stats.active_sessions,
+            )
+        });
+        let mut error = ReverseError::NoWorkers(tag.to_owned()).into();
+        for (_, portal, cancel) in candidates {
+            match portal.open_stream(target.clone(), endpoints.clone()).await {
+                Ok(stream) => {
+                    return Ok(RevocableStream {
+                        stream,
+                        revoked: Box::pin(cancel.cancelled_owned()),
+                    });
+                }
+                Err(failure) => error = failure,
+            }
+        }
+        Err(error)
+    }
+}
+
+/// Closing a public portal cancels carriers; also wake per-session I/O that
+/// may already be waiting on a mux receive queue when its account is revoked.
+pub(crate) struct RevocableStream {
+    stream: ReverseSessionStream,
+    revoked: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
+
+impl RevocableStream {
+    fn check(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        if self.revoked.as_mut().poll(cx).is_ready() {
+            return Err(io::Error::from(io::ErrorKind::ConnectionAborted));
+        }
+        Ok(())
+    }
+}
+
+impl AsyncRead for RevocableStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.check(cx)?;
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for RevocableStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.check(cx)?;
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.check(cx)?;
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.check(cx).is_err() {
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
 pub(crate) struct ReverseWorker {
     pub(crate) config: IntranetConfig,
     pub(crate) sniffing: Arc<Sniffing>,
     pub(crate) encryption: Option<Arc<Client>>,
+    pub(crate) running: Mutex<Option<IntranetHandle>>,
 }
 
 impl ReverseWorker {
-    pub(crate) fn build(
+    pub(crate) fn start(
+        &self,
+        dispatcher: Arc<Dispatcher>,
+        logger: Arc<RuntimeLogger>,
+        stream: Arc<MemoryStreamConfig>,
+        strategy: DomainStrategy,
+        cancel: CancellationToken,
+    ) {
+        let worker = self.build(dispatcher, logger, stream, strategy, cancel.clone());
+        *self.running.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(worker.spawn_with_cancel(cancel));
+    }
+
+    pub(crate) async fn shutdown(&self) -> Result<(), ProxyError> {
+        let handle = self
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            handle.shutdown().await?;
+        }
+        Ok(())
+    }
+
+    fn build(
         &self,
         dispatcher: Arc<Dispatcher>,
         logger: Arc<RuntimeLogger>,

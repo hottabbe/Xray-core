@@ -52,7 +52,7 @@ use xrustcore_proxy::{
         VlessClientConfig, VlessServerConfig, VlessUser,
         encryption::{Client, EncryptionConfig, Server},
         fallback::FallbackTable,
-        reverse::{IntranetConfig, PublicConfig, PublicPortal},
+        reverse::IntranetConfig,
         vision::{Flow, TestSeed, VisionError},
     },
     vmess::{VmessClientConfig, VmessServerConfig},
@@ -79,7 +79,7 @@ use crate::{
     metrics::{Metrics, MetricsConfig},
     mux_pool::{Multiplex, MuxPool},
     observatory::{DEFAULT_TIMEOUT, ProbeConfig, ProbeTarget},
-    reverse::ReverseWorker,
+    reverse::{ReversePortal, ReverseWorker, account_portal},
     routing,
     sniff::Sniffing,
     stats::Traffic,
@@ -87,7 +87,8 @@ use crate::{
 };
 
 pub(crate) struct RuntimeConfig {
-    pub(crate) inbounds: Vec<Arc<InboundConfig>>,
+    pub(crate) inbounds: Vec<(InboundHandlerConfig, Arc<InboundConfig>)>,
+    pub(crate) active_inbounds: Arc<crate::inbound::InboundManager>,
     pub(crate) dispatcher: Arc<Dispatcher>,
     pub(crate) log: Arc<RuntimeLogger>,
     pub(crate) commander: Option<Commander>,
@@ -112,7 +113,7 @@ impl RuntimeConfig {
             .and_then(|system| system.stats)
             .unwrap_or_default();
         let mut geo = GeoAssets::new(env);
-        let mut portals = HashMap::new();
+        let mut portals: HashMap<String, ReversePortal> = HashMap::new();
         let mut inbounds = Vec::new();
         let mut inbound_tags = HashSet::new();
         for inbound in &config.inbound {
@@ -129,12 +130,17 @@ impl RuntimeConfig {
                     stats.as_deref(),
                     &system,
                     &mut geo,
-                    &mut portals,
                     env,
                     dns_may_use_system_resolver,
                 )
             })?;
-            inbounds.push(Arc::new(config));
+            for portal in config.protocol.reverse_portals() {
+                portals
+                    .entry(portal.tag().to_owned())
+                    .or_default()
+                    .attach(portal);
+            }
+            inbounds.push((inbound.clone(), Arc::new(config)));
         }
         let mut outbounds = Vec::new();
         let mut outbound_tags = HashSet::new();
@@ -188,16 +194,21 @@ impl RuntimeConfig {
         }
         let mut portals: Vec<_> = portals.into_iter().collect();
         portals.sort_by(|(left, _), (right, _)| left.cmp(right));
+        let mut outbound_configs = config.outbound.clone();
         for (tag, portal) in portals {
             if !outbound_tags.insert(tag.clone()) {
                 return Err(RuntimeError::Config(format!(
                     "VLESS reverse portal conflicts with outbound {tag:?}"
                 )));
             }
+            outbound_configs.push(OutboundHandlerConfig {
+                tag: tag.clone(),
+                ..Default::default()
+            });
             outbounds.push(Outbound {
                 traffic: Traffic::outbound(stats.as_deref(), &tag, &system),
                 tag,
-                handler: OutboundHandler::ReversePortal(portal),
+                handler: OutboundHandler::ReversePortal(Arc::new(portal)),
             });
         }
         let dns_dispatch = Arc::new(dns::DnsDispatch::default());
@@ -217,7 +228,7 @@ impl RuntimeConfig {
         let router = Arc::new(routing::RoutingState::new(
             apps.router,
             outbounds,
-            config.outbound.clone(),
+            outbound_configs,
             env,
         )?);
         let observations = observatories.first().map(|app| app.observations.clone());
@@ -236,16 +247,17 @@ impl RuntimeConfig {
             xudp_base_key,
         ));
         dns_dispatch.bind(&dispatcher, log.clone());
+        let active_inbounds = Arc::default();
         let commander = commander
             .map(|api| {
                 api.build(
-                    config,
-                    &inbounds,
+                    Arc::clone(&active_inbounds),
                     crate::management::HandlerSettings {
                         stats: stats.clone(),
                         policy: apps.policy.clone(),
                         system,
                         env: env.clone(),
+                        dns_may_use_system_resolver,
                         observations: observatories
                             .iter()
                             .map(|probe| probe.observations.clone())
@@ -261,6 +273,7 @@ impl RuntimeConfig {
         Ok(Self {
             dispatcher,
             inbounds,
+            active_inbounds,
             log,
             commander,
             metrics,
@@ -486,13 +499,12 @@ pub(crate) fn parse_log(config: &app::log::Config) -> SettingsResult<LogConfig> 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn parse_inbound(
+pub(crate) fn parse_inbound(
     inbound: &InboundHandlerConfig,
     policy: Option<&app::policy::Config>,
     stats: Option<&StatsRegistry>,
     system: &Stats,
     geo: &mut GeoAssets<'_>,
-    portals: &mut HashMap<String, Arc<PublicPortal>>,
     env: &PlatformEnv,
     dns_may_use_system_resolver: bool,
 ) -> SettingsResult<InboundConfig> {
@@ -548,9 +560,7 @@ fn parse_inbound(
             }
             Protocol::Http(server)
         }
-        "xray.proxy.vless.inbound.Config" => {
-            parse_vless_inbound(settings.unpack()?, policy, portals)?
-        }
+        "xray.proxy.vless.inbound.Config" => parse_vless_inbound(settings.unpack()?, policy)?,
         "xray.proxy.vmess.inbound.Config" => {
             let mut server =
                 VmessServerConfig::try_from(settings.unpack::<vmess::inbound::Config>()?)?;
@@ -719,8 +729,7 @@ fn parse_inbound(
     }
     // Go allows a Unix-style listener name with no port. XDrive ignores
     // the listening endpoint, including this name, and opens no socket.
-    let xdrive_unix_name = xdrive
-        && receiver.port_list.is_none()
+    let unix_name = receiver.port_list.is_none()
         && matches!(
             receiver.listen.as_ref().and_then(|listen| listen.address.as_ref()),
             Some(ip_or_domain::Address::Domain(path)) if path.starts_with('/') || path.starts_with('@')
@@ -735,7 +744,30 @@ fn parse_inbound(
                 address: Some(ip_or_domain::Address::Ip(_)),
             },
         ) => parse_address(address)?,
-        Some(_) if xdrive_unix_name => Address::Ipv4(Ipv4Addr::LOCALHOST),
+        Some(_) if xdrive && unix_name => Address::Ipv4(Ipv4Addr::LOCALHOST),
+        Some(IpOrDomain {
+            address: Some(ip_or_domain::Address::Domain(path)),
+        }) if unix_name => {
+            if !cfg!(unix)
+                || !matches!(
+                    &protocol,
+                    Protocol::Http(_)
+                        | Protocol::Vless { .. }
+                        | Protocol::Vmess(_)
+                        | Protocol::Trojan(_)
+                        | Protocol::Dokodemo(Dokodemo { tcp: true, .. })
+                )
+            {
+                return Err("unsupported protocol for Unix inbound listener".into());
+            }
+            if !matches!(
+                stream.protocol_name.as_str(),
+                "raw" | "websocket" | "httpupgrade"
+            ) {
+                return Err("unsupported transport for Unix inbound listener".into());
+            }
+            Address::unix(&path)?
+        }
         Some(_) => {
             return Err("unsupported listen address: expected an IP literal or localhost".into());
         }
@@ -772,8 +804,10 @@ fn parse_inbound(
         Network::Tcp
     };
     let mut endpoints = Vec::new();
-    if !tun_protocol {
-        let mut ports = if xdrive_unix_name || wireguard {
+    if matches!(&address, Address::Unix(_)) {
+        endpoints.push(Destination::new(Network::Unix, address, Port::default())?);
+    } else if !tun_protocol {
+        let mut ports = if (xdrive && unix_name) || wireguard {
             receiver.port_list.unwrap_or_default()
         } else {
             receiver.port_list.ok_or("missing listen ports")?
@@ -804,7 +838,7 @@ fn parse_inbound(
     }
     Ok(InboundConfig {
         tag: inbound.tag.clone(),
-        protocol: crate::users::LiveProtocol::new(protocol, settings)?,
+        protocol: Arc::new(crate::users::LiveProtocol::new(protocol, settings)?),
         endpoints,
         stream: Arc::new(stream),
         sniffing: Arc::new(sniffing),
@@ -1282,7 +1316,6 @@ fn parse_freedom(
 fn parse_vless_inbound(
     config: vless::inbound::Config,
     policy: Option<&app::policy::Config>,
-    portals: &mut HashMap<String, Arc<PublicPortal>>,
 ) -> SettingsResult<Protocol> {
     if !config.fallbacks.is_empty() && !matches!(config.decryption.as_str(), "" | "none") {
         return Err(
@@ -1300,13 +1333,12 @@ fn parse_vless_inbound(
         .into_iter()
         .map(|user| {
             let (mut user, account) = parse_inbound_vless_user(user)?;
-            if let Some(reverse) = &account.reverse {
-                let public = PublicConfig::from_proto(reverse)?;
-                user = user.with_reverse_tag(&reverse.tag);
-                let portal = portals
-                    .entry(reverse.tag.clone())
-                    .or_insert_with(|| Arc::new(PublicPortal::new(public)));
-                inbound_portals.insert(reverse.tag.clone(), portal.clone());
+            if let Some(portal) = account_portal(&mut user, &account)?
+                && inbound_portals
+                    .insert(user.id.to_string(), portal)
+                    .is_some()
+            {
+                return Err("duplicate VLESS reverse account ID".into());
             }
             Ok(user)
         })
@@ -1437,6 +1469,7 @@ fn parse_vless_outbound(
                 config,
                 sniffing: Arc::new(sniffing),
                 encryption: encryption.clone(),
+                running: Default::default(),
             }))
         })
         .transpose()?;
@@ -1453,7 +1486,7 @@ fn parse_vless_outbound(
                 .is_some_and(|value| value == "true");
             crate::hray::WarmPool::new(refill)
         });
-    Ok(OutboundHandler::Vless(Box::new(VlessOutbound {
+    let outbound = Box::new(VlessOutbound {
         server,
         strategy,
         stream: Arc::new(stream),
@@ -1464,7 +1497,12 @@ fn parse_vless_outbound(
         mux,
         reverse,
         warm,
-    })))
+    });
+    Ok(if outbound.reverse.is_some() {
+        OutboundHandler::VlessReverse(outbound)
+    } else {
+        OutboundHandler::Vless(outbound)
+    })
 }
 
 fn parse_multiplex<S>(config: vless::Multiplex, xdrive: bool) -> SettingsResult<Multiplex<S>> {

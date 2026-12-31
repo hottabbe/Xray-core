@@ -1,4 +1,14 @@
 use super::*;
+use xrustcore_api::{
+    ApiClient,
+    handler::{
+        AddInboundRequest, AddOutboundRequest, AddUserOperation, AlterInboundRequest,
+        ListOutboundsRequest, RemoveInboundRequest, RemoveOutboundRequest, RemoveUserOperation,
+    },
+    tonic::Code,
+};
+use xrustcore_config::build_config_with_env;
+use xrustcore_proto::TypedMessage;
 use xrustcore_proto::xray::proxy::vless;
 
 const RECONNECT_LIMIT: Duration = Duration::from_secs(12);
@@ -124,6 +134,232 @@ async fn rejected(addr: SocketAddr) {
                 ) => {}
             result => panic!("reverse request should have been rejected: {result:?}"),
         }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn live_reverse_handlers_follow_account_and_worker_lifetimes() {
+    timeout(Duration::from_secs(30), async {
+        let (target, echo) = spawn_echo().await;
+        let api = json!({"tag":"api","listen":"127.0.0.1:0","services":["HandlerService"]});
+        let public = start(json!({
+            "api": api,
+            "inbounds": [external("external", target)],
+            "outbounds": [{"tag":"default","protocol":"blackhole"}],
+            "routing": {
+                "rules":[{"inboundTag":["external"],"balancerTag":"reverse"}],
+                "balancers":[{"tag":"reverse","selector":["portal"],"fallbackTag":"default"}]
+            }
+        }))
+        .await;
+        let mut public_api = ApiClient::connect(&public.api_addrs()[0].to_string(), LIMIT)
+            .await
+            .unwrap()
+            .handler;
+        let external = bound(&public, "external");
+        let config = |value| {
+            build_config_with_env(&ConfigValue::Json(value))
+                .unwrap()
+                .config
+        };
+        let mut inbound = portal("public", ID, 0);
+        inbound["settings"]["clients"][0]["email"] = json!("reverse@example.invalid");
+        inbound["settings"]["clients"][0]["reverse"]["tag"] = json!("portal");
+        let configured = config(json!({"inbounds":[inbound.clone()]}))
+            .inbound
+            .pop()
+            .unwrap();
+        let user = configured
+            .proxy_settings
+            .as_ref()
+            .unwrap()
+            .unpack::<vless::inbound::Config>()
+            .unwrap()
+            .users
+            .pop()
+            .unwrap();
+        inbound["settings"]["clients"] = json!([]);
+        public_api
+            .add_inbound(AddInboundRequest {
+                inbound: config(json!({"inbounds":[inbound]})).inbound.pop(),
+            })
+            .await
+            .unwrap();
+        let mut conflicting = user.clone();
+        let mut account = conflicting
+            .account
+            .as_ref()
+            .unwrap()
+            .unpack::<vless::Account>()
+            .unwrap();
+        account.reverse.as_mut().unwrap().tag = "default".into();
+        conflicting.account = Some(TypedMessage::pack(&account));
+        let error = public_api
+            .alter_inbound(AlterInboundRequest {
+                tag: "public".into(),
+                operation: Some(TypedMessage::pack(&AddUserOperation {
+                    user: Some(conflicting),
+                })),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::AlreadyExists);
+        public_api
+            .alter_inbound(AlterInboundRequest {
+                tag: "public".into(),
+                operation: Some(TypedMessage::pack(&AddUserOperation {
+                    user: Some(user.clone()),
+                })),
+            })
+            .await
+            .unwrap();
+
+        let server = bound(&public, "public");
+        let intranet = start(json!({"api":api,"outbounds":[direct()]})).await;
+        let mut intranet_api = ApiClient::connect(&intranet.api_addrs()[0].to_string(), LIMIT)
+            .await
+            .unwrap()
+            .handler;
+        let add_worker = AddOutboundRequest {
+            outbound: config(json!({"outbounds":[worker(server, ID, "bridge")]}))
+                .outbound
+                .pop(),
+        };
+        intranet_api.add_outbound(add_worker.clone()).await.unwrap();
+        wait_for_worker(external, b"dynamic reverse").await;
+        let mut session = timeout(LIMIT, exchange(external, b"before revoke"))
+            .await
+            .expect("open session before account revocation")
+            .unwrap();
+        let mut second_user = user.clone();
+        second_user.email = "second@example.invalid".into();
+        let mut second_account = user
+            .account
+            .as_ref()
+            .unwrap()
+            .unpack::<vless::Account>()
+            .unwrap();
+        second_account.id = OTHER_ID.into();
+        second_user.account = Some(TypedMessage::pack(&second_account));
+        public_api
+            .alter_inbound(AlterInboundRequest {
+                tag: "public".into(),
+                operation: Some(TypedMessage::pack(&AddUserOperation {
+                    user: Some(second_user.clone()),
+                })),
+            })
+            .await
+            .unwrap();
+        intranet_api
+            .add_outbound(AddOutboundRequest {
+                outbound: config(json!({"outbounds":[worker(server, OTHER_ID, "second")]}))
+                    .outbound
+                    .pop(),
+            })
+            .await
+            .unwrap();
+        public_api
+            .alter_inbound(AlterInboundRequest {
+                tag: "public".into(),
+                operation: Some(TypedMessage::pack(&RemoveUserOperation {
+                    email: user.email.clone(),
+                })),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            timeout(LIMIT, session.read(&mut [0]))
+                .await
+                .expect("reverse session still open after account revocation")
+                .unwrap(),
+            0
+        );
+        wait_for_worker(external, b"second account still works").await;
+        public_api
+            .alter_inbound(AlterInboundRequest {
+                tag: "public".into(),
+                operation: Some(TypedMessage::pack(&RemoveUserOperation {
+                    email: second_user.email,
+                })),
+            })
+            .await
+            .unwrap();
+        intranet_api
+            .remove_outbound(RemoveOutboundRequest {
+                tag: "second".into(),
+            })
+            .await
+            .unwrap();
+        rejected(external).await;
+        let outbounds = public_api
+            .list_outbounds(ListOutboundsRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .outbounds;
+        assert!(!outbounds.iter().any(|outbound| outbound.tag == "portal"));
+
+        public_api
+            .alter_inbound(AlterInboundRequest {
+                tag: "public".into(),
+                operation: Some(TypedMessage::pack(&AddUserOperation { user: Some(user) })),
+            })
+            .await
+            .unwrap();
+        wait_for_worker(external, b"restored account").await;
+        let mut session = timeout(LIMIT, exchange(external, b"before stop"))
+            .await
+            .expect("open session before worker removal")
+            .unwrap();
+        intranet_api
+            .remove_outbound(RemoveOutboundRequest {
+                tag: "bridge".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            timeout(LIMIT, session.read(&mut [0]))
+                .await
+                .expect("reverse session still open after worker removal")
+                .unwrap(),
+            0
+        );
+        rejected(external).await;
+
+        let remove = RemoveInboundRequest {
+            tag: "public".into(),
+        };
+        public_api.remove_inbound(remove.clone()).await.unwrap();
+        assert!(TcpStream::connect(server).await.is_err());
+        let mut configured = configured;
+        let mut receiver = configured
+            .receiver_settings
+            .take()
+            .unwrap()
+            .unpack::<xrustcore_proto::xray::app::proxyman::ReceiverConfig>()
+            .unwrap();
+        receiver.port_list = Some(xrustcore_proto::xray::common::net::PortList {
+            range: vec![xrustcore_proto::xray::common::net::PortRange {
+                from: server.port().into(),
+                to: server.port().into(),
+            }],
+        });
+        configured.receiver_settings = Some(TypedMessage::pack(&receiver));
+        public_api
+            .add_inbound(AddInboundRequest {
+                inbound: Some(configured),
+            })
+            .await
+            .unwrap();
+        intranet_api.add_outbound(add_worker).await.unwrap();
+        wait_for_worker(external, b"restored listener").await;
+        public_api.remove_inbound(remove).await.unwrap();
+        rejected(external).await;
+        stop(&intranet).await;
+        stop(&public).await;
+        echo.abort();
     })
     .await
     .unwrap();
