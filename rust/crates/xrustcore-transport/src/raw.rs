@@ -204,6 +204,7 @@ pub(crate) async fn dial_tuned(
                     connect_timeout: ctx.timeout,
                     address_family: ctx.address_family,
                     domain_strategy: ctx.resolve_strategy,
+                    source_ip: ctx.source_ip,
                     socket: dial_socket,
                     ..DialOptions::default()
                 };
@@ -216,6 +217,14 @@ pub(crate) async fn dial_tuned(
         Network::Unix => {
             if let Some(tag) = &proxy_tag {
                 return Err(TransportError::UnsupportedDialerProxy(tag.clone()));
+            }
+            if ctx
+                .source_ip
+                .is_some_and(|ip| ip != std::net::Ipv4Addr::UNSPECIFIED)
+            {
+                return Err(TransportError::InvalidConfig(
+                    "an IP source cannot bind a Unix-domain socket",
+                ));
             }
             let path = unix_path(dest)?;
             let timeout = ctx.timeout.min(DialOptions::default().connect_timeout);

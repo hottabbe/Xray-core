@@ -214,9 +214,18 @@ pub(super) fn freedom(s: Settings, sender: &mut SenderConfig) -> Result<TypedMes
             "freedom outbound does not support \"sockopt.addressPortStrategy\"",
         ));
     }
+    let user_level = s.read("userLevel")?;
     let effective = if sender.target_strategy != 0 {
+        eprintln!(
+            r#"The "outbound.targetStrategy" setting is not supported directly by freedom and has been automatically migrated to "sockopt.domainStrategy" with no behavior change."#
+        );
         std::mem::take(&mut sender.target_strategy)
     } else {
+        if domain_strategy != 0 {
+            eprintln!(
+                r#"The "freedom.domainStrategy" setting is deprecated and will be removed. For compatibility, its value has been automatically migrated to "sockopt.domainStrategy". Please update your config before removal."#
+            );
+        }
         domain_strategy
     };
     if effective != 0 {
@@ -230,7 +239,7 @@ pub(super) fn freedom(s: Settings, sender: &mut SenderConfig) -> Result<TypedMes
     Ok(TypedMessage::pack(&freedom::Config {
         domain_strategy,
         destination_override,
-        user_level: s.read("userLevel")?,
+        user_level,
         fragment,
         noises,
         firewall,

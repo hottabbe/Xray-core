@@ -185,7 +185,7 @@ impl Template {
     pub(super) async fn open(
         self: Box<Self>,
         memory: Arc<MemoryStreamConfig>,
-        front: Option<service::Route>,
+        route: service::Route,
     ) -> Result<Service> {
         let n = if self.def.concurrency <= 0 {
             64
@@ -193,7 +193,7 @@ impl Template {
             self.def.concurrency.min(256) as usize
         };
         let client =
-            service::Client::new(memory, front, n, &self.pool, service::Role::Wal, &self.urls)
+            service::Client::new(memory, route, n, &self.pool, service::Role::Wal, &self.urls)
                 .await?;
         Ok(Service {
             t: Arc::from(self),

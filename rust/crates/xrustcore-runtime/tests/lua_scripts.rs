@@ -333,6 +333,55 @@ end
 }
 
 #[tokio::test]
+async fn routing_script_sees_target_strategy_result_on_loopback_redispatch() {
+    timeout(LIMIT, async {
+        let (origin, echo) = echo_server().await;
+        let (dns_port, queries, dns_task) = mock_dns().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("loopback.lua");
+        std::fs::write(
+            &path,
+            r#"
+local router = require("xray.router")
+function HandleRoute(ctx, inboundTag, sourcePort, targetPort, localPort,
+    targetDomain, network, protocol, user, vlessRoute, skipDNSResolve)
+    assert(network == router.NetworkTCP and not skipDNSResolve)
+    assert(ctx:GetAttributes().missing == nil)
+    if inboundTag == "proxy" then
+        assert(targetDomain == "before.test")
+        return "loop"
+    end
+    assert(inboundTag == "redispatched" and targetDomain == "")
+    local ips = ctx:GetTargetIPs()
+    assert(#ips == 1 and ips[1]:String() == "127.0.0.1")
+    return "direct"
+end
+"#,
+        )
+        .unwrap();
+        let config = runtime(json!({
+            "inbounds":[{"tag":"proxy","listen":"127.0.0.1","port":0,"protocol":"http"}],
+            "outbounds":[
+                {"tag":"drop","protocol":"blackhole"},
+                {"tag":"direct","protocol":"freedom"},
+                {"tag":"loop","protocol":"loopback","targetStrategy":"ForceIPv4",
+                 "settings":{"inboundTag":"redispatched"}}
+            ],
+            "dns":{"servers":[format!("udp+local://127.0.0.1:{dns_port}")]},
+            "routing":{"script":path}
+        }));
+        config.start().await.unwrap();
+        assert!(request(config.local_addrs()[0].addr, "before.test", origin).await);
+        assert_eq!(&*queries.lock().unwrap(), &["before.test."]);
+        config.shutdown().await.unwrap();
+        dns_task.abort();
+        echo.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn routing_script_preparation_startup_and_validation() {
     timeout(LIMIT, async {
         let dir = tempfile::tempdir().unwrap();

@@ -18,7 +18,11 @@ use crate::{
 };
 
 type Lookup = Box<
-    dyn Fn(Destination, DomainStrategy) -> BoxFuture<'static, io::Result<Option<IpAddr>>>
+    dyn Fn(
+            Destination,
+            DomainStrategy,
+            Option<IpAddr>,
+        ) -> BoxFuture<'static, io::Result<Option<IpAddr>>>
         + Send
         + Sync,
 >;
@@ -42,7 +46,23 @@ impl TransportRegistry {
         F: Fn(Destination, DomainStrategy) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = io::Result<Option<IpAddr>>> + Send + 'static,
     {
-        let lookup: Lookup = Box::new(move |d, s| Box::pin(resolve(d, s)));
+        self.dial_with_xhttp_dns_bound(ctx, move |destination, strategy, _| {
+            resolve(destination, strategy)
+        })
+        .await
+    }
+
+    /// Also pass the download socket's local source to the resolver.
+    pub async fn dial_with_xhttp_dns_bound<F, Fut>(
+        &self,
+        ctx: DialContext,
+        resolve: F,
+    ) -> Result<BoxStream, TransportError>
+    where
+        F: Fn(Destination, DomainStrategy, Option<IpAddr>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = io::Result<Option<IpAddr>>> + Send + 'static,
+    {
+        let lookup: Lookup = Box::new(move |d, s, source| Box::pin(resolve(d, s, source)));
         DOWNLOAD_DNS.scope(lookup, self.dial(ctx)).await
     }
 }
@@ -151,12 +171,20 @@ impl Download {
         }
         // The hook is shared; the tag belongs to this leg's effective sockopt.
         ctx.proxy_dialer.clone_from(&parent.proxy_dialer);
+        if ctx.proxy_tag().is_none() {
+            ctx.source_ip = parent.source_ip;
+        }
         ctx.proxy_source = parent.proxy_source;
         restrict_proxy_source(&mut ctx);
         if let Some(opts) = &self.memory.sockopt
             && opts.domain_strategy() != DomainStrategy::AsIs
-            && let Ok(result) = DOWNLOAD_DNS
-                .try_with(|lookup| lookup(self.destination.clone(), opts.domain_strategy()))
+            && let Ok(result) = DOWNLOAD_DNS.try_with(|lookup| {
+                lookup(
+                    self.destination.clone(),
+                    opts.domain_strategy(),
+                    ctx.source_ip,
+                )
+            })
         {
             ctx.resolved_addr = result.await?;
         }

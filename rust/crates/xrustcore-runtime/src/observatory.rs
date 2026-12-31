@@ -222,6 +222,7 @@ impl Component for Observatory {
             return Ok(());
         }
         let connector = RoutedConnector {
+            outbound: Default::default(),
             dispatcher: self.dispatcher.clone(),
             sniffing: Arc::new(Sniffing::default()),
             inbound: Inbound::default(),

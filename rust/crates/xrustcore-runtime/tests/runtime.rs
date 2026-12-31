@@ -1479,11 +1479,14 @@ async fn routing_webhook_posts_event_and_deduplicates_by_email_ttl() {
 async fn routing_webhook_fires_once_per_loopback_hop_with_original_user() {
     timeout(Duration::from_secs(10), async {
         let origin = listener().await;
+        let origin_port = origin.local_addr().unwrap().port();
         let webhook = listener().await;
         let url = format!("http://{}/hook", webhook.local_addr().unwrap());
         let runtime = runtime(json!({
+            "dns":{"hosts":{"resolved.test":"127.0.0.1"}},
             "inbounds":[{
                 "tag":"socks","listen":"127.0.0.1","port":0,"protocol":"socks",
+                "sniffing":{"enabled":true,"destOverride":["http"],"routeOnly":true},
                 "settings":{
                     "auth":"password","accounts":[{"user":"user","pass":"pass"}],"userLevel":7
                 }
@@ -1491,7 +1494,8 @@ async fn routing_webhook_fires_once_per_loopback_hop_with_original_user() {
             "outbounds":[
                 {"tag":"drop","protocol":"blackhole"},
                 {"tag":"direct","protocol":"freedom"},
-                {"tag":"loop","protocol":"loopback","settings":{"inboundTag":"redispatched"}}
+                {"tag":"loop","protocol":"loopback","targetStrategy":"ForceIPv4",
+                 "settings":{"inboundTag":"redispatched"}}
             ],
             "routing":{
                 "balancers":[{"tag":"egress","selector":["direct"]}],
@@ -1506,8 +1510,15 @@ async fn routing_webhook_fires_once_per_loopback_hop_with_original_user() {
         }));
         runtime.start().await.unwrap();
         let proxy = runtime.local_addrs()[0].addr;
-        let (client, status) = socks(proxy, true, &origin.local_addr().unwrap().to_string()).await;
+        let (mut client, status) =
+            socks(proxy, true, &format!("resolved.test:{origin_port}")).await;
         assert_eq!(status, Socks5ReplyCode::Success);
+        let request = b"GET / HTTP/1.1\r\nHost: route-only.test\r\n\r\n";
+        client.write_all(request).await.unwrap();
+        let (mut target, _) = origin.accept().await.unwrap();
+        let mut received = vec![0; request.len()];
+        target.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, request);
         let source = client.local_addr().unwrap().to_string();
         let mut inbound_tags = Vec::new();
         for _ in 0..2 {
@@ -1519,10 +1530,26 @@ async fn routing_webhook_fires_once_per_loopback_hop_with_original_user() {
             assert_eq!(event["level"], 7);
             assert_eq!(event["source"], source);
             assert_eq!(event["inboundName"], "socks");
+            assert_eq!(
+                event["routeTarget"],
+                format!("tcp:route-only.test:{origin_port}")
+            );
             let inbound_tag = event["inboundTag"].as_str().unwrap();
             match inbound_tag {
-                "socks" => assert_eq!(event["outboundTag"], "loop"),
-                "redispatched" => assert_eq!(event["outboundTag"], "direct"),
+                "socks" => {
+                    assert_eq!(event["outboundTag"], "loop");
+                    assert_eq!(
+                        event["originalTarget"],
+                        format!("tcp:resolved.test:{origin_port}")
+                    );
+                }
+                "redispatched" => {
+                    assert_eq!(event["outboundTag"], "direct");
+                    assert_eq!(
+                        event["originalTarget"],
+                        format!("tcp:127.0.0.1:{origin_port}")
+                    );
+                }
                 _ => panic!("unexpected webhook: {event}"),
             }
             inbound_tags.push(inbound_tag.to_owned());

@@ -1205,8 +1205,8 @@ fn vless_config_reports_unsupported_options() {
         ),
         (
             "/outbounds/0/sendThrough",
-            json!("127.0.0.1"),
-            "unsupported outbound sendThrough",
+            json!("127.0.0.1/33"),
+            "invalid sendThrough CIDR",
         ),
         (
             "/outbounds/0/protocol",

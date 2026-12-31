@@ -96,7 +96,7 @@ impl Api {
 
     pub(super) async fn new(
         memory: Arc<MemoryStreamConfig>,
-        front: Option<service::Route>,
+        route: service::Route,
         pool: &service::Pool,
         form: Bytes,
     ) -> Result<Self> {
@@ -104,7 +104,7 @@ impl Api {
         Ok(Self {
             client: service::Client::new(
                 memory.clone(),
-                front.clone(),
+                route.clone(),
                 48,
                 pool,
                 service::Role::DriveMetadata,
@@ -113,7 +113,7 @@ impl Api {
             .await?,
             priority: service::Client::new(
                 memory.clone(),
-                front.clone(),
+                route.clone(),
                 8,
                 pool,
                 service::Role::DrivePriority,
@@ -122,7 +122,7 @@ impl Api {
             .await?,
             media: service::Client::new(
                 memory,
-                front,
+                route,
                 (4 * pool.media_connections()).min(64),
                 pool,
                 service::Role::DriveMedia,

@@ -28,7 +28,8 @@ pub use client::{
 pub use config::{Socks5ClientConfig, SocksClientConfigError};
 pub use udp_client::{
     Socks5UdpClient, connect_socks5_udp, connect_socks5_udp_with_dialer,
-    connect_socks5_udp_with_stream, connect_socks5_udp_with_timeout,
+    connect_socks5_udp_with_packet, connect_socks5_udp_with_stream,
+    connect_socks5_udp_with_timeout,
 };
 
 /// SOCKS4 version byte.

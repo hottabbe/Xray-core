@@ -79,20 +79,26 @@ async fn udp_redirect_preserves_domains_boundaries_masks_and_counters() {
                 "settings":{"network":"udp","address":"only-at-proxy.invalid","port":1234}}],
             "stats":{}, "policy":{"system":{"statsOutboundUplink":true}},
             "outbounds":[
-                {"tag":"outer","protocol":"freedom","settings":{"firewall":[{"action":"block"}]},
+                {"tag":"outer","protocol":"freedom","sendThrough":"192.0.2.1",
+                 "settings":{"firewall":[{"action":"block"}]},
                  "streamSettings":{"sockopt":{"dialerProxy":"relay"},
                     "udpMasks":[{"type":"header-custom","settings":{
                         "client":[{"type":"str","packet":"query"}],
                         "server":[{"type":"str","packet":"reply"}]}}]}},
                 {"tag":"relay","protocol":"socks","streamSettings":{"sockopt":{"dialerProxy":"wire"}},
                  "settings":{"address":"127.0.0.1","port":control.local_addr().unwrap().port()}},
-                {"tag":"wire","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}
+                {"tag":"wire","protocol":"freedom","sendThrough":"srcip",
+                 "settings":{"firewall":[{"action":"allow"}]}}
             ],
             "routing":{"rules":[{"network":"udp","outboundTag":"outer"}]}
         }))
         .await;
-        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = match UdpSocket::bind("127.0.0.2:0").await {
+            Ok(client) => client,
+            Err(_) => UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+        };
         client.connect(runtime.local_addrs()[0].addr).await.unwrap();
+        let source = client.local_addr().unwrap().ip();
         let exchange = async {
             for packet in [b"one".as_slice(), b"second"] {
                 client.send(packet).await.unwrap();
@@ -102,7 +108,8 @@ async fn udp_redirect_preserves_domains_boundaries_masks_and_counters() {
             }
         };
         let proxy = async {
-            let (mut stream, _) = control.accept().await.unwrap();
+            let (mut stream, peer) = control.accept().await.unwrap();
+            assert_eq!(peer.ip(), source);
             let mut hello = [0; 3];
             stream.read_exact(&mut hello).await.unwrap();
             assert_eq!(hello, [5, 1, 0]);
@@ -118,6 +125,7 @@ async fn udp_redirect_preserves_domains_boundaries_masks_and_counters() {
             for expected in [b"queryone".as_slice(), b"querysecond"] {
                 let mut buf = [0; 128];
                 let (n, peer) = relay.recv_from(&mut buf).await.unwrap();
+                assert_eq!(peer.ip(), source);
                 let (dest, data) = decode_udp_packet(&buf[..n]).unwrap();
                 assert_eq!(dest.to_string(), "udp:only-at-proxy.invalid:1234");
                 assert_eq!(data, expected);
@@ -252,6 +260,7 @@ async fn freedom_dialer_proxy_uses_named_outbound() {
                 {
                     "tag":"outer",
                     "protocol":"freedom",
+                    "sendThrough":"192.0.2.1",
                     "streamSettings":{"sockopt":{"dialerProxy":"chain"}}
                 ,"settings":{"firewall":[{"action":"allow"}]}},
                 {

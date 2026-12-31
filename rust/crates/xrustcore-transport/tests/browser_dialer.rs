@@ -541,10 +541,9 @@ async fn xhttp_download_settings_and_h3_use_independent_browser_requests() {
             ..Default::default()
         });
         let client = async {
-            let mut stream = registry
-                .dial(dial("primary.test:80", config))
-                .await
-                .unwrap();
+            let mut ctx = dial("primary.test:80", config);
+            ctx.source_ip = Some("192.0.2.1".parse().unwrap());
+            let mut stream = registry.dial(ctx).await.unwrap();
             stream.write_all(b"payload").await.unwrap();
             assert!(
                 stream

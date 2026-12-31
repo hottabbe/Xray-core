@@ -4,13 +4,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use xrustcore_proto::xray::{
     app::proxyman::{ReceiverConfig, SenderConfig, SniffingConfig},
+    common::net::{IpOrDomain, ip_or_domain},
     core::{InboundHandlerConfig, OutboundHandlerConfig},
 };
 use xrustcore_util::PlatformEnv;
 
 use super::{
     Context, Result, TypedMessage,
-    common::{Ports, Strings, address, address_field, parse_ip, strategy},
+    common::{Ports, Strings, address, address_field, ip_bytes, parse_ip, strategy},
     invalid, proxy, removed, routing,
     stream::Stream,
 };
@@ -140,7 +141,7 @@ pub(super) struct Outbound {
     stream_settings: Option<Box<Stream>>,
     proxy_settings: Option<Value>,
     mux: Option<Value>,
-    target_strategy: String,
+    target_strategy: Option<String>,
 }
 
 impl Outbound {
@@ -156,19 +157,32 @@ impl Outbound {
             ));
         }
         let mut sender = SenderConfig {
-            target_strategy: strategy(&self.target_strategy, true)?,
+            target_strategy: strategy(self.target_strategy.as_deref().unwrap_or_default(), true)?,
             ..Default::default()
         };
         if let Some(via) = self.send_through {
-            let host = if let Some((host, mask)) = via.split_once('/') {
-                sender.via_cidr = mask.into();
-                host
-            } else if parse_ip(&via).is_some() || matches!(via.as_str(), "origin" | "srcip") {
-                &via
-            } else {
-                return Err(invalid(format!("unable to send through: {via}")));
+            let mut parts = via.split('/');
+            let host = parts.next().unwrap_or_default();
+            // Go strips brackets before trimming whitespace, even for domains.
+            let host = host
+                .strip_prefix('[')
+                .and_then(|host| host.strip_suffix(']'))
+                .unwrap_or(host)
+                .trim();
+            let via = IpOrDomain {
+                address: Some(match host.parse::<IpAddr>() {
+                    Ok(ip) => ip_or_domain::Address::Ip(ip_bytes(ip.to_canonical())),
+                    Err(_) => ip_or_domain::Address::Domain(host.to_owned()),
+                }),
             };
-            sender.via = Some(address(host));
+            if let Some(mask) = parts.next() {
+                sender.via_cidr = mask.into();
+            } else if let Some(ip_or_domain::Address::Domain(domain)) = &via.address
+                && !matches!(domain.as_str(), "origin" | "srcip")
+            {
+                return Err(invalid(format!("unable to send through: {domain}")));
+            }
+            sender.via = Some(via);
         }
         sender.stream_settings = self
             .stream_settings

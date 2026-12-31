@@ -200,25 +200,28 @@ impl Backend {
         let (backend, params) = Self::parse(memory)?;
         // Go Dial uses the outbound destination as the default front
         // for cloud services. Host, signing authority and TLS name stay put.
-        let front = ctx.map(|ctx| service::Route {
-            front: matches!(backend, Self::S3(_) | Self::Drive(_)).then(|| {
-                let mut front = ctx.destination.clone();
-                if let Some(ip) = ctx.resolved_addr {
-                    front.address = ip.into();
-                }
-                front
-            }),
-            tag: ctx.proxy_tag().map(str::to_owned),
-            dialer: ctx.proxy_dialer.clone(),
-        });
+        let route = ctx
+            .map(|ctx| service::Route {
+                front: matches!(backend, Self::S3(_) | Self::Drive(_)).then(|| {
+                    let mut front = ctx.destination.clone();
+                    if let Some(ip) = ctx.resolved_addr {
+                        front.address = ip.into();
+                    }
+                    front
+                }),
+                tag: ctx.proxy_tag().map(str::to_owned),
+                dialer: ctx.proxy_dialer.clone(),
+                source_ip: ctx.source_ip.filter(|_| ctx.proxy_tag().is_none()),
+            })
+            .unwrap_or_default();
         let store = match backend {
             #[cfg(unix)]
             Self::Local(root) => Opened::Wal(Arc::new(local::Local::open(root).await?)),
             Self::Template(template) => {
-                Opened::Wal(Arc::new(template.open(memory.clone(), front).await?))
+                Opened::Wal(Arc::new(template.open(memory.clone(), route).await?))
             }
-            Self::S3(s) => Opened::Wal(Arc::new(s.open(memory.clone(), front).await?)),
-            Self::Drive(d) => Opened::Drive(Arc::new(d.open(memory.clone(), front).await?)),
+            Self::S3(s) => Opened::Wal(Arc::new(s.open(memory.clone(), route).await?)),
+            Self::Drive(d) => Opened::Drive(Arc::new(d.open(memory.clone(), route).await?)),
         };
         Ok((store, params))
     }

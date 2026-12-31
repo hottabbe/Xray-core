@@ -138,7 +138,12 @@ impl Plan {
         if peer.port() == 0 || peer.ip().is_unspecified() {
             return Err(InvalidMask("invalid TURN peer"));
         }
-        let entry = Entry::acquire(ctx, peer, self.config.clone())?;
+        let entry = Entry::acquire(
+            ctx,
+            peer,
+            options.socket_options().source_ip,
+            self.config.clone(),
+        )?;
         let shared = entry
             .link
             .get_or_try_init(|| async {
@@ -207,6 +212,7 @@ struct Entry {
     owner: Weak<MemoryStreamConfig>,
     tag: Option<String>,
     peer: SocketAddr,
+    source_ip: Option<std::net::IpAddr>,
     config: Config,
     link: OnceCell<Arc<Link>>,
 }
@@ -215,6 +221,7 @@ impl Entry {
     fn acquire(
         ctx: &DialContext,
         peer: SocketAddr,
+        source_ip: Option<std::net::IpAddr>,
         config: Config,
     ) -> Result<Arc<Self>, TransportError> {
         static POOL: Mutex<Vec<Weak<Entry>>> = Mutex::new(Vec::new());
@@ -225,6 +232,7 @@ impl Entry {
             e.owner.ptr_eq(&owner)
                 && e.tag.as_deref() == ctx.proxy_tag()
                 && e.peer == peer
+                && e.source_ip == source_ip
                 && e.config == config
         }) {
             return Ok(e);
@@ -236,6 +244,7 @@ impl Entry {
             owner,
             tag: ctx.proxy_tag().map(str::to_owned),
             peer,
+            source_ip,
             config,
             link: OnceCell::new(),
         });

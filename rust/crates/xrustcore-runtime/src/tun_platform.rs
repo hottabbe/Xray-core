@@ -410,6 +410,7 @@ mod tests {
 
     fn outbound(tag: &str, handler: OutboundHandler) -> crate::dispatch::Outbound {
         crate::dispatch::Outbound {
+            sender: Default::default(),
             tag: tag.to_owned(),
             handler,
             traffic: Traffic::disabled(),

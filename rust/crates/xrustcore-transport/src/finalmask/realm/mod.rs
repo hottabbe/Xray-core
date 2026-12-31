@@ -21,6 +21,7 @@ use tokio::{
     sync::{mpsc, watch},
     time::{Instant, MissedTickBehavior, interval, sleep, timeout, timeout_at},
 };
+use xrustcore_net::DialOptions;
 
 use super::{
     InvalidMask, TransportError, UnsupportedSetting,
@@ -155,11 +156,17 @@ impl Plan {
 
     pub(super) async fn dial(
         &self,
+        options: &DialOptions,
     ) -> Result<(UdpSocket, SocketAddr, PunchMetadata), TransportError> {
-        let mut servers = self.servers(None).await?;
-        let ipv4 = servers[0].is_ipv4();
+        let local = options
+            .source_ip
+            .filter(|ip| !ip.is_unspecified())
+            .map(|ip| SocketAddr::new(ip, 0));
+        let mut servers = self.servers(local).await?;
+        let first = servers[0];
+        let ipv4 = first.is_ipv4();
         servers.retain(|addr| addr.is_ipv4() == ipv4);
-        let socket = UdpSocket::bind(if ipv4 { "0.0.0.0:0" } else { "[::]:0" }).await?;
+        let socket = options.bind_udp_for_peer(first)?;
         let locals = discover(&socket, &servers, None).await?;
         let meta = PunchMetadata::random()?;
         let (nonce, obfs) = meta.to_hex();

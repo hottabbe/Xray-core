@@ -112,6 +112,7 @@ struct Entry<T> {
     config: Weak<MemoryStreamConfig>,
     destination: Destination,
     resolved: Option<IpAddr>,
+    source_ip: Option<IpAddr>,
     proxy_source: Option<SocketAddr>,
     proxy_tag: Option<String>,
     family: AddressFamilyPreference,
@@ -140,6 +141,7 @@ impl<T: Default> Endpoints<T> {
                 entry.config.ptr_eq(&config)
                     && entry.destination == ctx.destination
                     && entry.resolved == ctx.resolved_addr
+                    && entry.source_ip == ctx.source_ip
                     && entry.proxy_source == ctx.proxy_source
                     && entry.proxy_tag.as_deref() == ctx.proxy_tag()
                     && entry.family == ctx.address_family
@@ -153,6 +155,7 @@ impl<T: Default> Endpoints<T> {
             config,
             destination: ctx.destination.clone(),
             resolved: ctx.resolved_addr,
+            source_ip: ctx.source_ip,
             proxy_source: ctx.proxy_source,
             proxy_tag: ctx.proxy_tag().map(str::to_owned),
             family: ctx.address_family,

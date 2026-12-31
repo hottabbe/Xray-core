@@ -9,9 +9,13 @@ use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
     time::timeout,
 };
-use xrustcore_config::ConfigValue;
+use xrustcore_config::{ConfigValue, build_config};
 use xrustcore_dns::wire::{Message, RecordData, RecordType};
 use xrustcore_net::Destination;
+use xrustcore_proto::{
+    TypedMessage,
+    xray::{app::proxyman::SenderConfig, transport::internet::DomainStrategy},
+};
 use xrustcore_proxy::socks::{
     Socks5ReplyCode, SocksCommand, SocksRequest, decode_reply, encode_request,
 };
@@ -555,14 +559,29 @@ async fn udp_loopback_sniffing_routes_quic_and_supports_pending_first_datagram()
             assert_eq!(&buffer[..size], expected);
             echo.send_to(&buffer[..size], peer).await.unwrap();
         });
-        let runtime = build_runtime(json!({
+        let script = tempfile::Builder::new().suffix(".lua").tempfile().unwrap();
+        std::fs::write(
+            script.path(),
+            r#"
+local server = require("xray.dns").Servers[1]
+function HandleDNSQuery(name, ipv4, ipv6, fake)
+    if name ~= "www.google.com" or not ipv4 or ipv6 or fake then
+        return nil, 0, "expected the UDP original target's IPv4 family"
+    end
+    return server:Query("localhost", ipv4, ipv6, fake)
+end
+"#,
+        )
+        .unwrap();
+        let mut config = build_config(&ConfigValue::Json(json!({
+            "dns":{"script":script.path().to_str().unwrap()},
             "inbounds":[{
                 "tag":"door","listen":"127.0.0.1","port":0,"protocol":"dokodemo-door",
                 "settings":{"network":"udp","address":"127.0.0.1","port":echo_addr.port()}
             }],
             "outbounds":[
                 {"tag":"drop","protocol":"blackhole"},
-                {"tag":"direct","protocol":"freedom","settings":{"redirect":echo_addr.to_string()}},
+                {"tag":"direct","protocol":"freedom"},
                 {"tag":"loop","protocol":"loopback","settings":{
                     "inboundTag":"sniffed",
                     "sniffing":{"enabled":true,"destOverride":["quic"]}
@@ -577,7 +596,15 @@ async fn udp_loopback_sniffing_routes_quic_and_supports_pending_first_datagram()
                     "outboundTag":"direct"
                 }
             ]}
+        })))
+        .unwrap();
+        // JSON moves Freedom targetStrategy to sockopt; keep the sender
+        // strategy in the protobuf to exercise the outbound dispatch stage.
+        config.outbound[1].sender_settings = Some(TypedMessage::pack(&SenderConfig {
+            target_strategy: DomainStrategy::ForceIp.into(),
+            ..Default::default()
         }));
+        let runtime = Runtime::from_proto(&config).unwrap();
         runtime.start().await.unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client

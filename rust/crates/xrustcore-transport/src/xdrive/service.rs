@@ -12,6 +12,7 @@ use std::{
     collections::HashMap,
     future::Future,
     io,
+    net::IpAddr,
     sync::{Arc, Mutex as SyncMutex, Weak},
     time::{Duration, SystemTime},
 };
@@ -247,6 +248,7 @@ pub(super) struct Route {
     pub(super) front: Option<Destination>,
     pub(super) tag: Option<String>,
     pub(super) dialer: Option<Arc<dyn crate::DialerProxy>>,
+    pub(super) source_ip: Option<IpAddr>,
 }
 
 struct Shared {
@@ -263,13 +265,12 @@ struct Shared {
 impl Client {
     pub(super) async fn new(
         identity: Arc<MemoryStreamConfig>,
-        route: Option<Route>,
+        mut route: Route,
         concurrency: usize,
         pool: &Pool,
         role: Role,
         urls: &[Uri],
     ) -> Result<Self> {
-        let mut route = route.unwrap_or_default();
         if let Some(tag) = &route.tag
             && route.dialer.is_none()
         {
@@ -317,6 +318,7 @@ impl Client {
             Arc::ptr_eq(&entry.identity, &shared.identity)
                 && entry.route.front == shared.route.front
                 && entry.route.tag == shared.route.tag
+                && entry.route.source_ip == shared.route.source_ip
                 && entry.role == role
         });
         let shared = cached.unwrap_or_else(|| {
@@ -348,6 +350,7 @@ impl Shared {
         ctx.timeout = TIMEOUT;
         ctx.dialer_proxy.clone_from(&self.route.tag);
         ctx.proxy_dialer.clone_from(&self.route.dialer);
+        ctx.source_ip = self.route.source_ip;
         Ok(ctx)
     }
 

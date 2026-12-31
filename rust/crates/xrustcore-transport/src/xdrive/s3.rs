@@ -167,11 +167,11 @@ impl Settings {
     pub(super) async fn open(
         self,
         memory: Arc<MemoryStreamConfig>,
-        front: Option<service::Route>,
+        route: service::Route,
     ) -> Result<S3Storage> {
         let client = service::Client::new(
             memory,
-            front,
+            route,
             64,
             &self.pool,
             service::Role::Wal,

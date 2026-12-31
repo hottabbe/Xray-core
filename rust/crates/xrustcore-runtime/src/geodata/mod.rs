@@ -119,6 +119,7 @@ impl Service {
         cancel: CancellationToken,
     ) -> Self {
         let connector = RoutedConnector {
+            outbound: Default::default(),
             dispatcher,
             logger,
             cancel,

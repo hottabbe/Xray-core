@@ -34,11 +34,16 @@ impl BaseDialer {
                 connect_timeout: ctx.timeout,
                 address_family: ctx.address_family,
                 domain_strategy: ctx.resolve_strategy,
+                source_ip: ctx.source_ip.filter(|_| proxy.is_none()),
                 socket: raw::dial_socket_options(ctx.stream_config.sockopt.as_ref())?,
                 ..Default::default()
             },
             proxy,
         })
+    }
+
+    pub(super) fn socket_options(&self) -> &DialOptions {
+        &self.options
     }
 
     pub(super) async fn dial_tcp(&self, dest: &Destination) -> Result<BoxStream, TransportError> {

@@ -301,7 +301,7 @@ where
 
 /// Same as [`connect_socks5_udp`] with an explicit overall handshake timeout.
 pub async fn connect_socks5_udp_with_timeout<S>(
-    mut stream: S,
+    stream: S,
     config: &Socks5ClientConfig,
     proxy_addr: SocketAddr,
     timeout: Duration,
@@ -309,16 +309,54 @@ pub async fn connect_socks5_udp_with_timeout<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    connect_with_socket(stream, config, proxy_addr, timeout, |relay| async move {
+        Ok(PacketSocket::Plain(bind_wildcard(relay).await?))
+    })
+    .await
+}
+
+/// Establish an association using the runtime's source-bound packet dialer.
+pub async fn connect_socks5_udp_with_packet<S, F>(
+    stream: S,
+    config: &Socks5ClientConfig,
+    proxy_addr: SocketAddr,
+    dial: impl FnOnce(SocketAddr) -> F,
+) -> Result<Socks5UdpClient<S>, ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    F: Future<Output = Result<PacketIo, ProxyError>>,
+{
+    connect_with_socket(
+        stream,
+        config,
+        proxy_addr,
+        config.timeout,
+        |relay| async move { Ok(PacketSocket::Masked(dial(relay).await?)) },
+    )
+    .await
+}
+
+async fn connect_with_socket<S, F>(
+    mut stream: S,
+    config: &Socks5ClientConfig,
+    proxy_addr: SocketAddr,
+    timeout: Duration,
+    dial: impl FnOnce(SocketAddr) -> F,
+) -> Result<Socks5UdpClient<S>, ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    F: Future<Output = Result<PacketSocket, ProxyError>>,
+{
     let (socket, relay_addr) = timed(timeout, "SOCKS5 handshake", async {
         let reply = associate(&mut stream, config).await?;
         let relay_addr = resolve_relay_addr(&reply, proxy_addr).await?;
-        let socket = bind_wildcard(relay_addr).await?;
+        let socket = dial(relay_addr).await?;
         Ok((socket, relay_addr))
     })
     .await?;
 
     Ok(Socks5UdpClient {
-        socket: Some(PacketSocket::Plain(socket)),
+        socket: Some(socket),
         control: Mutex::new(Some(stream)),
         relay_addr,
     })

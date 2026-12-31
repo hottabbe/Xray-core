@@ -22,6 +22,7 @@ mod mux_pool;
 mod observatory;
 mod reverse;
 mod routing;
+mod sender;
 pub mod sniff;
 mod stats;
 mod tagged;

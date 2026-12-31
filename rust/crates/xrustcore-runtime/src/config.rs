@@ -81,6 +81,7 @@ use crate::{
     observatory::{DEFAULT_TIMEOUT, ProbeConfig, ProbeTarget},
     reverse::{ReversePortal, ReverseWorker, account_portal},
     routing,
+    sender::{Sender, Via},
     sniff::Sniffing,
     stats::Traffic,
     wireguard,
@@ -211,6 +212,7 @@ impl RuntimeConfig {
                 ..Default::default()
             });
             outbounds.push(Outbound {
+                sender: Sender::default(),
                 traffic: Traffic::outbound(stats.as_deref(), &tag, &system),
                 tag,
                 handler: OutboundHandler::ReversePortal(Arc::new(portal)),
@@ -1018,11 +1020,27 @@ pub(crate) fn parse_outbound(
 ) -> SettingsResult<Outbound> {
     let mut socket_strategy = None;
     let mut stream = None;
+    let mut outbound_sender = Sender::default();
     if let Some(sender) = &outbound.sender_settings {
         let mut sender = sender.unpack::<SenderConfig>()?;
+        outbound_sender.target_strategy = DomainStrategy::try_from(sender.target_strategy)?;
+        if sender.via.is_none() && !sender.via_cidr.is_empty() {
+            return Err("invalid sendThrough CIDR: missing sendThrough address".into());
+        }
+        outbound_sender.via = sender
+            .via
+            .map(|via| -> SettingsResult<_> {
+                let address = match via.address.ok_or("missing sendThrough address")? {
+                    ip_or_domain::Address::Domain(domain) => Address::Domain(domain),
+                    ip_or_domain::Address::Ip(ip) => Address::from(parse_ip(&ip)?),
+                };
+                Ok(Via::new(address, &sender.via_cidr)?)
+            })
+            .transpose()?;
         if let Some(stream) = &mut sender.stream_settings
             && let Some(socket) = &mut stream.socket_settings
         {
+            outbound_sender.dialer_proxy = !socket.dialer_proxy.is_empty();
             // A penetrating XHTTP sockopt is also used for the independently
             // resolved downloadSettings endpoint.
             socket_strategy = Some(
@@ -1034,9 +1052,6 @@ pub(crate) fn parse_outbound(
             );
         }
         stream = sender.stream_settings;
-        if sender.via.is_some() || !sender.via_cidr.is_empty() || sender.target_strategy != 0 {
-            return Err("unsupported outbound sendThrough or targetStrategy".into());
-        }
     }
     let settings = outbound
         .proxy_settings
@@ -1114,6 +1129,7 @@ pub(crate) fn parse_outbound(
             geo,
             env,
             outbound.tag == crate::hray::WARM_TAG,
+            outbound_sender.via.clone(),
         )?,
         "xray.proxy.vmess.outbound.Config" => {
             let mut config = settings.unpack::<vmess::outbound::Config>()?;
@@ -1269,6 +1285,7 @@ pub(crate) fn parse_outbound(
         other => return Err(format!("unsupported outbound protocol {other:?}").into()),
     };
     Ok(Outbound {
+        sender: outbound_sender,
         tag: outbound.tag.clone(),
         handler,
         traffic: Traffic::outbound(stats, &outbound.tag, system),
@@ -1474,6 +1491,7 @@ pub(crate) fn parse_inbound_vless_user(user: User) -> SettingsResult<(VlessUser,
     Ok((parse_vless_user(user, &account, flow)?, account))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_vless_outbound(
     config: vless::outbound::Config,
     socket_strategy: Option<i32>,
@@ -1482,6 +1500,7 @@ fn parse_vless_outbound(
     geo: &mut GeoAssets<'_>,
     env: &PlatformEnv,
     warm: bool,
+    via: Option<Via>,
 ) -> SettingsResult<OutboundHandler> {
     let mut multiplex = config.multiplex;
     let server = config.vnext.ok_or("missing VLESS server (vnext)")?;
@@ -1619,6 +1638,7 @@ fn parse_vless_outbound(
         reverse,
         warm,
         preconnect,
+        via,
     });
     Ok(if outbound.reverse.is_some() {
         OutboundHandler::VlessReverse(outbound)

@@ -86,10 +86,10 @@ impl Settings {
     pub(super) async fn open(
         self,
         memory: Arc<MemoryStreamConfig>,
-        front: Option<service::Route>,
+        route: service::Route,
     ) -> Result<DriveStorage> {
         Ok(DriveStorage {
-            api: api::Api::new(memory, front, &self.pool, self.form).await?,
+            api: api::Api::new(memory, route, &self.pool, self.form).await?,
             media_connections: self.pool.media_connections(),
             space: if self.folder == APP_DATA {
                 APP_DATA

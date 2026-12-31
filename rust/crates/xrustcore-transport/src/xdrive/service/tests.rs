@@ -87,7 +87,7 @@ async fn bounded_downloads(version: Version) {
                 .body(Bytes::new())
                 .unwrap()
         };
-        let client = Client::new(memory, None, 2, &pool, Role::Wal, &[])
+        let client = Client::new(memory, Default::default(), 2, &pool, Role::Wal, &[])
             .await
             .unwrap();
         let first = client

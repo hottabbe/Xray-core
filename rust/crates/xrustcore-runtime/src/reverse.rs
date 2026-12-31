@@ -34,6 +34,7 @@ use crate::{
     dispatch::{Dispatcher, RoutedConnector},
     hray::FlowLog,
     log::RuntimeLogger,
+    sender::Via,
     sniff::Sniffing,
     stats::Traffic,
 };
@@ -259,8 +260,9 @@ impl ReverseWorker {
         stream: Arc<MemoryStreamConfig>,
         strategy: DomainStrategy,
         cancel: CancellationToken,
+        via: Option<Via>,
     ) {
-        let worker = self.build(dispatcher, logger, stream, strategy, cancel.clone());
+        let worker = self.build(dispatcher, logger, stream, strategy, cancel.clone(), via);
         *self.running.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(worker.spawn_with_cancel(cancel));
     }
@@ -284,9 +286,11 @@ impl ReverseWorker {
         stream: Arc<MemoryStreamConfig>,
         strategy: DomainStrategy,
         cancel: CancellationToken,
+        via: Option<Via>,
     ) -> IntranetWorker {
         let xudp = dispatcher.xudp.clone();
         let connector = RoutedConnector {
+            outbound: Default::default(),
             dispatcher,
             logger,
             cancel,
@@ -306,6 +310,7 @@ impl ReverseWorker {
         );
         let carrier = Arc::new(CarrierConnector {
             connector: connector.clone(),
+            via: via.filter(|_| stream.dialer_proxy().is_none()),
             stream,
             strategy,
             encryption: self.encryption.clone(),
@@ -321,6 +326,7 @@ impl ReverseWorker {
 /// The carrier dials the VLESS server, independently of local target routing.
 struct CarrierConnector {
     connector: RoutedConnector,
+    via: Option<Via>,
     stream: Arc<MemoryStreamConfig>,
     strategy: DomainStrategy,
     encryption: Option<Arc<Client>>,
@@ -336,8 +342,11 @@ impl Connector for CarrierConnector {
             server.clone(),
             server.clone(),
         );
-        let mut stream = self
-            .connector
+        let mut connector = self.connector.clone();
+        if let Some(via) = &self.via {
+            connector.outbound.gateway = via.gateway(&connector.inbound)?;
+        }
+        let mut stream = connector
             .dial_vless_transport(&self.stream, &server, self.strategy)
             .await?;
         flow.observe_transport(stream.as_ref());

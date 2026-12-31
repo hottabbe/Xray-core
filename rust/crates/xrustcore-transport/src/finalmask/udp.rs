@@ -386,7 +386,7 @@ impl UdpChain {
                 // from the same local port. A connected link cannot do that.
                 return Err(UnsupportedSetting("REALM requires direct UDP access"));
             }
-            let (socket, peer, meta) = plan.dial().await?;
+            let (socket, peer, meta) = plan.dial(options.socket_options()).await?;
             self.stages.push(Stage::Punch(meta));
             return Ok(self.attach(Socket::Fixed(socket), Some(peer)));
         }

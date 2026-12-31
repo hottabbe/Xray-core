@@ -46,7 +46,8 @@ use xrustcore_proxy::{
         connect_shadowsocks_2022_with_config,
     },
     socks::{
-        Socks5ClientConfig, connect_socks5, connect_socks5_udp, connect_socks5_udp_with_dialer,
+        Socks5ClientConfig, connect_socks5, connect_socks5_udp_with_dialer,
+        connect_socks5_udp_with_packet,
     },
     trojan::{TrojanClientConfig, connect_trojan, connect_trojan_udp},
     udp::{UdpConnector, UdpSession},
@@ -86,6 +87,7 @@ use crate::{
     mux_pool::Multiplex,
     reverse::{ReversePortal, ReverseWorker},
     routing::RoutingState,
+    sender::{Sender, Via, address_ip, dynamic_strategy, source_ip},
     sniff::{Sniffed, Sniffing, inspect_tcp, sniff_udp},
     stats::{Traffic, UserSession, UserStats},
     tagged::TaggedIo,
@@ -93,6 +95,21 @@ use crate::{
 };
 
 const MAX_LOOPBACK_HOPS: usize = 64;
+
+fn force_ip(strategy: DomainStrategy) -> bool {
+    use DomainStrategy::*;
+    matches!(
+        strategy,
+        ForceIp | ForceIp4 | ForceIp6 | ForceIp46 | ForceIp64
+    )
+}
+
+fn pick_ip(ips: &[IpAddr]) -> io::Result<IpAddr> {
+    let index = xrustcore_util::random_between(0, ips.len() as i64)?;
+    ips.get(index as usize)
+        .copied()
+        .ok_or_else(|| io::Error::other("empty DNS response"))
+}
 
 type UdpConnectFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<Box<dyn UdpSession>>, ProxyError>> + Send + 'a>>;
@@ -201,16 +218,12 @@ impl HysteriaOutbound {
         datagram: bool,
     ) -> Result<BoxStream, ProxyError> {
         let dispatcher = &connector.dispatcher;
-        let mut ctx = DialContext::new(
-            self.server.clone(),
-            self.stream.clone(),
-            connector.cancel.clone(),
-        );
+        let mut ctx = connector.dial_context(self.server.clone(), self.stream.clone())?;
         ctx.resolved_addr = dispatcher
-            .resolve_endpoint(&self.server, self.strategy)
+            .resolve_transport_endpoint(&ctx, self.strategy)
             .await?;
         ctx.hysteria_datagram = datagram;
-        dispatcher.dial_transport(ctx, &connector.logger).await
+        connector.dial_transport(ctx).await
     }
 }
 
@@ -438,6 +451,7 @@ impl MasqueOutbound {
         &self,
         connector: &RoutedConnector,
     ) -> Result<Arc<MasqueClientTunnel>, ProxyError> {
+        let source_ip = connector.source_ip(&self.stream)?;
         let mut last_error: Option<ProxyError> = None;
         for attempt in 0..MASQUE_ESTABLISH_ATTEMPTS {
             if self.cancel.is_cancelled() || connector.cancel.is_cancelled() {
@@ -445,7 +459,7 @@ impl MasqueOutbound {
             }
             let resolved = match connector
                 .dispatcher
-                .resolve_endpoint(&self.server, self.strategy)
+                .resolve_endpoint(&self.server, self.strategy, source_ip)
                 .await
             {
                 Ok(resolved) => resolved,
@@ -465,10 +479,9 @@ impl MasqueOutbound {
                 self.cancel.clone(),
             );
             ctx.resolved_addr = resolved;
+            ctx.source_ip = source_ip;
             ctx.timeout = self.establish_timeout;
-            connector
-                .dispatcher
-                .attach_proxy(&mut ctx, &connector.logger);
+            connector.attach_proxy(&mut ctx);
             let connect = MasqueClientTunnel::connect_with_reject(
                 &ctx,
                 &self.remote_dns,
@@ -925,6 +938,7 @@ pub(crate) struct VlessOutbound {
     pub(crate) reverse: Option<Box<ReverseWorker>>,
     pub(crate) warm: Option<WarmPool>,
     pub(crate) preconnect: Option<PreconnectPool>,
+    pub(crate) via: Option<Via>,
 }
 
 impl VlessOutbound {
@@ -988,21 +1002,27 @@ impl VlessOutbound {
                 Some(TransportSettings::Typed(TypedMessage::pack(&settings)));
         }
         let strategy = self.strategy;
+        let via = self.via.clone().filter(|_| stream.dialer_proxy().is_none());
         let scope = DialScope::capture();
         move || {
             let dispatcher = dispatcher.upgrade();
             let logger = logger.clone();
+            let via = via.clone();
             let mut ctx =
                 DialContext::new(server.clone(), stream.clone(), CancellationToken::new());
             Box::pin(scope.clone().run(async move {
                 let dispatcher =
                     dispatcher.ok_or_else(|| io::Error::from(io::ErrorKind::Interrupted))?;
                 ctx.timeout = budget.unwrap_or(dispatcher.dial_timeout);
+                if let Some(via) = via {
+                    let gateway = via.gateway(&Inbound::default())?;
+                    ctx.source_ip = source_ip(gateway.as_ref())?;
+                }
                 ctx.resolved_addr = dispatcher
                     .resolve_transport_endpoint(&ctx, strategy)
                     .await?;
                 let cancel = ctx.cancel.clone().drop_guard();
-                let stream = dispatcher.open_transport(ctx, &logger).await?;
+                let stream = dispatcher.open_transport(ctx, &logger, None).await?;
                 cancel.disarm();
                 Ok(stream)
             }))
@@ -1131,6 +1151,7 @@ pub(crate) struct Outbound {
     pub(crate) tag: String,
     pub(crate) handler: OutboundHandler,
     pub(crate) traffic: Traffic,
+    pub(crate) sender: Sender,
 }
 
 impl Outbound {
@@ -1149,6 +1170,7 @@ impl Outbound {
                 vless.stream.clone(),
                 vless.strategy,
                 cancel.child_token(),
+                vless.via.clone(),
             );
         }
     }
@@ -1233,6 +1255,7 @@ impl DialScope {
 struct DispatcherDialerProxy {
     dispatcher: std::sync::Weak<Dispatcher>,
     logger: Arc<RuntimeLogger>,
+    inbound: Inbound,
     scope: DialScope,
 }
 
@@ -1281,10 +1304,8 @@ impl DispatcherDialerProxy {
         let connector = RoutedConnector {
             dispatcher,
             sniffing: Arc::new(Sniffing::default()),
-            inbound: Inbound {
-                name: "dialerProxy".into(),
-                ..Inbound::default()
-            },
+            inbound: self.inbound.clone(),
+            outbound: SessionOutbound::default(),
             original_destination: None,
             user: Arc::default(),
             inbound_traffic: Traffic::disabled(),
@@ -1320,12 +1341,17 @@ impl DialerProxy for DispatcherDialerProxy {
         let stop = connector.cancel.clone();
         let session = self
             .redirect(async move {
+                let session = SessionOutbound {
+                    original_target: Some(destination.clone()),
+                    ..SessionOutbound::default()
+                };
                 connector
                     .connect_udp_selected(
                         connector.inbound.clone(),
                         destination.clone(),
                         destination,
                         &outbound,
+                        session,
                         UdpRoute::default(),
                     )
                     .await
@@ -1533,51 +1559,79 @@ impl Dispatcher {
         &self,
         target: &Destination,
         strategy: DomainStrategy,
+        source_ip: Option<IpAddr>,
     ) -> io::Result<Option<IpAddr>> {
         if is_upstream_query() {
             // Dial the domain via the system resolver, even for ForceIP
             // strategies. Re-entering the DNS application would deadlock.
             return Ok(None);
         }
-        use DomainStrategy::*;
-        let Address::Domain(name) = &target.address else {
+        if strategy == DomainStrategy::AsIs {
             return Ok(None);
-        };
-        let (preferred, fallback) = match strategy {
-            AsIs => return Ok(None),
+        }
+        if let Address::Domain(name) = &target.address {
+            match self.lookup_for_ip(name, strategy, source_ip).await {
+                Ok(ips) => return pick_ip(&ips).map(Some),
+                Err(error) if force_ip(strategy) => return Err(error),
+                Err(_) => {} // UseIP strategies fall back to the system dialer.
+            }
+        }
+        Ok(None)
+    }
+
+    /// Xray LookupForIP: query the preferred family, then the fallback only
+    /// without a source constraint. A bound source may use either allowed
+    /// family but never asks for addresses of a different family.
+    async fn lookup_for_ip(
+        &self,
+        name: &str,
+        strategy: DomainStrategy,
+        source_ip: Option<IpAddr>,
+    ) -> io::Result<Vec<IpAddr>> {
+        use DomainStrategy::*;
+        let (mut preferred, mut fallback) = match strategy {
+            AsIs => return Err(io::Error::other("no DNS strategy")),
             UseIp | ForceIp => (Query::UseIP, None),
             UseIp4 | ForceIp4 => (Query::UseIPv4, None),
             UseIp6 | ForceIp6 => (Query::UseIPv6, None),
             UseIp46 | ForceIp46 => (Query::UseIPv4, Some(Query::UseIPv6)),
             UseIp64 | ForceIp64 => (Query::UseIPv6, Some(Query::UseIPv4)),
         };
+        if let Some(ip) = source_ip {
+            let family = if ip.is_ipv4() {
+                Query::UseIPv4
+            } else {
+                Query::UseIPv6
+            };
+            if preferred != Query::UseIP && preferred != family && fallback != Some(family) {
+                return Err(io::Error::other(
+                    "DNS strategy excludes the outbound source family",
+                ));
+            }
+            preferred = family;
+            fallback = None;
+        }
         let mut result = self.dns.resolve_ip_restricted(name, preferred).await;
-        if result.is_err()
+        if !matches!(&result, Ok(ips) if !ips.is_empty())
             && let Some(fallback) = fallback
         {
             result = self.dns.resolve_ip_restricted(name, fallback).await;
         }
         match result {
-            Ok(ips) => Ok(ips.first().copied()),
-            Err(error)
-                if matches!(
-                    strategy,
-                    ForceIp | ForceIp4 | ForceIp6 | ForceIp46 | ForceIp64
-                ) =>
-            {
-                Err(io::Error::other(error))
-            }
-            Err(_) => Ok(None), // UseIP strategies fall back to the system dialer.
+            Ok(ips) if !ips.is_empty() => Ok(ips),
+            Ok(_) => Err(io::Error::other("empty DNS response")),
+            Err(error) => Err(io::Error::other(error)),
         }
     }
 
     /// Resolve every address for a Freedom firewall check. `AsIs` uses the
     /// system resolver as Go does; non-force errors are ignored because the
     /// transport dialer may still resolve the name.
-    pub(crate) async fn resolve_ips(
+    async fn resolve_ips(
         &self,
         target: &Destination,
         strategy: DomainStrategy,
+        source_ip: Option<IpAddr>,
     ) -> io::Result<Vec<IpAddr>> {
         if is_upstream_query() {
             return Ok(Vec::new());
@@ -1585,41 +1639,20 @@ impl Dispatcher {
         let Address::Domain(name) = &target.address else {
             return Ok(Vec::new());
         };
-        use DomainStrategy::*;
-        let (preferred, fallback) = match strategy {
-            AsIs => {
-                return Ok(xrustcore_net::system_lookup(name, target.port.get())
-                    .await
-                    .map(|addresses| {
-                        addresses
-                            .into_iter()
-                            .map(|address| address.ip().to_canonical())
-                            .collect()
-                    })
-                    .unwrap_or_default());
-            }
-            UseIp | ForceIp => (Query::UseIP, None),
-            UseIp4 | ForceIp4 => (Query::UseIPv4, None),
-            UseIp6 | ForceIp6 => (Query::UseIPv6, None),
-            UseIp46 | ForceIp46 => (Query::UseIPv4, Some(Query::UseIPv6)),
-            UseIp64 | ForceIp64 => (Query::UseIPv6, Some(Query::UseIPv4)),
-        };
-        let mut result = self.dns.resolve_ip_restricted(name, preferred).await;
-        if result.is_err()
-            && let Some(fallback) = fallback
-        {
-            result = self.dns.resolve_ip_restricted(name, fallback).await;
+        if strategy == DomainStrategy::AsIs {
+            return Ok(xrustcore_net::system_lookup(name, target.port.get())
+                .await
+                .map(|addresses| {
+                    addresses
+                        .into_iter()
+                        .map(|address| address.ip().to_canonical())
+                        .collect()
+                })
+                .unwrap_or_default());
         }
-        match result {
+        match self.lookup_for_ip(name, strategy, source_ip).await {
             Ok(ips) => Ok(ips),
-            Err(error)
-                if matches!(
-                    strategy,
-                    ForceIp | ForceIp4 | ForceIp6 | ForceIp46 | ForceIp64
-                ) =>
-            {
-                Err(io::Error::other(error))
-            }
+            Err(error) if force_ip(strategy) => Err(error),
             Err(_) => Ok(Vec::new()),
         }
     }
@@ -1636,13 +1669,18 @@ impl Dispatcher {
         {
             return Ok(None);
         }
-        self.resolve_endpoint(&ctx.destination, strategy).await
+        let source = ctx
+            .source_ip
+            .filter(|_| ctx.stream_config.dialer_proxy().is_none());
+        self.resolve_endpoint(&ctx.destination, strategy, source)
+            .await
     }
 
-    pub(crate) fn attach_proxy(
+    fn attach_proxy(
         self: &Arc<Self>,
         ctx: &mut DialContext,
         logger: &Arc<RuntimeLogger>,
+        inbound: Option<&Inbound>,
     ) {
         // Downloads, deferred dials and reconnects may have their own
         // sockopt and may execute in another task. Capture the ancestry,
@@ -1650,6 +1688,14 @@ impl Dispatcher {
         ctx.proxy_dialer = Some(Arc::new(DispatcherDialerProxy {
             dispatcher: Arc::downgrade(self),
             logger: logger.clone(),
+            // The redirected outbound has a fresh gateway, but may derive
+            // its own gateway from the original inbound endpoints.
+            inbound: Inbound {
+                name: "dialerProxy".into(),
+                source: inbound.and_then(|inbound| inbound.source.clone()),
+                local: inbound.and_then(|inbound| inbound.local.clone()),
+                ..Inbound::default()
+            },
             scope: DialScope::capture(),
         }));
     }
@@ -1658,29 +1704,25 @@ impl Dispatcher {
         self: &Arc<Self>,
         mut ctx: DialContext,
         logger: &Arc<RuntimeLogger>,
+        inbound: Option<&Inbound>,
     ) -> io::Result<BoxStream> {
-        self.attach_proxy(&mut ctx, logger);
+        self.attach_proxy(&mut ctx, logger, inbound);
         if ctx.stream_config.protocol_name == "xhttp" {
             let dispatcher = self.clone();
             return self
                 .transports
-                .dial_with_xhttp_dns(ctx, move |dest, strategy| {
+                .dial_with_xhttp_dns_bound(ctx, move |dest, strategy, source_ip| {
                     let dispatcher = dispatcher.clone();
-                    async move { dispatcher.resolve_endpoint(&dest, strategy).await }
+                    async move {
+                        dispatcher
+                            .resolve_endpoint(&dest, strategy, source_ip)
+                            .await
+                    }
                 })
                 .await
                 .map_err(io::Error::other);
         }
         self.transports.dial(ctx).await.map_err(io::Error::other)
-    }
-
-    async fn dial_transport(
-        self: &Arc<Self>,
-        mut ctx: DialContext,
-        logger: &Arc<RuntimeLogger>,
-    ) -> Result<BoxStream, ProxyError> {
-        ctx.timeout = self.dial_timeout;
-        Ok(self.open_transport(ctx, logger).await?)
     }
 
     /// Select the named outbound directly for libXray forced-outbound probes.
@@ -1699,6 +1741,7 @@ impl Dispatcher {
             ))
         })?;
         let connector = RoutedConnector {
+            outbound: Default::default(),
             dispatcher: self.clone(),
             sniffing: Arc::new(Sniffing::default()),
             inbound: Inbound {
@@ -1818,6 +1861,8 @@ pub(crate) struct RoutedConnector {
     pub(crate) dispatcher: Arc<Dispatcher>,
     pub(crate) sniffing: Arc<Sniffing>,
     pub(crate) inbound: Inbound,
+    /// Active outbound hop, retained across loopback redispatch.
+    pub(crate) outbound: SessionOutbound,
     /// Original destination captured by a TPROXY/REDIRECT listener.
     pub(crate) original_destination: Option<Destination>,
     pub(crate) user: Arc<OnceLock<UserSession>>,
@@ -1827,6 +1872,29 @@ pub(crate) struct RoutedConnector {
 }
 
 impl RoutedConnector {
+    pub(crate) fn attach_proxy(&self, ctx: &mut DialContext) {
+        self.dispatcher
+            .attach_proxy(ctx, &self.logger, Some(&self.inbound));
+    }
+
+    pub(crate) fn source_ip(&self, stream: &MemoryStreamConfig) -> io::Result<Option<IpAddr>> {
+        if stream.dialer_proxy().is_some() {
+            return Ok(None);
+        }
+        source_ip(self.outbound.gateway.as_ref())
+    }
+
+    fn dial_context(
+        &self,
+        destination: Destination,
+        stream: Arc<MemoryStreamConfig>,
+    ) -> io::Result<DialContext> {
+        let source_ip = self.source_ip(&stream)?;
+        let mut ctx = DialContext::new(destination, stream, self.cancel.clone());
+        ctx.source_ip = source_ip;
+        Ok(ctx)
+    }
+
     pub(crate) async fn dial_vless_transport(
         &self,
         stream: &Arc<MemoryStreamConfig>,
@@ -1852,7 +1920,13 @@ impl RoutedConnector {
         destination: Destination,
         strategy: DomainStrategy,
     ) -> Result<BoxStream, ProxyError> {
-        let mut ctx = DialContext::new(destination, stream, self.cancel.clone());
+        let mut ctx = self.dial_context(destination, stream)?;
+        // XHTTP's independent download can use the inherited gateway even
+        // when the upload has its own proxy tag.
+        if ctx.stream_config.protocol_name == "xhttp" && ctx.stream_config.dialer_proxy().is_some()
+        {
+            ctx.source_ip = source_ip(self.outbound.gateway.as_ref())?;
+        }
         ctx.resolved_addr = self
             .dispatcher
             .resolve_transport_endpoint(&ctx, strategy)
@@ -1876,7 +1950,15 @@ impl RoutedConnector {
                 Some(SocketAddr::new(ip, source.port.get()))
             });
         }
-        self.dispatcher.dial_transport(ctx, &self.logger).await
+        self.dial_transport(ctx).await
+    }
+
+    async fn dial_transport(&self, mut ctx: DialContext) -> Result<BoxStream, ProxyError> {
+        ctx.timeout = self.dispatcher.dial_timeout;
+        Ok(self
+            .dispatcher
+            .open_transport(ctx, &self.logger, Some(&self.inbound))
+            .await?)
     }
 
     // UDP uses the packet dialer under FinalMask, independently of
@@ -1887,11 +1969,13 @@ impl RoutedConnector {
         target: Destination,
         strategy: DomainStrategy,
     ) -> Result<PacketIo, ProxyError> {
-        let resolved = self.dispatcher.resolve_endpoint(&target, strategy).await?;
-        let mut ctx = DialContext::new(target, stream.clone(), self.cancel.clone());
-        ctx.resolved_addr = resolved;
+        let mut ctx = self.dial_context(target, stream.clone())?;
+        ctx.resolved_addr = self
+            .dispatcher
+            .resolve_endpoint(&ctx.destination, strategy, ctx.source_ip)
+            .await?;
         ctx.timeout = self.dispatcher.dial_timeout;
-        self.dispatcher.attach_proxy(&mut ctx, &self.logger);
+        self.attach_proxy(&mut ctx);
         Ok(stream
             .finalmask
             .udp_chain()
@@ -2020,6 +2104,8 @@ impl RoutedConnector {
     ) -> (Destination, SessionOutbound, Content) {
         let mut session = SessionOutbound {
             original_target: Some(original.clone()),
+            gateway: self.outbound.gateway.clone(),
+            route_target: self.outbound.route_target.clone(),
             ..SessionOutbound::default()
         };
         let mut target = original.clone();
@@ -2062,6 +2148,65 @@ impl RoutedConnector {
             ..Content::default()
         };
         (target, session, content)
+    }
+
+    async fn prepare_outbound(
+        &mut self,
+        outbound: &Outbound,
+        mut session: SessionOutbound,
+        mut target: Destination,
+        skip_dns_resolve: bool,
+    ) -> Result<Destination, ProxyError> {
+        let strategy = outbound.sender.target_strategy;
+        if strategy != DomainStrategy::AsIs
+            && let Address::Domain(name) = &target.address
+        {
+            if skip_dns_resolve {
+                let _ = self.logger.log(Level::Info, format_args!(
+                    "bypassing targetStrategy {strategy:?} for {target}; preserving target domain"
+                ));
+            } else {
+                let effective = match &session.original_target {
+                    Some(original) if target.network == Network::Udp => {
+                        dynamic_strategy(strategy, &original.address)
+                    }
+                    _ => strategy,
+                };
+                let lookup = self.dispatcher.lookup_for_ip(name, effective, None);
+                let result = tokio::select! {
+                    biased;
+                    () = self.cancel.cancelled() => return Err(io::Error::from(io::ErrorKind::Interrupted).into()),
+                    result = lookup => result,
+                };
+                match result {
+                    Ok(ips) => {
+                        let address = Address::from(pick_ip(&ips)?);
+                        let _ = self.logger.log(
+                            Level::Info,
+                            format_args!("target: {name} resolved to: {address}"),
+                        );
+                        target.address = address;
+                    }
+                    Err(error) => {
+                        let reason = format!("failed to resolve ip for target {name}: {error}");
+                        let _ = self.logger.log(Level::Info, &reason);
+                        if force_ip(strategy) {
+                            return Err(io::Error::other(reason).into());
+                        }
+                    }
+                }
+            }
+        }
+        if session.gateway.is_none()
+            && !outbound.sender.dialer_proxy
+            && let Some(via) = &outbound.sender.via
+        {
+            session.gateway = via.gateway(&self.inbound)?;
+        }
+        session.tag.clone_from(&outbound.tag);
+        session.target = Some(target.clone());
+        self.outbound = session;
+        Ok(target)
     }
 
     pub(crate) async fn connect_routed(
@@ -2127,6 +2272,9 @@ impl RoutedConnector {
             }
             .with_target(&target);
             let outbound = connector.select_outbound(context).await?;
+            let target = connector
+                .prepare_outbound(&outbound, session, target, content.skip_dns_resolve)
+                .await?;
             if let OutboundHandler::Loopback {
                 inbound_tag,
                 sniffing,
@@ -2190,12 +2338,20 @@ impl RoutedConnector {
         target: Destination,
         outbound: &Outbound,
     ) -> Result<BoxStream, ProxyError> {
+        let mut connector = self.clone();
+        let session = SessionOutbound {
+            original_target: Some(target.clone()),
+            ..SessionOutbound::default()
+        };
+        let original = target.clone();
+        let target = connector
+            .prepare_outbound(outbound, session, target, is_upstream_query())
+            .await?;
         if let OutboundHandler::Loopback {
             inbound_tag,
             sniffing,
         } = &outbound.handler
         {
-            let mut connector = self.clone();
             connector.inbound.tag = inbound_tag.clone();
             connector.sniffing = sniffing.clone();
             let sniffed = if sniffing.request.enabled {
@@ -2208,7 +2364,7 @@ impl RoutedConnector {
                 .await;
         }
         outbound
-            .dispatch(self.connect_outbound(&target, target.clone(), outbound, None))
+            .dispatch(connector.connect_outbound(&original, target, outbound, None))
             .await
     }
 
@@ -2278,7 +2434,11 @@ impl RoutedConnector {
                 if firewall_active {
                     match &target.address {
                         Address::Domain(_) => {
-                            for ip in self.dispatcher.resolve_ips(&target, *strategy).await? {
+                            for ip in self
+                                .dispatcher
+                                .resolve_ips(&target, *strategy, self.source_ip(stream)?)
+                                .await?
+                            {
                                 let address = Address::from(ip);
                                 if let Some(rule) = firewall.match_rule(
                                     target.network,
@@ -2682,6 +2842,7 @@ impl RoutedConnector {
                 original,
                 target,
                 &outbound,
+                session,
                 UdpRoute {
                     source,
                     payload,
@@ -2702,8 +2863,9 @@ impl RoutedConnector {
         &self,
         inbound: Inbound,
         original: Destination,
-        mut target: Destination,
+        target: Destination,
         outbound: &Outbound,
+        session: SessionOutbound,
         route: UdpRoute<'_>,
     ) -> Result<Option<Box<dyn UdpSession>>, ProxyError> {
         let UdpRoute {
@@ -2715,6 +2877,14 @@ impl RoutedConnector {
             crate::vless_udp::xudp_global_id(&inbound.name, source, &self.dispatcher.xudp_base_key)
         });
         outbound.dispatch(async {
+            let mut connector = Self {
+                inbound: inbound.clone(),
+                ..self.clone()
+            };
+            let mut target = connector
+                .prepare_outbound(outbound, session, target, is_upstream_query())
+                .await?;
+            let dispatched_address = target.address.clone();
             let udp_policy = match &outbound.handler {
                 OutboundHandler::Freedom { policy, .. } => Some(*policy),
                 OutboundHandler::Vless(vless) => Some(vless.policy),
@@ -2731,23 +2901,22 @@ impl RoutedConnector {
                     if hop >= MAX_LOOPBACK_HOPS {
                         return Err(io::Error::other("loopback routing loop detected").into());
                     }
-                    let connector = RoutedConnector {
-                        inbound: Inbound {
-                            tag: inbound_tag.clone(),
-                            ..inbound.clone()
-                        },
-                        sniffing: sniffing.clone(),
-                        ..self.clone()
-                    };
+                    connector.inbound.tag.clone_from(inbound_tag);
+                    connector.sniffing.clone_from(sniffing);
                     if sniffing.request.enabled && sniffing.inspects_payload() && payload.is_none()
                     {
-                        return Ok(Some(Box::new(PendingLoopbackUdp::new(
+                        let pending = Box::new(PendingLoopbackUdp::new(
                             connector,
                             source,
                             target,
                             hop + 1,
                             DialScope::capture(),
-                        )) as Box<dyn UdpSession>));
+                        ));
+                        return Ok(Some(override_udp_endpoint(
+                            pending,
+                            &original.address,
+                            dispatched_address,
+                        )));
                     }
                     let sniffed = connector.sniff_fake_dns(&target).or_else(|| {
                         connector
@@ -2758,7 +2927,12 @@ impl RoutedConnector {
                     });
                     return connector
                         .connect_udp_routed_boxed(source, target, sniffed, payload, hop + 1)
-                        .await;
+                        .await
+                        .map(|session| {
+                            session.map(|inner| {
+                                override_udp_endpoint(inner, &original.address, dispatched_address)
+                            })
+                        });
                 }
                 OutboundHandler::Management(_) => {
                     Err(ProxyError::Unsupported("management API UDP"))
@@ -2851,8 +3025,14 @@ impl RoutedConnector {
                         if firewall_active {
                             match &target.address {
                                 Address::Domain(_) => {
-                                    for ip in
-                                        self.dispatcher.resolve_ips(&target, *strategy).await?
+                                    for ip in self
+                                        .dispatcher
+                                        .resolve_ips(
+                                            &target,
+                                            *strategy,
+                                            connector.source_ip(stream)?,
+                                        )
+                                        .await?
                                     {
                                         let address = Address::from(ip);
                                         if let Some(rule) = firewall.match_rule(
@@ -2890,8 +3070,15 @@ impl RoutedConnector {
                                 }
                             }
                         }
-                        let socket = self
-                            .connect_packet(stream.clone(), target.clone(), *strategy)
+                        let strategy = if connector.outbound.gateway.is_none()
+                            || stream.dialer_proxy().is_some()
+                        {
+                            dynamic_strategy(*strategy, &original.address)
+                        } else {
+                            *strategy
+                        };
+                        let socket = connector
+                            .connect_packet(stream.clone(), target.clone(), strategy)
                             .await?;
                         if firewall_active
                             && domain_target
@@ -2943,17 +3130,14 @@ impl RoutedConnector {
                 OutboundHandler::Dns(dns) => {
                     self.log_from(&inbound, &original, outbound, AccessStatus::Accepted, None);
                     Ok(Some(dns.udp(
-                        Self {
-                            inbound,
-                            ..self.clone()
-                        },
+                        connector,
                         target,
-                        original,
+                        original.clone(),
                         outbound.traffic.clone(),
                     )))
                 }
                 OutboundHandler::WireGuard(client) => {
-                    let session = client.udp(self, target, &outbound.traffic).await?;
+                    let session = client.udp(&connector, target, &outbound.traffic).await?;
                     self.log_from(&inbound, &original, outbound, AccessStatus::Accepted, None);
                     Ok(Some(session))
                 }
@@ -2994,7 +3178,7 @@ impl RoutedConnector {
                         let socket = pool
                             .open_udp(target.clone(), global_id, &self.cancel, |options| async {
                                 connect_vless_mux_optimistic(
-                                    vless.dial(self).await?,
+                                    vless.dial(&connector).await?,
                                     &vless.client,
                                     options,
                                 )
@@ -3004,7 +3188,7 @@ impl RoutedConnector {
                         TunnelUdp::mux(socket, target, traffic)
                     } else if vless.flow.is_vision() || !matches!(target.port.get(), 53 | 443) {
                         let stream = connect_vless_xudp(
-                            vless.dial_observed(self, Some(&mut flow)).await?,
+                            vless.dial_observed(&connector, Some(&mut flow)).await?,
                             &vless.client,
                             target.clone(),
                             global_id,
@@ -3012,7 +3196,7 @@ impl RoutedConnector {
                         TunnelUdp::vless_xudp(stream, target, traffic)
                     } else {
                         let stream = connect_vless_udp_optimistic(
-                            vless.dial_observed(self, Some(&mut flow)).await?,
+                            vless.dial_observed(&connector, Some(&mut flow)).await?,
                             &vless.client,
                             target.clone(),
                         )
@@ -3025,12 +3209,12 @@ impl RoutedConnector {
                 }
                 OutboundHandler::Hysteria(hysteria) => {
                     self.log_from(&inbound, &original, outbound, AccessStatus::Accepted, None);
-                    let stream = hysteria.dial(self, true).await?;
+                    let stream = hysteria.dial(&connector, true).await?;
                     let session = connect_hysteria_udp(outbound.traffic.wrap(stream), target)?;
                     Ok(Some(Box::new(session) as Box<dyn UdpSession>))
                 }
                 OutboundHandler::Masque(masque) => {
-                    let result = masque.connect_udp(self, target).await;
+                    let result = masque.connect_udp(&connector, target).await;
                     match result {
                         Ok(session) => {
                             self.log_from(
@@ -3059,7 +3243,7 @@ impl RoutedConnector {
                 }
                 OutboundHandler::Trojan(trojan) => {
                     let result = async {
-                        let stream = self
+                        let stream = connector
                             .connect_stream(
                                 trojan.stream.clone(),
                                 trojan.server.clone(),
@@ -3100,7 +3284,7 @@ impl RoutedConnector {
                 OutboundHandler::Proxy(proxy) => match &proxy.client {
                     ProxyClient::Socks(client) => {
                         let result = async {
-                            let stream = self
+                            let stream = connector
                                 .connect_stream(
                                     proxy.stream.clone(),
                                     proxy.server.clone(),
@@ -3109,14 +3293,21 @@ impl RoutedConnector {
                                 .await?;
                             if proxy.stream.dialer_proxy().is_some() || !proxy.stream.finalmask.udp.is_empty() {
                                 return connect_socks5_udp_with_dialer(stream, client, &proxy.server, |relay| {
-                                    self.connect_packet(proxy.stream.clone(), relay, proxy.strategy)
+                                    connector.connect_packet(proxy.stream.clone(), relay, proxy.strategy)
                                 }).await;
                             }
                             let proxy_addr = match stream.peer_addr() {
                                 Ok(Some(StreamAddr::Ip(addr))) => addr,
                                 _ => proxy_server_socket_addr(&proxy.server).await?,
                             };
-                            connect_socks5_udp(stream, client, proxy_addr).await
+                            connect_socks5_udp_with_packet(stream, client, proxy_addr, |relay| {
+                                connector.connect_packet(
+                                    proxy.stream.clone(),
+                                    crate::inbound::endpoint(Network::Udp, relay),
+                                    DomainStrategy::AsIs,
+                                )
+                            })
+                            .await
                         }
                         .await;
                         match result {
@@ -3151,7 +3342,7 @@ impl RoutedConnector {
                 },
                 OutboundHandler::Vmess(vmess) => {
                     let session = vmess
-                        .connect_udp(self, target, global_id, outbound.traffic.clone())
+                        .connect_udp(&connector, target, global_id, outbound.traffic.clone())
                         .await;
                     match session {
                         Ok(session) => {
@@ -3178,7 +3369,7 @@ impl RoutedConnector {
                 }
                 OutboundHandler::Shadowsocks(shadowsocks) => {
                     let result = shadowsocks
-                        .connect_udp(self, target, outbound.traffic.clone())
+                        .connect_udp(&connector, target, outbound.traffic.clone())
                         .await;
                     match result {
                         Ok(session) => {
@@ -3213,8 +3404,74 @@ impl RoutedConnector {
                         as Box<dyn UdpSession>
                 });
             }
-            Ok(session)
+            Ok(session
+                .map(|inner| override_udp_endpoint(inner, &original.address, dispatched_address)))
         }).await
+    }
+}
+
+fn override_udp_endpoint(
+    inner: Box<dyn UdpSession>,
+    original: &Address,
+    dispatched: Address,
+) -> Box<dyn UdpSession> {
+    if *original == dispatched {
+        return inner;
+    }
+    Box::new(EndpointOverrideUdp {
+        inner,
+        original: original.clone(),
+        dispatched,
+    })
+}
+
+struct EndpointOverrideUdp {
+    inner: Box<dyn UdpSession>,
+    original: Address,
+    dispatched: Address,
+}
+
+#[async_trait]
+impl UdpSession for EndpointOverrideUdp {
+    fn rejection(&self) -> Option<&'static str> {
+        self.inner.rejection()
+    }
+
+    fn supports_target_change(&self) -> bool {
+        self.inner.supports_target_change()
+    }
+
+    async fn send(&self, payload: &[u8]) -> Result<(), ProxyError> {
+        self.inner.send(payload).await
+    }
+
+    async fn send_to(&self, target: &Destination, payload: &[u8]) -> Result<(), ProxyError> {
+        if target.address == self.original {
+            let target = Destination {
+                address: self.dispatched.clone(),
+                ..target.clone()
+            };
+            return self.inner.send_to(&target, payload).await;
+        }
+        self.inner.send_to(target, payload).await
+    }
+
+    async fn recv(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr), ProxyError> {
+        let (size, mut source) = self.inner.recv(buffer).await?;
+        if address_ip(&self.dispatched) == Some(source.ip().to_canonical())
+            && let Some(ip) = address_ip(&self.original)
+        {
+            source.set_ip(ip);
+        }
+        Ok((size, source))
+    }
+
+    async fn recv_from(&self, buffer: &mut [u8]) -> Result<(usize, Destination), ProxyError> {
+        let (size, mut source) = self.inner.recv_from(buffer).await?;
+        if source.address == self.dispatched {
+            source.address.clone_from(&self.original);
+        }
+        Ok((size, source))
     }
 }
 

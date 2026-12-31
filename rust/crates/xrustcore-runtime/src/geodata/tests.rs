@@ -1,6 +1,7 @@
 use std::{
     fs,
     io::Write,
+    net::{IpAddr, Ipv4Addr},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -140,7 +141,7 @@ fn matches(router: &Router, name: &str) -> bool {
         .is_some()
 }
 
-fn runtime_config(dir: &Path) -> RuntimeConfig {
+fn runtime_config(dir: &Path, send_through: Option<IpAddr>) -> RuntimeConfig {
     let built = build_config_with_env(&ConfigValue::Json(json!({
         "env": {"xray.location.asset":dir},
         "geodata":{"cron":"@every 1m"},
@@ -149,6 +150,7 @@ fn runtime_config(dir: &Path) -> RuntimeConfig {
             "enabled":true,"destOverride":["http"],"domainsExcluded":["ext:sites.dat:B@ads"]
         }}],
         "outbounds":[{"tag":"deny","protocol":"blackhole"},{"tag":"direct","protocol":"freedom",
+            "sendThrough":send_through,
             "settings":{"firewall":[{"action":"block","ip":["geoip:a"]}]}}],
         "routing":{"rules":[
             {"ip":["geoip:a"],"outboundTag":"deny"},
@@ -254,7 +256,7 @@ async fn pooled_lua_matchers_follow_the_runtime_snapshot() {
 #[tokio::test]
 async fn live_router_dns_and_failed_generation() {
     let dir = assets();
-    let config = runtime_config(dir.path());
+    let config = runtime_config(dir.path(), None);
     let sniffing = config.inbounds[0].1.sniffing.clone();
     let overrides = |name: &str| {
         let target = "tcp:192.0.2.3:80".parse().unwrap();
@@ -267,7 +269,7 @@ async fn live_router_dns_and_failed_generation() {
             .is_some()
     };
     let app = service(config);
-    let other = service(runtime_config(dir.path()));
+    let other = service(runtime_config(dir.path(), None));
     let table = app.connector.dispatcher.routing.snapshot();
     let router = &table.compiled.as_ref().unwrap().0;
     let crate::dispatch::OutboundHandler::Freedom { firewall, .. } =
@@ -376,7 +378,7 @@ async fn runtime_shutdown_cancels_stalled_download() {
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
 }
 
-async fn server(h2: bool) -> (String, TlsConnector, JoinHandle<()>) {
+async fn server(h2: bool, source: IpAddr) -> (String, TlsConnector, JoinHandle<()>) {
     let key = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(key.cert.der().clone()).unwrap();
@@ -399,7 +401,8 @@ async fn server(h2: bool) -> (String, TlsConnector, JoinHandle<()>) {
     let url = format!("https://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
         loop {
-            let (stream, _) = listener.accept().await.unwrap();
+            let (stream, peer) = listener.accept().await.unwrap();
+            assert_eq!(peer.ip(), source);
             let stream = accept.accept(stream).await.unwrap();
             assert_eq!(stream.get_ref().1.alpn_protocol() == Some(b"h2"), h2);
             let service = service_fn(|request: Request<Incoming>| async move {
@@ -435,10 +438,16 @@ async fn server(h2: bool) -> (String, TlsConnector, JoinHandle<()>) {
 
 #[tokio::test]
 async fn tagged_https_stage_rollback_and_commit() {
+    let alternate = Ipv4Addr::new(127, 0, 0, 2);
+    let source = if TcpListener::bind((alternate, 0)).await.is_ok() {
+        alternate.into()
+    } else {
+        Ipv4Addr::LOCALHOST.into()
+    };
     for h2 in [true, false] {
-        let (url, tls, server) = server(h2).await;
+        let (url, tls, server) = server(h2, source).await;
         let dir = assets();
-        let mut config = runtime_config(dir.path());
+        let mut config = runtime_config(dir.path(), Some(source));
         let mut plan = config.geodata.take().unwrap();
         plan.config.outbound = "direct".into(); // default outbound is blackhole
         let service = Service::new(

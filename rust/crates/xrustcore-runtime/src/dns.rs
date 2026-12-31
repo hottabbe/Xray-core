@@ -65,6 +65,7 @@ impl DnsDispatch {
         let (dispatcher, logger) = self.runtime.get().ok_or(io::ErrorKind::NotConnected)?;
         let dispatcher = dispatcher.upgrade().ok_or(io::ErrorKind::NotConnected)?;
         Ok(RoutedConnector {
+            outbound: Default::default(),
             cancel: dispatcher.cancel.clone(),
             dispatcher,
             sniffing: Arc::default(),

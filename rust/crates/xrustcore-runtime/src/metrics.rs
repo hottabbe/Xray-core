@@ -89,6 +89,7 @@ impl MetricsConfig {
         let (send, receive) = mpsc::channel(4);
         self.tagged = Some(receive);
         Some(Outbound {
+            sender: Default::default(),
             tag: self.tag.clone(),
             handler: OutboundHandler::Metrics(send),
             // The synthetic Go handler does not register outbound counters.

@@ -163,6 +163,7 @@ impl CommanderConfig {
         let (send, receive) = mpsc::channel(4);
         self.tagged = Some(receive);
         Some(Outbound {
+            sender: Default::default(),
             tag: self.tag.clone(),
             handler: OutboundHandler::Management(send),
             traffic: Traffic::outbound(stats, &self.tag, policy),
@@ -613,6 +614,7 @@ impl Handlers {
             },
             || {
                 Ok(Outbound {
+                    sender: Default::default(),
                     tag: tag.into(),
                     handler: OutboundHandler::ReversePortal(portal),
                     traffic: Traffic::disabled(),

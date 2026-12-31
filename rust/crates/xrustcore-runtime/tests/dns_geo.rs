@@ -272,6 +272,10 @@ async fn tcp_and_h2c_route_tag_and_domain_without_reentering_dns() {
     ] {
         let mut value = config();
         value["outbounds"].as_array_mut().unwrap().swap(0, 1);
+        value["outbounds"].as_array_mut().unwrap().push(json!({
+            "tag":"bootstrap","protocol":"loopback","targetStrategy":"ForceIPv6",
+            "settings":{"inboundTag":"dns-bootstrap"}
+        }));
         value["dns"] = json!({
             "tag":"must-not-match","queryStrategy":"UseIPv4",
             "hosts":{"localhost":"192.0.2.1"},
@@ -280,7 +284,8 @@ async fn tcp_and_h2c_route_tag_and_domain_without_reentering_dns() {
         });
         value["routing"] = json!({"domainStrategy":"IPOnDemand","rules":[
             {"ip":["192.0.2.0/24"],"outboundTag":"deny"},
-            {"inboundTag":["upstream"],"domain":["full:localhost"],"protocol":[protocol],"outboundTag":"direct"},
+            {"inboundTag":["upstream"],"domain":["full:localhost"],"protocol":[protocol],"outboundTag":"bootstrap"},
+            {"inboundTag":["dns-bootstrap"],"domain":["full:localhost"],"outboundTag":"direct"},
             {"inboundTag":["proxy"],"outboundTag":"direct"}
         ]});
         let runtime = runtime(value);

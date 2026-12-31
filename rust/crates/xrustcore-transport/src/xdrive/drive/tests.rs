@@ -364,7 +364,7 @@ pub(super) async fn setup_with_delay(
     let (memory, state) = mock_with_delay(cfg.clone(), true, handle, delay).await;
     let store = Settings::parse(cfg)
         .unwrap()
-        .open(memory, None)
+        .open(memory, Default::default())
         .await
         .unwrap();
     (Arc::new(store), state)
@@ -612,14 +612,14 @@ async fn scoped_announcements_duplicate_suppression_admission_fence_and_cleanup(
     let store = Arc::new(
         Settings::parse(cfg.clone())
             .unwrap()
-            .open(memory.clone(), None)
+            .open(memory.clone(), Default::default())
             .await
             .unwrap(),
     );
     let other = Arc::new(
         Settings::parse(cfg)
             .unwrap()
-            .open(memory, None)
+            .open(memory, Default::default())
             .await
             .unwrap(),
     );
@@ -828,7 +828,7 @@ async fn progress_and_mid_block_resume(h3: bool) {
             let (memory, state, endpoint) = mock_h3(cfg.clone(), handle).await;
             let store = Settings::parse(cfg)
                 .unwrap()
-                .open(memory, None)
+                .open(memory, Default::default())
                 .await
                 .unwrap();
             (Arc::new(store), state, Some(endpoint))

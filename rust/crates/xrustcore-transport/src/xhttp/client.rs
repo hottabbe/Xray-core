@@ -647,6 +647,9 @@ impl Xhttp {
             }
             None => None,
         };
+        if ctx.proxy_tag().is_some() {
+            ctx.source_ip = None;
+        }
         download::restrict_proxy_source(&mut ctx);
         // Only the upload security and the presence of downloadSettings
         // participate in Go's automatic mode selection.

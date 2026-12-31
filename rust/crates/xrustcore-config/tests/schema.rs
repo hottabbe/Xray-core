@@ -413,6 +413,85 @@ fn freedom_migration_and_blackhole_follow_sender_semantics() {
 }
 
 #[test]
+fn outbound_sender_accepts_go_strategy_and_source_spellings() {
+    let pairs = [
+        ("", DomainStrategy::AsIs),
+        ("asIS", DomainStrategy::AsIs),
+        ("UseIp", DomainStrategy::UseIp),
+        ("useipv4", DomainStrategy::UseIp4),
+        ("USEIPV6", DomainStrategy::UseIp6),
+        ("useIPv4v6", DomainStrategy::UseIp46),
+        ("useIPv6v4", DomainStrategy::UseIp64),
+        ("ForceIP", DomainStrategy::ForceIp),
+        ("ForceIPv4", DomainStrategy::ForceIp4),
+        ("ForceIPv6", DomainStrategy::ForceIp6),
+        ("ForceIPv4v6", DomainStrategy::ForceIp46),
+        ("ForceIPv6v4", DomainStrategy::ForceIp64),
+    ];
+    let config = build(json!({"outbounds": pairs.iter().map(|(value, _)| json!({
+        "protocol":"loopback","settings":{"inboundTag":"local"},"targetStrategy":value
+    })).collect::<Vec<_>>()}));
+    for (index, (_, strategy)) in pairs.into_iter().enumerate() {
+        assert_eq!(sender(&config, index).target_strategy(), strategy);
+    }
+    let config = build(json!({"outbounds":[
+        {"protocol":"blackhole","targetStrategy":"ForceIP","sendThrough":"[2001:db8::1]/64/ignored"},
+        {"protocol":"freedom","sendThrough":" [srcip] /"},
+        {"protocol":"freedom","sendThrough":"[::1]"},
+        {"protocol":"freedom","sendThrough":" origin "},
+        {"protocol":"freedom","sendThrough":"[ srcip ]"},
+        {"protocol":"blackhole","targetStrategy":null,"sendThrough":null}
+    ]}));
+    let v6 = sender(&config, 0);
+    assert_eq!(v6.target_strategy(), DomainStrategy::ForceIp);
+    assert_eq!(v6.via_cidr, "64");
+    assert_eq!(
+        v6.via.unwrap().address,
+        Some(Address::Ip(
+            "2001:db8::1"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+                .octets()
+                .to_vec()
+        ))
+    );
+    assert_eq!(
+        sender(&config, 1).via.unwrap().address,
+        Some(Address::Domain("[srcip]".into()))
+    );
+    assert_eq!(
+        sender(&config, 2).via.unwrap().address,
+        Some(Address::Ip(std::net::Ipv6Addr::LOCALHOST.octets().to_vec()))
+    );
+    assert_eq!(
+        sender(&config, 3).via.unwrap().address,
+        Some(Address::Domain("origin".into()))
+    );
+    assert_eq!(
+        sender(&config, 4).via.unwrap().address,
+        Some(Address::Domain("srcip".into()))
+    );
+    assert_eq!(sender(&config, 5), SenderConfig::default());
+    for (value, error) in [
+        (
+            json!({"protocol":"freedom","sendThrough":"[local.test]"}),
+            "unable to send through: local.test",
+        ),
+        (
+            json!({"protocol":"freedom","sendThrough":"SRCIP"}),
+            "unable to send through: SRCIP",
+        ),
+        (
+            json!({"protocol":"blackhole","targetStrategy":"UseIPv46"}),
+            "unsupported target domain strategy: UseIPv46",
+        ),
+    ] {
+        let result = build_config(&ConfigValue::Json(json!({"outbounds":[value]})));
+        assert!(result.unwrap_err().to_string().contains(error));
+    }
+}
+
+#[test]
 fn httpupgrade_can_be_selected_as_the_active_stream() {
     let mut raw = fixture("httpupgrade-early-data.json");
     raw.as_json_mut().unwrap()["outbounds"][0]["streamSettings"]["network"] = json!("httpupgrade");

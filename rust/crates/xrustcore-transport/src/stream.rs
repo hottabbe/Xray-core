@@ -146,6 +146,8 @@ pub struct DialContext {
     pub proxy_dialer: Option<Arc<dyn DialerProxy>>,
     /// Use this IP instead of resolving a domain in the system resolver.
     pub resolved_addr: Option<IpAddr>,
+    /// Local IP for system sockets opened by this dial.
+    pub source_ip: Option<IpAddr>,
     /// Original inbound address for the PROXY protocol mask. Defaults to
     /// the local endpoint of the connected socket.
     pub proxy_source: Option<SocketAddr>,
@@ -177,6 +179,7 @@ impl DialContext {
             dialer_proxy: None,
             proxy_dialer: None,
             resolved_addr: None,
+            source_ip: None,
             proxy_source: None,
             resolve_strategy: DomainStrategy::AsIs,
             address_family: AddressFamilyPreference::System,

@@ -224,11 +224,9 @@ impl Client {
         })
     }
 
-    pub(crate) async fn start(
+    async fn start(
         &self,
-        dispatcher: &Arc<Dispatcher>,
-        logger: &Arc<RuntimeLogger>,
-        lifetime: &CancellationToken,
+        connector: &RoutedConnector,
         traffic: &Traffic,
     ) -> Result<(), ProxyError> {
         let mut state = self.state.lock().await;
@@ -240,7 +238,10 @@ impl Client {
                 ),
             };
         };
-        let cancel = lifetime.child_token();
+        let dispatcher = &connector.dispatcher;
+        let logger = &connector.logger;
+        let source_ip = connector.source_ip(&self.stream)?;
+        let cancel = dispatcher.cancel.child_token();
         let mut sockets = HashMap::new();
         let mut endpoints = HashMap::new();
         let chain = self
@@ -248,7 +249,8 @@ impl Client {
             .finalmask
             .udp_chain()
             .map_err(io::Error::other)?;
-        let roaming = chain.is_empty()
+        let roaming = source_ip.is_none()
+            && chain.is_empty()
             && self
                 .stream
                 .sockopt
@@ -295,7 +297,7 @@ impl Client {
             } else {
                 let socket = tokio::select! {
                     () = cancel.cancelled() => return Err(io::Error::from(io::ErrorKind::Interrupted).into()),
-                    result = timeout(self.handshake, self.dial_peer(dispatcher, logger, destination.clone(), &cancel)) =>
+                    result = timeout(self.handshake, self.dial_peer(connector, destination.clone(), &cancel, source_ip)) =>
                         result.map_err(|_| ProxyError::Timeout("WireGuard endpoint dial"))??,
                 };
                 let remote = socket.peer_addr()?;
@@ -360,10 +362,10 @@ impl Client {
 
     async fn dial_peer(
         &self,
-        dispatcher: &Arc<Dispatcher>,
-        logger: &Arc<RuntimeLogger>,
+        connector: &RoutedConnector,
         destination: Destination,
         cancel: &CancellationToken,
+        source_ip: Option<IpAddr>,
     ) -> Result<PacketIo, ProxyError> {
         let strategy = if self.strategy == DomainStrategy::AsIs {
             DomainStrategy::UseIp
@@ -371,10 +373,12 @@ impl Client {
             self.strategy
         };
         let mut ctx = DialContext::new(destination, self.stream.clone(), cancel.clone());
+        ctx.source_ip = source_ip;
         ctx.timeout = self.handshake;
-        dispatcher.attach_proxy(&mut ctx, logger);
-        ctx.resolved_addr = dispatcher
-            .resolve_endpoint(&ctx.destination, strategy)
+        connector.attach_proxy(&mut ctx);
+        ctx.resolved_addr = connector
+            .dispatcher
+            .resolve_endpoint(&ctx.destination, strategy, source_ip)
             .await?;
         Ok(self
             .stream
@@ -400,13 +404,9 @@ impl Client {
         connector: &RoutedConnector,
         traffic: &Traffic,
     ) -> Result<Link, ProxyError> {
-        self.start(
-            &connector.dispatcher,
-            &connector.logger,
-            &connector.dispatcher.cancel,
-            traffic,
-        )
-        .await?;
+        // The shared device takes its gateway from the flow that first opens
+        // it, including a gateway inherited from a preceding loopback hop.
+        self.start(connector, traffic).await?;
         match &*self.state.lock().await {
             ClientState::Active(active) => Ok(active.link.clone()),
             _ => {

@@ -159,6 +159,7 @@ impl InboundConfig {
     ) -> RoutedConnector {
         let local = local.map(|addr| endpoint(network, addr));
         RoutedConnector {
+            outbound: Default::default(),
             dispatcher,
             sniffing: self.sniffing.clone(),
             inbound: Inbound {
@@ -644,19 +645,6 @@ impl Component for Listeners {
                     .bind(&dispatcher, &self.log, attachment, &cancel)
                     .await?;
                 listeners.push((config, inbound, bound, cancel));
-            }
-            for outbound in &table.outbounds {
-                if let crate::dispatch::OutboundHandler::WireGuard(client) = &outbound.handler {
-                    outbound
-                        .dispatch(client.start(
-                            &dispatcher,
-                            &self.log,
-                            &self.cancel,
-                            &outbound.traffic,
-                        ))
-                        .await
-                        .map_err(|error| format!("outbound {:?}: {error}", outbound.tag))?;
-                }
             }
             Ok(())
         }

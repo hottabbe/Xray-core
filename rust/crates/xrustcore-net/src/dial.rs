@@ -213,6 +213,8 @@ pub struct DialOptions {
     pub domain_strategy: DomainStrategy,
     /// Address family preference or constraint.
     pub address_family: AddressFamilyPreference,
+    /// Local IP to bind with an ephemeral port before connecting.
+    pub source_ip: Option<IpAddr>,
     /// Socket options applied before connect/bind (mark, interface, tproxy,
     /// TCP options and keepalive).
     pub socket: SocketOptions,
@@ -225,6 +227,7 @@ impl Default for DialOptions {
             connect_timeout: default_dial_timeout(),
             domain_strategy: DomainStrategy::AsIs,
             address_family: AddressFamilyPreference::System,
+            source_ip: None,
             socket: SocketOptions::default(),
         }
     }
@@ -286,8 +289,9 @@ impl DialOptions {
                 1
             };
             let socket_options = self.socket.clone();
+            let source_ip = self.source_ip;
             tcp_attempts(addresses, concurrency, budget, move |address| {
-                connect_with_keepalive_owned(address, keepalive, socket_options.clone())
+                connect_with_keepalive_owned(address, keepalive, socket_options.clone(), source_ip)
             })
             .await
             .map_err(|attempts| connect_error(dest, attempts))
@@ -295,20 +299,29 @@ impl DialOptions {
         .await
     }
 
-    /// Binds a wildcard source matching the peer family and connects the
+    /// Binds the configured source (or a wildcard matching the peer family) and connects the
     /// socket. UDP connect selects a peer; it does not verify reachability.
     pub async fn dial_udp(&self, dest: &Destination) -> Result<UdpSocket, SocketError> {
         self.with_deadline(dest, async {
             self.socket.validate(Network::Udp, false, true)?;
             let addresses = self.addresses(dest, Network::Udp).await?;
             let socket_options = self.socket.clone();
+            let source_ip = self.source_ip;
             try_addresses(addresses, move |peer| {
-                connect_udp_owned(peer, socket_options.clone())
+                connect_udp_owned(peer, socket_options.clone(), source_ip)
             })
             .await
             .map_err(|attempts| connect_error(dest, attempts))
         })
         .await
+    }
+
+    /// Bind an unconnected UDP socket using the options and family of the peer.
+    pub fn bind_udp_for_peer(&self, peer: SocketAddr) -> io::Result<UdpSocket> {
+        self.socket
+            .validate(Network::Udp, false, true)
+            .map_err(io::Error::other)?;
+        bind_udp(peer, &self.socket, self.source_ip)
     }
 
     async fn addresses(
@@ -354,7 +367,9 @@ async fn connect_with_keepalive(
     address: SocketAddr,
     keepalive: TcpKeepAliveConfig,
     socket_options: &SocketOptions,
+    source_ip: Option<IpAddr>,
 ) -> io::Result<TcpStream> {
+    let local = local_addr(source_ip, address)?;
     let protocol = tcp_protocol(socket_options.tcp_mptcp);
     let socket = Socket::new(Domain::for_address(address), Type::STREAM, Some(protocol))?;
     socket.set_nonblocking(true)?;
@@ -363,6 +378,9 @@ async fn connect_with_keepalive(
     socket_options.apply_outbound(&SockRef::from(&socket), Network::Tcp, address.is_ipv6())?;
     keepalive.apply(&SockRef::from(&socket))?;
     apply_outbound_interface(&socket, address.ip())?;
+    if let Some(local) = local {
+        socket.bind(&local.into())?;
+    }
     let std_stream: std::net::TcpStream = socket.into();
     let socket = TcpSocket::from_std_stream(std_stream);
     let stream = socket.connect(address).await?;
@@ -376,18 +394,30 @@ async fn connect_with_keepalive_owned(
     address: SocketAddr,
     keepalive: TcpKeepAliveConfig,
     socket_options: SocketOptions,
+    source_ip: Option<IpAddr>,
 ) -> io::Result<TcpStream> {
-    connect_with_keepalive(address, keepalive, &socket_options).await
+    connect_with_keepalive(address, keepalive, &socket_options, source_ip).await
 }
 
 async fn connect_udp_owned(
     peer: SocketAddr,
     socket_options: SocketOptions,
+    source_ip: Option<IpAddr>,
 ) -> io::Result<UdpSocket> {
-    let local = match peer {
+    let socket = bind_udp(peer, &socket_options, source_ip)?;
+    socket.connect(peer).await?;
+    Ok(socket)
+}
+
+fn bind_udp(
+    peer: SocketAddr,
+    socket_options: &SocketOptions,
+    source_ip: Option<IpAddr>,
+) -> io::Result<UdpSocket> {
+    let local = local_addr(source_ip, peer)?.unwrap_or_else(|| match peer {
         SocketAddr::V4(_) => SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0),
         SocketAddr::V6(_) => SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0),
-    };
+    });
     let socket = Socket::new(Domain::for_address(peer), Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_nonblocking(true)?;
     #[cfg(unix)]
@@ -396,9 +426,28 @@ async fn connect_udp_owned(
     socket_options.apply_outbound(&SockRef::from(&socket), Network::Udp, peer.is_ipv6())?;
     socket.bind(&local.into())?;
     let std_socket: std::net::UdpSocket = socket.into();
-    let socket = UdpSocket::from_std(std_socket)?;
-    socket.connect(peer).await?;
-    Ok(socket)
+    UdpSocket::from_std(std_socket)
+}
+
+fn local_addr(source: Option<IpAddr>, peer: SocketAddr) -> io::Result<Option<SocketAddr>> {
+    // Go treats AnyIP (0.0.0.0) as no LocalAddr; net.Dial also accepts
+    // the IPv6 wildcard for IPv4 TCP candidates.
+    let source = source
+        .map(|ip| ip.to_canonical())
+        .filter(|ip| *ip != IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    if let Some(source) = source {
+        if source.is_ipv4() != peer.is_ipv4() {
+            if source.is_unspecified() {
+                return Ok(None);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("source address {source} has no suitable address family for {peer}"),
+            ));
+        }
+        return Ok(Some(SocketAddr::new(source, 0)));
+    }
+    Ok(None)
 }
 
 #[cfg(target_os = "linux")]
