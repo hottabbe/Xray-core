@@ -228,6 +228,11 @@ pub struct Config {
     /// Fixed PRNG seed for deterministic tests (ISNs, ephemeral ports, IP IDs,
     /// timestamp bases). When `None`, OS randomness seeds the generator.
     pub random_seed: Option<u64>,
+    /// Optional egress GRO coalescing on a virtio-net (`IFF_VNET_HDR`) device.
+    /// Disabled by default; when enabled, the async writer batches adjacent
+    /// TCP/UDP packets of the same flow into GSO superpackets carrying a
+    /// `NEEDS_CSUM` virtio header. Ignored for raw devices.
+    pub egress_gro: bool,
 }
 
 impl Config {
@@ -267,6 +272,7 @@ impl Config {
             reject_udp_443_event: None,
             icmp_port_unreachable: true,
             random_seed: None,
+            egress_gro: false,
         }
     }
 
@@ -445,6 +451,12 @@ impl Config {
 
     pub fn seed(mut self, seed: u64) -> Self {
         self.random_seed = Some(seed);
+        self
+    }
+
+    /// Enables optional egress GRO coalescing for virtio-net devices.
+    pub fn egress_gro(mut self, enabled: bool) -> Self {
+        self.egress_gro = enabled;
         self
     }
 

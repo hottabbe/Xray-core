@@ -8,6 +8,7 @@ use std::{
 };
 
 use crate::{
+    async_stack::TunPacket,
     config::{Config, Mode},
     egress::Egress,
     error::{Error, PacketError, Result},
@@ -28,6 +29,7 @@ use crate::{
     tcp::{TCP_ACK, TCP_RST, TCP_SYN, TcpFlags, parse_tcp_segment},
     tcp_conn::{TcpConn, refuse},
     udp::parse_udp_datagram,
+    virtio::VirtioNetHdr,
 };
 
 type FlowKey = (SocketAddr, SocketAddr);
@@ -281,6 +283,61 @@ impl Engine {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Feeds one packet that may carry a virtio-net header (TSO/GSO or
+    /// checksum offload). GSO superpackets are segmented into ordinary IP
+    /// packets with complete checksums before entering the stack. Returns the
+    /// number of IP packets processed.
+    pub fn input_tun_packet(
+        &mut self,
+        packet: &TunPacket,
+        now: Duration,
+    ) -> std::result::Result<usize, PacketError> {
+        match &packet.header {
+            Some(header) => self.input_vnet_data(header, &packet.payload, now),
+            None => {
+                self.input_packet(&packet.payload, now)?;
+                Ok(1)
+            }
+        }
+    }
+
+    /// Parses a raw `virtio_net_hdr` (10 or 12 bytes) followed by an IP
+    /// packet/GSO superpacket and feeds it into the engine. Returns the number
+    /// of processed IP packets.
+    pub fn input_vnet_frame(
+        &mut self,
+        frame: &[u8],
+        header_len: usize,
+        now: Duration,
+    ) -> std::result::Result<usize, PacketError> {
+        let (header, payload) = VirtioNetHdr::parse_prefix(frame, header_len)?;
+        self.input_vnet_data(&header, payload, now)
+    }
+
+    /// Feeds an explicit virtio-net header and payload into the engine.
+    pub fn input_vnet_packet(
+        &mut self,
+        header: &VirtioNetHdr,
+        payload: &[u8],
+        now: Duration,
+    ) -> std::result::Result<usize, PacketError> {
+        self.input_vnet_data(header, payload, now)
+    }
+
+    fn input_vnet_data(
+        &mut self,
+        header: &VirtioNetHdr,
+        payload: &[u8],
+        now: Duration,
+    ) -> std::result::Result<usize, PacketError> {
+        let segments = header.segment_payload(payload)?;
+        let count = segments.len();
+        for segment in &segments {
+            self.input_packet(segment, now)?;
+        }
+        Ok(count)
     }
 
     fn handle_tcp(

@@ -2,7 +2,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -19,7 +19,7 @@ use xrustcore_config::{ConfigValue, build_config};
 use xrustcore_proto::{TypedMessage, xray::proxy::tun as tun_proto};
 use xrustcore_runtime::{Runtime, TunFlowAdmission};
 use xrustcore_tun::{
-    Config as StackConfig, MemoryTun, Stack,
+    Config as StackConfig, MemoryTun, MultiQueueDevice, Stack,
     checksum::{internet_checksum, transport_checksum_v6, verify_checksum, verify_transport_v6},
     icmp::{
         ICMP_CODE_PORT_UNREACHABLE, ICMP_DESTINATION_UNREACHABLE, parse_icmp_echo, parse_icmp_error,
@@ -144,6 +144,96 @@ impl Harness {
         }
         self.runtime_tun.close();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_tun_vnet_gro_and_multiqueue_roundtrip() {
+    timeout(LIMIT, async {
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let echo_task = spawn_echo(echo);
+        let runtime = Runtime::from_config_value(&ConfigValue::Json(base_config(
+            settings(),
+            json!([freedom(echo_addr.port())]),
+        )))
+        .unwrap();
+        let q1 = MemoryTun::with_vnet_hdr(4096);
+        let q2 = MemoryTun::with_vnet_hdr(4096);
+        runtime
+            .attach_tun_device("tun", MultiQueueDevice::new(vec![q1.clone(), q2.clone()]))
+            .unwrap();
+        runtime.start().await.unwrap();
+
+        let client_tun = MemoryTun::with_vnet_hdr(4096);
+        let client = Stack::start(
+            StackConfig::local()
+                .mtu(1400)
+                .seed(0x5151)
+                .address("10.0.0.2".parse().unwrap())
+                .idle_timeout(None)
+                .egress_gro(true),
+            client_tun.clone(),
+        )
+        .unwrap();
+        let gso_seen = Arc::new(AtomicUsize::new(0));
+        let q1_packets = Arc::new(AtomicUsize::new(0));
+        let q2_packets = Arc::new(AtomicUsize::new(0));
+        let to_runtime = {
+            let q1 = q1.clone();
+            let q2 = q2.clone();
+            let from = client_tun.clone();
+            let gso_seen = gso_seen.clone();
+            tokio::spawn(async move {
+                let mut toggle = false;
+                while let Ok(packet) = from.recv_outbound_tun_packet().await {
+                    if packet.header.is_some() {
+                        gso_seen.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let target = if toggle { &q1 } else { &q2 };
+                    toggle = !toggle;
+                    if target.inject_tun_packet(packet).await.is_err() {
+                        break;
+                    }
+                }
+            })
+        };
+        let pump_queue = |queue: MemoryTun, to: MemoryTun, count: Arc<AtomicUsize>| {
+            tokio::spawn(async move {
+                while let Ok(packet) = queue.recv_outbound_tun_packet().await {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    if to.inject_tun_packet(packet).await.is_err() {
+                        break;
+                    }
+                }
+            })
+        };
+        let from_q1 = pump_queue(q1.clone(), client_tun.clone(), q1_packets.clone());
+        let from_q2 = pump_queue(q2.clone(), client_tun.clone(), q2_packets.clone());
+
+        let payload: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
+        let target: SocketAddr = "203.0.113.10:80".parse().unwrap();
+        let echoed = tcp_echo_roundtrip(&client, target, &payload).await;
+        assert!(echoed == payload, "echo mismatch over vnet multi-queue TUN");
+        assert!(
+            gso_seen.load(Ordering::Relaxed) > 0,
+            "client egress GRO should produce GSO superpackets for the runtime TUN"
+        );
+        assert!(
+            q1_packets.load(Ordering::Relaxed) > 0 && q2_packets.load(Ordering::Relaxed) > 0,
+            "runtime egress should use both queues"
+        );
+        timeout(LIMIT, client.close()).await.unwrap();
+        runtime.shutdown().await.unwrap();
+        for pump in [to_runtime, from_q1, from_q2] {
+            pump.abort();
+        }
+        q1.close();
+        q2.close();
+        client_tun.close();
+        echo_task.abort();
+    })
+    .await
+    .unwrap();
 }
 
 fn spawn_echo(listener: TcpListener) -> JoinHandle<()> {

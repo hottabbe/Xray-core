@@ -1,6 +1,10 @@
 //! Async Tokio driver and in-memory packet device.
 
-use std::{collections::VecDeque, net::SocketAddr, sync::Arc};
+use std::{
+    collections::VecDeque,
+    net::SocketAddr,
+    sync::{Arc, Mutex as StdMutex},
+};
 
 use async_trait::async_trait;
 use tokio::{
@@ -13,7 +17,9 @@ use crate::{
     config::Config,
     engine::Engine,
     error::{Error, Result},
+    gro::GroCoalescer,
     stream::{IncomingTcp, IncomingUdp, TcpStream, UdpSocket},
+    virtio::{DEFAULT_OFFLOAD_FEATURES, VIRTIO_NET_HDR_LEN, VirtioError, VirtioNetHdr},
 };
 
 /// Error returned by an [`IpDevice`] when it is closed or fails.
@@ -29,8 +35,76 @@ pub struct InterfaceRef {
     pub index: u32,
 }
 
+/// One packet with optional Linux virtio-net header metadata.
+///
+/// Raw devices (and non-offload TUNs) use `header: None`. A `Some(header)` on
+/// an offload-capable device carries GSO/checksum metadata; the payload is the
+/// IP packet (or GSO superpacket) without the 10/12-byte header prefix.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TunPacket {
+    pub header: Option<VirtioNetHdr>,
+    pub payload: Vec<u8>,
+}
+
+impl TunPacket {
+    /// A plain IP packet without offload metadata.
+    pub fn raw(payload: Vec<u8>) -> Self {
+        Self {
+            header: None,
+            payload,
+        }
+    }
+
+    /// A packet with an explicit virtio-net header.
+    pub fn with_header(header: VirtioNetHdr, payload: Vec<u8>) -> Self {
+        Self {
+            header: Some(header),
+            payload,
+        }
+    }
+
+    /// Serializes the packet as a 10- or 12-byte virtio prefix plus payload.
+    pub fn encode_frame(&self, header_len: usize) -> std::result::Result<Vec<u8>, VirtioError> {
+        match self.header {
+            Some(header) => {
+                if !matches!(
+                    header_len,
+                    VIRTIO_NET_HDR_LEN | crate::virtio::VIRTIO_NET_HDR_V1_LEN
+                ) {
+                    return Err(VirtioError::InvalidHeaderLength);
+                }
+                let mut frame = vec![0u8; header_len + self.payload.len()];
+                header.encode(&mut frame[..header_len], header_len)?;
+                frame[header_len..].copy_from_slice(&self.payload);
+                Ok(frame)
+            }
+            None => {
+                if header_len == 0 {
+                    Ok(self.payload.clone())
+                } else {
+                    if !matches!(
+                        header_len,
+                        VIRTIO_NET_HDR_LEN | crate::virtio::VIRTIO_NET_HDR_V1_LEN
+                    ) {
+                        return Err(VirtioError::InvalidHeaderLength);
+                    }
+                    let mut frame = vec![0u8; header_len + self.payload.len()];
+                    frame[header_len..].copy_from_slice(&self.payload);
+                    Ok(frame)
+                }
+            }
+        }
+    }
+}
+
 /// Asynchronous raw IP packet device (TUN, WireGuard tunnel, MASQUE tunnel or
 /// in-memory test link). Packets are opaque IPv4/IPv6 bytes.
+///
+/// Devices that carry Linux `IFF_VNET_HDR` framing override
+/// [`IpDevice::vnet_hdr_len`], [`IpDevice::offload_features`],
+/// [`IpDevice::read_tun_packet`] and [`IpDevice::write_tun_packet`]. The
+/// default implementations preserve raw packet semantics for existing
+/// devices.
 #[async_trait]
 pub trait IpDevice: Send + Sync + 'static {
     /// Reads the next IP packet sent into the stack.
@@ -44,14 +118,36 @@ pub trait IpDevice: Send + Sync + 'static {
     fn interface_ref(&self) -> Option<InterfaceRef> {
         None
     }
+    /// Linux virtio-net header size in bytes (10, or 0 when framing is raw).
+    fn vnet_hdr_len(&self) -> usize {
+        0
+    }
+    /// Linux `TUNSETOFFLOAD` feature mask advertised by this device.
+    fn offload_features(&self) -> u32 {
+        0
+    }
+    /// Reads one packet including optional virtio-net header metadata.
+    async fn read_tun_packet(&self) -> std::result::Result<TunPacket, DeviceError> {
+        Ok(TunPacket::raw(self.read_packet().await?))
+    }
+    /// Writes one packet including optional virtio-net header metadata.
+    async fn write_tun_packet(&self, packet: TunPacket) -> std::result::Result<(), DeviceError> {
+        if packet.header.is_some() {
+            return Err(DeviceError);
+        }
+        self.write_packet(&packet.payload).await
+    }
 }
 
 struct MemoryTunInner {
-    inbound_tx: mpsc::Sender<Vec<u8>>,
-    inbound_rx: Mutex<mpsc::Receiver<Vec<u8>>>,
-    outbound_tx: mpsc::Sender<Vec<u8>>,
-    outbound_rx: Mutex<mpsc::Receiver<Vec<u8>>>,
+    inbound_tx: mpsc::Sender<TunPacket>,
+    inbound_rx: Mutex<mpsc::Receiver<TunPacket>>,
+    outbound_tx: mpsc::Sender<TunPacket>,
+    outbound_rx: Mutex<mpsc::Receiver<TunPacket>>,
+    pending_raw: StdMutex<VecDeque<Vec<u8>>>,
     closed: watch::Sender<bool>,
+    vnet_hdr_len: usize,
+    offload_features: u32,
 }
 
 /// Bounded in-memory packet device for loopback tests and simple integrations.
@@ -65,8 +161,24 @@ pub struct MemoryTun {
 }
 
 impl MemoryTun {
-    /// Creates a device whose queues hold `capacity` packets each (minimum 1).
+    /// Creates a raw packet device whose queues hold `capacity` packets each
+    /// (minimum 1).
     pub fn new(capacity: usize) -> Self {
+        Self::with_framing(capacity, 0, 0)
+    }
+
+    /// Creates an in-memory device with a 10-byte `virtio_net_hdr` prefix and
+    /// all offload features advertised (TSO4/6, ECN, USO4/6, checksum).
+    pub fn with_vnet_hdr(capacity: usize) -> Self {
+        Self::with_framing(capacity, VIRTIO_NET_HDR_LEN, DEFAULT_OFFLOAD_FEATURES)
+    }
+
+    /// Creates an in-memory virtio-net device advertising `features`.
+    pub fn with_vnet_hdr_features(capacity: usize, features: u32) -> Self {
+        Self::with_framing(capacity, VIRTIO_NET_HDR_LEN, features)
+    }
+
+    fn with_framing(capacity: usize, vnet_hdr_len: usize, offload_features: u32) -> Self {
         let capacity = capacity.max(1);
         let (inbound_tx, inbound_rx) = mpsc::channel(capacity);
         let (outbound_tx, outbound_rx) = mpsc::channel(capacity);
@@ -77,7 +189,10 @@ impl MemoryTun {
                 inbound_rx: Mutex::new(inbound_rx),
                 outbound_tx,
                 outbound_rx: Mutex::new(outbound_rx),
+                pending_raw: StdMutex::new(VecDeque::new()),
                 closed,
+                vnet_hdr_len,
+                offload_features,
             }),
         }
     }
@@ -96,9 +211,24 @@ impl MemoryTun {
         self.inner.closed.send_replace(true);
     }
 
-    /// Pushes a packet that the stack will read. Waits if the inbound queue is
-    /// full.
+    /// Pushes a raw packet that the stack will read. Waits if the inbound
+    /// queue is full.
     pub async fn inject(&self, packet: Vec<u8>) -> std::result::Result<(), DeviceError> {
+        self.inject_tun_packet(TunPacket::raw(packet)).await
+    }
+
+    /// Non-blocking variant of [`MemoryTun::inject`].
+    pub fn try_inject(&self, packet: Vec<u8>) -> std::result::Result<(), DeviceError> {
+        self.try_inject_tun_packet(TunPacket::raw(packet))
+    }
+
+    /// Pushes a packet with optional virtio-net header that the stack will
+    /// read. Header metadata is rejected on a raw (`new`) device.
+    pub async fn inject_tun_packet(
+        &self,
+        packet: TunPacket,
+    ) -> std::result::Result<(), DeviceError> {
+        self.validate_packet(&packet)?;
         if self.is_closed() {
             return Err(DeviceError);
         }
@@ -115,8 +245,9 @@ impl MemoryTun {
         }
     }
 
-    /// Non-blocking variant of [`MemoryTun::inject`].
-    pub fn try_inject(&self, packet: Vec<u8>) -> std::result::Result<(), DeviceError> {
+    /// Non-blocking variant of [`MemoryTun::inject_tun_packet`].
+    pub fn try_inject_tun_packet(&self, packet: TunPacket) -> std::result::Result<(), DeviceError> {
+        self.validate_packet(&packet)?;
         if self.is_closed() {
             return Err(DeviceError);
         }
@@ -126,9 +257,28 @@ impl MemoryTun {
             .map_err(|_| DeviceError)
     }
 
-    /// Receives the next packet written by the stack. Waits if the outbound
-    /// queue is empty.
+    fn validate_packet(&self, packet: &TunPacket) -> std::result::Result<(), DeviceError> {
+        if self.inner.vnet_hdr_len == 0 && packet.header.is_some() {
+            return Err(DeviceError);
+        }
+        Ok(())
+    }
+
+    /// Receives the next raw packet payload written by the stack.
     pub async fn recv_outbound(&self) -> std::result::Result<Vec<u8>, DeviceError> {
+        self.recv_outbound_tun_packet()
+            .await
+            .map(|packet| packet.payload)
+    }
+
+    /// Non-blocking variant of [`MemoryTun::recv_outbound`].
+    pub fn try_recv_outbound(&self) -> std::result::Result<Vec<u8>, DeviceError> {
+        self.try_recv_outbound_tun_packet()
+            .map(|packet| packet.payload)
+    }
+
+    /// Receives the next packet including optional virtio-net metadata.
+    pub async fn recv_outbound_tun_packet(&self) -> std::result::Result<TunPacket, DeviceError> {
         let mut closed = self.inner.closed.subscribe();
         let mut rx = self.inner.outbound_rx.lock().await;
         loop {
@@ -147,19 +297,87 @@ impl MemoryTun {
         }
     }
 
-    /// Non-blocking variant of [`MemoryTun::recv_outbound`].
-    pub fn try_recv_outbound(&self) -> std::result::Result<Vec<u8>, DeviceError> {
+    /// Non-blocking variant of [`MemoryTun::recv_outbound_tun_packet`].
+    pub fn try_recv_outbound_tun_packet(&self) -> std::result::Result<TunPacket, DeviceError> {
         if self.is_closed() {
             return Err(DeviceError);
         }
         let mut rx = self.inner.outbound_rx.try_lock().map_err(|_| DeviceError)?;
         rx.try_recv().map_err(|_| DeviceError)
     }
+
+    /// Returns the configured virtio-net header size (0 for raw devices).
+    pub fn vnet_hdr_len(&self) -> usize {
+        self.inner.vnet_hdr_len
+    }
+
+    /// Returns the advertised offload feature mask.
+    pub fn offload_features(&self) -> u32 {
+        self.inner.offload_features
+    }
 }
 
 #[async_trait]
 impl IpDevice for MemoryTun {
     async fn read_packet(&self) -> std::result::Result<Vec<u8>, DeviceError> {
+        loop {
+            if let Some(packet) = {
+                let mut pending = self
+                    .inner
+                    .pending_raw
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                pending.pop_front()
+            } {
+                return Ok(packet);
+            }
+            let packet = self.read_tun_packet().await?;
+            match packet.header {
+                None => return Ok(packet.payload),
+                Some(header) => {
+                    let Ok(segments) = header.segment_payload(&packet.payload) else {
+                        // Malformed vnet frames are dropped on the raw stream
+                        // instead of tearing the device down.
+                        continue;
+                    };
+                    let mut segments = segments.into_iter();
+                    let Some(first) = segments.next() else {
+                        continue;
+                    };
+                    let rest: Vec<Vec<u8>> = segments.collect();
+                    if !rest.is_empty() {
+                        let mut pending = self
+                            .inner
+                            .pending_raw
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner());
+                        for packet in rest.into_iter().rev() {
+                            pending.push_front(packet);
+                        }
+                    }
+                    return Ok(first);
+                }
+            }
+        }
+    }
+
+    async fn write_packet(&self, packet: &[u8]) -> std::result::Result<(), DeviceError> {
+        self.write_tun_packet(TunPacket::raw(packet.to_vec())).await
+    }
+
+    async fn close(&self) {
+        self.close();
+    }
+
+    fn vnet_hdr_len(&self) -> usize {
+        self.inner.vnet_hdr_len
+    }
+
+    fn offload_features(&self) -> u32 {
+        self.inner.offload_features
+    }
+
+    async fn read_tun_packet(&self) -> std::result::Result<TunPacket, DeviceError> {
         let mut closed = self.inner.closed.subscribe();
         let mut rx = self.inner.inbound_rx.lock().await;
         loop {
@@ -178,7 +396,8 @@ impl IpDevice for MemoryTun {
         }
     }
 
-    async fn write_packet(&self, packet: &[u8]) -> std::result::Result<(), DeviceError> {
+    async fn write_tun_packet(&self, packet: TunPacket) -> std::result::Result<(), DeviceError> {
+        self.validate_packet(&packet)?;
         if self.is_closed() {
             return Err(DeviceError);
         }
@@ -189,14 +408,10 @@ impl IpDevice for MemoryTun {
                 let _ = changed;
                 Err(DeviceError)
             }
-            result = self.inner.outbound_tx.send(packet.to_vec()) => {
+            result = self.inner.outbound_tx.send(packet) => {
                 result.map_err(|_| DeviceError)
             }
         }
-    }
-
-    async fn close(&self) {
-        self.close();
     }
 }
 
@@ -216,6 +431,22 @@ impl<T: IpDevice + ?Sized> IpDevice for Arc<T> {
 
     fn interface_ref(&self) -> Option<InterfaceRef> {
         (**self).interface_ref()
+    }
+
+    fn vnet_hdr_len(&self) -> usize {
+        (**self).vnet_hdr_len()
+    }
+
+    fn offload_features(&self) -> u32 {
+        (**self).offload_features()
+    }
+
+    async fn read_tun_packet(&self) -> std::result::Result<TunPacket, DeviceError> {
+        (**self).read_tun_packet().await
+    }
+
+    async fn write_tun_packet(&self, packet: TunPacket) -> std::result::Result<(), DeviceError> {
+        (**self).write_tun_packet(packet).await
     }
 }
 
@@ -285,6 +516,7 @@ impl Stack {
     {
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|_| Error::Config("Stack::start requires a Tokio runtime"))?;
+        let egress_gro = config.egress_gro;
         let mut engine = Engine::new(config)?;
         let device: Arc<dyn IpDevice> = Arc::new(device);
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CAPACITY);
@@ -302,22 +534,46 @@ impl Stack {
         let reader_tx = packet_tx;
         let reader = runtime.spawn(async move {
             loop {
-                tokio::select! {
+                let packet = tokio::select! {
                     biased;
-                    _ = reader_cancel.changed() => break,
-                    result = reader_device.read_packet() => match result {
-                        Ok(packet) => {
-                            tokio::select! {
-                                biased;
-                                _ = reader_cancel.changed() => break,
-                                sent = reader_tx.send(packet) => if sent.is_err() { break; },
-                            }
-                        }
+                    changed = reader_cancel.changed() => {
+                        let _ = changed;
+                        break;
+                    }
+                    result = reader_device.read_tun_packet() => match result {
+                        Ok(packet) => packet,
                         Err(_) => {
                             let _ = reader_cmd.send(Command::DeviceClosed).await;
                             break;
                         }
                     }
+                };
+                let segments = match packet.header {
+                    Some(header) => match header.segment_payload(&packet.payload) {
+                        Ok(segments) => segments,
+                        // Malformed vnet frames are dropped without stopping
+                        // the stack or panicking.
+                        Err(_) => continue,
+                    },
+                    None => vec![packet.payload],
+                };
+                let mut cancelled = false;
+                for segment in segments {
+                    tokio::select! {
+                        biased;
+                        changed = reader_cancel.changed() => {
+                            let _ = changed;
+                            cancelled = true;
+                            break;
+                        }
+                        sent = reader_tx.send(segment) => if sent.is_err() {
+                            cancelled = true;
+                            break;
+                        },
+                    }
+                }
+                if cancelled {
+                    break;
                 }
             }
         });
@@ -325,25 +581,65 @@ impl Stack {
         let writer_device = device.clone();
         let writer_cmd = cmd_tx.clone();
         let mut writer_cancel = cancel_rx.clone();
+        let gro_features = writer_device.offload_features();
+        let use_gro =
+            egress_gro && writer_device.vnet_hdr_len() >= VIRTIO_NET_HDR_LEN && gro_features != 0;
         let writer = runtime.spawn(async move {
             let mut out_rx = out_rx;
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = writer_cancel.changed() => break,
-                    packet = out_rx.recv() => match packet {
-                        Some(packet) => {
-                            let result = tokio::select! {
-                                biased;
-                                _ = writer_cancel.changed() => break,
-                                result = writer_device.write_packet(&packet) => result,
-                            };
-                            if result.is_err() {
-                                let _ = writer_cmd.send(Command::DeviceClosed).await;
-                                break;
-                            }
+            let mut coalescer = GroCoalescer::new();
+            'writer: loop {
+                if use_gro {
+                    let first = tokio::select! {
+                        biased;
+                        _ = writer_cancel.changed() => break 'writer,
+                        packet = out_rx.recv() => match packet {
+                            Some(packet) => packet,
+                            None => break 'writer,
+                        },
+                    };
+                    let mut batch = Vec::with_capacity(64);
+                    batch.push(first);
+                    while batch.len() < 64 {
+                        match out_rx.try_recv() {
+                            Ok(packet) => batch.push(packet),
+                            Err(_) => break,
                         }
-                        None => break,
+                    }
+                    let packets = coalescer.coalesce_with_features(batch, gro_features);
+                    let mut failed = false;
+                    for packet in packets {
+                        let result = tokio::select! {
+                            biased;
+                            _ = writer_cancel.changed() => break 'writer,
+                            result = writer_device.write_tun_packet(packet) => result,
+                        };
+                        if result.is_err() {
+                            failed = true;
+                            break;
+                        }
+                    }
+                    if failed {
+                        let _ = writer_cmd.send(Command::DeviceClosed).await;
+                        break 'writer;
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = writer_cancel.changed() => break 'writer,
+                        packet = out_rx.recv() => match packet {
+                            Some(packet) => {
+                                let result = tokio::select! {
+                                    biased;
+                                    _ = writer_cancel.changed() => break 'writer,
+                                    result = writer_device.write_packet(&packet) => result,
+                                };
+                                if result.is_err() {
+                                    let _ = writer_cmd.send(Command::DeviceClosed).await;
+                                    break 'writer;
+                                }
+                            }
+                            None => break 'writer,
+                        }
                     }
                 }
             }
@@ -373,6 +669,21 @@ impl Stack {
                 done_tx,
             }),
         })
+    }
+
+    /// Starts a stack over several packet queues/devices sharing one Engine.
+    /// Incoming packets from all queues fan in; egress writes are distributed
+    /// round-robin by [`crate::MultiQueueDevice`].
+    pub fn start_multi<D>(config: Config, devices: Vec<D>) -> Result<Self>
+    where
+        D: IpDevice + 'static,
+    {
+        if devices.is_empty() {
+            return Err(Error::Config(
+                "Stack::start_multi requires at least one device",
+            ));
+        }
+        Self::start(config, crate::multiqueue::MultiQueueDevice::new(devices))
     }
 
     async fn request<T>(

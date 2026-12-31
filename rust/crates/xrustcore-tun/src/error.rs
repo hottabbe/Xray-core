@@ -26,6 +26,8 @@ pub enum PacketError {
     Mtu,
     #[error("empty packet")]
     Empty,
+    #[error("invalid virtio-net packet: {0}")]
+    Virtio(#[from] crate::virtio::VirtioError),
 }
 
 /// Stack, configuration and connection-setup errors.

@@ -168,4 +168,57 @@ mod tests {
         tun.inject(packet.clone()).await.unwrap();
         assert_eq!(read_outgoing(&tun, &config).await.unwrap(), packet);
     }
+
+    #[tokio::test]
+    async fn raw_packet_reader_segments_vnet_gso_from_kernel_tun() {
+        use xrustcore_tun::{
+            TunPacket, VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_TCPV4, VirtioNetHdr,
+            ip::{PROTO_TCP, build_ip_packet, parse_ip_packet},
+            tcp::{TCP_ACK, TCP_PSH, TcpFlags, build_tcp_segment},
+        };
+        let mut config = Config::remote().route(Route::new("192.0.2.0/24".parse().unwrap()));
+        config.local_addresses.push("10.7.0.2/32".parse().unwrap());
+        let source: IpAddr = "10.7.0.2".parse().unwrap();
+        let target: IpAddr = "192.0.2.9".parse().unwrap();
+        let payload = vec![0x5au8; 300];
+        let segment = build_tcp_segment(
+            source,
+            target,
+            1234,
+            80,
+            7,
+            0,
+            TcpFlags(TCP_ACK | TCP_PSH),
+            8192,
+            &[],
+            &payload,
+        )
+        .unwrap();
+        let superpacket = build_ip_packet(source, target, PROTO_TCP, &segment).unwrap();
+        let header = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
+            hdr_len: 40,
+            gso_size: 100,
+            csum_start: 20,
+            csum_offset: 16,
+            num_buffers: 0,
+        };
+        let tun = MemoryTun::with_vnet_hdr(8);
+        tun.inject_tun_packet(TunPacket::with_header(header, superpacket))
+            .await
+            .unwrap();
+        // The raw WireGuard kernel path consumes ordinary IP packets; the
+        // vnet-aware NativeTun/MemoryTun raw reader splits the GSO frame.
+        for expected_seq in [7u32, 107, 207] {
+            let packet = read_outgoing(&tun, &config).await.unwrap();
+            assert_eq!(packet.len(), 40 + 100);
+            let ip = parse_ip_packet(&packet).unwrap();
+            assert_eq!(ip.protocol, PROTO_TCP);
+            assert!(ip.verify_transport());
+            let segment = xrustcore_tun::tcp::parse_tcp_segment(ip.payload).unwrap();
+            assert_eq!(segment.seq, expected_seq);
+            assert_eq!(segment.payload.len(), 100);
+        }
+    }
 }

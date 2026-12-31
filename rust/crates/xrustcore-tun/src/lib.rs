@@ -28,11 +28,13 @@
 #![forbid(unsafe_code)]
 
 pub mod checksum;
+pub mod gro;
 pub mod icmp;
 pub mod ip;
 pub mod platform;
 pub mod tcp;
 pub mod udp;
+pub mod virtio;
 
 mod async_stack;
 mod config;
@@ -40,11 +42,12 @@ mod device;
 mod egress;
 mod engine;
 mod error;
+mod multiqueue;
 mod rng;
 mod stream;
 mod tcp_conn;
 
-pub use async_stack::{DeviceError, InterfaceRef, IpDevice, MemoryTun, Stack};
+pub use async_stack::{DeviceError, InterfaceRef, IpDevice, MemoryTun, Stack, TunPacket};
 pub use config::Reject443Event;
 pub use config::{
     Config, DEFAULT_DELAYED_ACK, DEFAULT_IDLE_TIMEOUT, DEFAULT_LINGER_TIMEOUT,
@@ -54,8 +57,18 @@ pub use config::{
     DEFAULT_UDP_IDLE_TIMEOUT, DEFAULT_UDP_QUEUE_BYTES, DEFAULT_UDP_QUEUE_DATAGRAMS, IpPrefix,
     LARGE_RECEIVE_WINDOW, LARGE_SEND_BUFFER, Mode, Route, WINDOW_SHIFT,
 };
-pub use device::NativeTun;
+pub use device::{NativeTun, NativeTunOptions};
 pub use engine::Engine;
 pub use error::{Error, PacketError, Result};
+pub use gro::{GroCoalescer, GroOptions};
 pub use ip::{DEFAULT_FRAGMENT_TIMEOUT, DEFAULT_MAX_FRAGMENTS, DEFAULT_MTU};
+pub use multiqueue::MultiQueueDevice;
 pub use stream::{IncomingDatagram, IncomingTcp, IncomingUdp, TcpStream, UdpFlow, UdpSocket};
+pub use virtio::{
+    DEFAULT_OFFLOAD_FEATURES, MAX_GSO_SEGMENTS, TCP_OFFLOAD_FEATURES, TUN_F_CSUM, TUN_F_TSO_ECN,
+    TUN_F_TSO4, TUN_F_TSO6, TUN_F_UFO, TUN_F_USO4, TUN_F_USO6, VIRTIO_NET_HDR_F_DATA_VALID,
+    VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_F_RSC_INFO, VIRTIO_NET_HDR_GSO_ECN,
+    VIRTIO_NET_HDR_GSO_NONE, VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_GSO_TCPV6,
+    VIRTIO_NET_HDR_GSO_UDP, VIRTIO_NET_HDR_GSO_UDP_L4, VIRTIO_NET_HDR_LEN, VIRTIO_NET_HDR_V1_LEN,
+    VirtioError, VirtioNetHdr,
+};

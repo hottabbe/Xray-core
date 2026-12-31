@@ -37,7 +37,7 @@ use xrustcore_config::{BuiltConfig, ConfigError, ConfigValue, build_config_with_
 use xrustcore_core::{CoreError, Instance};
 use xrustcore_net::Network;
 use xrustcore_proto::xray;
-pub use xrustcore_tun::IpDevice;
+pub use xrustcore_tun::{IpDevice, MultiQueueDevice};
 use xrustcore_util::PlatformEnv;
 
 use inbound::Listeners;
@@ -150,7 +150,9 @@ impl Runtime {
 
     /// Attach a pre-built packet device to a configured `protocol: tun`
     /// inbound, replacing native device creation. Must be called before
-    /// [`Self::start`]. The runtime takes ownership of `device`.
+    /// [`Self::start`]. The runtime takes ownership of `device`. A
+    /// [`MultiQueueDevice`] can bundle several virtio-net queues; native TUN
+    /// creation enables Linux TSO/GSO offload by default when supported.
     pub fn attach_tun_device<D: IpDevice + 'static>(
         &self,
         tag: &str,

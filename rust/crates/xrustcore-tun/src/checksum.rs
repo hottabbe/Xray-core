@@ -19,6 +19,16 @@ pub fn sum(data: &[u8], initial: u64) -> u64 {
     acc
 }
 
+/// Folds an accumulated one's-complement sum into 16 bits without
+/// complementing it. Used for partial transport checksums in virtio-net
+/// `NEEDS_CSUM` packets and for GRO coalescing.
+pub fn fold_sum(mut acc: u64) -> u16 {
+    while acc >> 16 != 0 {
+        acc = (acc & 0xffff) + (acc >> 16);
+    }
+    acc as u16
+}
+
 /// Folds a one's-complement sum and returns the checksum field value
 /// (the complement of the folded sum).
 pub fn checksum_from_sum(mut sum: u64) -> u16 {
@@ -50,6 +60,16 @@ pub fn pseudo_header_sum_v6(src: Ipv6Addr, dst: Ipv6Addr, protocol: u8, length: 
     let mut acc = u64::from(protocol) + length as u64;
     acc = sum(&src.octets(), acc);
     sum(&dst.octets(), acc)
+}
+
+/// Folded (un-inverted) pseudo-header sum for IPv4 TCP/UDP/ICMPv6 checksums.
+pub fn pseudo_header_checksum_v4(src: Ipv4Addr, dst: Ipv4Addr, protocol: u8, length: usize) -> u16 {
+    fold_sum(pseudo_header_sum_v4(src, dst, protocol, length))
+}
+
+/// Folded (un-inverted) pseudo-header sum for IPv6 TCP/UDP/ICMPv6 checksums.
+pub fn pseudo_header_checksum_v6(src: Ipv6Addr, dst: Ipv6Addr, protocol: u8, length: usize) -> u16 {
+    fold_sum(pseudo_header_sum_v6(src, dst, protocol, length))
 }
 
 /// Computes an IPv4 transport checksum. The checksum field inside `segment`
