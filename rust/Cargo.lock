@@ -3081,6 +3081,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "xrustcore-route12d"
+version = "0.1.0"
+dependencies = [
+ "ring",
+ "rustix",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "xrustcore-util",
+ "zeroize",
+]
+
+[[package]]
 name = "xrustcore-router"
 version = "0.1.0"
 dependencies = [

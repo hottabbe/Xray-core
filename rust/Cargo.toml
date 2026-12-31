@@ -22,6 +22,7 @@ members = [
     "crates/xrustcore-mux",
     "crates/xrustcore-wireguard",
     "crates/xrustcore-tun",
+    "crates/xrustcore-route12d",
 ]
 
 [workspace.package]
@@ -44,6 +45,7 @@ xrustcore-net = { path = "crates/xrustcore-net" }
 xrustcore-proto = { path = "crates/xrustcore-proto" }
 xrustcore-proxy = { path = "crates/xrustcore-proxy" }
 xrustcore-router = { path = "crates/xrustcore-router" }
+xrustcore-route12d = { path = "crates/xrustcore-route12d" }
 xrustcore-runtime = { path = "crates/xrustcore-runtime" }
 xrustcore-session = { path = "crates/xrustcore-session" }
 xrustcore-transport = { path = "crates/xrustcore-transport" }
