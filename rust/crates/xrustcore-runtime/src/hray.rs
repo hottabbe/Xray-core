@@ -20,7 +20,7 @@ use xrustcore_transport::TransportError;
 
 use crate::log::RuntimeLogger;
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 mod tcp_info;
 
 pub(crate) async fn retry_transport<T, F>(
@@ -77,7 +77,7 @@ pub(crate) struct FlowLog {
     via: Destination,
     pub(crate) rx: std::sync::atomic::AtomicU64,
     pub(crate) tx: std::sync::atomic::AtomicU64,
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     socket: Option<tcp_info::Socket>,
 }
 
@@ -90,7 +90,7 @@ impl FlowLog {
             via,
             rx: Default::default(),
             tx: Default::default(),
-            #[cfg(any(target_os = "linux", target_os = "android"))]
+            #[cfg(target_os = "linux")]
             socket: None,
         }
     }
@@ -99,16 +99,16 @@ impl FlowLog {
         if !self.logger.info_enabled() {
             return;
         }
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(target_os = "linux")]
         {
             self.socket = stream.tcp_socket().and_then(tcp_info::Socket::new);
         }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(not(target_os = "linux"))]
         let _ = stream;
     }
 
     pub(crate) fn sample_transport(&mut self) {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(target_os = "linux")]
         if let Some(socket) = &mut self.socket {
             socket.sample();
         }
@@ -121,9 +121,9 @@ impl Drop for FlowLog {
             Address::Domain(_) => format!("{}:<domain>:{}", dest.network, dest.port),
             _ => dest.to_string(),
         };
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(target_os = "linux")]
         let info = tcp_info::Display(self.socket.as_ref());
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(not(target_os = "linux"))]
         let info = "";
         let _ = self.logger.log(
             Level::Info,
