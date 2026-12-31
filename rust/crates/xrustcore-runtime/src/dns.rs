@@ -851,7 +851,7 @@ mod tests {
             Duration::from_secs(2),
             UPSTREAM_QUERY.scope(
                 (),
-                LuaCallContext::run(pool, |lua| {
+                LuaCallContext::run(pool.clone(), |lua| {
                     let route: mlua::Function = lua.globals().get("route")?;
                     Ok(route.call::<String>(())?)
                 }),

@@ -2392,7 +2392,7 @@ mod tests {
         })
         .unwrap();
         let name = Name::new("closed-runtime.test").unwrap();
-        let mut query = Box::pin(core.resolve_record_script(&name, RecordType::A, None));
+        let mut query = std::pin::pin!(core.resolve_record_script(&name, RecordType::A, None));
         assert!(matches!(
             query.as_mut().poll(&mut Context::from_waker(Waker::noop())),
             Poll::Ready(Err(DnsError::Io(error))) if error.kind() == io::ErrorKind::Interrupted
