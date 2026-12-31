@@ -436,6 +436,62 @@ async fn dns_status_log_uses_masked_access_sink_without_recursive_upstream_loggi
 }
 
 #[tokio::test]
+async fn tcp_and_udp_hijacks_share_an_uncached_routed_query_and_status() {
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let access = directory.path().join("dns.log");
+    let mut value = config(json!({}));
+    value["log"] = json!({"access": access, "loglevel": "warning", "dnsLog": true});
+    value["dns"] = json!({
+        "tag": "resolver", "disableCache": true,
+        "servers": [format!("udp://{}", upstream.local_addr().unwrap())]
+    });
+    value["routing"]["rules"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"inboundTag": ["resolver"], "outboundTag": "intercept"}));
+    let (runtime, addr) = start(value).await;
+    let udp = udp_client(addr).await;
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    let first = query("shared.test", RecordType::A, 42);
+    let second = query("shared.test", RecordType::A, 43);
+    udp.send(&first).await.unwrap();
+    let mut buffer = [0; 512];
+    let (len, peer) = timeout(LIMIT, upstream.recv_from(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    let response = answer(Message::parse(&buffer[..len]).unwrap())
+        .to_bytes()
+        .unwrap();
+    tcp.write_all(&frame(&second)).await.unwrap();
+    assert!(
+        timeout(NO_REPLY, upstream.recv_from(&mut buffer))
+            .await
+            .is_err()
+    );
+    upstream.send_to(&response, peer).await.unwrap();
+    let len = timeout(LIMIT, udp.recv(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    let udp_reply = checked(&buffer[..len], &first, RCode::NO_ERROR);
+    let tcp_reply = checked(&read_frame(&mut tcp).await, &second, RCode::NO_ERROR);
+    assert_eq!(udp_reply.answers, tcp_reply.answers);
+    assert_eq!(udp_reply.answers[0].data, RecordData::A(ADDRESS));
+    drop(tcp);
+    runtime.close().await.unwrap();
+
+    let text = std::fs::read_to_string(access).unwrap();
+    assert_eq!(
+        text.matches("got answer: shared.test.").count(),
+        1,
+        "{text}"
+    );
+    assert!(!text.contains("cache HIT: shared.test."), "{text}");
+}
+
+#[tokio::test]
 async fn rule_order_drop_and_malformed_queries_keep_flows_open() {
     let (runtime, addr) = start(config(json!({"rules":[
         {"action":"return", "qType":"1,28", "domain":"full:Exact.Test.", "rCode":5},

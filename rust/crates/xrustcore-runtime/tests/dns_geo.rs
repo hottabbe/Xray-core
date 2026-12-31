@@ -537,17 +537,11 @@ async fn freedom_hosts_cache_and_nxdomain_timeout_fallback() {
     for name in ["missing.test", "timeout.test"] {
         assert!(!request(proxy, name, port).await, "{name}");
     }
-    // The fallback dial shares the router's NXDOMAIN, while a timeout leaves
-    // no wire response to cache.
+    // The fallback dial reads the router's cached NXDOMAIN and joins its
+    // still-running fetch after the router's timeout.
     assert_eq!(
         dns.queries(),
-        [
-            "wire.test.",
-            "localhost.",
-            "missing.test.",
-            "timeout.test.",
-            "timeout.test."
-        ]
+        ["wire.test.", "localhost.", "missing.test.", "timeout.test."]
     );
     runtime.shutdown().await.unwrap();
     echo.abort();

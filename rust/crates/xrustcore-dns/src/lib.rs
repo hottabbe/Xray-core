@@ -14,7 +14,7 @@ pub mod wire;
 use std::io;
 
 use thiserror::Error;
-use xrustcore_net::SocketError;
+use xrustcore_net::{AddressAttempt, AddressAttempts, SocketError};
 
 pub use client::{
     DnsClient, DnsClientConfig, DnsCore, DnsScript, DomainStrategy, HostMapping, HostValue,
@@ -80,4 +80,94 @@ pub enum DnsError {
     Io(#[from] io::Error),
     #[error("{0}")]
     Script(String),
+}
+
+impl DnsError {
+    // Sharing a fetch shouldn't change the error variant a caller sees.
+    fn clone_shared(&self) -> Self {
+        match self {
+            Self::Truncated => Self::Truncated,
+            Self::MessageTooLarge => Self::MessageTooLarge,
+            Self::InvalidName => Self::InvalidName,
+            Self::InvalidCompression => Self::InvalidCompression,
+            Self::InvalidRecordData => Self::InvalidRecordData,
+            Self::TrailingBytes => Self::TrailingBytes,
+            Self::InvalidNameServer => Self::InvalidNameServer,
+            Self::InvalidNameServerUrl(error) => Self::InvalidNameServerUrl(error),
+            Self::UnsupportedNameServerScheme => Self::UnsupportedNameServerScheme,
+            Self::HttpStatus(status) => Self::HttpStatus(*status),
+            Self::HttpRedirect => Self::HttpRedirect,
+            Self::InvalidContentType => Self::InvalidContentType,
+            Self::Tls(error) => Self::Tls(error.clone()),
+            Self::Quic(error) => Self::Quic(error.clone()),
+            Self::NoNameServers => Self::NoNameServers,
+            Self::ResponseMismatch => Self::ResponseMismatch,
+            Self::TruncatedTcpResponse => Self::TruncatedTcpResponse,
+            Self::ResponseCode(code) => Self::ResponseCode(*code),
+            Self::NoRecords => Self::NoRecords,
+            Self::FakeDns(error) => Self::FakeDns(error.clone()),
+            Self::InvalidCnameChain => Self::InvalidCnameChain,
+            Self::Timeout => Self::Timeout,
+            Self::Socket(error) => Self::Socket(clone_socket_error(error)),
+            Self::Io(error) => Self::Io(clone_io_error(error)),
+            Self::Script(error) => Self::Script(error.clone()),
+        }
+    }
+}
+
+fn clone_socket_error(error: &SocketError) -> SocketError {
+    match error {
+        SocketError::InvalidEndpoint {
+            destination,
+            reason,
+        } => SocketError::InvalidEndpoint {
+            destination: destination.clone(),
+            reason,
+        },
+        SocketError::Resolve {
+            destination,
+            source,
+        } => SocketError::Resolve {
+            destination: destination.clone(),
+            source: clone_io_error(source),
+        },
+        SocketError::NoAddresses(destination) => SocketError::NoAddresses(destination.clone()),
+        SocketError::AttemptsFailed {
+            operation,
+            destination,
+            attempts,
+        } => SocketError::AttemptsFailed {
+            operation,
+            destination: destination.clone(),
+            attempts: AddressAttempts(
+                attempts
+                    .0
+                    .iter()
+                    .map(|attempt| AddressAttempt {
+                        address: attempt.address,
+                        source: clone_io_error(&attempt.source),
+                    })
+                    .collect(),
+            ),
+        },
+        SocketError::TimedOut {
+            destination,
+            timeout,
+        } => SocketError::TimedOut {
+            destination: destination.clone(),
+            timeout: *timeout,
+        },
+        SocketError::InvalidOption { option, reason } => SocketError::InvalidOption {
+            option,
+            reason: reason.clone(),
+        },
+        SocketError::UnsupportedOption { option } => SocketError::UnsupportedOption { option },
+    }
+}
+
+fn clone_io_error(error: &io::Error) -> io::Error {
+    match error.raw_os_error() {
+        Some(code) => io::Error::from_raw_os_error(code),
+        None => io::Error::new(error.kind(), error.to_string()),
+    }
 }

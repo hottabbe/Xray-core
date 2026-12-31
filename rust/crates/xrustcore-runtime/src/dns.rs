@@ -146,6 +146,9 @@ const SCRIPT_EXECUTION_TIMEOUT: Duration = Duration::from_secs(6);
 const LUA_WORKERS: usize = 16;
 static EXECUTOR: OnceLock<io::Result<tokio::runtime::Runtime>> = OnceLock::new();
 static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(LUA_WORKERS);
+// A resolver-owned fetch has no Lua parent thread. Reserve a worker for its
+// routing hook, even when every ordinary worker is waiting on a DNS fetch.
+static DNS_UPSTREAM_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 enum CallbackEvent {
     Run(Box<dyn FnOnce() + Send>),
@@ -188,6 +191,7 @@ impl LuaCallContext {
         };
         let _guard = cancel.clone().drop_guard();
         let pool_cancel = pool.pool_cancel();
+        let upstream = is_upstream_query();
         let call = Self {
             handle: Handle::try_current()
                 .map_err(|_| LuaError::message("Lua requires a Tokio runtime"))?,
@@ -195,7 +199,7 @@ impl LuaCallContext {
             cancel: cancel.clone(),
             pool_cancel: pool_cancel.clone(),
             depth,
-            upstream: is_upstream_query(),
+            upstream,
         };
         let run = move || {
             call.check()?;
@@ -224,15 +228,21 @@ impl LuaCallContext {
                 .get_or_init(|| {
                     tokio::runtime::Builder::new_current_thread()
                         .thread_name("xrust-lua")
-                        .max_blocking_threads(LUA_WORKERS)
+                        .max_blocking_threads(LUA_WORKERS + 1)
                         .build()
                 })
                 .as_ref()
                 .map_err(|error| LuaError::message(error.to_string()))?;
-            let permit = SLOTS
-                .acquire()
-                .await
-                .map_err(|_| LuaError::message("Lua executor closed"))?;
+            let permit = if upstream {
+                tokio::select! {
+                    biased;
+                    permit = SLOTS.acquire() => permit,
+                    permit = DNS_UPSTREAM_SLOT.acquire() => permit,
+                }
+            } else {
+                SLOTS.acquire().await
+            }
+            .map_err(|_| LuaError::message("Lua executor closed"))?;
             executor
                 .spawn_blocking(move || {
                     let _permit = permit;
@@ -816,5 +826,40 @@ fn ip(rule: IpRule, geo: &mut GeoAssets<'_>) -> SettingsResult<(Arc<GeoIpMatcher
                 rule.reverse_match,
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn routed_dns_can_run_lua_when_root_workers_are_waiting() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("route.lua");
+        std::fs::write(&path, "function route() return 'direct' end").unwrap();
+        let program = Program::compile(
+            path.to_str().unwrap(),
+            &xrustcore_util::PlatformEnv::default(),
+        )
+        .unwrap();
+        let factory = program.new_state_factory(SCRIPT_EXECUTION_TIMEOUT, StateSetup::new());
+        let pool = Arc::new(Pool::new(SCRIPT_EXECUTION_TIMEOUT, factory).unwrap());
+        let _busy = SLOTS.acquire_many(LUA_WORKERS as u32).await.unwrap();
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            UPSTREAM_QUERY.scope(
+                (),
+                LuaCallContext::run(pool, |lua| {
+                    let route: mlua::Function = lua.globals().get("route")?;
+                    Ok(route.call::<String>(())?)
+                }),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result, "direct");
     }
 }

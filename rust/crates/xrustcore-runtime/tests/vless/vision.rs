@@ -335,6 +335,74 @@ async fn vision_over_tls_transports_and_parallel_mixed_users() {
 }
 
 #[tokio::test]
+async fn fake_dns_restores_the_destination_over_tls_vision() {
+    use xrustcore_dns::wire::{Message, RecordData, RecordType};
+
+    timeout(LIMIT, async {
+        let host = "vision-fake.test";
+        let key = identity();
+        let mut remote_config = server_config(vision_inbound(server_tls(&key, "1.3")));
+        remote_config["outbounds"] = json!([
+            {"tag": "deny", "protocol": "blackhole"},
+            {"tag": "origin", "protocol": "freedom",
+             "settings": {"domainStrategy": "ForceIPv4", "firewall": [{"action": "allow"}]}}
+        ]);
+        remote_config["dns"] = json!({"hosts": {(host): "127.0.0.1"}});
+        // The remote can reach the origin only if the VLESS request carries
+        // the restored name rather than the synthetic IP.
+        remote_config["routing"] = json!({"rules": [
+            {"domain": [format!("full:{host}")], "outboundTag": "origin"}
+        ]});
+        let (remote, proxy) = start(remote_config).await;
+
+        let tunnel = vision_outbound(proxy, client_tls(&key, "1.3", "http/1.1"), XRV_FLOW);
+        let mut socks = inbound("socks", "socks");
+        socks["sniffing"] =
+            json!({"enabled": true, "metadataOnly": true, "destOverride": ["fakedns"]});
+        let local = runtime(json!({
+            "fakeDns": {"ipPool": "198.18.0.9/32", "poolSize": 1},
+            "dns": {"servers": ["fakedns"], "queryStrategy": "UseIPv4"},
+            "inbounds": [socks, {
+                "tag": "queries", "protocol": "dokodemo-door", "listen": "127.0.0.1", "port": 0,
+                "settings": {"network": "udp", "address": "192.0.2.53", "port": 53}
+            }],
+            "outbounds": [tunnel, {"tag": "dns", "protocol": "dns", "settings": {}}],
+            "routing": {"rules": [{"inboundTag": ["queries"], "outboundTag": "dns"}]}
+        }));
+        local.start().await.unwrap();
+        let addrs = local.local_addrs();
+        let addr = |tag| addrs.iter().find(|bound| bound.tag == tag).unwrap().addr;
+        let queries = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        queries.connect(addr("queries")).await.unwrap();
+        let request = Message::query(host, RecordType::A).unwrap();
+        queries.send(&request.to_bytes().unwrap()).await.unwrap();
+        let mut buffer = [0; 512];
+        let len = queries.recv(&mut buffer).await.unwrap();
+        let reply = Message::parse(&buffer[..len]).unwrap();
+        assert_eq!(reply.questions, request.questions);
+        assert_eq!(reply.answers[0].ttl, 1);
+        assert_eq!(
+            reply.answers[0].data,
+            RecordData::A("198.18.0.9".parse().unwrap())
+        );
+
+        let origin = listener().await;
+        let target = format!("198.18.0.9:{}", origin.local_addr().unwrap().port())
+            .parse()
+            .unwrap();
+        let stream = through_socks(addr("socks"), &target).await;
+        tokio::join!(
+            round_trip(stream, b"restored FakeDNS destination"),
+            echo(origin, 1)
+        );
+        local.shutdown().await.unwrap();
+        remote.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn inner_tls_12_and_13_over_vision_with_outer_tls() {
     timeout(LIMIT, async {
         let key = identity();
