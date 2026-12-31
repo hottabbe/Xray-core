@@ -317,7 +317,12 @@ fn server_with_provider(
     }
     let key_log = keylog::open(&config.master_key_log);
     let certs = certificates::load(config.certificate, true)?;
-    let keys = ServerKeys::new(certs.identities, config.reject_unknown_sni, &provider)?;
+    let keys = ServerKeys::new(
+        certs.identities,
+        certs.authorities,
+        config.reject_unknown_sni,
+        &provider,
+    )?;
     let builder = ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(versions)
         .map_err(|_| TransportError::InvalidConfig("invalid TLS server versions"))?;

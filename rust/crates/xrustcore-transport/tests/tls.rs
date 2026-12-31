@@ -250,6 +250,53 @@ async fn security_layer_wraps_tcp_with_pem_files_and_ip_without_sni() {
 }
 
 #[tokio::test]
+async fn authority_issue_signs_unknown_sni_and_caches_without_shadowing_static() {
+    use rcgen::KeyUsagePurpose;
+
+    let (static_identity, _static_root) = self_signed("static.example");
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    let ca_key = KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_der = ca_cert.der().to_vec();
+    let authority = Certificate {
+        usage: Usage::AuthorityIssue.into(),
+        certificate: ca_der.clone(),
+        key: ca_key.serialize_der(),
+        build_chain: true,
+        ..Default::default()
+    };
+    let mut server_config = Config {
+        certificate: vec![static_identity, authority],
+        reject_unknown_sni: true,
+        ..Default::default()
+    };
+    server_config.master_key_log = "none".into();
+    let mut listener = listen(&server_config).await;
+
+    for name in [
+        "dynamic.example",
+        "other-dynamic.example",
+        "dynamic.example",
+    ] {
+        let mut client_config = Config {
+            server_name: name.into(),
+            disable_system_root: true,
+            certificate: vec![trust(&ca_der)],
+            ..Default::default()
+        };
+        client_config.master_key_log = "none".into();
+        let (c, s) = handshake(&mut *listener, &client_config).await;
+        assert_eq!(s.tls_info().unwrap().server_name, Some(name));
+        exchange(c, s).await;
+    }
+}
+
+#[tokio::test]
 async fn master_key_log_writes_nss_secrets_and_unopenable_path_does_not_fail() {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;

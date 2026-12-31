@@ -32,7 +32,7 @@ percent-encoding.workspace = true
 prost.workspace = true
 quinn.workspace = true
 quinn-proto.workspace = true
-rcgen.workspace = true
+rcgen = { workspace = true, features = ["x509-parser"] }
 regex.workspace = true
 ring.workspace = true
 roxmltree.workspace = true
