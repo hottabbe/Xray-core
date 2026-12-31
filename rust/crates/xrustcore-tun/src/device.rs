@@ -2,19 +2,14 @@
 //!
 //! Linux can create a transient TUN interface from the configured name, MTU,
 //! addresses and up state, optionally with `IFF_VNET_HDR`/`TUNSETOFFLOAD`
-//! (TSO/GSO/GRO) and `IFF_MULTI_QUEUE` queues. Unix targets can also adopt an
+//! (TSO/GSO/GRO) and `IFF_MULTI_QUEUE` queues. macOS and FreeBSD create
+//! transient single-queue tunnels. Unix targets can also adopt an
 //! already-open descriptor through [`NativeTun::from_owned_fd`]; obtaining
 //! that descriptor from an environment variable is left to an unsafe-capable
 //! embedding layer, keeping this crate free of raw file descriptor
 //! conversion.
 
-#[cfg(not(target_os = "linux"))]
-use std::io;
-
-#[cfg(not(target_os = "linux"))]
-use crate::IpPrefix;
-
-/// Options for native Linux TUN creation.
+/// Options for native TUN creation (offload and multiqueue are Linux-only).
 ///
 /// Offload is enabled by default and falls back to TCP-only offload and then
 /// plain packets if the running kernel rejects `TUNSETOFFLOAD`; `queues > 1`
@@ -123,14 +118,14 @@ mod native {
     }
 
     impl NativeTun {
-        /// Creates a new Linux TUN device (`IFF_TUN | IFF_NO_PI`) with the
+        /// Creates a new TUN device with the
         /// requested name, MTU, interface addresses and up state. Offload
-        /// (`IFF_VNET_HDR` + `TUNSETOFFLOAD`) is attempted first and falls
+        /// (`IFF_VNET_HDR` + `TUNSETOFFLOAD`) on Linux is attempted first and falls
         /// back to plain packet framing when unsupported. The first queue is
         /// returned for single-queue creation.
         ///
         /// Must be called inside a Tokio runtime with I/O enabled.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
         pub fn create(
             name: &str,
             mtu: usize,
@@ -241,6 +236,38 @@ mod native {
                 });
             }
             Ok(result)
+        }
+
+        /// Creates a single transient tunnel. BSD `addresses` are gateways,
+        /// with the next IPv4 address assigned to the host. tokio-tun handles
+        /// the four-byte big-endian AF header on utun and enables TUNSIFHEAD
+        /// on FreeBSD, so recv/send below always see just the IP payload.
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        pub fn create_with_options(
+            name: &str,
+            mtu: usize,
+            addresses: &[IpPrefix],
+            up: bool,
+            options: NativeTunOptions,
+        ) -> io::Result<Vec<Self>> {
+            tokio::runtime::Handle::try_current()
+                .map_err(|_| io::Error::other("native TUN creation requires a Tokio runtime"))?;
+            if options.queues != 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "BSD TUN requires one queue",
+                ));
+            }
+            let (tun, interface) = crate::platform::bsd::create(name, mtu, addresses, up)?;
+            Ok(vec![Self {
+                inner: Inner::Tun(tun),
+                interface: Some(interface),
+                closed: watch::channel(false).0,
+                is_closed: AtomicBool::new(false),
+                vnet_len: 0,
+                offload_mask: 0,
+                pending_raw: Mutex::default(),
+            }])
         }
 
         /// Adopts an owned TUN queue descriptor (Linux, Android, macOS/iOS or
@@ -540,19 +567,6 @@ mod unsupported {
             ))
         }
 
-        pub fn create_with_options(
-            _name: &str,
-            _mtu: usize,
-            _addresses: &[crate::IpPrefix],
-            _up: bool,
-            _options: crate::NativeTunOptions,
-        ) -> std::io::Result<Vec<Self>> {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "native TUN creation is only implemented on Linux",
-            ))
-        }
-
         pub fn vnet_hdr_len(&self) -> usize {
             0
         }
@@ -585,19 +599,29 @@ mod unsupported {
 )))]
 pub use unsupported::NativeTun;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
 impl NativeTun {
     /// Creates a native TUN device when the current platform supports
     /// allocation; other platforms require an attached [`crate::IpDevice`].
     pub fn create(
         _name: &str,
         _mtu: usize,
-        _addresses: &[IpPrefix],
+        _addresses: &[crate::IpPrefix],
         _up: bool,
     ) -> std::io::Result<Self> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            "native TUN creation is only implemented on Linux",
+            "native TUN creation is unavailable on this platform",
         ))
+    }
+
+    pub fn create_with_options(
+        name: &str,
+        mtu: usize,
+        addresses: &[crate::IpPrefix],
+        up: bool,
+        _options: crate::NativeTunOptions,
+    ) -> std::io::Result<Vec<Self>> {
+        Self::create(name, mtu, addresses, up).map(|tun| vec![tun])
     }
 }

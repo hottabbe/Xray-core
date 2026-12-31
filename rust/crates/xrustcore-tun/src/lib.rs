@@ -2,8 +2,8 @@
 //!
 //! `xrustcore-tun` implements IPv4/IPv6, TCP, UDP and ICMP packet codecs and a
 //! single-owner protocol engine usable as a netstack for WireGuard, MASQUE,
-//! TUN and future proxy/runtime integrations. It never touches an OS TUN
-//! device and forbids unsafe code.
+//! TUN and future proxy/runtime integrations. The optional [`NativeTun`]
+//! adapter and platform controls are separate from the userspace engine.
 //!
 //! # Layers
 //!
@@ -25,7 +25,8 @@
 //! SYN-ACK itself is sent immediately when a SYN arrives (as in the Go stack),
 //! subject to `max_handshakes` and `max_accept_backlog`.
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(target_os = "freebsd"), forbid(unsafe_code))]
+#![cfg_attr(target_os = "freebsd", deny(unsafe_code))]
 
 pub mod checksum;
 pub mod gro;

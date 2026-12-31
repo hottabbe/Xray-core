@@ -4,11 +4,35 @@
 //! The modules here are intentionally split into pure planning/rollback code
 //! and platform backends so host networking can be tested without touching
 //! the host. Linux uses a safe `nix`-backed rtnetlink client and
-//! `resolvectl`; other platforms report explicit `Unsupported` errors when a
-//! feature is requested.
+//! `resolvectl`; macOS and FreeBSD use `route`, `netstat` and native
+//! resolver tools.
+//!
+//! On macOS and FreeBSD, `gateway` is the remote address (default
+//! `169.254.10.1/30`), not the host address. Both retain the physical default
+//! route and monitor AF_ROUTE while outbound binding is enabled. FreeBSD
+//! requires a dedicated FIB 1 for that option. DNS takeover uses resolvconf
+//! on FreeBSD. On macOS it saves enabled services' manual DNS settings in
+//! memory, applies the gateway via networksetup and checks the primary
+//! resolver with scutil. Restore requires normal shutdown; no persistent
+//! backup is written and supplemental domain resolvers are not replaced.
 
 pub mod dns;
 pub mod routing;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    all(test, target_os = "linux")
+))]
+pub(crate) mod bsd;
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+pub use bsd::bsd_network_control;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    all(test, target_os = "linux")
+))]
+pub use bsd::gateway_pair;
 
 #[cfg(target_os = "linux")]
 mod netlink;

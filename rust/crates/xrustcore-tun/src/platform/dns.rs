@@ -1,4 +1,4 @@
-//! System DNS takeover through `resolvectl` (Go `tun_linux.go`
+//! System DNS takeover (Go `tun_linux.go`, `tun_freebsd.go`,
 //! `ConfigureSystemDNS`, `tun_system_dns.go` routing preflight helpers).
 //!
 //! Linux uses systemd-resolved per-link settings; the backup/restore
@@ -7,18 +7,26 @@
 //! injectable [`CommandRunner`] so tests never touch the host resolver.
 
 use std::{
-    io,
+    io::{self, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    process::Command,
+    process::{Command, Stdio},
     sync::Arc,
 };
 
 use crate::IpPrefix;
 
-/// Executes an external command (`resolvectl` in production). Tests inject a
+/// Executes an external command. Tests inject a
 /// recorder double.
 pub trait CommandRunner: Send + Sync {
     fn run(&self, program: &str, args: &[&str]) -> io::Result<()>;
+
+    fn output(&self, _program: &str, _args: &[&str], _stdin: &str) -> io::Result<String> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn read_file(&self, _path: &str) -> io::Result<String> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// Production runner using `std::process::Command`.
@@ -27,9 +35,41 @@ pub struct SystemCommandRunner;
 
 impl CommandRunner for SystemCommandRunner {
     fn run(&self, program: &str, args: &[&str]) -> io::Result<()> {
-        let output = Command::new(program).args(args).output()?;
+        self.output(program, args, "").map(drop)
+    }
+
+    fn read_file(&self, path: &str) -> io::Result<String> {
+        std::fs::read_to_string(path)
+    }
+
+    fn output(&self, program: &str, args: &[&str], stdin: &str) -> io::Result<String> {
+        let mut command = Command::new(program);
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        command
+            .env("PATH", "/sbin:/usr/sbin:/bin:/usr/bin")
+            .env("LC_ALL", "C");
+        command.args(args);
+        let output = if stdin.is_empty() {
+            command.output()?
+        } else {
+            let mut child = command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let written = child
+                .stdin
+                .take()
+                .expect("piped stdin")
+                .write_all(stdin.as_bytes());
+            let output = child.wait_with_output()?;
+            if output.status.success() {
+                written?;
+            }
+            output
+        };
         if output.status.success() {
-            return Ok(());
+            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
         }
         let mut detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         if detail.is_empty() {
@@ -77,12 +117,18 @@ pub fn resolvectl_args(action: &str, interface: &str, extra: &[&str]) -> Vec<Str
     args
 }
 
-/// systemd-resolved per-link DNS state with Go's dirty/rollback tracking.
+/// Resolver state with Go's dirty/rollback tracking.
 pub struct SystemDns {
     interface: String,
     runner: Arc<dyn CommandRunner>,
     set: bool,
     dirty: bool,
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        all(test, target_os = "linux")
+    ))]
+    bsd: Option<super::bsd::Resolver>,
 }
 
 impl std::fmt::Debug for SystemDns {
@@ -102,7 +148,31 @@ impl SystemDns {
             runner,
             set: false,
             dirty: false,
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "freebsd",
+                all(test, target_os = "linux")
+            ))]
+            bsd: None,
         }
+    }
+
+    /// Selects the native resolver, retaining `new` for explicit resolvectl users.
+    pub fn native(interface: impl Into<String>, runner: Arc<dyn CommandRunner>) -> Self {
+        let dns = Self::new(interface, runner);
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        let dns = dns.with_bsd(super::bsd::HOST);
+        dns
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        all(test, target_os = "linux")
+    ))]
+    pub(super) fn with_bsd(mut self, host: super::bsd::Host) -> Self {
+        self.bsd = Some(super::bsd::Resolver::new(host));
+        self
     }
 
     /// Convenience constructor for the production `resolvectl` runner.
@@ -139,8 +209,20 @@ impl SystemDns {
         Ok(())
     }
 
+    fn restore(&mut self) -> io::Result<()> {
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            all(test, target_os = "linux")
+        ))]
+        if let Some(bsd) = &mut self.bsd {
+            return bsd.restore(self.runner.as_ref(), &self.interface);
+        }
+        self.run_resolvectl("revert", &[])
+    }
+
     fn revert_only(&mut self) -> io::Result<()> {
-        let result = self.run_resolvectl("revert", &[]);
+        let result = self.restore();
         self.dirty = result.is_err();
         if result.is_ok() {
             self.set = false;
@@ -149,7 +231,7 @@ impl SystemDns {
     }
 
     fn rollback(&mut self, cause: io::Error) -> io::Error {
-        if let Err(error) = self.run_resolvectl("revert", &[]) {
+        if let Err(error) = self.restore() {
             self.dirty = true;
             return io::Error::other(format!(
                 "revert failed, per-link DNS settings may remain: {cause}; {error}"
@@ -158,8 +240,8 @@ impl SystemDns {
         cause
     }
 
-    /// Applies `dns`, `domain ~.` and `default-route true` in order with
-    /// rollback when a later step fails. Idempotent once applied.
+    /// Applies the resolver configuration with rollback on partial failure.
+    /// Idempotent once applied.
     pub fn apply(&mut self, address: IpAddr) -> io::Result<()> {
         if self.set {
             return Ok(());
@@ -169,6 +251,18 @@ impl SystemDns {
         }
         self.ensure_clean()?;
         let address = address.to_string();
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            all(test, target_os = "linux")
+        ))]
+        if let Some(bsd) = &mut self.bsd {
+            if let Err(cause) = bsd.apply(self.runner.as_ref(), &self.interface, &address) {
+                return Err(self.rollback(cause));
+            }
+            self.set = true;
+            return Ok(());
+        }
         if let Err(error) = self.run_resolvectl("dns", &[address.as_str()]) {
             return Err(io::Error::other(format!("resolvectl dns failed: {error}")));
         }

@@ -18,8 +18,22 @@ tokio-tun.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { workspace = true, features = ["net", "socket", "poll"] }
 
+[target.'cfg(any(target_os = "macos", target_os = "freebsd"))'.dependencies]
+nix = { workspace = true, features = ["net", "socket", "poll", "fs"] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "sync", "test-util", "time"] }
 
-[lints]
-workspace = true
+# Match workspace lint settings except for a single FreeBSD tun(4) ioctl.
+# Only the wrapper for TUNSIFMODE opts out of deny(unsafe_code).
+[lints.rust]
+unsafe_code = "deny"
+unreachable_pub = "warn"
+
+[lints.cargo]
+unused_dependencies = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+large_enum_variant = "allow"
+dbg_macro = "warn"

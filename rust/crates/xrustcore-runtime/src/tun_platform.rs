@@ -1,4 +1,4 @@
-//! Runtime integration of Linux TUN platform features: system routes,
+//! Runtime integration of TUN platform features: system routes,
 //! outbound interface binding, system DNS takeover and the Go-compatible DNS
 //! routing preflight.
 
@@ -13,7 +13,7 @@ use xrustcore_tun::{
     InterfaceRef,
     platform::{
         AppliedRoutes, CommandRunner, NetworkControl, SystemCommandRunner, SystemDns,
-        select_outbound_interface, system_dns_addrs, system_network_control,
+        select_outbound_interface,
     },
 };
 
@@ -28,25 +28,38 @@ const PROBE_SOURCE_PORT: u16 = 49152;
 
 /// Backend injection point for platform tests. Production uses
 /// [`SystemPlatformServices`].
-pub(crate) trait PlatformServices: Send + Sync {
-    fn network(&self) -> io::Result<Arc<dyn NetworkControl>>;
+trait PlatformServices: Send + Sync {
+    fn network(&self, config: &TunInboundConfig) -> io::Result<Arc<dyn NetworkControl>>;
     fn dns_runner(&self) -> Arc<dyn CommandRunner>;
-    fn install_outbound(&self, interface: Option<&str>) -> Box<dyn Send + Sync>;
+    fn install_outbound(&self, interface: Option<&str>) -> Arc<dyn Binding>;
+}
+
+trait Binding: Send + Sync {
+    fn update(&self, interface: Option<&str>);
+}
+
+impl Binding for xrustcore_net::OutboundInterfaceGuard {
+    fn update(&self, interface: Option<&str>) {
+        self.update(interface);
+    }
 }
 
 pub(crate) struct SystemPlatformServices;
 
 impl PlatformServices for SystemPlatformServices {
-    fn network(&self) -> io::Result<Arc<dyn NetworkControl>> {
-        system_network_control()
+    fn network(&self, _config: &TunInboundConfig) -> io::Result<Arc<dyn NetworkControl>> {
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        return xrustcore_tun::platform::bsd_network_control(&_config.addresses, self.dns_runner());
+        #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+        xrustcore_tun::platform::system_network_control()
     }
 
     fn dns_runner(&self) -> Arc<dyn CommandRunner> {
         Arc::new(SystemCommandRunner)
     }
 
-    fn install_outbound(&self, interface: Option<&str>) -> Box<dyn Send + Sync> {
-        Box::new(install_outbound_interface(interface))
+    fn install_outbound(&self, interface: Option<&str>) -> Arc<dyn Binding> {
+        Arc::new(install_outbound_interface(interface))
     }
 }
 
@@ -57,7 +70,9 @@ impl PlatformServices for SystemPlatformServices {
 pub(crate) struct TunPlatform {
     dns: Option<SystemDns>,
     routes: Option<AppliedRoutes>,
-    outbound: Option<Box<dyn Send + Sync>>,
+    outbound: Option<Arc<dyn Binding>>,
+    monitor: Option<Box<dyn Send + Sync>>,
+    outbound_control: Option<Arc<dyn NetworkControl>>,
 }
 
 impl TunPlatform {
@@ -79,7 +94,7 @@ impl TunPlatform {
         .await
     }
 
-    pub(crate) async fn apply_with(
+    async fn apply_with(
         tag: &str,
         config: &TunInboundConfig,
         interface: Option<InterfaceRef>,
@@ -94,22 +109,23 @@ impl TunPlatform {
             return Ok(Self::default());
         }
 
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (interface, dispatcher, logger, services);
+        if !cfg!(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd"
+        )) {
             return Err(format!(
-                "inbound {tag:?}: autoSystemRoutingTable/system DNS/autoOutboundsInterface are only implemented on Linux"
+                "inbound {tag:?}: automatic TUN platform configuration is unavailable on this platform"
             )
             .into());
         }
 
-        #[cfg(target_os = "linux")]
         {
             let mut platform = Self::default();
             let control = if wants_routes || wants_outbound {
                 Some(
                     services
-                        .network()
+                        .network(config)
                         .map_err(|error| format!("inbound {tag:?}: system routing: {error}"))?,
                 )
             } else {
@@ -117,29 +133,29 @@ impl TunPlatform {
             };
 
             if wants_outbound {
+                if cfg!(any(target_os = "macos", target_os = "freebsd")) && interface.is_none() {
+                    return Err(format!("inbound {tag:?}: autoOutboundsInterface requires a native TUN interface with an index").into());
+                }
                 let network = control
                     .as_ref()
                     .ok_or("inbound TUN platform has no routing backend")?;
+                network
+                    .prepare_outbound()
+                    .map_err(|error| format!("inbound {tag:?}: {error}"))?;
                 let automatic = config.auto_outbounds_interface.eq_ignore_ascii_case("auto");
                 let configured = if automatic {
                     ""
                 } else {
                     &config.auto_outbounds_interface
                 };
-                let selected = if automatic && interface.is_none() {
-                    Err(io::Error::other(
-                        "TUN interface index is unavailable for automatic outbound interface selection",
-                    ))
-                } else {
-                    select_outbound_interface(
-                        network.as_ref(),
-                        interface.as_ref().map(|info| info.index),
-                        configured,
-                    )
-                };
-                match selected {
+                let index = interface.as_ref().map(|info| info.index);
+                let selected = select_outbound_interface(network.as_ref(), index, configured);
+                platform.outbound_control = Some(network.clone());
+                let binding = match selected {
                     Ok(selected) => {
-                        platform.outbound = Some(services.install_outbound(Some(&selected.name)));
+                        network
+                            .sync_outbound(Some(&selected))
+                            .map_err(|error| format!("inbound {tag:?}: escape FIB: {error}"))?;
                         let _ = logger.log(
                             Level::Info,
                             format_args!(
@@ -147,18 +163,49 @@ impl TunPlatform {
                                 selected.name, selected.index
                             ),
                         );
+                        services.install_outbound(Some(&selected.name))
                     }
                     Err(error) => {
+                        if cfg!(target_os = "freebsd") {
+                            return Err(format!(
+                                "inbound {tag:?}: cannot populate escape FIB: {error}"
+                            )
+                            .into());
+                        }
                         // Go logs the failure and leaves the controller
                         // installed with a nil interface: non-loopback dials
                         // then fail instead of leaking past the TUN routes.
-                        platform.outbound = Some(services.install_outbound(None));
                         let _ = logger.log(
                             Level::Info,
                             format_args!("[tun] failed to update interface: {error}"),
                         );
+                        services.install_outbound(None)
                     }
-                }
+                };
+                platform.outbound = Some(binding.clone());
+                let fixed = configured.to_owned();
+                let control = network.clone();
+                let log = logger.clone();
+                platform.monitor = network
+                    .watch_routes(Box::new(move |event| {
+                        let result = event.and_then(|()| {
+                            let selected =
+                                select_outbound_interface(control.as_ref(), index, &fixed)?;
+                            control.sync_outbound(Some(&selected))?;
+                            Ok(selected)
+                        });
+                        match result {
+                            Ok(selected) => binding.update(Some(&selected.name)),
+                            Err(error) => {
+                                binding.update(None);
+                                let _ = log.log(
+                                    Level::Info,
+                                    format_args!("[tun] failed to refresh interface: {error}"),
+                                );
+                            }
+                        }
+                    }))
+                    .map_err(|error| format!("inbound {tag:?}: route monitor: {error}"))?;
             }
 
             if wants_routes {
@@ -191,13 +238,22 @@ impl TunPlatform {
                     )
                     .into());
                 };
-                let Some((source, address)) = system_dns_addrs(&config.addresses) else {
+                #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+                let (source, address) = xrustcore_tun::platform::gateway_pair(&config.addresses)
+                    .map_err(|e| format!("inbound {tag:?}: unable to set the system DNS: {e}"))?;
+                #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+                let Some((source, address)) =
+                    xrustcore_tun::platform::system_dns_addrs(&config.addresses)
+                else {
                     return Err(format!(
                         "inbound {tag:?}: unable to set the system DNS (remove autoSystemDnsToGateway to run without): no gateway, cannot derive a system DNS address"
                     )
                     .into());
                 };
-                let mut dns = SystemDns::new(interface.name.clone(), services.dns_runner());
+                let dns = platform.dns.insert(SystemDns::native(
+                    interface.name.clone(),
+                    services.dns_runner(),
+                ));
                 dns.ensure_clean().map_err(|error| {
                     format!(
                         "inbound {tag:?}: unable to set the system DNS (remove autoSystemDnsToGateway to run without): {error}"
@@ -225,7 +281,6 @@ impl TunPlatform {
                     Level::Info,
                     format_args!("[tun] system DNS set to {address} on {}", interface.name),
                 );
-                platform.dns = Some(dns);
             }
 
             Ok(platform)
@@ -236,12 +291,18 @@ impl TunPlatform {
     /// Returns warnings to log; all steps are attempted even if one fails.
     pub(crate) fn close(&mut self) -> Vec<String> {
         let mut warnings = Vec::new();
+        self.monitor.take();
         if let Some(mut dns) = self.dns.take()
             && let Err(error) = dns.unset()
         {
             warnings.push(format!(
                 "failed to revert system DNS; per-link settings may remain until revert succeeds: {error}"
             ));
+        }
+        if let Some(control) = self.outbound_control.take()
+            && let Err(error) = control.sync_outbound(None)
+        {
+            warnings.push(format!("failed to remove escape routes: {error}"));
         }
         if let Some(mut routes) = self.routes.take()
             && let Err(error) = routes.revert()
@@ -732,6 +793,8 @@ mod tests {
     struct MockControl {
         events: Mutex<Vec<String>>,
         fail_add: AtomicUsize,
+        simulate_monitor: bool,
+        mirror: Mutex<Vec<Option<u32>>>,
     }
 
     impl Default for MockControl {
@@ -739,11 +802,29 @@ mod tests {
             Self {
                 events: Mutex::new(Vec::new()),
                 fail_add: AtomicUsize::new(usize::MAX),
+                simulate_monitor: false,
+                mirror: Mutex::default(),
             }
         }
     }
 
     impl NetworkControl for MockControl {
+        fn sync_outbound(&self, selected: Option<&InterfaceInfo>) -> io::Result<()> {
+            self.mirror.lock().unwrap().push(selected.map(|i| i.index));
+            Ok(())
+        }
+
+        fn watch_routes(
+            &self,
+            refresh: Box<dyn Fn(io::Result<()>) + Send>,
+        ) -> io::Result<Option<Box<dyn Send + Sync>>> {
+            if self.simulate_monitor {
+                refresh(Err(io::Error::other("route event failed")));
+                refresh(Ok(()));
+            }
+            Ok(None)
+        }
+
         fn add_route(&self, route: &SystemRoute) -> io::Result<()> {
             let index = self.events.lock().unwrap().len();
             if self.fail_add.load(Ordering::SeqCst) == index {
@@ -802,6 +883,13 @@ mod tests {
 
     struct OutboundGuard {
         drops: Arc<AtomicUsize>,
+        installs: Arc<Mutex<Vec<Option<String>>>>,
+    }
+
+    impl Binding for OutboundGuard {
+        fn update(&self, name: Option<&str>) {
+            self.installs.lock().unwrap().push(name.map(str::to_owned));
+        }
     }
 
     impl Drop for OutboundGuard {
@@ -850,7 +938,7 @@ mod tests {
     }
 
     impl PlatformServices for MockServices {
-        fn network(&self) -> io::Result<Arc<dyn NetworkControl>> {
+        fn network(&self, _: &TunInboundConfig) -> io::Result<Arc<dyn NetworkControl>> {
             Ok(self.control.clone())
         }
 
@@ -861,13 +949,14 @@ mod tests {
             })
         }
 
-        fn install_outbound(&self, interface: Option<&str>) -> Box<dyn Send + Sync> {
+        fn install_outbound(&self, interface: Option<&str>) -> Arc<dyn Binding> {
             self.installs
                 .lock()
                 .unwrap()
                 .push(interface.map(str::to_owned));
-            Box::new(OutboundGuard {
+            Arc::new(OutboundGuard {
                 drops: self.drops.clone(),
+                installs: self.installs.clone(),
             })
         }
     }
@@ -897,6 +986,40 @@ mod tests {
 
     fn test_dispatcher(env: &PlatformEnv) -> Dispatcher {
         dispatcher(env, vec![port53_rule()])
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+    #[tokio::test]
+    async fn monitor_fails_closed_recovers_and_cleans_mirror_on_route_failure() {
+        let env = PlatformEnv::default();
+        let mut services = MockServices::new();
+        Arc::get_mut(&mut services.control)
+            .unwrap()
+            .simulate_monitor = true;
+        services.control.fail_add.store(0, Ordering::SeqCst);
+        let result = TunPlatform::apply_with(
+            "tun",
+            &test_config(),
+            Some(InterfaceRef {
+                name: "tun0".into(),
+                index: 9,
+            }),
+            &test_dispatcher(&env),
+            &Arc::new(RuntimeLogger::default()),
+            &services,
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(
+            *services.installs.lock().unwrap(),
+            [Some("eth0".into()), None, Some("eth0".into())]
+        );
+        assert_eq!(
+            *services.control.mirror.lock().unwrap(),
+            [Some(2), Some(2), None]
+        );
+        assert_eq!(services.drops.load(Ordering::SeqCst), 1);
+        assert!(services.calls.lock().unwrap().is_empty());
     }
 
     #[cfg(target_os = "linux")]

@@ -61,6 +61,21 @@ pub struct OutboundInterfaceGuard {
     owner: u64,
 }
 
+impl OutboundInterfaceGuard {
+    /// Refresh a monitored binding without taking ownership away from a
+    /// newer TUN inbound. `None` makes non-loopback dials fail closed.
+    pub fn update(&self, interface: Option<&str>) {
+        let mut slot = outbound_binding_slot()
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(binding) = slot.as_mut()
+            && binding.owner == self.owner
+        {
+            binding.interface = interface.map(str::to_owned);
+        }
+    }
+}
+
 impl Drop for OutboundInterfaceGuard {
     fn drop(&mut self) {
         let mut slot = outbound_binding_slot()
@@ -134,7 +149,13 @@ fn bind_device_fd<S: AsFd>(socket: &S, interface: &str) -> io::Result<()> {
 
 #[cfg(not(all(
     unix,
-    any(target_os = "linux", target_os = "android", target_os = "fuchsia")
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "fuchsia",
+        target_os = "macos",
+        target_os = "freebsd"
+    )
 )))]
 fn bind_device_fd<S>(_socket: &S, interface: &str) -> io::Result<()> {
     Err(io::Error::new(
@@ -148,6 +169,16 @@ fn bind_device_fd<S>(_socket: &S, interface: &str) -> io::Result<()> {
 #[cfg(unix)]
 fn apply_outbound_interface<S: AsFd>(socket: &S, peer: IpAddr) -> io::Result<()> {
     if let Some(interface) = outbound_interface_for(peer)? {
+        #[cfg(target_os = "macos")]
+        crate::sockopt::bind_interface(&SockRef::from(socket), &interface, peer.is_ipv6())?;
+        #[cfg(target_os = "freebsd")]
+        {
+            // Routing table 1 mirrors the selected interface's physical
+            // defaults. SO_SETFIB must precede bind/connect.
+            let _ = interface;
+            SockRef::from(socket).set_fib(1)?;
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
         bind_device_fd(socket, &interface)?;
     }
     Ok(())
@@ -791,7 +822,25 @@ mod tests {
         // A nested guard replaces the first one; the first drop must not
         // clear the newer binding.
         let first = install_outbound_interface(Some("lo"));
+        first.update(Some("en0"));
+        assert_eq!(outbound_interface(), Some(Some("en0".into())));
+        #[cfg(target_os = "macos")]
+        {
+            // Exercise the actual pre-connect hook with both socket families
+            // while this test owns the process-wide guard. No packets sent.
+            first.update(Some("lo0"));
+            let index = nix::net::if_::if_nametoindex("lo0").unwrap();
+            for kind in [Type::STREAM, Type::DGRAM] {
+                let v4 = Socket::new(Domain::IPV4, kind, None).unwrap();
+                apply_outbound_interface(&v4, "192.0.2.1".parse().unwrap()).unwrap();
+                assert_eq!(v4.device_index_v4().unwrap().unwrap().get(), index);
+                let v6 = Socket::new(Domain::IPV6, kind, None).unwrap();
+                apply_outbound_interface(&v6, "2001:db8::1".parse().unwrap()).unwrap();
+                assert_eq!(v6.device_index_v6().unwrap().unwrap().get(), index);
+            }
+        }
         let second = install_outbound_interface(None);
+        first.update(Some("en1"));
         drop(first);
         assert_eq!(outbound_interface(), Some(None));
         assert!(

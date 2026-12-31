@@ -99,7 +99,7 @@ pub struct DefaultRoute {
     pub priority: u32,
 }
 
-/// Smallest abstraction over rtnetlink needed by the TUN platform layer.
+/// Network operations needed by the TUN platform layer.
 /// Tests implement this trait to exercise route rollback and interface
 /// selection without touching the host network.
 pub trait NetworkControl: Send + Sync {
@@ -108,20 +108,41 @@ pub trait NetworkControl: Send + Sync {
     fn interface_by_name(&self, name: &str) -> io::Result<InterfaceInfo>;
     fn interface_by_index(&self, index: u32) -> io::Result<InterfaceInfo>;
     fn routes(&self, family: AddressFamily) -> io::Result<Vec<RouteInfo>>;
+
+    /// Validate optional OS routing resources before installing a controller.
+    fn prepare_outbound(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Refresh the FreeBSD escape table, or remove its owned routes on close.
+    fn sync_outbound(&self, _interface: Option<&InterfaceInfo>) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Dropping the guard synchronously stops callbacks before route cleanup.
+    fn watch_routes(
+        &self,
+        _refresh: Box<dyn Fn(io::Result<()>) + Send>,
+    ) -> io::Result<Option<Box<dyn Send + Sync>>> {
+        Ok(None)
+    }
 }
 
-/// Creates the native Linux rtnetlink backend. Other platforms return an
-/// explicit `Unsupported` error.
+/// Creates the native backend with the platform's default gateway.
 pub fn system_network_control() -> io::Result<Arc<dyn NetworkControl>> {
     #[cfg(target_os = "linux")]
     {
         Ok(Arc::new(super::netlink::LinuxNetlink::new()?))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    {
+        super::bsd_network_control(&[], Arc::new(super::SystemCommandRunner))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
     {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "system TUN routing is only implemented on Linux",
+            "system TUN routing is unavailable on this platform",
         ))
     }
 }
@@ -139,6 +160,8 @@ impl AppliedRoutes {
         ifindex: u32,
         prefixes: &[IpPrefix],
     ) -> io::Result<Self> {
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        let prefixes = &super::bsd::protected_routes(prefixes);
         let mut applied = Vec::with_capacity(prefixes.len());
         for prefix in prefixes {
             let route = SystemRoute::new(*prefix, ifindex);

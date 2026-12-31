@@ -570,15 +570,20 @@ pub(crate) async fn open(
                 .map_err(|error| format!("inbound {tag:?}: attached TUN descriptor: {error}"))?,
         ),
         None => {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
             {
+                let os = if cfg!(target_os = "linux") {
+                    "Linux"
+                } else {
+                    std::env::consts::OS
+                };
                 Arc::new(
                     NativeTun::create(&config.name, config.mtu, &config.addresses, true).map_err(
-                        |error| format!("inbound {tag:?}: could not create Linux TUN: {error}"),
+                        |error| format!("inbound {tag:?}: could not create {os} TUN: {error}"),
                     )?,
                 )
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
             {
                 return Err(format!(
                     "inbound {tag:?}: native TUN creation is not supported on this platform; attach a device with Runtime::attach_tun_device"

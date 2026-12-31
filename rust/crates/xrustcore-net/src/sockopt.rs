@@ -411,7 +411,11 @@ fn bind_interface(socket: &SockRef<'_>, interface: &str, _is_ipv6: bool) -> io::
 }
 
 #[cfg(target_os = "macos")]
-fn bind_interface(socket: &SockRef<'_>, interface: &str, is_ipv6: bool) -> io::Result<()> {
+pub(crate) fn bind_interface(
+    socket: &SockRef<'_>,
+    interface: &str,
+    is_ipv6: bool,
+) -> io::Result<()> {
     let index = nix::net::if_::if_nametoindex(interface)?;
     let index = std::num::NonZeroU32::new(index);
     if is_ipv6 {
