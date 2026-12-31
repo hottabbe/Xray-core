@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use futures_util::stream::{FuturesOrdered, FuturesUnordered, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
+use tokio::task::JoinHandle;
 use tokio::time::{self, Instant};
 use tokio_rustls::TlsConnector;
 use xrustcore_geodata::{GeoIpMatcher, GeoSiteMatcher};
@@ -34,6 +35,7 @@ use crate::{
 const MAX_CNAME_HOPS: usize = 16;
 const HOSTS_TTL: u32 = 10;
 const SYSTEM_TTL: u32 = 300;
+const STALE_REFRESH_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum DomainStrategy {
@@ -86,6 +88,10 @@ pub struct NameServer {
     /// Restrict address families to routes reported by [`check_routes`].
     pub use_system_routes: bool,
     pub disable_cache: Option<bool>,
+    /// Overrides the client's stale-answer policy when set.
+    pub serve_stale: Option<bool>,
+    /// Overrides the client's stale window in seconds; zero is unlimited.
+    pub serve_expired_ttl: Option<u32>,
     pub expected_ips: Vec<(Arc<GeoIpMatcher>, bool)>,
     pub unexpected_ips: Vec<(Arc<GeoIpMatcher>, bool)>,
     pub prefer_expected_ips: bool,
@@ -118,6 +124,8 @@ impl NameServer {
             client_ip: None,
             use_system_routes: false,
             disable_cache: None,
+            serve_stale: None,
+            serve_expired_ttl: None,
             expected_ips: Vec::new(),
             unexpected_ips: Vec::new(),
             prefer_expected_ips: false,
@@ -350,7 +358,7 @@ impl NameServer {
                     return Ok(CachedAddresses {
                         ips,
                         expires_at: min_expiry(alias_expiry, expires_at),
-                        script_ttl: None,
+                        response_ttl: None,
                     });
                 } else if followed_alias {
                     // This reply ended with an alias: ask the same server for
@@ -763,12 +771,16 @@ pub struct DnsClientConfig {
     pub strategy: DomainStrategy,
     /// Restrict address families globally to routes reported by [`check_routes`].
     pub use_system_routes: bool,
-    /// Maximum cached (name, address type) pairs. Zero disables caching.
+    /// Maximum cached (server, name, address type) entries. Zero disables caching.
     pub cache_capacity: usize,
     pub host_mappings: Vec<HostMapping>,
     pub disable_fallback: bool,
     pub disable_fallback_if_match: bool,
     pub disable_cache: bool,
+    /// Return expired positive cache entries while refreshing them.
+    pub serve_stale: bool,
+    /// Maximum age after expiry for a stale answer, in seconds. Zero is unlimited.
+    pub serve_expired_ttl: u32,
     /// Honor Xray application domain, skipFallback and finalQuery selection.
     pub apply_server_selection: bool,
     pub parallel_query: bool,
@@ -803,6 +815,8 @@ impl Default for DnsClientConfig {
             disable_fallback: false,
             disable_fallback_if_match: false,
             disable_cache: false,
+            serve_stale: false,
+            serve_expired_ttl: 0,
             apply_server_selection: false,
             parallel_query: false,
             tls_roots: Vec::new(),
@@ -814,9 +828,9 @@ impl Default for DnsClientConfig {
 struct CachedAddresses {
     ips: Vec<IpAddr>,
     expires_at: Instant,
-    // Script answers bypass the cache. Forward their complete uint32 TTL
-    // independently of the RFC 2181 expiry policy for upstream records.
-    script_ttl: Option<u32>,
+    // Not stored in the wire cache. Script answers forward their uint32 TTL;
+    // stale answers use a fixed TTL of one even when merging address families.
+    response_ttl: Option<u32>,
 }
 
 impl CachedAddresses {
@@ -824,12 +838,12 @@ impl CachedAddresses {
         Ok(Self {
             ips: nonempty(ips)?,
             expires_at: expiry(Instant::now(), ttl),
-            script_ttl: None,
+            response_ttl: None,
         })
     }
 
     fn remaining_ttl(&self) -> u32 {
-        if let Some(ttl) = self.script_ttl {
+        if let Some(ttl) = self.response_ttl {
             return ttl;
         }
         let remaining = self.expires_at.saturating_duration_since(Instant::now());
@@ -927,27 +941,62 @@ fn needs_tls(transport: &Transport) -> bool {
 /// Shared resolver state: nameservers, hosts, cache, and transports.
 #[derive(Debug)]
 pub struct DnsCore {
-    name_servers: Vec<NameServer>,
-    runtimes: Vec<ServerRuntime>,
+    name_servers: Vec<Arc<NameServer>>,
+    runtimes: Vec<Arc<ServerRuntime>>,
     hosts: HashMap<Name, Vec<IpAddr>>,
     strategy: DomainStrategy,
     use_system_routes: bool,
-    cache: Mutex<HashMap<CacheKey, CachedAddresses>>,
+    cache: Arc<Mutex<HashMap<CacheKey, CacheEntry>>>,
     cache_capacity: usize,
     host_mappings: Vec<HostMapping>,
     disable_fallback: bool,
     disable_fallback_if_match: bool,
     disable_cache: bool,
+    serve_stale: bool,
+    serve_expired_ttl: u32,
     apply_server_selection: bool,
     parallel_query: bool,
 }
 
 type CacheKey = (usize, Name, RecordType);
 
+#[derive(Debug)]
+struct CacheEntry {
+    addresses: CachedAddresses,
+    refresh: Option<CacheRefresh>,
+}
+
+#[derive(Debug)]
+struct CacheRefresh {
+    task: JoinHandle<()>,
+    // The task owns the only sender. Closing the channel wakes lookups that
+    // can no longer serve this entry stale but still need the fresh result.
+    done: watch::Receiver<()>,
+}
+
+impl Drop for CacheRefresh {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 impl DnsCore {
-    /// Releases the upstream connections after callers have stopped issuing
-    /// queries. This also closes the shared HTTP/2 and QUIC connections.
+    /// After callers stop issuing queries, cancel outstanding refreshes and
+    /// close pooled upstream connections, including shared HTTP/2 and QUIC.
     pub async fn close_connections(&self) {
+        let refreshes: Vec<_> = self
+            .cache
+            .lock()
+            .await
+            .values_mut()
+            .filter_map(|entry| entry.refresh.take())
+            .collect();
+        for refresh in &refreshes {
+            refresh.task.abort();
+        }
+        for mut refresh in refreshes {
+            let _ = (&mut refresh.task).await;
+        }
         for runtime in &self.runtimes {
             runtime.pool.clear();
             if let Some(client) = &runtime.doh {
@@ -1052,13 +1101,13 @@ impl DnsCore {
             } else {
                 None
             };
-            runtimes.push(ServerRuntime {
+            runtimes.push(Arc::new(ServerRuntime {
                 upstream,
                 pool: TcpPool::new(tcp_pool),
                 dot,
                 doh,
                 doq,
-            });
+            }));
         }
         let mut hosts: HashMap<Name, Vec<IpAddr>> = HashMap::new();
         // Stable ordering even when distinct config keys normalize to one name.
@@ -1073,16 +1122,18 @@ impl DnsCore {
         }
         Ok(Self {
             runtimes,
-            name_servers: config.name_servers,
+            name_servers: config.name_servers.into_iter().map(Arc::new).collect(),
             hosts,
             strategy: config.strategy,
             use_system_routes: config.use_system_routes,
-            cache: Mutex::new(HashMap::new()),
+            cache: Arc::default(),
             cache_capacity: config.cache_capacity,
             host_mappings: config.host_mappings,
             disable_fallback: config.disable_fallback,
             disable_fallback_if_match: config.disable_fallback_if_match,
             disable_cache: config.disable_cache,
+            serve_stale: config.serve_stale,
+            serve_expired_ttl: config.serve_expired_ttl,
             apply_server_selection: config.apply_server_selection,
             parallel_query: config.parallel_query,
         })
@@ -1256,7 +1307,7 @@ impl DnsCore {
                     return Ok(CachedAddresses {
                         ips: nonempty(ips)?,
                         expires_at: Instant::now(),
-                        script_ttl: Some(ttl),
+                        response_ttl: Some(ttl),
                     });
                 }
                 return self.lookup(&name, allows, fake_enabled).await;
@@ -1458,22 +1509,94 @@ impl DnsCore {
         let server = &self.name_servers[index];
         let cache_enabled =
             self.cache_capacity != 0 && !server.disable_cache.unwrap_or(self.disable_cache);
+        if !cache_enabled {
+            return server.lookup(name, qtype, &self.runtimes[index]).await;
+        }
+        let serve_stale = server.serve_stale.unwrap_or(self.serve_stale);
+        let stale_limit = u64::from(server.serve_expired_ttl.unwrap_or(self.serve_expired_ttl));
         let key = (index, name.clone(), qtype);
-        if cache_enabled {
-            let mut cache = self.cache.lock().await;
-            if let Some(entry) = cache.get(&key) {
-                if entry.expires_at > Instant::now() {
-                    return Ok(entry.clone());
+        loop {
+            let mut pending = {
+                let mut cache = self.cache.lock().await;
+                let Some(entry) = cache.get_mut(&key) else {
+                    break;
+                };
+                let now = Instant::now();
+                if entry.addresses.expires_at > now {
+                    return Ok(entry.addresses.clone());
                 }
-                cache.remove(&key);
-            }
+                let pending = entry
+                    .refresh
+                    .as_ref()
+                    .filter(|refresh| refresh.done.has_changed().is_ok());
+                // Go rounds remaining TTL up: once expired, the negated TTL
+                // is the age in whole seconds. The limit itself is excluded.
+                if serve_stale
+                    && (stale_limit == 0
+                        || now.duration_since(entry.addresses.expires_at).as_secs() < stale_limit)
+                {
+                    if pending.is_none() {
+                        entry.refresh = Some(self.refresh_record(key));
+                    }
+                    let mut answer = entry.addresses.clone();
+                    answer.response_ttl = Some(1);
+                    return Ok(answer);
+                }
+                let Some(pending) = pending else {
+                    cache.remove(&key);
+                    break;
+                };
+                pending.done.clone()
+            };
+            let _ = pending.changed().await;
         }
 
         let entry = server.lookup(name, qtype, &self.runtimes[index]).await?;
-        if cache_enabled {
-            self.cache_addresses(key, entry.clone()).await;
-        }
+        self.cache_addresses(key, entry.clone()).await;
         Ok(entry)
+    }
+
+    fn refresh_record(&self, key: CacheKey) -> CacheRefresh {
+        let server = self.name_servers[key.0].clone();
+        let runtime = self.runtimes[key.0].clone();
+        let cache = Arc::downgrade(&self.cache);
+        let (done, receiver) = watch::channel(());
+        let refresh_id = receiver.clone();
+        // A refresh is independent of the caller, bounded by the DNS task's
+        // deadline, and canceled when the cache entry or resolver is dropped.
+        let task = tokio::spawn(async move {
+            let result = time::timeout(
+                STALE_REFRESH_TIMEOUT,
+                server.lookup(&key.1, key.2, &runtime),
+            )
+            .await;
+            if let Ok(Ok(addresses)) = result
+                && let Some(cache) = cache.upgrade()
+            {
+                let mut cache = cache.lock().await;
+                // Eviction or a foreground fetch may have replaced this entry.
+                if let Some(entry) = cache.get_mut(&key)
+                    && entry
+                        .refresh
+                        .as_ref()
+                        .is_some_and(|refresh| refresh.done.same_channel(&refresh_id))
+                {
+                    if addresses.expires_at > Instant::now() {
+                        entry.addresses = addresses;
+                        entry.refresh = None;
+                    } else {
+                        // A successful zero-TTL answer invalidates the stale
+                        // entry without becoming cacheable itself.
+                        cache.remove(&key);
+                    }
+                }
+            }
+            drop(done);
+        });
+        CacheRefresh {
+            task,
+            done: receiver,
+        }
     }
 
     /// Resolve against one configured nameserver directly, for Lua
@@ -1549,12 +1672,18 @@ impl DnsCore {
             && !cache.contains_key(&key)
             && let Some(evicted) = cache
                 .iter()
-                .min_by_key(|(_, entry)| entry.expires_at)
+                .min_by_key(|(_, entry)| entry.addresses.expires_at)
                 .map(|(key, _)| key.clone())
         {
             cache.remove(&evicted);
         }
-        cache.insert(key, entry);
+        cache.insert(
+            key,
+            CacheEntry {
+                addresses: entry,
+                refresh: None,
+            },
+        );
     }
 }
 
@@ -1721,6 +1850,7 @@ fn merge_families(
         (Ok(mut ipv4), Ok(ipv6)) => {
             ipv4.ips.extend(ipv6.ips);
             ipv4.expires_at = ipv4.expires_at.min(ipv6.expires_at);
+            ipv4.response_ttl = ipv4.response_ttl.or(ipv6.response_ttl);
             Ok(ipv4)
         }
         (Ok(ips), Err(_)) | (Err(_), Ok(ips)) => Ok(ips),

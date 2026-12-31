@@ -1,15 +1,22 @@
 use std::collections::HashMap;
+use std::future::Future;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::task::{Context, Waker};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::time;
 use xrustcore_dns::wire::{
     Header, Message, Name, RCode, Record, RecordClass, RecordData, RecordType,
 };
 use xrustcore_dns::{
-    DnsClient, DnsClientConfig, DnsError, DomainStrategy, NameServer, TcpPoolConfig,
+    DnsClient, DnsClientConfig, DnsDatagram, DnsError, DnsStream, DomainStrategy, NameServer,
+    TcpPoolConfig, UpstreamDispatcher,
 };
 use xrustcore_net::{Destination, Network, Port};
 
@@ -607,6 +614,351 @@ async fn cache_is_bounded_and_zero_ttl_is_not_cached() {
         assert_eq!(client.resolve_ip(name).await.unwrap(), [IpAddr::V4(IPV4)]);
     }
     task.await.unwrap();
+}
+
+// Exercise the real wire exchange without OS socket readiness advancing the
+// paused clock. Each request stays pending until the test supplies a reply.
+struct MockUpstream(mpsc::UnboundedSender<MockRequest>);
+
+struct MockRequest {
+    query: Message,
+    reply: oneshot::Sender<Message>,
+}
+
+impl MockRequest {
+    fn answer(self, data: RecordData, ttl: u32) {
+        let mut response = answer(self.query, ttl);
+        response.answers[0].data = data;
+        self.reply.send(response).unwrap();
+    }
+}
+
+struct MockDatagram {
+    requests: mpsc::UnboundedSender<MockRequest>,
+    reply: Mutex<Option<oneshot::Receiver<Message>>>,
+}
+
+#[async_trait]
+impl DnsDatagram for MockDatagram {
+    async fn send(&self, bytes: &[u8]) -> io::Result<()> {
+        let query = Message::parse(bytes).unwrap();
+        let (reply, receiver) = oneshot::channel();
+        *self.reply.lock().await = Some(receiver);
+        self.requests.send(MockRequest { query, reply }).unwrap();
+        Ok(())
+    }
+
+    async fn recv(&self, bytes: &mut [u8]) -> io::Result<usize> {
+        let receiver = self.reply.lock().await.take().unwrap();
+        let response = receiver
+            .await
+            .map_err(|_| io::ErrorKind::ConnectionReset)?
+            .to_bytes()
+            .unwrap();
+        bytes[..response.len()].copy_from_slice(&response);
+        Ok(response.len())
+    }
+}
+
+#[async_trait]
+impl UpstreamDispatcher for MockUpstream {
+    async fn tcp(&self, _: &str, _: &str, _: Destination) -> io::Result<Box<dyn DnsStream>> {
+        unreachable!("mock upstream only uses UDP")
+    }
+
+    async fn udp(&self, _: &str, _: Destination) -> io::Result<Box<dyn DnsDatagram>> {
+        Ok(Box::new(MockDatagram {
+            requests: self.0.clone(),
+            reply: Mutex::default(),
+        }))
+    }
+}
+
+fn mock_server() -> NameServer {
+    server(Network::Udp, (Ipv4Addr::LOCALHOST, 53).into())
+}
+
+fn stale_client(config: DnsClientConfig) -> (DnsClient, mpsc::UnboundedReceiver<MockRequest>) {
+    let (requests, receiver) = mpsc::unbounded_channel();
+    (
+        DnsClient::with_upstream_dispatcher(config, Arc::new(MockUpstream(requests))).unwrap(),
+        receiver,
+    )
+}
+
+async fn mock_request(requests: &mut mpsc::UnboundedReceiver<MockRequest>) -> MockRequest {
+    time::timeout(Duration::from_secs(1), requests.recv())
+        .await
+        .expect("expected an upstream query")
+        .unwrap()
+}
+
+async fn lookup_a_with_reply(
+    client: &DnsClient,
+    name: &Name,
+    requests: &mut mpsc::UnboundedReceiver<MockRequest>,
+    ip: Ipv4Addr,
+    ttl: u32,
+) -> (Vec<IpAddr>, u32) {
+    let (lookup, ()) = tokio::join!(client.resolve_record(name, RecordType::A), async {
+        let request = mock_request(requests).await;
+        assert_eq!(&request.query.questions[0].name, name);
+        assert_eq!(request.query.questions[0].qtype, RecordType::A);
+        request.answer(RecordData::A(ip), ttl);
+    });
+    lookup.unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_cache_entry_fetches_fresh_by_default() {
+    let (client, mut requests) = stale_client(DnsClientConfig {
+        name_servers: vec![mock_server()],
+        ..DnsClientConfig::default()
+    });
+    let name = Name::new("expiry.test").unwrap();
+    assert_eq!(
+        lookup_a_with_reply(&client, &name, &mut requests, IPV4, 2).await,
+        (vec![IPV4.into()], 2)
+    );
+    time::advance(Duration::from_secs(2)).await;
+    assert_eq!(
+        lookup_a_with_reply(&client, &name, &mut requests, Ipv4Addr::LOCALHOST, 60).await,
+        (vec![Ipv4Addr::LOCALHOST.into()], 60)
+    );
+    assert_eq!(
+        client.resolve_record(&name, RecordType::A).await.unwrap(),
+        (vec![Ipv4Addr::LOCALHOST.into()], 60)
+    );
+    assert!(requests.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn unlimited_stale_refresh_is_deduplicated_and_survives_caller_cancellation() {
+    let (client, mut requests) = stale_client(DnsClientConfig {
+        name_servers: vec![mock_server()],
+        serve_stale: true,
+        ..DnsClientConfig::default()
+    });
+    let name = Name::new("expiry.test").unwrap();
+    lookup_a_with_reply(&client, &name, &mut requests, IPV4, 2).await;
+    time::advance(Duration::from_secs(86_400)).await;
+
+    // The A hit schedules a refresh, while the AAAA miss keeps the caller
+    // pending. Dropping that caller cancels its miss, but not the refresh.
+    let mut canceled = Box::pin(client.resolve_query(name.as_str(), true, true, false));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(canceled.as_mut().poll(&mut cx).is_pending());
+    drop(canceled);
+    let miss = mock_request(&mut requests).await;
+    assert_eq!(miss.query.questions[0].qtype, RecordType::AAAA);
+    assert!(miss.reply.is_closed());
+    let refresh = mock_request(&mut requests).await;
+    assert_eq!(refresh.query.questions[0].qtype, RecordType::A);
+    assert!(!refresh.reply.is_closed());
+
+    let (first, second) = tokio::join!(
+        client.resolve_record(&name, RecordType::A),
+        client.resolve_record(&name, RecordType::A),
+    );
+    assert_eq!(first.unwrap(), (vec![IPV4.into()], 1));
+    assert_eq!(second.unwrap(), (vec![IPV4.into()], 1));
+    tokio::task::yield_now().await;
+    assert!(requests.try_recv().is_err());
+
+    refresh.answer(RecordData::A(Ipv4Addr::LOCALHOST), 60);
+    time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(
+        client.resolve_record(&name, RecordType::A).await.unwrap(),
+        (vec![Ipv4Addr::LOCALHOST.into()], 60)
+    );
+    assert!(requests.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_window_excludes_exact_limit() {
+    let limit = Duration::from_secs(3);
+    for (age, stale) in [
+        (limit - Duration::from_nanos(1), true),
+        (limit, false),
+        (limit + Duration::from_secs(1), false),
+    ] {
+        let (client, mut requests) = stale_client(DnsClientConfig {
+            name_servers: vec![mock_server()],
+            serve_stale: true,
+            serve_expired_ttl: 3,
+            ..DnsClientConfig::default()
+        });
+        let name = Name::new("expiry.test").unwrap();
+        lookup_a_with_reply(&client, &name, &mut requests, IPV4, 2).await;
+        time::advance(Duration::from_secs(2) + age).await;
+        if stale {
+            assert_eq!(
+                client.resolve_record(&name, RecordType::A).await.unwrap(),
+                (vec![IPV4.into()], 1)
+            );
+            let refresh = mock_request(&mut requests).await;
+            // Once the window closes, callers wait for this same refresh.
+            time::advance(Duration::from_nanos(1)).await;
+            let mut fresh = Box::pin(client.resolve_record(&name, RecordType::A));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(fresh.as_mut().poll(&mut cx).is_pending());
+            refresh.answer(RecordData::A(Ipv4Addr::LOCALHOST), 60);
+            assert_eq!(fresh.await.unwrap(), (vec![Ipv4Addr::LOCALHOST.into()], 60));
+        } else {
+            assert_eq!(
+                lookup_a_with_reply(&client, &name, &mut requests, Ipv4Addr::LOCALHOST, 60).await,
+                (vec![Ipv4Addr::LOCALHOST.into()], 60)
+            );
+        }
+        assert!(requests.try_recv().is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_settings_and_disable_cache_respect_server_overrides() {
+    for (
+        global_stale,
+        global_limit,
+        server_stale,
+        server_limit,
+        disable_cache,
+        server_cache,
+        stale,
+    ) in [
+        (false, 0, Some(true), None, false, None, true),
+        (true, 0, Some(false), None, false, None, false),
+        (true, 0, None, Some(2), false, None, false),
+        (true, 2, None, Some(0), false, None, true),
+        (true, 2, None, Some(4), false, None, true),
+        (true, 0, None, None, true, None, false),
+        (true, 0, None, None, false, Some(true), false),
+        (true, 0, None, None, true, Some(false), true),
+    ] {
+        let mut server = mock_server();
+        server.serve_stale = server_stale;
+        server.serve_expired_ttl = server_limit;
+        server.disable_cache = server_cache;
+        let (client, mut requests) = stale_client(DnsClientConfig {
+            name_servers: vec![server],
+            serve_stale: global_stale,
+            serve_expired_ttl: global_limit,
+            disable_cache,
+            ..DnsClientConfig::default()
+        });
+        let name = Name::new("expiry.test").unwrap();
+        lookup_a_with_reply(&client, &name, &mut requests, IPV4, 2).await;
+        time::advance(Duration::from_secs(5)).await;
+        if stale {
+            assert_eq!(
+                client.resolve_record(&name, RecordType::A).await.unwrap(),
+                (vec![IPV4.into()], 1)
+            );
+            mock_request(&mut requests)
+                .await
+                .answer(RecordData::A(Ipv4Addr::LOCALHOST), 60);
+        } else {
+            assert_eq!(
+                lookup_a_with_reply(&client, &name, &mut requests, Ipv4Addr::LOCALHOST, 60).await,
+                (vec![Ipv4Addr::LOCALHOST.into()], 60)
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn mixed_and_stale_address_families_merge_with_ttl_one() {
+    let mut server = mock_server();
+    server.timeout = Duration::from_secs(8);
+    let (client, mut requests) = stale_client(DnsClientConfig {
+        name_servers: vec![server],
+        serve_stale: true,
+        apply_server_selection: true,
+        ..DnsClientConfig::default()
+    });
+    let ips = vec![IPV4.into(), IPV6.into()];
+    let lookup = || client.resolve_query("expiry.test", true, true, false);
+    let (fresh, ()) = tokio::join!(lookup(), async {
+        for _ in 0..2 {
+            let request = mock_request(&mut requests).await;
+            if request.query.questions[0].qtype == RecordType::A {
+                request.answer(RecordData::A(IPV4), 2);
+            } else {
+                request.answer(RecordData::Aaaa(IPV6), 4);
+            }
+        }
+    });
+    assert_eq!(fresh.unwrap(), (ips.clone(), 2));
+    time::advance(Duration::from_secs(2)).await;
+    assert_eq!(lookup().await.unwrap(), (ips.clone(), 1));
+    let ipv4 = mock_request(&mut requests).await;
+    assert_eq!(ipv4.query.questions[0].qtype, RecordType::A);
+    time::advance(Duration::from_secs(2)).await;
+    assert_eq!(lookup().await.unwrap(), (ips, 1));
+    let ipv6 = mock_request(&mut requests).await;
+    assert_eq!(ipv6.query.questions[0].qtype, RecordType::AAAA);
+    ipv4.answer(RecordData::A(IPV4), 60);
+    ipv6.answer(RecordData::Aaaa(IPV6), 60);
+    time::sleep(Duration::from_millis(1)).await;
+    assert!(requests.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn zero_and_high_bit_ttls_do_not_leave_stale_entries() {
+    for ttl in [0, 1 << 31, u32::MAX] {
+        let (client, mut requests) = stale_client(DnsClientConfig {
+            name_servers: vec![mock_server()],
+            serve_stale: true,
+            ..DnsClientConfig::default()
+        });
+        let name = Name::new("expiry.test").unwrap();
+        assert_eq!(
+            lookup_a_with_reply(&client, &name, &mut requests, IPV4, ttl).await,
+            (vec![IPV4.into()], 0)
+        );
+        lookup_a_with_reply(&client, &name, &mut requests, IPV4, 2).await;
+        time::advance(Duration::from_secs(2)).await;
+        assert_eq!(
+            client.resolve_record(&name, RecordType::A).await.unwrap(),
+            (vec![IPV4.into()], 1)
+        );
+        mock_request(&mut requests)
+            .await
+            .answer(RecordData::A(IPV4), ttl);
+        time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(
+            lookup_a_with_reply(&client, &name, &mut requests, Ipv4Addr::LOCALHOST, 60).await,
+            (vec![Ipv4Addr::LOCALHOST.into()], 60)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn refresh_has_its_own_timeout_and_is_canceled_on_close() {
+    let mut server = mock_server();
+    server.timeout = Duration::from_secs(30);
+    let (client, mut requests) = stale_client(DnsClientConfig {
+        name_servers: vec![server],
+        serve_stale: true,
+        ..DnsClientConfig::default()
+    });
+    let name = Name::new("expiry.test").unwrap();
+    lookup_a_with_reply(&client, &name, &mut requests, IPV4, 2).await;
+    time::advance(Duration::from_secs(2)).await;
+    assert_eq!(
+        client.resolve_record(&name, RecordType::A).await.unwrap(),
+        (vec![IPV4.into()], 1)
+    );
+    let mut first = mock_request(&mut requests).await;
+    time::timeout(Duration::from_secs(9), first.reply.closed())
+        .await
+        .expect("stale refresh should stop before the upstream timeout");
+    assert_eq!(
+        client.resolve_record(&name, RecordType::A).await.unwrap(),
+        (vec![IPV4.into()], 1)
+    );
+    let second = mock_request(&mut requests).await;
+    client.close_connections().await;
+    assert!(second.reply.is_closed());
 }
 
 #[tokio::test]

@@ -651,6 +651,8 @@ pub(crate) fn build(
             strategy,
             use_system_routes,
             disable_cache: config.disable_cache,
+            serve_stale: config.serve_stale,
+            serve_expired_ttl: config.serve_expired_ttl,
             disable_fallback: config.disable_fallback,
             disable_fallback_if_match: config.disable_fallback_if_match,
             apply_server_selection: true,
@@ -758,6 +760,8 @@ fn nameserver(
     server.skip_fallback = config.skip_fallback;
     server.final_query = config.final_query;
     server.disable_cache = config.disable_cache;
+    server.serve_stale = config.serve_stale;
+    server.serve_expired_ttl = config.serve_expired_ttl;
     server.domains = config
         .domain
         .into_iter()

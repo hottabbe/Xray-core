@@ -179,6 +179,77 @@ impl Drop for MockUdp {
 }
 
 #[tokio::test]
+async fn stale_cache_settings_from_json_apply_to_dns_outbound_answers() {
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("udp+local://{}", upstream.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let mut buffer = [0; 512];
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let (len, peer) = upstream.recv_from(&mut buffer).await.unwrap();
+            let mut response = answer(Message::parse(&buffer[..len]).unwrap());
+            let first = seen.insert(response.questions[0].name.clone());
+            response.answers[0].ttl = if first { 2 } else { 60 };
+            if !first {
+                response.answers[0].data = RecordData::A(Ipv4Addr::LOCALHOST);
+            }
+            upstream
+                .send_to(&response.to_bytes().unwrap(), peer)
+                .await
+                .unwrap();
+        }
+    });
+    let mut value = config(json!({}));
+    value["dns"] = json!({
+        "serveStale": true,
+        "serveExpiredTTL": 2,
+        "servers": [
+            {"address": endpoint, "domains": ["full:inherit.test", "full:expired.test"],
+             "finalQuery": true},
+            {"address": endpoint, "domains": ["full:unlimited.test"], "serveExpiredTTL": 0,
+             "finalQuery": true},
+            {"address": endpoint, "domains": ["full:disabled.test"], "serveStale": false,
+             "finalQuery": true}
+        ]
+    });
+    let (runtime, addr) = start(value).await;
+    let socket = udp_client(addr).await;
+    let lookup = async |name| {
+        let request = query(name, RecordType::A, 10);
+        let answer = query_udp(&socket, &request, RCode::NO_ERROR).await;
+        (answer.answers[0].data.clone(), answer.answers[0].ttl)
+    };
+    for name in [
+        "inherit.test",
+        "expired.test",
+        "unlimited.test",
+        "disabled.test",
+    ] {
+        assert_eq!(lookup(name).await, (RecordData::A(ADDRESS), 2));
+    }
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(3)).await;
+    tokio::time::resume();
+    assert_eq!(lookup("inherit.test").await, (RecordData::A(ADDRESS), 1));
+    assert_eq!(
+        lookup("disabled.test").await,
+        (RecordData::A(Ipv4Addr::LOCALHOST), 60)
+    );
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::resume();
+    assert_eq!(
+        lookup("expired.test").await,
+        (RecordData::A(Ipv4Addr::LOCALHOST), 60)
+    );
+    assert_eq!(lookup("unlimited.test").await, (RecordData::A(ADDRESS), 1));
+    runtime.close().await.unwrap();
+    task.abort();
+}
+
+#[tokio::test]
 async fn scripted_answers_preserve_ttl_fake_gating_and_typed_errors() {
     let upstream = MockUdp::start().await;
     let dir = tempfile::tempdir().unwrap();
