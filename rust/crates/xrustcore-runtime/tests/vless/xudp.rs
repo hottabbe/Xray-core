@@ -103,6 +103,8 @@ async fn remove_user_closes_vision_and_udp_carriers_for_that_account() {
         let key = identity();
         let mut vless = inbound("secure", "vless");
         vless["streamSettings"] = tls_server(&key);
+        vless["streamSettings"]["tlsSettings"]["minVersion"] = json!("1.3");
+        vless["streamSettings"]["tlsSettings"]["maxVersion"] = json!("1.3");
         vless["settings"]["clients"][0]["flow"] = json!("xtls-rprx-vision");
         let config = runtime(json!({
             "api":{"tag":"api","listen":"127.0.0.1:0","services":["HandlerService"]},
