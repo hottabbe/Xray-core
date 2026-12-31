@@ -564,7 +564,7 @@ async fn socks_xudp_and_tcp_share_carrier_with_routing_and_reuse_limit() {
         let blocked: Destination = format!("udp:blocked.test:{}", ip.port).parse().unwrap();
         let mut server = vless_server();
         server["dns"] = json!({"hosts":{"echo.test":"127.0.0.1","blocked.test":"127.0.0.1"}});
-        server["outbounds"][0]["settings"] = json!({"domainStrategy":"ForceIPv4"});
+        server["outbounds"][0]["settings"]["domainStrategy"] = json!("ForceIPv4");
         server["outbounds"].as_array_mut().unwrap().push(json!({"tag":"deny","protocol":"blackhole"}));
         server["routing"] = json!({"rules":[
             {"inboundTag":["remote"],"network":"udp","domain":["full:blocked.test"],"outboundTag":"deny"}
@@ -687,7 +687,7 @@ async fn vless_udp443_policy_and_standalone_fallback_preserve_selected_outbound(
         let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let echo_addr = echo.local_addr().unwrap();
         let mut server = vless_server();
-        server["outbounds"][0]["settings"] = json!({"redirect":echo_addr.to_string()});
+        server["outbounds"][0]["settings"]["redirect"] = json!(echo_addr.to_string());
         let server = runtime(server);
         server.start().await.unwrap();
         let (peer, mut accepts, relay) = observe_carriers(server.local_addrs()[0].addr).await;

@@ -352,10 +352,6 @@ fn unsupported_settings_fail_before_start() {
             "chimera requires TLS security",
         ),
         (
-            json!({"protocol":"loopback","settings":{"inboundTag":"entry"}}),
-            "unsupported outbound protocol",
-        ),
-        (
             json!({"protocol":"freedom","settings":{"firewall":[{"action":"block","reply":{"type":"smtp"}}]}}),
             "unknown firewall reply",
         ),
@@ -1439,6 +1435,73 @@ async fn routing_webhook_posts_event_and_deduplicates_by_email_ttl() {
         assert!(head.starts_with("POST /hook?x=1 HTTP/1.1\r\n"), "{head}");
         let event: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(event["email"], "user");
+        runtime.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn routing_webhook_fires_once_per_loopback_hop_with_original_user() {
+    timeout(Duration::from_secs(10), async {
+        let origin = listener().await;
+        let webhook = listener().await;
+        let url = format!("http://{}/hook", webhook.local_addr().unwrap());
+        let runtime = runtime(json!({
+            "inbounds":[{
+                "tag":"socks","listen":"127.0.0.1","port":0,"protocol":"socks",
+                "settings":{
+                    "auth":"password","accounts":[{"user":"user","pass":"pass"}],"userLevel":7
+                }
+            }],
+            "outbounds":[
+                {"tag":"drop","protocol":"blackhole"},
+                {"tag":"direct","protocol":"freedom"},
+                {"tag":"loop","protocol":"loopback","settings":{"inboundTag":"redispatched"}}
+            ],
+            "routing":{
+                "balancers":[{"tag":"egress","selector":["direct"]}],
+                "rules":[
+                    {"inboundTag":["socks"],"outboundTag":"loop","webhook":{"url":url}},
+                    {
+                        "inboundTag":["redispatched"],"userLevel":"7","balancerTag":"egress",
+                        "webhook":{"url":url}
+                    }
+                ]
+            }
+        }));
+        runtime.start().await.unwrap();
+        let proxy = runtime.local_addrs()[0].addr;
+        let (client, status) = socks(proxy, true, &origin.local_addr().unwrap().to_string()).await;
+        assert_eq!(status, Socks5ReplyCode::Success);
+        let source = client.local_addr().unwrap().to_string();
+        let mut inbound_tags = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = timeout(LIMIT, webhook.accept()).await.unwrap().unwrap();
+            let (_, body) = read_webhook_request(&mut stream).await;
+            respond_webhook(&mut stream, 200, "ok").await;
+            let event: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(event["email"], "user");
+            assert_eq!(event["level"], 7);
+            assert_eq!(event["source"], source);
+            assert_eq!(event["inboundName"], "socks");
+            let inbound_tag = event["inboundTag"].as_str().unwrap();
+            match inbound_tag {
+                "socks" => assert_eq!(event["outboundTag"], "loop"),
+                "redispatched" => assert_eq!(event["outboundTag"], "direct"),
+                _ => panic!("unexpected webhook: {event}"),
+            }
+            inbound_tags.push(inbound_tag.to_owned());
+        }
+        inbound_tags.sort();
+        assert_eq!(inbound_tags, ["redispatched", "socks"]);
+        assert!(
+            timeout(Duration::from_millis(200), webhook.accept())
+                .await
+                .is_err(),
+            "each winning hop must fire only once"
+        );
+        drop(client);
         runtime.shutdown().await.unwrap();
     })
     .await

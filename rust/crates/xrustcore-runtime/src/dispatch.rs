@@ -1,4 +1,5 @@
 use std::{
+    future::Future,
     io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
@@ -9,7 +10,7 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
-    sync::{broadcast, watch},
+    sync::{Notify, OnceCell, broadcast, watch},
     time::{Instant, timeout},
 };
 use xrustcore_api::routing::RoutingContext;
@@ -88,6 +89,11 @@ use crate::{
     vless_udp::{DroppedUdp443, TunnelUdp, XTLS_UDP443_REJECTED},
 };
 
+const MAX_LOOPBACK_HOPS: usize = 64;
+
+type UdpConnectFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<Box<dyn UdpSession>>, ProxyError>> + Send + 'a>>;
+
 pub(crate) enum OutboundHandler {
     Freedom {
         address: Option<Address>,
@@ -110,6 +116,10 @@ pub(crate) enum OutboundHandler {
     Shadowsocks(Box<ShadowsocksOutbound>),
     Proxy(Box<ProxyOutbound>),
     Dns(Arc<DnsOutbound>),
+    Loopback {
+        inbound_tag: String,
+        sniffing: Arc<Sniffing>,
+    },
     Blackhole,
     Management(tokio::sync::mpsc::Sender<TaggedIo>),
     Metrics(tokio::sync::mpsc::Sender<TaggedIo>),
@@ -1521,8 +1531,7 @@ impl Dispatcher {
         Ok(stream?)
     }
 
-    /// Dial a target through exactly the named outbound, bypassing routing
-    /// rules, for libXray forced-outbound probes.
+    /// Select the named outbound directly for libXray forced-outbound probes.
     pub(crate) async fn connect_tagged_by_name(
         self: &Arc<Self>,
         tag: &str,
@@ -1820,6 +1829,7 @@ impl RoutedConnector {
                 started,
             }),
             reply,
+            0,
         )
         .await
     }
@@ -1891,6 +1901,7 @@ impl RoutedConnector {
                 }
             }),
             sniffing_request: self.sniffing.request.clone(),
+            skip_dns_resolve: is_upstream_query(),
             ..Content::default()
         };
         (target, session, content)
@@ -1902,60 +1913,117 @@ impl RoutedConnector {
         sniffed: Option<Sniffed>,
         protocol: &str,
     ) -> Result<BoxStream, ProxyError> {
-        self.connect_routed_with_payload(original, sniffed, protocol, None, None)
+        self.connect_routed_with_payload(original, sniffed, protocol, None, None, 0)
             .await
     }
 
     async fn connect_routed_with_payload(
         &self,
-        original: Destination,
-        sniffed: Option<Sniffed>,
+        mut original: Destination,
+        mut sniffed: Option<Sniffed>,
         protocol: &str,
         mut payload: Option<TcpPayload<'_>>,
-        reply: Option<TunnelReply<'_>>,
+        mut reply: Option<TunnelReply<'_>>,
+        initial_hop: usize,
     ) -> Result<BoxStream, ProxyError> {
-        let (target, session, content) = self.route_targets(&original, sniffed, protocol);
-        let inbound = self.routed_inbound();
-        let context = RouteContext {
-            inbound: Some(&inbound),
-            user: self.email(),
-            outbound: Some(&session),
-            content: Some(&content),
-            authenticated: self.user.get().is_some(),
-            ..RouteContext::default()
+        let mut connector = self.clone();
+        let mut protocol = protocol.to_owned();
+        for hop in initial_hop..=MAX_LOOPBACK_HOPS {
+            let (target, mut session, content) =
+                connector.route_targets(&original, sniffed.take(), &protocol);
+            if hop > 0 {
+                session.name = "loopback".to_owned();
+            }
+            let inbound = connector.routed_inbound();
+            let context = RouteContext {
+                inbound: Some(&inbound),
+                user: connector.email(),
+                outbound: Some(&session),
+                content: Some(&content),
+                authenticated: connector.user.get().is_some(),
+                ..RouteContext::default()
+            }
+            .with_target(&target);
+            let outbound = connector
+                .dispatcher
+                .select(context, connector.level(), &connector.logger)
+                .await
+                .ok_or_else(|| io::Error::other("no outbound selected"))?;
+            if let OutboundHandler::Loopback {
+                inbound_tag,
+                sniffing,
+            } = &outbound.handler
+            {
+                if hop == MAX_LOOPBACK_HOPS {
+                    return Err(io::Error::other("loopback routing loop detected").into());
+                }
+                let inbound_tag = inbound_tag.clone();
+                let sniffing = sniffing.clone();
+                original = target;
+                connector.inbound.tag = inbound_tag;
+                connector.sniffing = sniffing.clone();
+                protocol.clear();
+                sniffed = None;
+                if sniffing.request.enabled {
+                    sniffed = connector.sniff_fake_dns(&original);
+                    if sniffed.is_none() && sniffing.inspects_payload() {
+                        if let Some(reply) = reply.take() {
+                            reply.await?;
+                        }
+                        if let Some(payload) = payload.as_mut() {
+                            let reader = &mut *payload.reader;
+                            let prefix = &mut *payload.prefix;
+                            sniffed = inspect_tcp(reader, prefix).await;
+                        }
+                    }
+                }
+                continue;
+            }
+            let early = matches!(&outbound.handler, OutboundHandler::Vless(vless)
+                if vless.lazy_for(&connector, &target));
+            if early && let Some(reply) = reply.take() {
+                reply.await?;
+            }
+            let stream = connector
+                .connect_outbound(&original, target, &outbound, payload.as_mut())
+                .await?;
+            let mut stream = match connector.user.get() {
+                Some(user) => user.traffic.wrap(stream),
+                None => stream,
+            };
+            if early && let Some(payload) = payload.filter(|p| !p.prefix.is_empty()) {
+                stream.write_all(payload.prefix).await?;
+                stream.flush().await?;
+                payload.prefix.clear();
+            }
+            return Ok(stream);
         }
-        .with_target(&target);
-        let outbound = self
-            .dispatcher
-            .select(context, self.level(), &self.logger)
-            .await
-            .ok_or_else(|| io::Error::other("no outbound selected"))?;
-        let early = matches!(&outbound.handler, OutboundHandler::Vless(vless)
-            if vless.lazy_for(self, &target));
-        if early && let Some(reply) = reply {
-            reply.await?;
-        }
-        let stream = self
-            .connect_outbound(&original, target, &outbound, payload.as_mut())
-            .await?;
-        let mut stream = match self.user.get() {
-            Some(user) => user.traffic.wrap(stream),
-            None => stream,
-        };
-        if early && let Some(payload) = payload.filter(|p| !p.prefix.is_empty()) {
-            stream.write_all(payload.prefix).await?;
-            stream.flush().await?;
-            payload.prefix.clear();
-        }
-        Ok(stream)
+        Err(io::Error::other("loopback routing loop detected").into())
     }
 
-    /// Probe a tagged handler without allowing a routing rule to reroute it.
+    /// Select the tagged handler directly. Loopback can then re-dispatch.
     pub(crate) async fn connect_tagged(
         &self,
         target: Destination,
         outbound: &Outbound,
     ) -> Result<BoxStream, ProxyError> {
+        if let OutboundHandler::Loopback {
+            inbound_tag,
+            sniffing,
+        } = &outbound.handler
+        {
+            let mut connector = self.clone();
+            connector.inbound.tag = inbound_tag.clone();
+            connector.sniffing = sniffing.clone();
+            let sniffed = if sniffing.request.enabled {
+                connector.sniff_fake_dns(&target)
+            } else {
+                None
+            };
+            return connector
+                .connect_routed_with_payload(target, sniffed, "", None, None, 1)
+                .await;
+        }
         self.connect_outbound(&target, target.clone(), outbound, None)
             .await
     }
@@ -1985,6 +2053,12 @@ impl RoutedConnector {
                     "rejected by blackhole outbound",
                 )
                 .into());
+            }
+            OutboundHandler::Loopback { .. } => {
+                return Err(ProxyError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "loopback outbound cannot be dialed directly",
+                )));
             }
             OutboundHandler::Freedom {
                 address,
@@ -2334,22 +2408,67 @@ impl UdpConnector for RoutedConnector {
         target: Destination,
         payload: &[u8],
     ) -> Result<Option<Box<dyn UdpSession>>, ProxyError> {
+        self.connect_udp_with_payload_at(source, target, payload, 0)
+            .await
+    }
+}
+
+impl RoutedConnector {
+    async fn connect_udp_with_payload_at(
+        &self,
+        source: SocketAddr,
+        target: Destination,
+        payload: &[u8],
+        hop: usize,
+    ) -> Result<Option<Box<dyn UdpSession>>, ProxyError> {
         let sniffed = self.sniff_fake_dns(&target).or_else(|| {
             self.sniffing
                 .inspects_payload()
                 .then(|| sniff_udp(payload))
                 .flatten()
         });
-        self.connect_udp_routed(source, target, sniffed).await
+        self.connect_udp_routed_inner(source, target, sniffed, Some(payload), hop)
+            .await
     }
-}
 
-impl RoutedConnector {
+    fn connect_udp_with_payload_boxed<'a>(
+        &'a self,
+        source: SocketAddr,
+        target: Destination,
+        payload: &'a [u8],
+        hop: usize,
+    ) -> UdpConnectFuture<'a> {
+        Box::pin(self.connect_udp_with_payload_at(source, target, payload, hop))
+    }
+
     pub(crate) async fn connect_udp_routed(
         &self,
         source: SocketAddr,
         original: Destination,
         sniffed: Option<Sniffed>,
+    ) -> Result<Option<Box<dyn UdpSession>>, ProxyError> {
+        self.connect_udp_routed_inner(source, original, sniffed, None, 0)
+            .await
+    }
+
+    fn connect_udp_routed_boxed<'a>(
+        &'a self,
+        source: SocketAddr,
+        original: Destination,
+        sniffed: Option<Sniffed>,
+        payload: Option<&'a [u8]>,
+        hop: usize,
+    ) -> UdpConnectFuture<'a> {
+        Box::pin(self.connect_udp_routed_inner(source, original, sniffed, payload, hop))
+    }
+
+    async fn connect_udp_routed_inner(
+        &self,
+        source: SocketAddr,
+        original: Destination,
+        sniffed: Option<Sniffed>,
+        payload: Option<&[u8]>,
+        hop: usize,
     ) -> Result<Option<Box<dyn UdpSession>>, ProxyError> {
         if original.network != Network::Udp {
             return Err(ProxyError::Unsupported(
@@ -2388,6 +2507,42 @@ impl RoutedConnector {
                 _ => None,
             };
             let mut session = match &outbound.handler {
+                OutboundHandler::Loopback {
+                    inbound_tag,
+                    sniffing,
+                } => {
+                    if hop >= MAX_LOOPBACK_HOPS {
+                        return Err(io::Error::other("loopback routing loop detected").into());
+                    }
+                    let connector = RoutedConnector {
+                        inbound: Inbound {
+                            tag: inbound_tag.clone(),
+                            ..inbound.clone()
+                        },
+                        sniffing: sniffing.clone(),
+                        ..self.clone()
+                    };
+                    if sniffing.request.enabled && sniffing.inspects_payload() && payload.is_none()
+                    {
+                        return Ok(Some(Box::new(PendingLoopbackUdp::new(
+                            connector,
+                            source,
+                            target,
+                            hop + 1,
+                            is_upstream_query(),
+                        )) as Box<dyn UdpSession>));
+                    }
+                    let sniffed = connector.sniff_fake_dns(&target).or_else(|| {
+                        connector
+                            .sniffing
+                            .inspects_payload()
+                            .then(|| payload.and_then(sniff_udp))
+                            .flatten()
+                    });
+                    return connector
+                        .connect_udp_routed_boxed(source, target, sniffed, payload, hop + 1)
+                        .await;
+                }
                 OutboundHandler::Management(_) => {
                     Err(ProxyError::Unsupported("management API UDP"))
                 }
@@ -2842,6 +2997,130 @@ impl RoutedConnector {
             result = timeout(DialOptions::default().connect_timeout, operation) =>
                 result.map_err(|_| ProxyError::Timeout("UDP dial"))?,
         }
+    }
+}
+
+/// A loopback hop whose sniffing needs the first UDP datagram. The actual
+/// outbound is selected lazily on the first send.
+struct PendingLoopbackUdp {
+    connector: RoutedConnector,
+    source: SocketAddr,
+    target: Destination,
+    hop: usize,
+    upstream: bool,
+    session: OnceCell<Result<Box<dyn UdpSession>, Arc<ProxyError>>>,
+    ready: Notify,
+}
+
+impl PendingLoopbackUdp {
+    fn new(
+        connector: RoutedConnector,
+        source: SocketAddr,
+        target: Destination,
+        hop: usize,
+        upstream: bool,
+    ) -> Self {
+        Self {
+            connector,
+            source,
+            target,
+            hop,
+            upstream,
+            session: OnceCell::new(),
+            ready: Notify::new(),
+        }
+    }
+
+    fn connected(
+        result: &Result<Box<dyn UdpSession>, Arc<ProxyError>>,
+    ) -> Result<&dyn UdpSession, ProxyError> {
+        result
+            .as_deref()
+            .map_err(|error| io::Error::other(error.clone()).into())
+    }
+
+    async fn wait(&self) -> Result<&dyn UdpSession, ProxyError> {
+        loop {
+            let ready = self.ready.notified();
+            tokio::pin!(ready);
+            ready.as_mut().enable();
+            if let Some(result) = self.session.get() {
+                return Self::connected(result);
+            }
+            tokio::select! {
+                () = &mut ready => {}
+                () = self.connector.cancel.cancelled() => {
+                    return Err(ProxyError::Io(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "loopback UDP cancelled",
+                    )));
+                }
+            }
+        }
+    }
+
+    async fn establish(&self, payload: &[u8]) -> Result<&dyn UdpSession, ProxyError> {
+        let result = self
+            .session
+            .get_or_init(|| async {
+                let connect = self.connector.connect_udp_with_payload_boxed(
+                    self.source,
+                    self.target.clone(),
+                    payload,
+                    self.hop,
+                );
+                let session = if self.upstream {
+                    crate::dns::UPSTREAM_QUERY.scope((), connect).await
+                } else {
+                    connect.await
+                };
+                session
+                    .and_then(|session| {
+                        session.ok_or_else(|| {
+                            ProxyError::Io(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "loopback UDP session dropped",
+                            ))
+                        })
+                    })
+                    .map_err(Arc::new)
+            })
+            .await;
+        self.ready.notify_waiters();
+        Self::connected(result)
+    }
+}
+
+#[async_trait]
+impl UdpSession for PendingLoopbackUdp {
+    fn rejection(&self) -> Option<&'static str> {
+        self.session.get()?.as_ref().ok()?.rejection()
+    }
+
+    async fn send(&self, payload: &[u8]) -> Result<(), ProxyError> {
+        self.establish(payload).await?.send(payload).await
+    }
+
+    async fn send_to(&self, target: &Destination, payload: &[u8]) -> Result<(), ProxyError> {
+        self.establish(payload)
+            .await?
+            .send_to(target, payload)
+            .await
+    }
+
+    fn supports_target_change(&self) -> bool {
+        self.session
+            .get()
+            .and_then(|result| result.as_ref().ok())
+            .is_some_and(|session| session.supports_target_change())
+    }
+
+    async fn recv(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr), ProxyError> {
+        self.wait().await?.recv(buffer).await
+    }
+
+    async fn recv_from(&self, buffer: &mut [u8]) -> Result<(usize, Destination), ProxyError> {
+        self.wait().await?.recv_from(buffer).await
     }
 }
 

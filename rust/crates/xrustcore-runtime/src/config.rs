@@ -26,7 +26,7 @@ use xrustcore_proto::{
         },
         core::{Config, InboundHandlerConfig, OutboundHandlerConfig, app::observatory},
         proxy::{
-            dokodemo, freedom, http, hysteria as hysteria_proxy, masque as masque_proto,
+            dokodemo, freedom, http, hysteria as hysteria_proxy, loopback, masque as masque_proto,
             shadowsocks, shadowsocks_2022, socks, trojan, vless, vmess,
         },
         transport::internet::{
@@ -1058,6 +1058,19 @@ pub(crate) fn parse_outbound(
     let handler = match settings.r#type.as_str() {
         "xray.proxy.freedom.Config" => {
             parse_freedom(settings.unpack()?, socket_strategy, stream, policy, geo)?
+        }
+        "xray.proxy.loopback.Config" => {
+            let config = settings.unpack::<loopback::Config>()?;
+            // Go only builds a sniffing request when enabled; disabled or
+            // absent sniffing leaves the zero request.
+            let sniffing = match config.sniffing {
+                Some(sniffing) if sniffing.enabled => Sniffing::build(sniffing, geo)?,
+                _ => Sniffing::default(),
+            };
+            OutboundHandler::Loopback {
+                inbound_tag: config.inbound_tag,
+                sniffing: Arc::new(sniffing),
+            }
         }
         "xray.proxy.wireguard.DeviceConfig" => {
             validate_wireguard_stream(&stream)?;

@@ -162,8 +162,9 @@ impl Runtime {
         self.instance.is_running()
     }
 
-    /// Dial a TCP target through exactly the named configured outbound,
-    /// bypassing routing rules. Requires a started runtime.
+    /// Dial a TCP target through the named outbound, bypassing initial routing.
+    /// A loopback outbound re-dispatches through routing rules.
+    /// Requires a started runtime.
     pub async fn dial_tcp_outbound(
         &self,
         outbound_tag: &str,
