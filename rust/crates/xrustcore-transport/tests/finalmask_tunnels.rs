@@ -150,16 +150,15 @@ async fn xicmp_raw_and_dgram_pktinfo() {
             // 127.0.0.1; the client only accepts its target, 127.0.0.2.
             for addr in ["127.0.0.2:4000", "[::1]:4000"] {
                 let addr = addr.parse().unwrap();
-                let client = raw::dial_udp(dial(
+                let ctx = dial(
                     false,
                     addr,
                     vec![TypedMessage::pack(&XicmpConfig {
                         dgram,
                         ..Default::default()
                     })],
-                ))
-                .await
-                .unwrap();
+                );
+                let client = raw::dial_udp(ctx.clone()).await.unwrap();
                 client.send(b"ping").await.unwrap();
                 let mut b = [0; 64];
                 let (n, peer) = server.recv_from(&mut b).await.unwrap();
@@ -169,8 +168,45 @@ async fn xicmp_raw_and_dgram_pktinfo() {
                 assert_eq!(src, addr);
                 assert_eq!(&b[..n], b"pong");
                 assert!(client.send(&[0; 4081]).await.is_err());
+                drop(client);
+                let chain = ctx.stream_config.finalmask.udp_chain().unwrap();
+                let packet = chain.dial_packet(&ctx, &[addr]).await.unwrap();
+                packet.send_to(b"ping", addr).await.unwrap();
+                let (_, peer) = server.recv_from(&mut b).await.unwrap();
+                server.send_to(b"reply", peer).await.unwrap();
+                let (n, src) = packet.recv_from(&mut b).await.unwrap();
+                assert_eq!(src, SocketAddr::new(addr.ip(), 0));
+                assert_eq!(&b[..n], b"reply");
             }
         }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn xdns_packet_client_reports_resolver_and_ignores_logical_write_target() {
+    timeout(LIMIT, async {
+        let server = raw::listen_udp(listen(false, vec![TypedMessage::pack(&xdns(16, None))]))
+            .await
+            .unwrap();
+        let resolver = server.local_addr().unwrap();
+        let logical = "192.0.2.3:1234".parse().unwrap();
+        let ctx = dial(
+            false,
+            logical,
+            vec![TypedMessage::pack(&xdns(16, Some(resolver)))],
+        );
+        let chain = ctx.stream_config.finalmask.udp_chain().unwrap();
+        assert!(!chain.routes_packets(&ctx));
+        let client = chain.dial_packet(&ctx, &[logical]).await.unwrap();
+        let mut buf = [0; 128];
+        client.send_to(b"ping", logical).await.unwrap();
+        let (n, peer) = server.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"ping");
+        server.send_to(b"pong", peer).await.unwrap();
+        assert_eq!(client.recv_from(&mut buf).await.unwrap(), (4, resolver));
+        assert_eq!(&buf[..4], b"pong");
     })
     .await
     .unwrap();

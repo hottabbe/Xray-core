@@ -205,7 +205,11 @@ impl Plan {
         }
     }
 
-    pub(super) async fn dial(&self, options: &DialOptions) -> Result<RealmDial, TransportError> {
+    pub(super) async fn dial(
+        &self,
+        options: &DialOptions,
+        connected: bool,
+    ) -> Result<RealmDial, TransportError> {
         let local = options
             .source_ip
             .filter(|ip| !ip.is_unspecified())
@@ -228,7 +232,9 @@ impl Plan {
             let peer = timeout(TIMEOUT, punch(&socket, &meta, &peers))
                 .await
                 .map_err(|_| TransportError::TimedOut(TIMEOUT))??;
-            socket.connect(peer).await?;
+            if connected {
+                socket.connect(peer).await?;
+            }
             Ok::<_, TransportError>((socket, peer, meta))
         }
         .await;

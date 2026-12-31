@@ -527,6 +527,178 @@ fn noise() -> TypedMessage {
 }
 
 #[tokio::test]
+async fn packet_client_adds_a_family_during_read_and_respects_source_binding() {
+    timeout(LIMIT, async {
+        let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b = UdpSocket::bind("[::1]:0").await.unwrap();
+        let v4 = a.local_addr().unwrap();
+        let v6 = b.local_addr().unwrap();
+        let mut ctx = dial(true, v4, vec![]);
+        let open = |ctx: &DialContext| ctx.stream_config.finalmask.udp_chain().unwrap();
+        let io = open(&ctx).dial_packet(&ctx, &[v4]).await.unwrap();
+        let mut buf = [0; 8];
+        let (received, ()) = tokio::join!(
+            biased;
+            io.recv_from(&mut buf),
+            async {
+                io.send_to(b"ping", v6).await.unwrap();
+                let (_, src) = b.recv_from(&mut [0; 4]).await.unwrap();
+                b.send_to(b"pong", src).await.unwrap();
+            }
+        );
+        assert_eq!(received.unwrap(), (4, v6));
+        assert_eq!(&buf[..4], b"pong");
+        ctx.source_ip = Some(v4.ip());
+        let bound = open(&ctx).dial_packet(&ctx, &[v6, v4]).await.unwrap();
+        assert_eq!(bound.local_addr().unwrap().ip(), v4.ip());
+        assert!(bound.prepare_peer(v6).is_err());
+        bound.send_to(b"ping", v4).await.unwrap();
+        assert_eq!(
+            a.recv_from(&mut buf).await.unwrap().1,
+            bound.local_addr().unwrap()
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn packet_client_uses_source_keyed_captures_noise_and_client_direction() {
+    timeout(LIMIT, async {
+        let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let first = a.local_addr().unwrap();
+        let second = b.local_addr().unwrap();
+        let custom = TypedMessage::pack(&UdpConfig {
+            client: vec![UdpItem {
+                expr: Some(pack_metadata("be16", "remote_port")),
+                save: "token".into(),
+                ..Default::default()
+            }],
+            server: vec![UdpItem {
+                var: "token".into(),
+                ..Default::default()
+            }],
+        });
+        let ctx = dial(
+            true,
+            first,
+            vec![custom, noise(), filter(true, [192, 0, 2, 0], 24)],
+        );
+        let chain = ctx.stream_config.finalmask.udp_chain().unwrap();
+        let io = chain.dial_packet(&ctx, &[first]).await.unwrap();
+        assert!(io.peer_addr().is_err());
+        let mut buf = [0; 64];
+        let mut client = None;
+        for (i, server) in [&a, &b, &a].into_iter().enumerate() {
+            let dst = server.local_addr().unwrap();
+            io.send_to(b"ping", dst).await.unwrap();
+            if i < 2 {
+                let (n, _) = server.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"noise");
+            }
+            let (n, src) = server.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..2], &dst.port().to_be_bytes());
+            assert_eq!(&buf[2..n], b"ping");
+            assert_eq!(*client.get_or_insert(src), src);
+        }
+        for server in [&b, &a] {
+            let dst = server.local_addr().unwrap();
+            let other = if dst == first { second } else { first };
+            for (addr, body) in [(other, b"wrong".as_slice()), (dst, b"ok")] {
+                server
+                    .send_to(
+                        &[&addr.port().to_be_bytes()[..], body].concat(),
+                        client.unwrap(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(io.recv_from(&mut buf).await.unwrap(), (2, dst));
+            assert_eq!(&buf[..2], b"ok");
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn packet_standalone_silent_candidate_does_not_block_another_peer() {
+    timeout(LIMIT, async {
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let live = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let first = silent.local_addr().unwrap();
+        let second = live.local_addr().unwrap();
+        let mask = TypedMessage::pack(&UdpStandaloneConfig {
+            client: vec![UdpItem { packet: b"hello".to_vec(), ..Default::default() }],
+            server: vec![UdpItem { packet: b"ready".to_vec(), ..Default::default() }],
+        });
+        let ctx = dial(true, first, vec![mask]);
+        let io = ctx.stream_config.finalmask.udp_chain().unwrap().dial_packet(&ctx, &[first]).await.unwrap();
+        let exchange = async {
+            let mut buf = [0; 32];
+            let (n, _) = silent.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"hello");
+            let responder = async {
+                let (n, from) = live.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"hello");
+                live.send_to(b"ready", from).await.unwrap();
+                for expected in [b"ping", b"more"] {
+                    let (n, _) = live.recv_from(&mut buf).await.unwrap();
+                    assert_eq!(&buf[..n], expected);
+                }
+            };
+            let sender = async {
+                io.send_to(b"ping", second).await.unwrap();
+                io.send_to(b"more", second).await.unwrap();
+            };
+            tokio::join!(sender, responder);
+            assert!(silent.try_recv_from(&mut buf).is_err());
+        };
+        tokio::select! {
+            result = io.send_to(b"never", first) => panic!("silent handshake completed: {result:?}"),
+            () = exchange => {}
+        }
+    }).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn packet_hop_overrides_writes_but_preserves_sources_on_both_local_ports() {
+    let dest = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = dest.local_addr().unwrap();
+    let alt = other.local_addr().unwrap();
+    let hop = TypedMessage::pack(&udphop::Config {
+        local: true,
+        remote: true,
+        remote_ports: vec![addr.port().into()],
+        interval_min: 5,
+        interval_max: 5,
+        ..Default::default()
+    });
+    let ctx = dial(true, alt, vec![hop]);
+    let chain = ctx.stream_config.finalmask.udp_chain().unwrap();
+    assert!(!chain.routes_packets(&ctx));
+    let io = chain.dial_packet(&ctx, &[alt]).await.unwrap();
+    timeout(Duration::from_secs(30), async {
+        let mut buf = [0; 16];
+        io.send_to(b"one", alt).await.unwrap();
+        let (_, old) = dest.recv_from(&mut buf).await.unwrap();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        io.send_to(b"two", alt).await.unwrap();
+        let (_, new) = dest.recv_from(&mut buf).await.unwrap();
+        assert_ne!(old, new);
+        for local in [old, new] {
+            other.send_to(b"reply", local).await.unwrap();
+            assert_eq!(io.recv_from(&mut buf).await.unwrap(), (5, alt));
+        }
+        assert!(other.try_recv_from(&mut buf).is_err());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn udp_echo_noise_custom_salamander_and_remote_hop() {
     timeout(LIMIT, async {
         let mut masks = vec![

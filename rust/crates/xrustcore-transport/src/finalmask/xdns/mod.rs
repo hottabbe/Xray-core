@@ -80,6 +80,7 @@ impl Plan {
         self,
         dest: &Destination,
         options: &BaseDialer,
+        packet: bool,
     ) -> Result<Tunnel, TransportError> {
         let mut id = [0; 8];
         fill_random(&mut id)?;
@@ -129,7 +130,7 @@ impl Plan {
             1..=self.uplink,
             move |rx, out| async move {
                 let _workers = workers;
-                client.run(rx, out, responses).await;
+                client.run(rx, out, responses, packet).await;
             },
         ))
     }
@@ -228,7 +229,13 @@ impl Client {
         Ok(())
     }
 
-    fn receive(&mut self, r: usize, data: &[u8], out: &mpsc::Sender<Packet>) -> Option<()> {
+    fn receive(
+        &mut self,
+        r: usize,
+        data: &[u8],
+        source: Option<SocketAddr>,
+        out: &mpsc::Sender<Packet>,
+    ) -> Option<()> {
         let msg = Message::parse(data).ok()?;
         let key = (r, msg.header.id);
         let pending = self.pending.get(&key)?;
@@ -243,7 +250,7 @@ impl Client {
         }
         let packets = self.domains[pending.domain].answers(msg)?;
         for packet in packets {
-            let _ = out.try_send((packet.into(), self.peer));
+            let _ = out.try_send((packet.into(), source.unwrap_or(self.peer)));
         }
         self.resolvers[r].sends = 0;
         Some(())
@@ -253,7 +260,8 @@ impl Client {
         mut self,
         mut rx: mpsc::Receiver<Packet>,
         out: mpsc::Sender<Packet>,
-        mut responses: mpsc::Receiver<(usize, Vec<u8>)>,
+        mut responses: mpsc::Receiver<resolver::Answer>,
+        packet: bool,
     ) {
         let mut delay = INITIAL;
         let mut poll_at = None;
@@ -264,8 +272,11 @@ impl Client {
                     data
                 }
                 response = responses.recv() => {
-                    let Some((index, bytes)) = response else { return };
-                    if self.receive(index, &bytes, &out).is_none() { continue; }
+                    let Some((index, bytes, source)) = response else { return };
+                    // Like Go resolver.Addr(), report the responder rather
+                    // than the configured tunnel endpoint in packet mode.
+                    let source = if packet { source } else { None };
+                    if self.receive(index, &bytes, source, &out).is_none() { continue; }
                     delay = INITIAL;
                     let first = poll_at.is_none();
                     poll_at = Some(Instant::now() + delay);

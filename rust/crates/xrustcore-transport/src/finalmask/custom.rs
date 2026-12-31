@@ -12,7 +12,7 @@ use std::{
 use bytes::Bytes;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::mpsc,
+    sync::oneshot,
     time::Instant,
 };
 
@@ -23,7 +23,7 @@ use super::{
         Expr, TcpConfig, TcpItem, UdpConfig, UdpItem, UdpStandaloneConfig, expr_arg::Value,
     },
     random_bytes, range,
-    udp::{Completion, Packet, PacketIo, Tunnel},
+    udp::{Completion, PacketIo, Tunnel},
 };
 
 const BAD: TransportError = InvalidMask("invalid custom header template");
@@ -586,71 +586,84 @@ impl Standalone {
         self,
         socket: Arc<PacketIo>,
         local: SocketAddr,
-        peer: SocketAddr,
+        peer: Option<SocketAddr>,
     ) -> Tunnel {
         Tunnel::spawn_proxy(local, peer, move |mut requests, inbox| async move {
-            let mut last_handshake: Option<Instant> = None;
+            struct Pending {
+                vars: Vars,
+                writes: Vec<(Bytes, oneshot::Sender<io::Result<()>>)>,
+            }
+            let mut pending = HashMap::<SocketAddr, Pending>::new();
+            let mut ready = HashMap::<SocketAddr, Instant>::new();
             let mut wire = vec![0; LIMIT];
-            // Drive reads even when no application read is active, so the
-            // first send can wait for its handshake response.
+            // A silent DNS candidate must not hold up the other peers or
+            // consume their responses. Only the matching source can release
+            // queued writes; the caller owns the handshake timeout.
             loop {
                 tokio::select! {
                     packet = socket.recv_from(&mut wire) => {
                         let Ok((n, from)) = packet else { break };
+                        if n == self.server.len && let Some(wait) = pending.get(&from) {
+                            let mut ctx = EvalContext {
+                                endpoints: socket.endpoints(from),
+                                vars: wait.vars.clone(),
+                            };
+                            if self.server.check(&wire[..n], &mut ctx).is_ok() {
+                                let wait = pending.remove(&from).unwrap();
+                                if ready.len() < 256 {
+                                    ready.insert(from, Instant::now());
+                                }
+                                for (data, done) in wait.writes {
+                                    if !done.is_closed() {
+                                        let _ = done.send(socket.send_to(&data, from).await.map(|_| ()));
+                                    }
+                                }
+                                continue;
+                            }
+                        }
                         if inbox.send((Bytes::copy_from_slice(&wire[..n]), from)).await.is_err() {
                             break;
                         }
                     }
                     request = requests.recv() => {
-                        let Some((payload, Completion::Report(mut done))) = request else { break };
-                        let send = async {
-                            if last_handshake.is_none_or(|t| t.elapsed() >= UDP_STATE_TTL) {
-                                self.exchange(&socket, peer, &inbox, &mut wire).await?;
-                                last_handshake = Some(Instant::now());
-                            }
-                            socket.send(&payload).await.map(|_| ())
+                        let Some(((payload, peer), Completion::Report(done))) = request else { break };
+                        if done.is_closed() {
+                            continue;
+                        }
+                        ready.retain(|_, t| t.elapsed() < UDP_STATE_TTL);
+                        if ready.contains_key(&peer) {
+                            let _ = done.send(socket.send_to(&payload, peer).await.map(|_| ()));
+                            continue;
+                        }
+                        pending.retain(|_, p| {
+                            p.writes.retain(|(_, done)| !done.is_closed());
+                            !p.writes.is_empty()
+                        });
+                        if pending.values().map(|p| p.writes.len()).sum::<usize>() >= 256 {
+                            let _ = done.send(Err(io::ErrorKind::WouldBlock.into()));
+                            continue;
+                        }
+                        if let Some(wait) = pending.get_mut(&peer) {
+                            wait.writes.push((payload, done));
+                            continue;
+                        }
+                        let mut ctx = EvalContext {
+                            endpoints: socket.endpoints(peer),
+                            ..Default::default()
                         };
-                        tokio::select! {
-                            biased;
-                            _ = done.closed() => {}
-                            result = send => { let _ = done.send(result); }
+                        let result = async {
+                            let bytes = self.client.generate(&mut ctx).map_err(io::Error::other)?;
+                            socket.send_to(&bytes, peer).await
+                        }.await;
+                        if let Err(error) = result {
+                            let _ = done.send(Err(error));
+                        } else {
+                            pending.insert(peer, Pending { vars: ctx.vars, writes: vec![(payload, done)] });
                         }
                     }
                 }
             }
         })
-    }
-
-    async fn exchange(
-        &self,
-        socket: &PacketIo,
-        peer: SocketAddr,
-        inbox: &mpsc::Sender<Packet>,
-        wire: &mut [u8],
-    ) -> io::Result<()> {
-        let mut ctx = EvalContext {
-            endpoints: socket.endpoints(peer),
-            ..Default::default()
-        };
-        socket
-            .send(&self.client.generate(&mut ctx).map_err(io::Error::other)?)
-            .await?;
-        loop {
-            let (n, from) = socket.recv_from(wire).await?;
-            if from == peer && n == self.server.len {
-                let mut candidate = EvalContext {
-                    endpoints: socket.endpoints(from),
-                    vars: ctx.vars.clone(),
-                };
-                if self.server.check(&wire[..n], &mut candidate).is_ok() {
-                    return Ok(());
-                }
-            }
-            inbox
-                .send((Bytes::copy_from_slice(&wire[..n]), from))
-                .await
-                .map_err(|_| io::ErrorKind::NotConnected)?;
-        }
     }
 }
 

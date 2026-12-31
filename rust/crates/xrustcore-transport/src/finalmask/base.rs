@@ -87,9 +87,9 @@ impl BaseDialer {
         .await?;
         // Drive each direction independently: cancelling a framed stream
         // read whenever a packet is written can lose a partial frame.
-        let tunnel = Tunnel::spawn_proxy(local, peer, move |mut rx, tx| async move {
+        let tunnel = Tunnel::spawn_proxy(local, Some(peer), move |mut rx, tx| async move {
             let upload = async {
-                while let Some((packet, completion)) = rx.recv().await {
+                while let Some(((packet, _), completion)) = rx.recv().await {
                     let result = link.send(&packet).await;
                     match completion {
                         Completion::Report(done) => {

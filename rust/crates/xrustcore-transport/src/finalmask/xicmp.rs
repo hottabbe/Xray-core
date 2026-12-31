@@ -113,7 +113,11 @@ impl Plan {
         })
     }
 
-    pub(super) fn dial(mut self, dest: &Destination) -> Result<Tunnel, TransportError> {
+    pub(super) fn dial(
+        mut self,
+        dest: &Destination,
+        packet: bool,
+    ) -> Result<Tunnel, TransportError> {
         if self.mtu > UDP_SIZE - 16 {
             return Err(InvalidMask("XICMP client MTU exceeds 4080"));
         }
@@ -125,7 +129,7 @@ impl Plan {
             });
         }
         let peer = SocketAddr::new(self.ips[0], dest.port.get());
-        let state = State::client(self.ips, self.dgram, peer)?;
+        let state = State::client(self.ips, self.dgram, (!packet).then_some(peer))?;
         open(state, Some(peer), self.dgram)
     }
 
@@ -167,7 +171,7 @@ impl From<IpAddr> for Path {
 enum State {
     Client {
         ips: Vec<IpAddr>,
-        peer: SocketAddr,
+        peer: Option<SocketAddr>,
         client: [u8; 8],
         echo: Echo,
         dgram: bool,
@@ -179,7 +183,7 @@ enum State {
 }
 
 impl State {
-    fn client(ips: Vec<IpAddr>, dgram: bool, peer: SocketAddr) -> io::Result<Self> {
+    fn client(ips: Vec<IpAddr>, dgram: bool, peer: Option<SocketAddr>) -> io::Result<Self> {
         let mut client = [0; 8];
         let mut echo_id = [0; 2];
         fill_random(&mut client)?;
@@ -244,7 +248,9 @@ impl State {
                 {
                     return None;
                 }
-                Some((data.to_vec().into(), *peer))
+                // ICMP has no UDP port. PacketConn reports the responding
+                // IP; connected users keep the stable logical endpoint.
+                Some((data.to_vec().into(), peer.unwrap_or(SocketAddr::new(ip, 0))))
             }
             Self::Server { allowed, routes } => {
                 if data.len() <= 8 || !allowed.is_empty() && !allowed.contains(&ip) {
@@ -369,7 +375,7 @@ mod tests {
             let peer = SocketAddr::new(ip, 1234);
             let mut client = State::Client {
                 ips: vec![ip],
-                peer,
+                peer: Some(peer),
                 client: [7; 8],
                 echo: Echo {
                     id: 42,
@@ -439,7 +445,7 @@ mod tests {
         let (responses, rx) = mpsc::channel(2);
         let mock = Mock(tx, tokio::sync::Mutex::new(rx));
         let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
-        let state = State::client(vec![peer.ip()], true, peer).unwrap();
+        let state = State::client(vec![peer.ip()], true, Some(peer)).unwrap();
         let sock = Tunnel::spawn(local(Some(peer)), Some(peer), 1..=4080, |q, out| {
             run(mock, state, q, out)
         });

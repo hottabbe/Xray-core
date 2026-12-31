@@ -240,13 +240,12 @@ async fn discovery_register_sse_punch_exchange_heartbeat_and_deregister() {
         .unwrap();
         ready.notified().await;
         let addr = server.local_addr().unwrap();
-        let client = raw::dial_udp(DialContext::new(
+        let ctx = DialContext::new(
             "udp:192.0.2.1:1234".parse().unwrap(),
             memory,
             CancellationToken::new(),
-        ))
-        .await
-        .unwrap();
+        );
+        let client = raw::dial_udp(ctx.clone()).await.unwrap();
         assert_eq!(client.peer_addr().unwrap(), addr);
         for data in [&b"test"[..], &vec![7; 1452]] {
             client.send(data).await.unwrap();
@@ -273,6 +272,16 @@ async fn discovery_register_sse_punch_exchange_heartbeat_and_deregister() {
             .unwrap();
         assert_eq!(&wire[..n], b"ready");
         assert_eq!(peer, addr);
+        let logical = "192.0.2.1:1234".parse().unwrap();
+        let chain = ctx.stream_config.finalmask.udp_chain().unwrap();
+        assert!(!chain.routes_packets(&ctx));
+        let packet = chain.dial_packet(&ctx, &[logical]).await.unwrap();
+        packet.send_to(b"packet", logical).await.unwrap();
+        let (n, src) = server.recv_from(&mut wire).await.unwrap();
+        assert_eq!(&wire[..n], b"packet");
+        server.send_to(b"answer", src).await.unwrap();
+        assert_eq!(packet.recv_from(&mut wire).await.unwrap(), (6, addr));
+        assert_eq!(&wire[..6], b"answer");
         heartbeat.notified().await;
         drop(server);
         service.await.unwrap();

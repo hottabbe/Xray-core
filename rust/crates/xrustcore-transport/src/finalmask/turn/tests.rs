@@ -84,27 +84,33 @@ async fn relay(socket: UdpSocket, events: mpsc::Sender<u16>) {
         &Md5::digest(b"user:test:pass"),
     );
     let mut buf = vec![0; 65536];
-    let peer = "192.0.2.1:9000".parse().unwrap();
+    let peer: SocketAddr = "192.0.2.1:9000".parse().unwrap();
+    let mut permissions = Vec::new();
+    let mut channels = Vec::new();
     loop {
         let (n, from) = socket.recv_from(&mut buf).await.unwrap();
         let packet = &buf[..n];
-        if packet.starts_with(&CHANNEL.to_be_bytes()) {
+        if packet[0] == 0x40 {
+            let id = u16::from_be_bytes([packet[0], packet[1]]);
+            assert!(channels.contains(&id));
             assert_eq!(n % 4, 0);
             socket.send_to(&[0x40, 0, 0xff, 0xff], from).await.unwrap();
-            socket.send_to(&[0x40, 1, 0, 1, 0], from).await.unwrap();
+            socket.send_to(&[0x40, 99, 0, 1, 0], from).await.unwrap();
             socket.send_to(packet, from).await.unwrap();
-            let _ = events.send(CHANNEL).await;
+            let _ = events.send(id).await;
             continue;
         }
         let m = Message::parse(packet).unwrap();
         if m.kind == SEND {
-            assert_eq!(m.address(XOR_PEER), Some(peer));
-            for addr in ["192.0.2.2:9000".parse().unwrap(), peer] {
+            let dest = m.address(XOR_PEER).unwrap();
+            assert!(permissions.contains(&dest));
+            let other = "192.0.2.1:9001".parse().unwrap();
+            for addr in (dest == peer).then_some(other).into_iter().chain([dest]) {
                 let mut data = Builder::new(DATA).unwrap();
                 data.address(XOR_PEER, addr).unwrap();
                 data.add(
                     PAYLOAD,
-                    if addr == peer {
+                    if addr == dest {
                         m.get(PAYLOAD).unwrap()
                     } else {
                         b"wrong"
@@ -159,9 +165,13 @@ async fn relay(socket: UdpSocket, events: mpsc::Sender<u16>) {
             CREATE_PERMISSION | CHANNEL_BIND => {
                 assert!(m.authenticated(&key));
                 assert_eq!(m.get(NONCE).unwrap(), b"456");
-                assert_eq!(m.address(XOR_PEER), Some(peer));
+                let target = m.address(XOR_PEER).unwrap();
                 if m.kind == CHANNEL_BIND {
-                    assert_eq!(m.get(CHANNEL_NUMBER).unwrap(), [0x40, 0, 0, 0]);
+                    assert!(permissions.contains(&target));
+                    let channel = m.get(CHANNEL_NUMBER).unwrap();
+                    channels.push(u16::from_be_bytes([channel[0], channel[1]]));
+                } else {
+                    permissions.push(target);
                 }
             }
             REFRESH => {
@@ -179,6 +189,51 @@ async fn relay(socket: UdpSocket, events: mpsc::Sender<u16>) {
             .unwrap();
         let _ = events.send(m.kind).await;
     }
+}
+
+#[tokio::test]
+async fn packet_allocation_reports_rebinding_and_routes_two_independent_channels() {
+    timeout(Duration::from_secs(5), async {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ctx = dial(config(server.local_addr().unwrap()));
+        let (tx, mut rx) = mpsc::channel(32);
+        let task = tokio::spawn(relay(server, tx));
+        let first = "192.0.2.1:9000".parse().unwrap();
+        let second = "192.0.2.1:9001".parse().unwrap();
+        let chain = ctx.stream_config.finalmask.udp_chain().unwrap();
+        let client = chain.dial_packet(&ctx, &[first]).await.unwrap();
+        assert_eq!(rx.recv().await, Some(ALLOCATE));
+        let mut buf = [0; 32];
+        for peer in [first, second] {
+            for i in 0..4 {
+                client.send_to(b"ping", peer).await.unwrap();
+                if i == 0 {
+                    assert_eq!(rx.recv().await, Some(CREATE_PERMISSION));
+                }
+                assert_eq!(rx.recv().await, Some(SEND));
+                if peer == first {
+                    // This source was never written to, but the relay's
+                    // permission for the first IP enables the new port.
+                    assert_eq!(client.recv_from(&mut buf).await.unwrap(), (5, second));
+                    assert_eq!(&buf[..5], b"wrong");
+                }
+                assert_eq!(client.recv_from(&mut buf).await.unwrap(), (4, peer));
+                assert_eq!(&buf[..4], b"ping");
+            }
+            assert_eq!(rx.recv().await, Some(CHANNEL_BIND));
+        }
+        for (addr, id) in [(second, CHANNEL + 1), (first, CHANNEL)] {
+            client.send_to(b"channel", addr).await.unwrap();
+            assert_eq!(rx.recv().await, Some(id));
+            assert_eq!(client.recv_from(&mut buf).await.unwrap(), (7, addr));
+            assert_eq!(&buf[..7], b"channel");
+        }
+        drop(client);
+        assert_eq!(rx.recv().await, Some(0));
+        task.await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

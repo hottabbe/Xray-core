@@ -30,6 +30,8 @@ use super::{
 };
 use crate::{DialContext, MemoryStreamConfig};
 
+mod packet;
+
 #[cfg(test)]
 mod tests;
 
@@ -129,6 +131,22 @@ impl Plan {
         })
     }
 
+    async fn allocate(
+        &self,
+        options: &BaseDialer,
+        peer: Option<SocketAddr>,
+    ) -> Result<(Control, SocketAddr), TransportError> {
+        let mut last = InvalidMask("no TURN servers");
+        for server in &self.config.servers {
+            match timeout(self.timeout, Control::open(server, options, self, peer)).await {
+                Ok(Ok(ok)) => return Ok(ok),
+                Ok(Err(err)) => last = err,
+                Err(_) => last = TransportError::TimedOut(self.timeout),
+            }
+        }
+        Err(last)
+    }
+
     pub(super) async fn dial(
         self,
         ctx: &DialContext,
@@ -147,45 +165,29 @@ impl Plan {
         let shared = entry
             .link
             .get_or_try_init(|| async {
-                let mut last = InvalidMask("no TURN servers");
-                for server in &self.config.servers {
-                    let result =
-                        timeout(self.timeout, Control::open(server, options, &self, peer)).await;
-                    let (control, local) = match result {
-                        Ok(Ok(ok)) => ok,
-                        Ok(Err(err)) => {
-                            last = err;
-                            continue;
-                        }
-                        Err(_) => {
-                            last = TransportError::TimedOut(self.timeout);
-                            continue;
-                        }
-                    };
-                    let shared = Arc::new(Link {
-                        socket: control.socket.clone(),
-                        local,
-                        peer,
-                        channel: AtomicBool::new(false),
-                        bind: !self.config.disable_channel_bind,
-                        sent: AtomicU32::new(0),
-                        wake: Notify::new(),
-                        subscribers: Mutex::new(Some(Vec::new())),
-                    });
-                    let guard = entry.clone();
-                    let link = shared.clone();
-                    let idle = self.idle;
-                    tokio::spawn(async move {
-                        control.run(&link, idle).await;
-                        link.subscribers
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .take();
-                        drop(guard);
-                    });
-                    return Ok(shared);
-                }
-                Err(last)
+                let (control, local) = self.allocate(options, Some(peer)).await?;
+                let shared = Arc::new(Link {
+                    socket: control.socket.clone(),
+                    local,
+                    peer,
+                    channel: AtomicBool::new(false),
+                    bind: !self.config.disable_channel_bind,
+                    sent: AtomicU32::new(0),
+                    wake: Notify::new(),
+                    subscribers: Mutex::new(Some(Vec::new())),
+                });
+                let guard = entry.clone();
+                let link = shared.clone();
+                let idle = self.idle;
+                tokio::spawn(async move {
+                    control.run(&link, idle).await;
+                    link.subscribers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    drop(guard);
+                });
+                Ok::<_, TransportError>(shared)
             })
             .await?;
         let (tx, inbox) = Inbox::new();
@@ -264,8 +266,13 @@ struct Link {
     subscribers: Mutex<Option<Vec<mpsc::Sender<Packet>>>>,
 }
 
-impl Link {
-    fn deliver(&self, packet: &[u8], channel: bool) {
+trait Delivery: Sync {
+    fn deliver(&self, packet: &[u8], binding: bool);
+}
+
+impl Delivery for Link {
+    fn deliver(&self, packet: &[u8], binding: bool) {
+        let channel = binding || self.channel.load(Ordering::Acquire);
         let data = if channel && packet.len() >= 4 && packet[..2] == CHANNEL.to_be_bytes() {
             let len = u16::from_be_bytes([packet[2], packet[3]]) as usize;
             packet.get(4..4 + len)
@@ -315,9 +322,14 @@ impl Conn {
         if data.len() > MAX_PACKET {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let wire = if self.link.channel.load(Ordering::Acquire) {
+        let channel = self.link.channel.load(Ordering::Acquire).then_some(CHANNEL);
+        Self::encode_for(data, self.link.peer, channel).map(Some)
+    }
+
+    fn encode_for(data: &[u8], peer: SocketAddr, channel: Option<u16>) -> io::Result<Vec<u8>> {
+        let wire = if let Some(channel) = channel {
             let mut wire = Vec::with_capacity(4 + data.len().next_multiple_of(4));
-            wire.extend(CHANNEL.to_be_bytes());
+            wire.extend(channel.to_be_bytes());
             wire.extend((data.len() as u16).to_be_bytes());
             wire.extend_from_slice(data);
             wire.resize(wire.len().next_multiple_of(4), 0);
@@ -325,10 +337,10 @@ impl Conn {
         } else {
             let mut b = Builder::new(SEND)?;
             b.add(PAYLOAD, data)?;
-            b.address(XOR_PEER, self.link.peer)?;
+            b.address(XOR_PEER, peer)?;
             b.finish(None, true)?
         };
-        Ok(Some(wire))
+        Ok(wire)
     }
 
     fn sent(&self, written: usize, expected: usize) -> io::Result<()> {
@@ -380,11 +392,27 @@ struct Auth {
 struct Control {
     socket: Arc<BaseUdp>,
     server: Server,
-    peer: SocketAddr,
+    peer: Option<SocketAddr>,
+    channel: u16,
+    allocated: bool,
     auth: Option<Auth>,
     timeout: Duration,
     lifetime: u32,
     buffer: Vec<u8>,
+}
+
+impl Drop for Control {
+    fn drop(&mut self) {
+        // Also release a dedicated PacketConn allocation on cancellation
+        // or rollback, including during an in-flight permission request.
+        if self.allocated
+            && let Ok(wire) = self
+                .request(REFRESH, 0)
+                .and_then(|b| b.finish(self.auth.as_ref().map(|a| &a.key), true))
+        {
+            let _ = self.socket.try_send(&wire, false);
+        }
+    }
 }
 
 impl Control {
@@ -392,7 +420,7 @@ impl Control {
         server: &Server,
         options: &BaseDialer,
         plan: &Plan,
-        peer: SocketAddr,
+        peer: Option<SocketAddr>,
     ) -> Result<(Self, SocketAddr), TransportError> {
         let socket = options
             .dial_udp(&parse_turn_server(&server.server)?)
@@ -401,6 +429,8 @@ impl Control {
             socket: Arc::new(socket),
             server: server.clone(),
             peer,
+            channel: CHANNEL,
+            allocated: false,
             auth: None,
             timeout: plan.timeout,
             lifetime: plan.lifetime,
@@ -410,7 +440,12 @@ impl Control {
             .call(ALLOCATE, None)
             .await?
             .ok_or(InvalidMask("missing TURN relay"))?;
-        control.call(CREATE_PERMISSION, None).await?;
+        control.allocated = true;
+        // PacketConn creates permissions on WriteTo. An unusable initial
+        // candidate must not prevent a later DNS fallback from working.
+        if peer.is_some() {
+            control.call(CREATE_PERMISSION, None).await?;
+        }
         Ok((control, relayed))
     }
 
@@ -425,9 +460,9 @@ impl Control {
             }
             CREATE_PERMISSION | CHANNEL_BIND => {
                 if method == CHANNEL_BIND {
-                    b.add(CHANNEL_NUMBER, &[0x40, 0, 0, 0])?;
+                    b.add(CHANNEL_NUMBER, &((self.channel as u32) << 16).to_be_bytes())?;
                 }
-                b.address(XOR_PEER, self.peer)?;
+                b.address(XOR_PEER, self.peer.ok_or(io::ErrorKind::InvalidInput)?)?;
             }
             _ => return Err(io::ErrorKind::InvalidInput.into()),
         }
@@ -467,7 +502,7 @@ impl Control {
     async fn call(
         &mut self,
         method: u16,
-        link: Option<&Link>,
+        link: Option<&dyn Delivery>,
     ) -> Result<Option<SocketAddr>, TransportError> {
         let deadline = Instant::now() + self.timeout;
         'retry: for _ in 0..3 {
@@ -490,10 +525,7 @@ impl Control {
                         m.id == id && (m.kind == method | SUCCESS || m.kind == method | ERROR)
                     }) else {
                         if let Some(link) = link {
-                            link.deliver(
-                                packet,
-                                method == CHANNEL_BIND || link.channel.load(Ordering::Acquire),
-                            );
+                            link.deliver(packet, method == CHANNEL_BIND);
                         }
                         continue;
                     };
@@ -540,12 +572,6 @@ impl Control {
                     release = None;
                 } else if now >= *release.get_or_insert(now + idle) {
                     subs.take();
-                    if let Ok(wire) = self
-                        .request(REFRESH, 0)
-                        .and_then(|b| b.finish(self.auth.as_ref().map(|a| &a.key), true))
-                    {
-                        let _ = self.socket.try_send(&wire, false);
-                    }
                     return;
                 }
             }

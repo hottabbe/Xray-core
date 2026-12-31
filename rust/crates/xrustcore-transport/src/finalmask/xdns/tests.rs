@@ -129,21 +129,21 @@ async fn reply_must_match_resolver_question_and_live_id() {
             .unwrap();
         let mut wrong = good.clone();
         wrong[0] ^= 1;
-        assert!(client.receive(0, &wrong, &out).is_none());
+        assert!(client.receive(0, &wrong, None, &out).is_none());
         wrong = good.clone();
         wrong[13] = if wrong[13] == b'a' { b'b' } else { b'a' };
-        assert!(client.receive(0, &wrong, &out).is_none());
-        assert!(client.receive(1, &good, &out).is_none());
+        assert!(client.receive(0, &wrong, None, &out).is_none());
+        assert!(client.receive(1, &good, None, &out).is_none());
         if late {
             time::advance(MAX_DELAY + Duration::from_secs(1)).await;
         } else {
-            assert!(client.receive(0, &good, &out).is_some());
+            assert!(client.receive(0, &good, None, &out).is_some());
             assert_eq!(
                 replies.try_recv().unwrap(),
                 (Bytes::from_static(b"down"), peer)
             );
         }
-        assert!(client.receive(0, &good, &out).is_none());
+        assert!(client.receive(0, &good, None, &out).is_none());
         assert!(replies.try_recv().is_err());
     }
 }
@@ -255,6 +255,7 @@ async fn doh_client(addr: SocketAddr, ca: Vec<u8>, protocol: &str) {
         .dial(
             &"udp:remote.invalid:53".parse().unwrap(),
             &BaseDialer::default(),
+            false,
         )
         .await
         .unwrap();

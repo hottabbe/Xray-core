@@ -10,6 +10,7 @@ mod fragment;
 pub(crate) mod header;
 mod hop;
 mod noise;
+mod packet;
 pub(crate) mod proxy;
 mod realm;
 mod salamander;

@@ -3,6 +3,7 @@
 
 use std::{
     io,
+    net::SocketAddr,
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -30,7 +31,8 @@ use crate::{
 
 const PROFILE: quic::Profile = quic::Profile::Xhttp { keep_alive: None };
 
-type Answers = mpsc::Sender<(usize, Vec<u8>)>;
+pub(super) type Answer = (usize, Vec<u8>, Option<SocketAddr>);
+type Answers = mpsc::Sender<Answer>;
 type Body = Full<Bytes>;
 
 fn endpoint(c: &XdnsResolver) -> Result<(Destination, Option<Uri>), TransportError> {
@@ -99,6 +101,7 @@ pub(super) async fn start(
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
     if dest.network == Network::Udp {
         let socket = options.dial_udp(&dest).await?;
+        let peer = socket.peer_addr()?;
         workers.spawn(async move {
             let mut buf = vec![0; super::super::UDP_READ_SIZE];
             loop {
@@ -108,7 +111,7 @@ pub(super) async fn start(
                         let _ = socket.send(&p).await;
                     }
                     packet = socket.recv(&mut buf) => match packet {
-                        Ok(n) if n <= UDP_SIZE => { let _ = incoming.try_send((index, buf[..n].to_vec())); }
+                        Ok(n) if n <= UDP_SIZE => { let _ = incoming.try_send((index, buf[..n].to_vec(), Some(peer))); }
                         Ok(_) => {}
                         Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {}
                         Err(_) => return,
@@ -164,7 +167,7 @@ struct Pool {
     index: usize,
 }
 
-struct Driver(JoinHandle<()>);
+struct Driver(JoinHandle<()>, Option<SocketAddr>);
 
 impl Drop for Driver {
     fn drop(&mut self) {
@@ -175,7 +178,7 @@ impl Drop for Driver {
 enum Conn {
     Tcp(BoxStream),
     H1(http1::SendRequest<Body>, Driver),
-    Shared(Mux),
+    Shared(Mux, Option<SocketAddr>),
 }
 
 #[derive(Clone)]
@@ -199,11 +202,12 @@ impl Pool {
         if let Some((mux, driver)) = &*shared
             && !driver.0.is_finished()
         {
-            return Ok(Conn::Shared(mux.clone()));
+            return Ok(Conn::Shared(mux.clone(), driver.1));
         }
         if self.h3 {
             let setup = quic::Setup::parse(&self.ctx.stream_config, PROFILE)?;
             let link = setup.connect_resolver(&self.ctx, &self.options).await?;
+            let peer = Some(link.conn.remote_address());
             let (mut driver, sender) = h3::client::builder()
                 .send_grease(false)
                 .max_field_section_size(16 * 1024)
@@ -212,13 +216,17 @@ impl Pool {
             let mux = Mux::H3(sender, link.rate);
             *shared = Some((
                 mux.clone(),
-                Driver(tokio::spawn(async move {
-                    driver.wait_idle().await;
-                })),
+                Driver(
+                    tokio::spawn(async move {
+                        driver.wait_idle().await;
+                    }),
+                    peer,
+                ),
             ));
-            return Ok(Conn::Shared(mux));
+            return Ok(Conn::Shared(mux, peer));
         }
         let stream = self.options.dial_tcp(&self.ctx.destination).await?;
+        let peer = super::super::ip_socket(stream.peer_addr().ok().flatten());
         let stream = tls::Client::prepare(&self.ctx)
             .await?
             .connect(stream)
@@ -230,20 +238,26 @@ impl Pool {
             let mux = Mux::H2(sender);
             *shared = Some((
                 mux.clone(),
-                Driver(tokio::spawn(async move {
-                    let _ = conn.await;
-                })),
+                Driver(
+                    tokio::spawn(async move {
+                        let _ = conn.await;
+                    }),
+                    peer,
+                ),
             ));
-            Ok(Conn::Shared(mux))
+            Ok(Conn::Shared(mux, peer))
         } else {
             let (sender, conn) = http1::handshake(TokioIo::new(stream))
                 .await
                 .map_err(io::Error::other)?;
             Ok(Conn::H1(
                 sender,
-                Driver(tokio::spawn(async move {
-                    let _ = conn.await;
-                })),
+                Driver(
+                    tokio::spawn(async move {
+                        let _ = conn.await;
+                    }),
+                    peer,
+                ),
             ))
         }
     }
@@ -286,7 +300,7 @@ impl Pool {
             .header(header::ACCEPT, "application/dns-message")
             .header(header::CONTENT_TYPE, "application/dns-message")
             .header(header::CONTENT_LENGTH, bytes.len());
-        if let Conn::Shared(Mux::H3(tx, rate)) = conn {
+        if let Conn::Shared(Mux::H3(tx, rate), _) = conn {
             let req = req
                 .version(http::Version::HTTP_3)
                 .body(())
@@ -320,7 +334,7 @@ impl Pool {
                 tx.ready().await?;
                 tx.send_request(req).await
             }
-            Conn::Shared(Mux::H2(tx)) => {
+            Conn::Shared(Mux::H2(tx), _) => {
                 tx.ready().await?;
                 tx.send_request(req).await
             }
@@ -374,7 +388,15 @@ impl Pool {
             }
             match timeout(MAX_DELAY, self.exchange(&mut conn, packet)).await {
                 Ok(Ok(reply)) => {
-                    let _ = self.incoming.try_send((self.index, reply));
+                    let peer = match &conn {
+                        Some(Conn::Tcp(socket)) => {
+                            super::super::ip_socket(socket.peer_addr().ok().flatten())
+                        }
+                        Some(Conn::H1(_, driver)) => driver.1,
+                        Some(Conn::Shared(_, peer)) => *peer,
+                        None => None,
+                    };
+                    let _ = self.incoming.try_send((self.index, reply, peer));
                 }
                 _ => conn = None,
             }

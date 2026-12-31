@@ -52,7 +52,7 @@ pub(super) struct Hop {
     min: u64,
     max: u64,
     remote: bool,
-    local: bool,
+    pub(super) local: bool,
 }
 
 impl Hop {
@@ -115,6 +115,25 @@ impl Hop {
         Ok(())
     }
 
+    pub(super) fn initial_addr(&self, mut addr: SocketAddr) -> io::Result<SocketAddr> {
+        let (ip, port) = self.choose()?;
+        if let Some(ip) = ip {
+            addr.set_ip(ip);
+        }
+        if let Some(port) = port {
+            addr.set_port(port);
+        }
+        Ok(addr)
+    }
+
+    pub(super) fn next(&self, addr: SocketAddr) -> io::Result<SocketAddr> {
+        if self.remote {
+            self.initial_addr(addr)
+        } else {
+            Ok(addr)
+        }
+    }
+
     pub(super) fn deadline(&self) -> Option<Instant> {
         (self.remote || self.local)
             .then(|| Instant::now() + Duration::from_secs(fastrand::u64(self.min..=self.max)))
@@ -128,6 +147,13 @@ impl Hop {
         next: &mut Option<Instant>,
     ) -> io::Result<()> {
         if next.is_some_and(|t| t <= Instant::now()) {
+            if let Socket::Packet(s) = socket {
+                *next = self.deadline();
+                if let Err(error) = s.rotate(self) {
+                    tracing::warn!(%error, "UDP hop failed; retaining previous socket");
+                }
+                return Ok(());
+            }
             let mut dest = match socket {
                 Socket::Fixed(s) => endpoint(s.peer_addr()?)?,
                 Socket::Rotating(pair, _) => match pair.borrow().0.as_ref() {
@@ -162,7 +188,7 @@ impl Hop {
     }
 }
 
-fn endpoint(peer: SocketAddr) -> io::Result<Destination> {
+pub(super) fn endpoint(peer: SocketAddr) -> io::Result<Destination> {
     Destination::new(Network::Udp, peer.ip().into(), Port::new(peer.port()))
         .map_err(io::Error::other)
 }
@@ -173,6 +199,8 @@ type Pair = (Arc<BaseUdp>, Option<Arc<BaseUdp>>);
 
 pub(super) enum Socket {
     Fixed(UdpSocket),
+    Packet(Box<super::packet::Direct>),
+    Punched(UdpSocket, SocketAddr),
     Rotating(watch::Sender<Pair>, Box<BaseDialer>),
     Turn(super::turn::Conn),
     Realm(super::realm::Listener),
@@ -198,7 +226,8 @@ impl Socket {
 
     pub(super) fn local_addr(&self) -> io::Result<SocketAddr> {
         match self {
-            Self::Fixed(s) => s.local_addr(),
+            Self::Fixed(s) | Self::Punched(s, _) => s.local_addr(),
+            Self::Packet(s) => s.local_addr(None),
             Self::Rotating(pair, _) => pair.borrow().0.local_addr(),
             Self::Turn(c) => Ok(c.local_addr()),
             Self::Realm(c) => c.socket.local_addr(),
@@ -212,7 +241,9 @@ impl Socket {
         match self {
             Self::Fixed(s) => Ok(s),
             Self::Realm(c) => Ok(&c.socket),
-            Self::Rotating(..)
+            Self::Packet(_)
+            | Self::Punched(..)
+            | Self::Rotating(..)
             | Self::Tunnel(_)
             | Self::Turn(_)
             | Self::StandaloneClient(..)
@@ -224,6 +255,9 @@ impl Socket {
         match (self, peer) {
             (Self::Fixed(s), Some(addr)) => s.send_to(data, addr).await,
             (Self::Fixed(s), None) => s.send(data).await,
+            (Self::Packet(s), Some(addr)) => s.write(data, addr).await,
+            (Self::Packet(_), None) => Err(io::ErrorKind::NotConnected.into()),
+            (Self::Punched(s, addr), _) => s.send_to(data, addr).await,
             (Self::Realm(c), Some(addr)) => c.socket.send_to(data, addr).await,
             (Self::Realm(_), None) => Err(io::ErrorKind::NotConnected.into()),
             (Self::Tunnel(c) | Self::StandaloneClient(_, c), _) => c.send(data, peer).await,
@@ -239,7 +273,8 @@ impl Socket {
 
     pub(super) async fn recv_from(&self, data: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         let mut sockets = match self {
-            Self::Fixed(s) => return s.recv_from(data).await,
+            Self::Fixed(s) | Self::Punched(s, _) => return s.recv_from(data).await,
+            Self::Packet(s) => return s.read(data).await,
             Self::Turn(c) => return std::future::poll_fn(|cx| c.inbox.poll_recv(cx, data)).await,
             Self::Realm(c) => return std::future::poll_fn(|cx| c.inbox.poll_recv(cx, data)).await,
             Self::Tunnel(c) | Self::StandaloneClient(_, c) => {

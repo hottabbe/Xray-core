@@ -465,8 +465,8 @@ impl UdpChain {
         }
         if let Some(plan) = self.tunnel.take() {
             let conn = match plan {
-                TunnelPlan::Dns(plan) => plan.dial(&dest, &options).await?,
-                TunnelPlan::Icmp(plan) => plan.dial(&dest)?,
+                TunnelPlan::Dns(plan) => plan.dial(&dest, &options, false).await?,
+                TunnelPlan::Icmp(plan) => plan.dial(&dest, false)?,
             };
             let peer = conn.peer;
             return self.attach(Socket::Tunnel(conn), peer);
@@ -477,7 +477,7 @@ impl UdpChain {
                 // from the same local port. A connected link cannot do that.
                 return Err(UnsupportedSetting("REALM requires direct UDP access"));
             }
-            let dial = plan.dial(options.socket_options()).await?;
+            let dial = plan.dial(options.socket_options(), true).await?;
             self.stages.push(Stage::Punch(dial.meta));
             let mut io = self.attach(Socket::Fixed(dial.socket), Some(dial.peer))?;
             io._port_map = dial.port_map;
@@ -503,6 +503,93 @@ impl UdpChain {
             return self.attach(Socket::Turn(conn), Some(peer));
         }
         self.dial_base(&dest, options).await
+    }
+
+    /// Can WriteTo select the physical destination? Like Go, UDPHop (even
+    /// local-only), REALM, XDNS, XICMP and a connected dialerProxy choose
+    /// their own path. Don't fan one handshake out repeatedly down that path.
+    pub fn routes_packets(&self, ctx: &DialContext) -> bool {
+        self.turn.is_some()
+            || (ctx.proxy_tag().is_none()
+                && self.hop.is_none()
+                && self.realm.is_none()
+                && self.tunnel.is_none())
+    }
+
+    /// Open a client PacketConn, using the first usable resolved candidate
+    /// for the initial bind or mask-owned dial. Unlike `dial`, there is no
+    /// connected peer: use `send_to`, and authenticate `recv_from` sources
+    /// before trusting them. The caller owns resolution and the dial budget.
+    ///
+    /// - Direct UDP shares a binding per family and interface policy. A
+    ///   concrete source address restricts the local family, not the peer.
+    /// - TURN shares one allocation; sources are XOR-PEER-ADDRESS or the
+    ///   channel's peer (not the initial peer returned by Go's turn.conn).
+    /// - UDPHop and REALM override writes with the current hop or punched
+    ///   peer, but reads expose the actual source. XDNS and XICMP similarly
+    ///   choose their own path and report resolver or echo addresses.
+    /// - A tagged UDP link without TURN has only its dialled destination.
+    ///   REALM cannot punch through such a link and rejects it.
+    ///
+    /// Stateful stages see the logical WriteTo address and the source of
+    /// each ReadFrom. A custom reply that depends on captures from another
+    /// address cannot validate after a move, just as in Go.
+    pub async fn dial_packet(
+        mut self,
+        ctx: &DialContext,
+        candidates: &[SocketAddr],
+    ) -> Result<PacketIo, TransportError> {
+        if ctx.destination.network != Network::Udp {
+            return Err(TransportError::UnsupportedNetwork(ctx.destination.network));
+        }
+        let options = BaseDialer::new(ctx)?;
+        let &first = candidates.first().ok_or(InvalidMask("missing UDP peer"))?;
+        let mut dest = super::hop::endpoint(first)?;
+        let mut port_map = None;
+        let socket = if let Some(plan) = self.tunnel.take() {
+            Socket::Tunnel(match plan {
+                TunnelPlan::Dns(plan) => plan.dial(&dest, &options, true).await?,
+                TunnelPlan::Icmp(plan) => plan.dial(&dest, true)?,
+            })
+        } else if let Some(plan) = self.realm.take() {
+            if ctx.proxy_tag().is_some() {
+                return Err(UnsupportedSetting("REALM requires direct UDP access"));
+            }
+            let dial = plan.dial(options.socket_options(), false).await?;
+            self.stages.push(Stage::Punch(dial.meta));
+            port_map = dial.port_map;
+            Socket::Punched(dial.socket, dial.peer)
+        } else if let Some(plan) = self.turn.take() {
+            Socket::Tunnel(plan.dial_packet(&options).await?)
+        } else if ctx.proxy_tag().is_some() {
+            if let Some(hop) = &self.hop {
+                hop.initial(&mut dest)?;
+            }
+            Socket::client(options.dial_udp(&dest).await?, self.hop.as_ref(), options)
+        } else {
+            let bind = |addr| {
+                let peer = match &self.hop {
+                    Some(hop) => hop.initial_addr(addr)?,
+                    None => addr,
+                };
+                super::packet::Direct::new(
+                    options.socket_options().clone(),
+                    peer,
+                    self.hop.is_some(),
+                )
+            };
+            let mut socket = bind(first);
+            for &candidate in &candidates[1..] {
+                if socket.is_ok() {
+                    break;
+                }
+                socket = bind(candidate);
+            }
+            Socket::Packet(Box::new(socket?))
+        };
+        let mut io = self.attach_as(socket, None, true)?;
+        io._port_map = port_map;
+        Ok(io)
     }
 
     pub(crate) async fn dial_base(
@@ -569,15 +656,20 @@ impl UdpChain {
         self.attach(Socket::Fixed(socket), None)
     }
 
-    fn attach(
+    fn attach(self, socket: Socket, peer: Option<SocketAddr>) -> Result<PacketIo, TransportError> {
+        self.attach_as(socket, peer, peer.is_some())
+    }
+
+    fn attach_as(
         mut self,
         socket: Socket,
         peer: Option<SocketAddr>,
+        client: bool,
     ) -> Result<PacketIo, TransportError> {
         let standalone = self.standalone.take();
-        let io = self.attach_stages(socket, peer);
+        let io = self.attach_stages(socket, peer, client);
         if let Some((plan, outer)) = standalone {
-            let socket = if let Some(peer) = peer {
+            let socket = if client {
                 let local = io.local_addr()?;
                 let io = Arc::new(io);
                 let client = plan.client(Arc::clone(&io), local, peer);
@@ -585,17 +677,18 @@ impl UdpChain {
             } else {
                 Socket::StandaloneServer(Box::new(io), plan)
             };
-            Ok(outer.attach_stages(socket, peer))
+            Ok(outer.attach_stages(socket, peer, client))
         } else {
             Ok(io)
         }
     }
 
-    fn attach_stages(self, socket: Socket, peer: Option<SocketAddr>) -> PacketIo {
+    fn attach_stages(self, socket: Socket, peer: Option<SocketAddr>, client: bool) -> PacketIo {
         let next = self.hop.as_ref().and_then(Hop::deadline);
         PacketIo {
             socket,
             peer,
+            client,
             masks: self,
             write: Mutex::new(next),
             scratch: Mutex::new(Vec::new()),
@@ -608,6 +701,9 @@ impl UdpChain {
 /// malformed packets. Noise is ordinary wire data, not a receive-side filter.
 pub struct PacketIo {
     socket: Socket,
+    // Both listeners and PacketConn clients lack a fixed peer. Direction
+    // still determines custom templates and server-only filtering.
+    client: bool,
     peer: Option<SocketAddr>,
     masks: UdpChain,
     write: Mutex<Option<Instant>>,
@@ -626,7 +722,7 @@ pub(super) enum Completion {
 
 enum Outbox {
     Tunnel(mpsc::Sender<Packet>),
-    Proxy(mpsc::Sender<(Bytes, Completion)>),
+    Proxy(mpsc::Sender<(Packet, Completion)>),
 }
 
 /// DNS resolvers, proxy links and ICMP echo have no single writable UDP fd. Use a
@@ -660,12 +756,12 @@ impl Tunnel {
         Self::spawn_with(local, peer, sizes, Outbox::Tunnel, run)
     }
 
-    pub(super) fn spawn_proxy<F, Fut>(local: SocketAddr, peer: SocketAddr, run: F) -> Self
+    pub(super) fn spawn_proxy<F, Fut>(local: SocketAddr, peer: Option<SocketAddr>, run: F) -> Self
     where
-        F: FnOnce(mpsc::Receiver<(Bytes, Completion)>, mpsc::Sender<Packet>) -> Fut,
+        F: FnOnce(mpsc::Receiver<(Packet, Completion)>, mpsc::Sender<Packet>) -> Fut,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        Self::spawn_with(local, Some(peer), 0..=u16::MAX as usize, Outbox::Proxy, run)
+        Self::spawn_with(local, peer, 0..=u16::MAX as usize, Outbox::Proxy, run)
     }
 
     fn spawn_with<T, Fut>(
@@ -710,7 +806,7 @@ impl Tunnel {
                 // Await the actual write, including through nested tagged links.
                 // FinalMask decides which errors to ignore and when to start a delay.
                 let (done, result) = oneshot::channel();
-                tx.send((packet.0, Completion::Report(done)))
+                tx.send((packet, Completion::Report(done)))
                     .await
                     .map_err(|_| io::ErrorKind::NotConnected)?;
                 result.await.map_err(|_| io::ErrorKind::NotConnected)??;
@@ -738,7 +834,7 @@ impl Tunnel {
         match &self.tx {
             Outbox::Tunnel(tx) => tx.try_send(packet).map_err(kind)?,
             Outbox::Proxy(tx) => tx
-                .try_send((packet.0, Completion::Queued { noise }))
+                .try_send((packet, Completion::Queued { noise }))
                 .map_err(kind)?,
         }
         Ok(data.len())
@@ -839,12 +935,17 @@ impl PacketIo {
                 }
             },
         );
-        Ok(UdpChain::default().attach_stages(Socket::Tunnel(carrier), Some(peer)))
+        Ok(UdpChain::default().attach_stages(Socket::Tunnel(carrier), Some(peer), true))
     }
 
     pub(super) fn endpoints(&self, remote: SocketAddr) -> Endpoints {
+        let local = match &self.socket {
+            Socket::Packet(s) => s.local_addr(Some(remote)).ok(),
+            Socket::StandaloneClient(io, _) => io.endpoints(remote).local,
+            _ => self.local_addr().ok(),
+        };
         Endpoints {
-            local: self.local_addr().ok(),
+            local,
             remote: Some(remote),
         }
     }
@@ -874,13 +975,9 @@ impl PacketIo {
 
     // Quinn polls synchronously. into_quic wraps rotating sockets first.
     pub(crate) fn try_send(&self, peer: SocketAddr, mut data: Vec<u8>) -> io::Result<()> {
-        let extra = self.masks.encode(
-            self.peer.is_some(),
-            peer,
-            || self.endpoints(peer),
-            &mut data,
-            None,
-        )?;
+        let extra =
+            self.masks
+                .encode(self.client, peer, || self.endpoints(peer), &mut data, None)?;
         let write = |bytes: &[u8], noise| -> io::Result<()> {
             let sent = match &self.socket {
                 Socket::Turn(c) => c.try_send(bytes, noise)?,
@@ -920,9 +1017,9 @@ impl PacketIo {
                     (out.filled().len(), addr)
                 }
             };
-            if let Some(n) =
-                self.masks
-                    .decode(self.peer.is_some(), addr, || self.endpoints(addr), buf, n)
+            if let Some(n) = self
+                .masks
+                .decode(self.client, addr, || self.endpoints(addr), buf, n)
             {
                 return Poll::Ready(Ok((n, addr)));
             }
@@ -931,6 +1028,11 @@ impl PacketIo {
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
+    }
+
+    /// The first send to an endpoint may block awaiting its custom response.
+    pub fn requires_handshake(&self) -> bool {
+        matches!(self.socket, Socket::StandaloneClient(..))
     }
 
     /// Logical peer of a dialled socket (stable across remote hops).
@@ -942,10 +1044,24 @@ impl PacketIo {
         self.send_to(data, self.peer_addr()?).await
     }
 
-    pub async fn send_to(&self, data: &[u8], peer: SocketAddr) -> io::Result<usize> {
-        if self.peer.is_some_and(|addr| addr != peer) || data.len() > u16::MAX as usize {
+    /// Ensure a usable local binding for a new destination. Also called by
+    /// `send_to`; DNS users may preflight a list and discard unusable families.
+    pub fn prepare_peer(&self, peer: SocketAddr) -> io::Result<()> {
+        if self.peer.is_some_and(|addr| addr != peer) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        match &self.socket {
+            Socket::Packet(s) => s.prepare(peer),
+            Socket::StandaloneClient(io, _) => io.prepare_peer(peer),
+            _ => Ok(()),
+        }
+    }
+
+    pub async fn send_to(&self, data: &[u8], peer: SocketAddr) -> io::Result<usize> {
+        if data.len() > u16::MAX as usize {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.prepare_peer(peer)?;
         if self.masks.is_empty() {
             self.write_packet(data, peer).await?;
         } else {
@@ -973,13 +1089,9 @@ impl PacketIo {
                 }
             }
         }
-        let extra = self.masks.encode(
-            self.peer.is_some(),
-            peer,
-            || self.endpoints(peer),
-            data,
-            burst,
-        )?;
+        let extra = self
+            .masks
+            .encode(self.client, peer, || self.endpoints(peer), data, burst)?;
         for frame in extra {
             let result = self.write_packet(&frame.data, peer).await;
             if !frame.noise {
@@ -1044,9 +1156,26 @@ impl PacketIo {
 
     async fn receive(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         loop {
-            let (n, peer) = self.socket.recv_from(buf).await?;
+            // WireGuard keeps a reader running even during long write-idle
+            // periods. Rotate (and retire the previous port) on the timer
+            // too, without cancelling a partially read proxy stream.
+            let (n, peer) = if let Some(hop) = &self.masks.hop
+                && self.peer.is_none()
+                && let Some(at) = self.write.try_lock().ok().and_then(|guard| *guard)
+            {
+                tokio::select! {
+                    result = self.socket.recv_from(buf) => result?,
+                    _ = tokio::time::sleep_until(at) => {
+                        let mut next = self.write.lock().await;
+                        hop.update(&self.socket, &mut next).await?;
+                        continue;
+                    }
+                }
+            } else {
+                self.socket.recv_from(buf).await?
+            };
             if let Some(n) = self.masks.decode(
-                self.peer.is_some(),
+                self.client,
                 self.peer.unwrap_or(peer),
                 || self.endpoints(peer),
                 buf,

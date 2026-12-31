@@ -409,7 +409,7 @@ impl DialOptions {
         self.socket
             .validate(Network::Udp, false, true)
             .map_err(io::Error::other)?;
-        bind_udp(peer, &self.socket, self.source_ip)
+        bind_udp(peer, &self.socket, self.source_ip, true)
     }
 
     async fn addresses(
@@ -516,7 +516,7 @@ async fn connect_udp_owned(
     socket_options: SocketOptions,
     source_ip: Option<IpAddr>,
 ) -> io::Result<UdpSocket> {
-    let socket = bind_udp(peer, &socket_options, source_ip)?;
+    let socket = bind_udp(peer, &socket_options, source_ip, false)?;
     socket.connect(peer).await?;
     Ok(socket)
 }
@@ -525,6 +525,7 @@ fn bind_udp(
     peer: SocketAddr,
     socket_options: &SocketOptions,
     source_ip: Option<IpAddr>,
+    separate_families: bool,
 ) -> io::Result<UdpSocket> {
     socket_options
         .validate_custom_family(Network::Udp, peer.is_ipv6())
@@ -534,6 +535,11 @@ fn bind_udp(
         SocketAddr::V6(_) => SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0),
     });
     let socket = Socket::new(Domain::for_address(peer), Type::DGRAM, Some(Protocol::UDP))?;
+    if separate_families && peer.is_ipv6() {
+        // A mapped IPv4 source must not bypass the IPv4 source/interface
+        // binding or appear under a second key in a packet mask.
+        socket.set_only_v6(true)?;
+    }
     socket.set_nonblocking(true)?;
     #[cfg(unix)]
     crate::controller::check_dialer(socket.as_raw_fd(), Network::Udp, peer)?;
