@@ -110,7 +110,8 @@ impl Server {
         quic: quic::Connected,
         deadline: Instant,
     ) -> Result<(), TransportError> {
-        let (link, h3) = timeout_at(deadline, async {
+        let cover_started = tokio::sync::Notify::new();
+        let authenticate = async {
             let mut link = Link::new(quic, None);
             let (transport, mut stops) = http3::observe(link.quic.conn.clone());
             let mut http = h3::server::builder()
@@ -119,11 +120,20 @@ impl Server {
                 .send_grease(false)
                 .build(transport)
                 .await?;
-            link.identity = self.authenticate(&link, &mut http, &mut stops).await?;
+            link.identity = self
+                .authenticate(&link, &mut http, &mut stops, &cover_started)
+                .await?;
             Ok::<_, TransportError>((Arc::new(link), http))
-        })
-        .await
-        .map_err(|_| TransportError::TimedOut(self.budget))??;
+        };
+        tokio::pin!(authenticate);
+        // Once an HTTP request is being served, the handshake budget must
+        // not cut off a large download or an origin awaiting response headers.
+        // QUIC idle timeout, STOP_SENDING and listener shutdown still apply.
+        let (link, h3) = tokio::select! {
+            result = timeout_at(deadline, &mut authenticate) =>
+                result.map_err(|_| TransportError::TimedOut(self.budget))??,
+            () = cover_started.notified() => authenticate.await?,
+        };
 
         // Keep H3 control streams alive but hand subsequent bidirectional
         // streams to QUIC directly; 0x401 is not an HTTP/3 HEADERS frame.
@@ -171,6 +181,7 @@ impl Server {
         link: &Link,
         http: &mut Http3,
         stops: &mut mpsc::Receiver<http3::Stopped>,
+        cover_started: &tokio::sync::Notify,
     ) -> Result<Option<HysteriaIdentity>, TransportError> {
         let mut pending = FuturesUnordered::new();
         loop {
@@ -205,6 +216,9 @@ impl Server {
                             Ok::<_, TransportError>(Some((req, identity)))
                         } else {
                             if let Ok(_permit) = self.covers.try_acquire() {
+                                if matches!(self.settings.masq, Masquerade::Files { .. } | Masquerade::Proxy(_)) {
+                                    cover_started.notify_one();
+                                }
                                 self.settings.masq.serve(req, stream, link.quic.conn.remote_address().ip()).await?;
                             }
                             Ok(None)

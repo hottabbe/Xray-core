@@ -1306,6 +1306,267 @@ async fn file_masquerade_stays_beneath_root() {
     .unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn file_masquerade_directories_redirects_and_sniffing() {
+    timeout(LIMIT, async {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("a b/sub")).unwrap();
+        std::fs::write(root.join("a b/Z:'?&#\"<>"), "test").unwrap();
+        std::fs::write(root.join("a b/ä #"), "test").unwrap();
+        std::fs::write(root.join("index.html"), "welcome").unwrap();
+        std::fs::write(root.join("magic"), b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(root.join("markup"), b" \t<hTmL>").unwrap();
+        let (server, client) = pair(Config {
+            masq_type: "file".into(),
+            masq_file: root.to_str().unwrap().into(),
+            ..settings("secret")
+        });
+        let listener = TransportRegistry::new().listen(bind(server)).await.unwrap();
+        let addr = ip(listener.local_addr());
+        let get = |path: &str| {
+            Request::get(format!("https://example.test{path}"))
+                .body(Bytes::new())
+                .unwrap()
+        };
+        for (path, location) in [
+            ("/index.html?x=1", "./?x=1"),
+            ("/absent/index%2Ehtml", "./"),
+            ("/a%20b?x=%2F", "a b/?x=%2F"),
+            ("/magic/", "../magic"),
+        ] {
+            let r = h3(addr, &client, get(path)).await;
+            assert_eq!(r.status(), 301);
+            assert_eq!(r.headers()["location"], location);
+            assert_eq!(r.headers()["content-length"], "0");
+            assert!(r.body().is_empty());
+        }
+        for path in ["/missing", "/%00", "/a%20b%2findex.html", "/invalid%zz"] {
+            let r = h3(addr, &client, get(path)).await;
+            assert_eq!(r.status(), 404);
+            assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+            assert_eq!(r.body(), b"404 page not found\n");
+        }
+        for (path, kind) in [
+            ("/", "text/html; charset=utf-8"),
+            ("/../a%20b//../magic", "image/png"),
+            ("/markup", "text/html; charset=utf-8"),
+        ] {
+            let r = h3(addr, &client, get(path)).await;
+            assert_eq!(r.status(), 200);
+            assert_eq!(r.headers()["content-type"], kind);
+        }
+        let r = h3(addr, &client, get("/a%20b/")).await;
+        assert_eq!(r.status(), 200);
+        assert_eq!(
+            r.body(),
+            concat!(
+                "<!doctype html>\n<meta name=\"viewport\" content=\"width=device-width\">\n<pre>\n",
+                "<a href=\"./Z:%27%3F&%23%22%3C%3E\">Z:&#39;?&amp;#&#34;&lt;&gt;</a>\n",
+                "<a href=\"sub/\">sub/</a>\n",
+                "<a href=\"%C3%A4%20%23\">ä #</a>\n</pre>\n"
+            )
+            .as_bytes()
+        );
+        let mut req = get("/a%20b/");
+        req.headers_mut()
+            .insert("if-modified-since", r.headers()["last-modified"].clone());
+        let r = h3(addr, &client, req).await;
+        assert_eq!(r.status(), 304);
+        assert!(!r.headers().contains_key("last-modified"));
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_masquerade_cancellation_and_truncation_are_stream_local() {
+    timeout(LIMIT, async {
+        let dir = tempfile::tempdir().unwrap();
+        let file = std::fs::File::create(dir.path().join("sparse")).unwrap();
+        file.set_len(64 << 20).unwrap();
+        let (server, client) = pair(Config {
+            masq_type: "file".into(),
+            masq_file: dir.path().to_str().unwrap().into(),
+            ..settings("secret")
+        });
+        let listener = TransportRegistry::new().listen(bind(server)).await.unwrap();
+        let (_endpoint, conn) = quic(ip(listener.local_addr()), &client).await;
+        let (_driver, mut sender) = h3::client::new(h3_quinn::Connection::new(conn))
+            .await
+            .unwrap();
+        for cancel in [true, false] {
+            let request = Request::get("https://example.test/sparse")
+                .body(())
+                .unwrap();
+            let mut stream = sender.send_request(request).await.unwrap();
+            stream.finish().await.unwrap();
+            let r = stream.recv_response().await.unwrap();
+            assert_eq!(r.headers()["content-length"], "67108864");
+            assert!(stream.recv_data().await.unwrap().is_some());
+            if cancel {
+                stream.stop_sending(Code::H3_REQUEST_CANCELLED);
+            } else {
+                file.set_len(0).unwrap();
+                loop {
+                    match stream.recv_data().await {
+                        Ok(Some(_)) => (),
+                        Err(_) => break,
+                        Ok(None) => panic!("short file completed without a reset"),
+                    }
+                }
+            }
+        }
+        let request = Request::get("https://example.test/sparse")
+            .header("range", "bytes=1-")
+            .body(())
+            .unwrap();
+        let mut stream = sender.send_request(request).await.unwrap();
+        stream.finish().await.unwrap();
+        let response = stream.recv_response().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["content-length"], "0");
+        assert!(stream.recv_data().await.unwrap().is_none());
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_masquerade_serve_content_ranges_and_conditions() {
+    timeout(LIMIT, async {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("test.txt"), "0123456789").unwrap();
+        let big = vec![b'x'; 5 * 1024 * 1024 + 1];
+        std::fs::write(dir.path().join("big"), &big).unwrap();
+        let (server, client) = pair(Config {
+            masq_type: "file".into(),
+            masq_file: dir.path().to_str().unwrap().into(),
+            ..settings("secret")
+        });
+        let listener = TransportRegistry::new().listen(bind(server)).await.unwrap();
+        let addr = ip(listener.local_addr());
+        let r = h3(
+            addr,
+            &client,
+            Request::get("https://example.test/big")
+                .body(Bytes::new())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers()["content-length"], big.len().to_string());
+        assert_eq!(r.body(), &big);
+        let request = |method: &str, headers: &[(&str, &str)]| {
+            let mut req = Request::builder()
+                .method(method)
+                .uri("https://example.test/test.txt");
+            for &(name, value) in headers {
+                req = req.header(name, value);
+            }
+            h3(addr, &client, req.body(Bytes::new()).unwrap())
+        };
+        let r = request("HEAD", &[]).await;
+        assert_eq!(r.headers()["content-length"], "10");
+        assert!(r.body().is_empty());
+        let modified = r.headers()["last-modified"].to_str().unwrap();
+        let old = "Sun, 09 Sep 2001 01:46:40 GMT";
+        for (method, key, value, status) in [
+            ("GET", "if-modified-since", modified, 304),
+            ("HEAD", "if-none-match", "*", 304),
+            ("PUT", "if-none-match", "*", 412),
+            ("GET", "if-match", "\"x\"", 412),
+            ("GET", "if-match", "*", 200),
+            ("GET", "if-unmodified-since", old, 412),
+            ("POST", "if-modified-since", modified, 200),
+        ] {
+            let r = request(method, &[(key, value)]).await;
+            assert_eq!(r.status(), status);
+            if status != 200 {
+                assert!(r.body().is_empty());
+                assert!(!r.headers().contains_key("content-type"));
+                assert_eq!(r.headers().contains_key("content-length"), status == 412);
+            }
+        }
+        for (v, status, body) in [
+            (old, 200, "0123456789"),
+            (modified, 206, "89"),
+            ("\"tag\"", 200, "0123456789"),
+        ] {
+            let r = request("GET", &[("range", "bytes=-2"), ("if-range", v)]).await;
+            assert_eq!(r.status(), status);
+            assert_eq!(r.body(), body.as_bytes());
+        }
+        for method in ["HEAD", "GET", "POST"] {
+            let r = request(method, &[("range", "bytes=1-3")]).await;
+            assert_eq!(r.status(), 206);
+            assert_eq!(r.headers()["content-range"], "bytes 1-3/10");
+            assert_eq!(r.headers()["accept-ranges"], "bytes");
+            assert_eq!(r.headers()["content-length"], "3");
+            assert_eq!(
+                r.body(),
+                if method == "HEAD" {
+                    b"".as_slice()
+                } else {
+                    b"123"
+                }
+            );
+        }
+        for (range, msg) in [
+            ("bytes=99-", "invalid range: failed to overlap\n"),
+            ("bytes=4-1", "invalid range\n"),
+        ] {
+            let r = request("GET", &[("range", range)]).await;
+            assert_eq!(r.status(), 416);
+            assert_eq!(r.body(), msg.as_bytes());
+            assert!(!r.headers().contains_key("last-modified"));
+            if range == "bytes=99-" {
+                assert_eq!(r.headers()["content-range"], "bytes */10");
+            } else {
+                assert!(!r.headers().contains_key("content-range"));
+            }
+        }
+        let r = request("HEAD", &[("range", "bytes=99-")]).await;
+        assert_eq!(r.status(), 416);
+        assert_eq!(
+            r.headers()["content-length"],
+            "invalid range: failed to overlap\n".len().to_string()
+        );
+        assert!(r.body().is_empty());
+        let r = request("GET", &[("range", "bytes=0-8,0-5")]).await;
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.body(), b"0123456789");
+        let r = request("GET", &[("range", "bytes=0-1,4-5")]).await;
+        let boundary = r.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .strip_prefix("multipart/byteranges; boundary=")
+            .unwrap();
+        assert_eq!(r.status(), 206);
+        assert_eq!(boundary.len(), 60);
+        assert_eq!(r.headers()["content-length"], "346");
+        let part = |range: &str, data: &str| {
+            let kind = "text/plain; charset=utf-8";
+            let line = format!("Content-Range: bytes {range}/10");
+            format!("--{boundary}\r\n{line}\r\nContent-Type: {kind}\r\n\r\n{data}\r\n")
+        };
+        assert_eq!(
+            r.body(),
+            format!(
+                "{}{}--{boundary}--\r\n",
+                part("0-1", "01"),
+                part("4-5", "45")
+            )
+            .as_bytes()
+        );
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn proxy_masquerade_forwards_put_to_fixed_origin() {
     timeout(LIMIT, async {
@@ -1831,6 +2092,327 @@ async fn proxy_masquerade_unix_rewrites_url_and_reuses_origin_connection() {
             };
             tokio::join!(cover, serve);
         }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn proxy_masquerade_gzip_and_framing() {
+    use std::io::Write;
+    timeout(LIMIT, async {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (server, client) = pair(Config {
+            masq_type: "proxy".into(),
+            masq_url: format!("http://{}", origin.local_addr().unwrap()),
+            ..settings("secret")
+        });
+        let listener = TransportRegistry::new().listen(bind(server)).await.unwrap();
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let plain = vec![b'x'; 200_000];
+        gzip.write_all(&plain).unwrap();
+        let encoded = gzip.finish().unwrap();
+        for (method, status, ae, range) in [
+            ("GET", 200, None, false),
+            ("GET", 200, Some("gzip"), false),
+            ("GET", 200, None, true),
+            ("HEAD", 200, None, false),
+            ("GET", 204, None, false),
+            ("GET", 304, None, false),
+        ] {
+            let mut req = Request::builder()
+                .method(method)
+                .uri("https://cover.example/")
+                .header("forwarded", "bad")
+                .header("te", "trailers");
+            if let Some(ae) = ae {
+                req = req.header("accept-encoding", ae);
+            }
+            if range {
+                req = req.header("range", "bytes=0-");
+            }
+            let serve = async {
+                let (mut socket, _) = origin.accept().await.unwrap();
+                let headers = read_headers(&mut socket).await;
+                assert_eq!(
+                    headers.contains("\r\naccept-encoding: gzip\r\n"),
+                    method != "HEAD" && !range
+                );
+                assert!(headers.contains("\r\nte: trailers\r\n"));
+                assert!(!headers.contains("user-agent:"));
+                assert!(!headers.contains("forwarded"));
+                let coding = "Connection: close\r\nContent-Encoding: gzip";
+                let head = format!(
+                    "HTTP/1.1 {status} Cover\r\n{coding}\r\nContent-Length: {}\r\n\r\n",
+                    encoded.len()
+                );
+                socket.write_all(head.as_bytes()).await.unwrap();
+                if method != "HEAD" && status == 200 {
+                    socket.write_all(&encoded).await.unwrap();
+                }
+            };
+            let (_, r) = tokio::join!(
+                serve,
+                h3(
+                    ip(listener.local_addr()),
+                    &client,
+                    req.body(Bytes::new()).unwrap()
+                )
+            );
+            assert_eq!(r.status(), status);
+            if status == 204 {
+                assert!(r.body().is_empty());
+                assert!(!r.headers().contains_key("content-length"));
+            } else if status == 304 || method == "HEAD" {
+                assert!(r.body().is_empty());
+                assert_eq!(r.headers()["content-length"], encoded.len().to_string());
+            } else if range || ae.is_some() {
+                assert_eq!(r.body(), &encoded);
+                assert_eq!(r.headers()["content-encoding"], "gzip");
+            } else {
+                assert_eq!(r.body(), &plain);
+                assert!(!r.headers().contains_key("content-encoding"));
+                assert!(!r.headers().contains_key("content-length"));
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn read_headers(socket: &mut tokio::net::TcpStream) -> String {
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+        request.push(socket.read_u8().await.unwrap());
+    }
+    String::from_utf8(request).unwrap()
+}
+
+#[tokio::test]
+async fn proxy_masquerade_continue_hints_timeout_and_trailers() {
+    timeout(LIMIT, async {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (server, client) = pair(Config {
+            masq_type: "proxy".into(),
+            masq_url: format!("http://{}", origin.local_addr().unwrap()),
+            ..settings("secret")
+        });
+        let mut ctx = bind(server);
+        // A cover response may legitimately take longer than authentication.
+        ctx.handshake_timeout = Duration::from_millis(750);
+        let listener = TransportRegistry::new().listen(ctx).await.unwrap();
+        let (_endpoint,conn) = quic(ip(listener.local_addr()),&client).await;
+        let (_driver,mut sender) = h3::client::new(h3_quinn::Connection::new(conn)).await.unwrap();
+        for respond in [true,false] {
+            let exchange = async {
+                let request = Request::post("https://cover.example/a")
+                    .header("expect","100-continue")
+                    .header("trailer","x-digest")
+                    .body(()).unwrap();
+                let mut stream = sender.send_request(request).await.unwrap();
+                stream.send_data(Bytes::from_static(b"test")).await.unwrap();
+                let mut trailers = http::HeaderMap::new();
+                trailers.insert("x-digest","ok".parse().unwrap());
+                stream.send_trailers(trailers).await.unwrap();
+                stream.finish().await.unwrap();
+                if respond {
+                    let early = stream.recv_response().await.unwrap();
+                    assert_eq!(early.status(),103);
+                    assert_eq!(early.headers()["link"],"</test>");
+                    assert_eq!(stream.recv_response().await.unwrap().status(),100);
+                }
+                let response = stream.recv_response().await.unwrap();
+                assert_eq!(response.status(),200);
+                assert!(!response.headers().contains_key("link"));
+                assert_eq!(response.headers()["trailer"],"X-Result");
+                let mut data = Vec::new();
+                while let Some(mut chunk)=stream.recv_data().await.unwrap(){
+                    data.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+                }
+                assert_eq!(data,b"ok");
+                assert_eq!(stream.recv_trailers().await.unwrap().unwrap()["x-result"],"passed");
+            };
+            let serve = async {
+                let (mut socket,_)=origin.accept().await.unwrap();
+                let headers = read_headers(&mut socket).await;
+                assert!(headers.contains("\r\nexpect: 100-continue\r\n"));
+                let start = Instant::now();
+                if respond {
+                    assert!(timeout(Duration::from_millis(50),socket.read_u8()).await.is_err());
+                    socket.write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </test>\r\n\r\nHTTP/1.1 100 Continue\r\n\r\n").await.unwrap();
+                }
+                let data=read_headers(&mut socket).await;
+                if !respond {assert!(start.elapsed()>=Duration::from_millis(800));}
+                assert_eq!(data,"4\r\ntest\r\n0\r\nx-digest: ok\r\n\r\n");
+                let reply = concat!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n",
+                    "Connection: close\r\nTrailer: X-Result\r\n\r\n2\r\nok\r\n0\r\nX-Result: passed\r\n\r\n");
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            };
+            tokio::join!(exchange,serve);
+        }
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn proxy_masquerade_environment_and_h2_origin() {
+    // Keep process-wide environment changes out of concurrent tests.
+    const CHILD: &str = "XRUST_TEST_HYSTERIA_PROXY_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        for secure in [false, true] {
+            let (server, client) = pair(Config {
+                masq_type: "proxy".into(),
+                masq_url: if secure {
+                    "https://origin.invalid/base".into()
+                } else {
+                    "http://origin.invalid/base".into()
+                },
+                masq_url_insecure: true,
+                ..settings("secret")
+            });
+            let listener = TransportRegistry::new().listen(bind(server)).await.unwrap();
+            let (_endpoint, conn) = quic(ip(listener.local_addr()), &client).await;
+            let (_driver, mut sender) = h3::client::new(h3_quinn::Connection::new(conn))
+                .await
+                .unwrap();
+            let mut stream = sender
+                .send_request(
+                    Request::post("https://cover.example/a%2Fb?z")
+                        .header("content-length", "6")
+                        .header("te", "trailers")
+                        .header("proxy-authorization", "not forwarded")
+                        .body(())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            stream
+                .send_data(Bytes::from_static(b"upload"))
+                .await
+                .unwrap();
+            stream.finish().await.unwrap();
+            if secure {
+                assert_eq!(stream.recv_response().await.unwrap().status(), 103);
+            }
+            let r = stream.recv_response().await.unwrap();
+            assert_eq!(r.status(), 200);
+            let mut data = Vec::new();
+            while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+                data.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+            }
+            assert_eq!(data, b"cover");
+            if secure {
+                assert_eq!(
+                    stream.recv_trailers().await.unwrap().unwrap()["x-result"],
+                    "passed"
+                );
+            }
+        }
+        return;
+    }
+    timeout(LIMIT, async {
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://foo:abc%20xyz@{}", proxy.local_addr().unwrap());
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "proxy_masquerade_environment_and_h2_origin",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove("HTTP_PROXY")
+            .env_remove("REQUEST_METHOD")
+            .env("http_proxy", &url)
+            .env("HTTPS_PROXY", &url)
+            .env("NO_PROXY", ".bypass.test")
+            .kill_on_drop(true);
+        let serve = async {
+            for secure in [false, true] {
+                let (mut socket, _) = proxy.accept().await.unwrap();
+                let headers = read_headers(&mut socket).await;
+                let lower = headers.to_ascii_lowercase();
+                assert!(
+                    lower.contains("\r\nproxy-authorization: basic zm9vomfiyyb4exo=\r\n"),
+                    "{headers}"
+                );
+                if !secure {
+                    assert!(
+                        headers.starts_with("POST http://cover.example/base/a%2Fb?z HTTP/1.1\r\n"),
+                        "{headers}"
+                    );
+                    let mut data = [0; 6];
+                    socket.read_exact(&mut data).await.unwrap();
+                    assert_eq!(&data, b"upload");
+                    socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\ncover")
+                        .await
+                        .unwrap();
+                    continue;
+                }
+                assert!(headers.starts_with("CONNECT origin.invalid:443 HTTP/1.1\r\n"));
+                socket
+                    .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    .await
+                    .unwrap();
+                let material = generate_simple_self_signed(vec!["origin.invalid".into()]).unwrap();
+                #[allow(deprecated)]
+                let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+                    rustls::crypto::ring::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![material.cert.der().clone()],
+                    rustls_pki_types::PrivatePkcs8KeyDer::from(
+                        material.signing_key.serialize_der(),
+                    )
+                    .into(),
+                )
+                .unwrap();
+                tls.alpn_protocols = vec![b"h2".to_vec()];
+                let socket = tokio_rustls::TlsAcceptor::from(Arc::new(tls))
+                    .accept(socket)
+                    .await
+                    .unwrap();
+                assert_eq!(socket.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+                let mut conn = h2::server::handshake(socket).await.unwrap();
+                let (mut request, mut respond) = conn.accept().await.unwrap().unwrap();
+                assert_eq!(request.uri(), "https://cover.example/base/a%2Fb?z");
+                assert_eq!(request.headers()["accept-encoding"], "gzip");
+                assert_eq!(request.headers()["te"], "trailers");
+                assert!(!request.headers().contains_key("proxy-authorization"));
+                assert!(!request.headers().contains_key("user-agent"));
+                let mut data = Vec::new();
+                let driver = tokio::spawn(async move { while conn.accept().await.is_some() {} });
+                while let Some(chunk) = request.body_mut().data().await {
+                    data.extend_from_slice(&chunk.unwrap());
+                }
+                assert_eq!(data, b"upload");
+                respond
+                    .send_informational(Response::builder().status(103).body(()).unwrap())
+                    .unwrap();
+                let mut stream = respond
+                    .send_response(
+                        Response::builder()
+                            .header("trailer", "X-Result")
+                            .body(())
+                            .unwrap(),
+                        false,
+                    )
+                    .unwrap();
+                stream
+                    .send_data(Bytes::from_static(b"cover"), false)
+                    .unwrap();
+                let mut trailers = http::HeaderMap::new();
+                trailers.insert("x-result", "passed".parse().unwrap());
+                stream.send_trailers(trailers).unwrap();
+                drop(stream);
+                driver.await.unwrap();
+            }
+        };
+        let (status, _) = tokio::join!(child.status(), serve);
+        assert!(status.unwrap().success());
     })
     .await
     .unwrap();

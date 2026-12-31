@@ -5,12 +5,10 @@
 use std::{
     borrow::Cow,
     fs::File,
-    future::{Future, poll_fn},
-    io::{self, Read},
+    future::poll_fn,
+    io,
     net::IpAddr,
-    pin::Pin,
     sync::{Arc, Mutex},
-    task::{Context, Poll},
     time::{Duration, SystemTime},
 };
 
@@ -21,19 +19,9 @@ use http::{
     HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, header,
 };
 use http_body_util::{BodyExt, Empty, StreamBody, combinators::UnsyncBoxBody};
-use hyper::{
-    body::{Frame, Incoming},
-    rt::{Read as HyperRead, ReadBufCursor, Write as HyperWrite},
-};
-use hyper_util::{
-    client::legacy::{
-        Client as HttpClient,
-        connect::{Connected, Connection},
-    },
-    rt::{TokioExecutor, TokioIo, TokioTimer},
-};
-use tower::Service;
-use xrustcore_net::{Address, Destination, Network, Port, dial_tcp};
+use hyper::body::Frame;
+use tokio::{sync::mpsc, time::timeout};
+use xrustcore_net::{Address, Destination, DialOptions, Network, Port, TcpKeepAliveConfig};
 use xrustcore_proto::{
     TypedMessage,
     xray::transport::internet::{hysteria::Config, tls},
@@ -44,12 +32,18 @@ use super::{AUTH, AUTH_OK, H3_CONNECTION_FIELDS, server::RequestStream};
 use crate::{
     BoxStream, DialContext, HysteriaMasqueradeErrorHandler, MemoryStreamConfig, SecurityType,
     TransportError,
-    chimera::site,
     quic::http3,
     tls::{Client, PeerVerification},
 };
 
-const LIMIT: usize = 4 << 20;
+#[cfg(unix)]
+use crate::chimera::site;
+mod client;
+mod environment;
+#[cfg(unix)]
+mod files;
+mod mime;
+
 const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) enum Masquerade {
@@ -178,15 +172,10 @@ impl Masquerade {
         let head = req.method() == Method::HEAD;
         let mut response = match self {
             Self::Fixed(response) => response.clone(),
+            #[cfg(unix)]
             Self::Files {
                 root: Some(root), ..
-            } => {
-                let root = root.clone();
-                let path = site::path(req.uri().path());
-                tokio::task::spawn_blocking(move || file(root, path?))
-                    .await?
-                    .unwrap_or_else(not_found)
-            }
+            } => return files::serve(root.clone(), req, stream).await,
             Self::Proxy(proxy) => return proxy.serve(req, stream, peer).await,
             _ => not_found(),
         };
@@ -244,33 +233,9 @@ fn add_date(headers: &mut HeaderMap) -> io::Result<()> {
     Ok(())
 }
 
-fn file(root: Arc<File>, path: String) -> Option<Response<Bytes>> {
-    let mut name = site::relative(&path, "index.html");
-    let mut file = site::open(&root, &name).ok()?;
-    if file.metadata().ok()?.is_dir() {
-        name.push_str("/index.html");
-        file = site::open(&root, &name).ok()?;
-    }
-    let info = file.metadata().ok()?;
-    if !info.is_file() || info.len() > LIMIT as u64 {
-        return None;
-    }
-    let mut data = Vec::new();
-    file.take(LIMIT as u64 + 1).read_to_end(&mut data).ok()?;
-    if data.len() > LIMIT {
-        return None;
-    }
-    let mut response = Response::new(Bytes::from(data));
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(site::mime(&name)),
-    );
-    Some(response)
-}
-
 pub(super) struct Proxy {
     uri: Uri,
-    client: HttpClient<Origin, ProxyBody>,
+    client: client::Client,
     rewrite: bool,
     forwarded: bool,
     on_error: Option<HysteriaMasqueradeErrorHandler>,
@@ -278,12 +243,13 @@ pub(super) struct Proxy {
 
 type ProxyBody = UnsyncBoxBody<Bytes, io::Error>;
 type RecvStream = h3::server::RequestStream<http3::Read, Bytes>;
+type SendStream = h3::server::RequestStream<http3::Stream<quinn::SendStream, ()>, Bytes>;
 
-#[derive(Clone)]
 enum Origin {
     Tcp {
         destination: Destination,
         tls: Option<Arc<MemoryStreamConfig>>,
+        proxy: Option<environment::Proxy>,
     },
     #[cfg(unix)]
     Unix(std::path::PathBuf),
@@ -317,13 +283,7 @@ impl Proxy {
             }
             _ => return Err(InvalidConfig("unknown Hysteria masquerade URL scheme")),
         };
-        // A proxy can only ever dial one origin, so the 32-entry Unix pool is
-        // also below Go's 100-connection global idle limit.
-        let client = HttpClient::builder(TokioExecutor::new())
-            .pool_timer(TokioTimer::new())
-            .pool_idle_timeout(Duration::from_secs(90))
-            .pool_max_idle_per_host(idle_per_origin)
-            .build(origin);
+        let client = client::Client::new(origin, idle_per_origin);
         Ok(Self {
             uri,
             client,
@@ -345,21 +305,13 @@ impl Proxy {
             Address::parse_host(host.host())?,
             Port::new(port),
         )?;
-        let tls = secure.then(|| {
-            let mut cfg = MemoryStreamConfig {
-                security_type: SecurityType::Tls,
-                security_settings: Some(TypedMessage::pack(&tls::Config {
-                    next_protocol: vec!["http/1.1".into()],
-                    ..Default::default()
-                })),
-                ..Default::default()
-            };
-            if insecure {
-                cfg.tls.verification = PeerVerification::AllowInsecure;
-            }
-            Arc::new(cfg)
-        });
-        Ok(Origin::Tcp { destination, tls })
+        let tls = secure.then(|| tls_config(insecure, true));
+        let proxy = environment::Proxy::from_environment(host.host(), port, secure, insecure);
+        Ok(Origin::Tcp {
+            destination,
+            tls,
+            proxy,
+        })
     }
 
     async fn serve(
@@ -392,19 +344,18 @@ impl Proxy {
                     cancel: CancellationToken::new(),
                     stop,
                 };
-                (self.forward(req, &upload, length, peer).await, Some(upload))
+                (
+                    self.forward(req, &upload, length, peer, &mut send).await,
+                    Some(upload),
+                )
             }
             Err(error) => (Err(error), None),
         };
-        let mut response = match result {
+        let (mut response, decompress) = match result {
             Ok(response) => response,
             Err(error) => {
                 drop(upload);
-                if let Some(on_error) = &self.on_error {
-                    on_error(&error);
-                } else {
-                    tracing::error!(%error, "HTTP reverse proxy error");
-                }
+                self.log(&error);
                 let mut response = Response::new(());
                 *response.status_mut() = StatusCode::BAD_GATEWAY;
                 let headers = response.headers_mut();
@@ -415,43 +366,66 @@ impl Proxy {
                 return Ok(());
             }
         };
+        let announced = trailer_names(response.headers());
         strip_hop(response.headers_mut());
+        if let Some(names) = announced {
+            response.headers_mut().insert(header::TRAILER, names);
+        }
         add_date(response.headers_mut())?;
         if response.status() == StatusCode::NO_CONTENT {
+            // Do not propagate an illegal length from a malformed 204.
             response.headers_mut().remove(header::CONTENT_LENGTH);
+        } else if head && response.status() != StatusCode::NOT_MODIFIED {
+            response
+                .headers_mut()
+                .entry(header::CONTENT_LENGTH)
+                .or_insert(HeaderValue::from_static("0"));
         }
-        let (parts, mut body) = response.into_parts();
+        let (mut parts, mut body) = response.into_parts();
         let send_body = !head
             && !matches!(
                 parts.status,
                 StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
             );
-        send.send_response(Response::from_parts(parts, ())).await?;
-        if send_body {
-            while let Some(frame) = body.frame().await {
-                let frame = match frame {
-                    Ok(frame) => frame,
-                    Err(error) => {
-                        send.stop_stream(Code::H3_INTERNAL_ERROR);
-                        return Err(io::Error::other(error).into());
-                    }
-                };
-                match frame.into_data() {
-                    Ok(data) => send.send_data(data).await?,
-                    Err(frame) => {
-                        if let Ok(mut trailers) = frame.into_trailers() {
-                            strip_hop(&mut trailers);
-                            trailers.remove(header::CONTENT_LENGTH);
-                            if !trailers.is_empty() {
-                                send.send_trailers(trailers).await?;
-                            }
-                        }
-                    }
-                }
+        // quic-go sniffs buffered, unencoded small responses. ReverseProxy
+        // flushes unknown lengths immediately (including decoded gzip).
+        let mut first = None;
+        if send_body
+            && !parts.headers.contains_key(header::CONTENT_TYPE)
+            && !parts.headers.contains_key(header::CONTENT_ENCODING)
+            && parts
+                .headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(decimal_length)
+                .is_some_and(|len| (1..4096).contains(&len))
+        {
+            first = body.frame().await;
+            if let Some(Ok(frame)) = &first
+                && let Some(data) = frame.data_ref()
+                && !data.is_empty()
+            {
+                parts.headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static(mime::sniff(data)),
+                );
             }
+        }
+        send.send_response(Response::from_parts(parts, ())).await?;
+        if send_body && let Err(error) = relay(&mut send, body, first, decompress).await {
+            send.stop_stream(Code::H3_INTERNAL_ERROR);
+            self.log(&io::Error::other(error.to_string()));
+            return Err(error);
         }
         send.finish().await?;
         Ok(())
+    }
+
+    fn log(&self, error: &io::Error) {
+        if let Some(on_error) = &self.on_error {
+            on_error(error);
+        } else {
+            tracing::error!(%error, "HTTP reverse proxy error");
+        }
     }
 
     async fn forward(
@@ -460,7 +434,8 @@ impl Proxy {
         upload: &RequestUpload,
         length: Option<u64>,
         peer: IpAddr,
-    ) -> io::Result<Response<Incoming>> {
+        send: &mut SendStream,
+    ) -> io::Result<(Response<ProxyBody>, bool)> {
         let (base, incoming) = (self.uri.path(), req.uri().path());
         let mut path = match (base.ends_with('/'), incoming.starts_with('/')) {
             (true, true) => format!("{base}{}", &incoming[1..]),
@@ -500,15 +475,33 @@ impl Proxy {
                     .cloned()
                     .ok_or(io::ErrorKind::InvalidInput)?,
             )
-            .authority(authority.clone())
+            // Go writes Request.Host into :authority and into absolute-form
+            // proxy requests. The connector always uses the configured target.
+            .authority(host)
             .path_and_query(path)
             .build()
             .map_err(io::Error::other)?;
         let (mut parts, ()) = req.into_parts();
+        // The Hysteria client sends a bodyless POST without Content-Length.
+        // Keep failed handshakes bodyless on H1 too (no chunk terminator
+        // crossing a backend 101). Still forward actual DATA when present.
+        let auth_post = parts.method == Method::POST
+            && parts.uri.path() == "/auth"
+            && parts.headers.contains_key(AUTH);
         parts.uri = uri;
         parts.version = http::Version::HTTP_11;
         let headers = &mut parts.headers;
+        let te = has_token(headers, header::TE, b"trailers");
+        let announced = trailer_names(headers);
         strip_hop(headers);
+        if te {
+            headers.insert(header::TE, HeaderValue::from_static("trailers"));
+        }
+        if let Some(names) = announced
+            && length.is_none()
+        {
+            headers.insert(header::TRAILER, names);
+        }
         for key in [
             "forwarded",
             "x-forwarded-for",
@@ -520,8 +513,21 @@ impl Proxy {
         }
         // Recreate framing after removing any fields named by Connection.
         headers.remove(header::CONTENT_LENGTH);
-        if let Some(length) = length {
+        if let Some(length) = length
+            && (length != 0 || matches!(parts.method, Method::POST | Method::PUT | Method::PATCH))
+        {
             headers.insert(header::CONTENT_LENGTH, length.into());
+        }
+        if let Some(agent) = headers.remove(header::USER_AGENT).filter(|v| !v.is_empty()) {
+            headers.insert(header::USER_AGENT, agent);
+        }
+        let gzip = parts.method != Method::HEAD
+            && headers
+                .get(header::ACCEPT_ENCODING)
+                .is_none_or(HeaderValue::is_empty)
+            && headers.get(header::RANGE).is_none_or(HeaderValue::is_empty);
+        if gzip {
+            headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
         }
         headers.insert(
             header::HOST,
@@ -538,7 +544,15 @@ impl Proxy {
                 HeaderValue::from_str(&peer.to_string()).map_err(io::Error::other)?,
             );
         }
-        let body = request_body(upload, length).await?;
+        let gate = CancellationToken::new();
+        let expect = has_token(headers, header::EXPECT, b"100-continue");
+        let probe = (auth_post
+            || matches!(
+                parts.method.as_str(),
+                "GET" | "HEAD" | "DELETE" | "OPTIONS" | "PROPFIND" | "SEARCH"
+            ))
+            && !headers.contains_key(header::TRAILER);
+        let body = request_body(upload, length, probe, expect.then(|| gate.clone())).await?;
         if length.is_none() && !hyper::body::Body::is_end_stream(&body) {
             // In particular, Hyper does not infer chunked encoding for GET/HEAD.
             headers.insert(
@@ -546,19 +560,119 @@ impl Proxy {
                 HeaderValue::from_static("chunked"),
             );
         }
-        let response = self
-            .client
-            .request(Request::from_parts(parts, body))
-            .await
-            .map_err(io::Error::other)?;
+        let (tx, mut rx) = mpsc::channel(16);
+        let request = self.client.request(
+            Request::from_parts(parts, body),
+            tx,
+            gate,
+            upload.cancel.clone(),
+        );
+        tokio::pin!(request);
+        let result = loop {
+            tokio::select! {
+                biased;
+                Some(info) = rx.recv() => interim(send,info).await?,
+                result = &mut request => break result,
+            }
+        };
+        while let Ok(info) = rx.try_recv() {
+            interim(send, info).await?;
+        }
+        let mut response = result?;
         if response.status() == StatusCode::SWITCHING_PROTOCOLS {
             return Err(switching_protocols_error(response.headers()));
         }
         if response.status().as_u16() == AUTH_OK || response.status().is_informational() {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Ok(response)
+        let decompress = gzip
+            && response
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip"))
+            && !matches!(
+                response.status(),
+                StatusCode::NOT_MODIFIED | StatusCode::NO_CONTENT
+            )
+            && response
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(decimal_length)
+                != Some(0);
+        if decompress {
+            response.headers_mut().remove(header::CONTENT_ENCODING);
+            response.headers_mut().remove(header::CONTENT_LENGTH);
+        }
+        Ok((response, decompress))
     }
+}
+
+async fn interim(send: &mut SendStream, mut info: Response<()>) -> io::Result<()> {
+    strip_hop(info.headers_mut());
+    info.headers_mut().remove(header::CONTENT_LENGTH);
+    send.send_response(info).await.map_err(io::Error::other)
+}
+
+async fn relay(
+    send: &mut SendStream,
+    mut body: ProxyBody,
+    mut first: Option<io::Result<Frame<Bytes>>>,
+    decompress: bool,
+) -> Result<(), TransportError> {
+    use hyper::body::Body;
+    use std::{pin::Pin, task::Poll};
+    use tokio::io::AsyncReadExt;
+    let mut trailers = None;
+    if decompress {
+        let data = stream::poll_fn(|cx| match Pin::new(&mut body).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
+                Ok(bytes) => Poll::Ready(Some(Ok(bytes))),
+                Err(frame) => {
+                    trailers = frame.into_trailers().ok();
+                    Poll::Ready(None)
+                }
+            },
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        });
+        let mut reader = async_compression::tokio::bufread::GzipDecoder::new(
+            tokio_util::io::StreamReader::new(data),
+        );
+        reader.multiple_members(true);
+        let mut buf = vec![0; 32 * 1024];
+        loop {
+            let n = reader.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            send.send_data(Bytes::copy_from_slice(&buf[..n])).await?;
+        }
+    } else {
+        loop {
+            let frame = match first.take() {
+                Some(frame) => frame?,
+                None => match body.frame().await {
+                    Some(frame) => frame?,
+                    None => break,
+                },
+            };
+            match frame.into_data() {
+                Ok(data) => send.send_data(data).await?,
+                Err(frame) => {
+                    trailers = frame.into_trailers().ok();
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(mut trailers) = trailers {
+        filter_trailers(&mut trailers);
+        if !trailers.is_empty() {
+            send.send_trailers(trailers).await?;
+        }
+    }
+    Ok(())
 }
 
 fn switching_protocols_error(headers: &HeaderMap) -> io::Error {
@@ -714,26 +828,61 @@ impl Drop for RequestUpload {
     }
 }
 
-async fn request_body(upload: &RequestUpload, length: Option<u64>) -> io::Result<ProxyBody> {
+async fn request_body(
+    upload: &RequestUpload,
+    length: Option<u64>,
+    probe: bool,
+    gate: Option<CancellationToken>,
+) -> io::Result<ProxyBody> {
     if length == Some(0) {
         return Ok(Empty::new().map_err(io::Error::other).boxed_unsync());
     }
-    let first = if length.is_none() {
-        match request_data(&upload.recv, &upload.cancel).await? {
-            None => return Ok(Empty::new().map_err(io::Error::other).boxed_unsync()),
-            data => data,
+    let first = if probe && length.is_none() && gate.is_none() {
+        match timeout(
+            Duration::from_millis(200),
+            request_data(&upload.recv, &upload.cancel),
+        )
+        .await
+        {
+            Ok(Ok(None)) => return Ok(Empty::new().map_err(io::Error::other).boxed_unsync()),
+            Ok(data) => data?,
+            Err(_) => None,
         }
     } else {
         None
     };
     let frames = stream::try_unfold(
-        (upload.recv.clone(), first, length, upload.cancel.clone()),
-        |(recv, first, left, cancel)| async move {
+        Some((
+            upload.recv.clone(),
+            first,
+            length,
+            upload.cancel.clone(),
+            gate,
+        )),
+        |state| async move {
+            let Some((recv, first, left, cancel, gate)) = state else {
+                return Ok(None);
+            };
+            if let Some(gate) = gate {
+                tokio::select! {
+                    () = cancel.cancelled() => return Err(io::ErrorKind::Interrupted.into()),
+                    _ = timeout(Duration::from_secs(1),gate.cancelled()) => (),
+                }
+            }
             let data = match first {
                 Some(data) => data,
                 None => match request_data(&recv, &cancel).await? {
                     Some(data) => data,
-                    None if left.unwrap_or(0) == 0 => return Ok(None),
+                    None if left.unwrap_or(0) == 0 => {
+                        let trailers = tokio::select! {
+                            () = cancel.cancelled() => return Err(io::ErrorKind::Interrupted.into()),
+                            trailers = poll_fn(|cx|recv.lock().unwrap_or_else(|e|e.into_inner()).poll_recv_trailers(cx)) => trailers.map_err(io::Error::other)?,
+                        };
+                        return Ok(trailers.and_then(|mut trailers| {
+                            filter_trailers(&mut trailers);
+                            (!trailers.is_empty()).then(|| (Frame::trailers(trailers), None))
+                        }));
+                    }
                     None => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
                 },
             };
@@ -744,7 +893,10 @@ async fn request_body(upload: &RequestUpload, length: Option<u64>) -> io::Result
                 ),
                 None => None,
             };
-            Ok(Some((Frame::data(data), (recv, None, left, cancel))))
+            Ok(Some((
+                Frame::data(data),
+                Some((recv, None, left, cancel, None)),
+            )))
         },
     );
     Ok(StreamBody::new(Box::pin(frames)).boxed_unsync())
@@ -772,81 +924,81 @@ async fn request_data(
     }
 }
 
-impl Service<Uri> for Origin {
-    type Response = OriginIo;
-    type Error = io::Error;
-    type Future = Pin<Box<dyn Future<Output = io::Result<OriginIo>> + Send>>;
-
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+fn tls_config(insecure: bool, h2: bool) -> Arc<MemoryStreamConfig> {
+    let mut cfg = MemoryStreamConfig {
+        security_type: SecurityType::Tls,
+        security_settings: Some(TypedMessage::pack(&tls::Config {
+            next_protocol: if h2 {
+                vec!["h2".into(), "http/1.1".into()]
+            } else {
+                vec!["http/1.1".into()]
+            },
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    if insecure {
+        cfg.tls.verification = PeerVerification::AllowInsecure;
     }
+    Arc::new(cfg)
+}
 
-    fn call(&mut self, _: Uri) -> Self::Future {
-        let origin = self.clone();
-        Box::pin(async move {
-            let socket: BoxStream = match origin {
-                #[cfg(unix)]
-                Self::Unix(path) => Box::new(
-                    tokio::time::timeout(DIAL_TIMEOUT, tokio::net::UnixStream::connect(path))
-                        .await??,
-                ),
-                Self::Tcp { destination, tls } => {
-                    let socket: BoxStream = Box::new(
-                        dial_tcp(&destination, DIAL_TIMEOUT)
-                            .await
-                            .map_err(io::Error::other)?,
-                    );
-                    if let Some(tls) = tls {
-                        let ctx = DialContext::new(destination, tls, CancellationToken::new());
-                        Client::prepare(&ctx)
-                            .await
-                            .map_err(io::Error::other)?
-                            .connect(socket)
-                            .await
-                            .map_err(io::Error::other)?
-                    } else {
-                        socket
-                    }
+async fn secure(
+    socket: BoxStream,
+    dest: &Destination,
+    config: &Arc<MemoryStreamConfig>,
+) -> io::Result<BoxStream> {
+    let ctx = DialContext::new(dest.clone(), config.clone(), CancellationToken::new());
+    let client = Client::prepare(&ctx).await.map_err(io::Error::other)?;
+    timeout(Duration::from_secs(10), client.connect(socket))
+        .await?
+        .map_err(io::Error::other)
+}
+
+impl Origin {
+    async fn connect(&self) -> io::Result<BoxStream> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(path) => Ok(Box::new(
+                timeout(DIAL_TIMEOUT, tokio::net::UnixStream::connect(path)).await??,
+            )),
+            Self::Tcp {
+                destination,
+                tls,
+                proxy,
+            } => {
+                if proxy.as_ref().is_some_and(|p| p.cgi) {
+                    return Err(io::Error::other(
+                        "refusing to use HTTP_PROXY value in CGI environment; see golang.org/s/cgihttpproxy",
+                    ));
                 }
-            };
-            Ok(OriginIo(TokioIo::new(socket)))
-        })
-    }
-}
-
-struct OriginIo(TokioIo<BoxStream>);
-
-impl Connection for OriginIo {
-    fn connected(&self) -> Connected {
-        Connected::new()
-    }
-}
-
-impl HyperRead for OriginIo {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, buf)
-    }
-}
-
-impl HyperWrite for OriginIo {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
+                let dial = proxy.as_ref().map_or(destination, |p| &p.destination);
+                let options = DialOptions {
+                    connect_timeout: DIAL_TIMEOUT,
+                    ..Default::default()
+                };
+                let keepalive = TcpKeepAliveConfig::Enabled {
+                    idle: Duration::from_secs(30),
+                    interval: Duration::from_secs(15),
+                };
+                let mut socket: BoxStream = Box::new(
+                    options
+                        .dial_tcp_with_keepalive(dial, keepalive)
+                        .await
+                        .map_err(io::Error::other)?,
+                );
+                if let Some(cfg) = proxy.as_ref().and_then(|p| p.tls.as_ref()) {
+                    socket = secure(socket, dial, cfg).await?;
+                }
+                if let Some(tls) = tls {
+                    if let Some(proxy) = proxy {
+                        proxy.tunnel(&mut socket, destination).await?;
+                    }
+                    socket = secure(socket, destination, tls).await?;
+                }
+                Ok(socket)
+            }
+        }
     }
 }
 
@@ -863,6 +1015,64 @@ fn strip_hop(headers: &mut HeaderMap) {
     }
     for key in remove {
         headers.remove(key);
+    }
+}
+
+fn has_token(headers: &HeaderMap, name: HeaderName, token: &[u8]) -> bool {
+    headers.get_all(name).iter().any(|v| {
+        v.as_bytes()
+            .split(|&b| b == b',')
+            .any(|s| s.trim_ascii().eq_ignore_ascii_case(token))
+    })
+}
+
+fn valid_trailer(name: &HeaderName) -> bool {
+    !hop(name)
+        && !name.as_str().starts_with("if-")
+        && !matches!(
+            name.as_str(),
+            "authorization"
+                | "cache-control"
+                | "content-encoding"
+                | "content-length"
+                | "content-range"
+                | "content-type"
+                | "expect"
+                | "host"
+                | "max-forwards"
+                | "pragma"
+                | "range"
+                | "realm"
+                | "www-authenticate"
+                | AUTH
+        )
+}
+
+fn filter_trailers(headers: &mut HeaderMap) {
+    strip_hop(headers);
+    let remove: Vec<_> = headers
+        .keys()
+        .filter(|n| !valid_trailer(n))
+        .cloned()
+        .collect();
+    for key in remove {
+        headers.remove(key);
+    }
+}
+
+fn trailer_names(headers: &HeaderMap) -> Option<HeaderValue> {
+    let names: Vec<_> = headers
+        .get_all(header::TRAILER)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .filter(|s| s.parse::<HeaderName>().is_ok_and(|n| valid_trailer(&n)))
+        .collect();
+    if names.is_empty() {
+        None
+    } else {
+        names.join(", ").parse().ok()
     }
 }
 

@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 aes.workspace = true
+async-compression = { version = "0.4", default-features = false, features = ["tokio", "gzip"] }
 blake2.workspace = true
 bytes.workspace = true
 crc32fast.workspace = true
@@ -25,7 +26,7 @@ httpdate.workspace = true
 httlib-huffman = "0.3.4"
 httparse.workspace = true
 hyper = { workspace = true, features = ["client", "server", "http1", "http2"] }
-hyper-util = { workspace = true, features = ["tokio", "server-auto", "client-legacy"] }
+hyper-util = { workspace = true, features = ["tokio", "server-auto"] }
 idna.workspace = true
 md-5.workspace = true
 percent-encoding.workspace = true
@@ -49,7 +50,6 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", 
 tokio-rustls.workspace = true
 tokio-tungstenite = { workspace = true, features = ["handshake"] }
 tokio-util = { workspace = true, features = ["io"] }
-tower.workspace = true
 tracing.workspace = true
 webpki-roots.workspace = true
 x509-parser.workspace = true
