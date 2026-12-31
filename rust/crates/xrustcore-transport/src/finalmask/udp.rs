@@ -472,9 +472,11 @@ impl UdpChain {
                 // from the same local port. A connected link cannot do that.
                 return Err(UnsupportedSetting("REALM requires direct UDP access"));
             }
-            let (socket, peer, meta) = plan.dial(options.socket_options()).await?;
-            self.stages.push(Stage::Punch(meta));
-            return self.attach(Socket::Fixed(socket), Some(peer));
+            let dial = plan.dial(options.socket_options()).await?;
+            self.stages.push(Stage::Punch(dial.meta));
+            let mut io = self.attach(Socket::Fixed(dial.socket), Some(dial.peer))?;
+            io._port_map = dial.port_map;
+            return Ok(io);
         }
         if let Some(plan) = self.turn.take() {
             let peer = match &dest.address {
@@ -592,6 +594,7 @@ impl UdpChain {
             masks: self,
             write: Mutex::new(next),
             scratch: Mutex::new(Vec::new()),
+            _port_map: None,
         }
     }
 }
@@ -606,6 +609,7 @@ pub struct PacketIo {
     // Keep the large Sudoku wire buffer off the stack and reuse it across
     // datagrams. The unmasked fast path never acquires the read lock.
     scratch: Mutex<Vec<u8>>,
+    _port_map: Option<super::realm::PortMapSession>,
 }
 
 pub(super) type Packet = (Bytes, SocketAddr);

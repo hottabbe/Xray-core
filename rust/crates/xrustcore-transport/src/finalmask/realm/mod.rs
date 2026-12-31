@@ -2,6 +2,7 @@
 //! punching and application traffic all use the same local UDP port.
 
 mod http;
+mod portmap;
 mod punch;
 #[cfg(test)]
 mod tests;
@@ -24,12 +25,14 @@ use tokio::{
 use xrustcore_net::DialOptions;
 
 use super::{
-    InvalidMask, TransportError, UnsupportedSetting,
+    InvalidMask, TransportError,
     proto::realm::{Config, Family},
     stun::{BINDING, Builder, Id, MAPPED, Message, SUCCESS, XOR_MAPPED},
     udp::{Inbox, Packet},
 };
 use http::{Client, Registration};
+pub(crate) use portmap::PortMapSession;
+use portmap::{PortMapConfig, PortMapper};
 use punch::{Attempt, INTERVAL, TIMEOUT};
 pub use punch::{PunchMetadata, PunchType};
 
@@ -41,6 +44,14 @@ pub(super) struct Plan {
     http: Client,
     family: Family,
     stun: Vec<String>,
+    port_mapping: Option<PortMapConfig>,
+}
+
+pub(crate) struct RealmDial {
+    pub(crate) socket: UdpSocket,
+    pub(crate) peer: SocketAddr,
+    pub(crate) meta: PunchMetadata,
+    pub(crate) port_map: Option<PortMapSession>,
 }
 
 #[derive(Deserialize)]
@@ -73,16 +84,20 @@ impl Binding {
 
 impl Plan {
     pub(super) fn new(config: Config) -> Result<Self, TransportError> {
-        if let Some(mapping) = config.port_mapping
-            && mapping.enabled
-        {
-            if mapping.timeout < 0 || mapping.lifetime < 0 {
-                return Err(InvalidMask(
-                    "negative REALM port mapping timeout or lifetime",
-                ));
+        let port_mapping = match config.port_mapping {
+            Some(mapping) if mapping.enabled => {
+                if mapping.timeout < 0 || mapping.lifetime < 0 {
+                    return Err(InvalidMask(
+                        "negative REALM port mapping timeout or lifetime",
+                    ));
+                }
+                Some(
+                    PortMapConfig::from_seconds(mapping.timeout, mapping.lifetime)
+                        .map_err(|_| InvalidMask("invalid REALM port mapping config"))?,
+                )
             }
-            return Err(UnsupportedSetting("REALM UPnP/NAT-PMP port mapping"));
-        }
+            _ => None,
+        };
         let family = match config.ip_mode.to_ascii_lowercase().as_str() {
             "" | "dual" => Family::Dual,
             "v4" => Family::V4,
@@ -104,6 +119,7 @@ impl Plan {
             http: Client::new(&config)?,
             family,
             stun: config.stun_servers,
+            port_mapping,
         })
     }
 
@@ -154,10 +170,42 @@ impl Plan {
         .map_err(|_| TransportError::TimedOut(STUN_TIMEOUT))?
     }
 
-    pub(super) async fn dial(
+    async fn start_mapping(
         &self,
-        options: &DialOptions,
-    ) -> Result<(UdpSocket, SocketAddr, PunchMetadata), TransportError> {
+        internal_port: i32,
+    ) -> (Option<Arc<PortMapper>>, Option<PortMapSession>) {
+        let Some(config) = self.port_mapping else {
+            return (None, None);
+        };
+        let start = Instant::now();
+        match PortMapper::new(internal_port, config).await {
+            Ok(mapper) => {
+                let mapper = Arc::new(mapper);
+                tracing::debug!(
+                    "[realm] [port mapping] [{}] gateway {}, external {:?}",
+                    mapper.internal_port(),
+                    mapper.gateway_type(),
+                    mapper.external_addr(),
+                );
+                tracing::debug!(
+                    "[realm] [port mapping] [{}] init success with {:?}",
+                    mapper.internal_port(),
+                    start.elapsed(),
+                );
+                let session = PortMapSession::start(mapper.clone());
+                (Some(mapper), Some(session))
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "[realm] [port mapping] [{internal_port}] init failed after {:?}: {e}",
+                    start.elapsed(),
+                );
+                (None, None)
+            }
+        }
+    }
+
+    pub(super) async fn dial(&self, options: &DialOptions) -> Result<RealmDial, TransportError> {
         let local = options
             .source_ip
             .filter(|ip| !ip.is_unspecified())
@@ -167,18 +215,37 @@ impl Plan {
         let ipv4 = first.is_ipv4();
         servers.retain(|addr| addr.is_ipv4() == ipv4);
         let socket = options.bind_udp_for_peer(first)?;
-        let locals = discover(&socket, &servers, None).await?;
-        let meta = PunchMetadata::random()?;
-        let (nonce, obfs) = meta.to_hex();
-        let result = self.http.connect(&locals, &nonce, &obfs).await?;
-        let peers: Vec<SocketAddr> = serde_json::from_value(result["addresses"].clone())
-            .map_err(|_| InvalidMask("invalid REALM connect response"))?;
-        let peers = candidates(&locals, peers)?;
-        let peer = timeout(TIMEOUT, punch(&socket, &meta, &peers))
-            .await
-            .map_err(|_| TransportError::TimedOut(TIMEOUT))??;
-        socket.connect(peer).await?;
-        Ok((socket, peer, meta))
+        let internal_port = i32::from(socket.local_addr()?.port());
+        let (mapper, session) = self.start_mapping(internal_port).await;
+        let result = async {
+            let locals = discover(&socket, &servers, None, mapper.as_deref()).await?;
+            let meta = PunchMetadata::random()?;
+            let (nonce, obfs) = meta.to_hex();
+            let result = self.http.connect(&locals, &nonce, &obfs).await?;
+            let peers: Vec<SocketAddr> = serde_json::from_value(result["addresses"].clone())
+                .map_err(|_| InvalidMask("invalid REALM connect response"))?;
+            let peers = candidates(&locals, peers)?;
+            let peer = timeout(TIMEOUT, punch(&socket, &meta, &peers))
+                .await
+                .map_err(|_| TransportError::TimedOut(TIMEOUT))??;
+            socket.connect(peer).await?;
+            Ok::<_, TransportError>((socket, peer, meta))
+        }
+        .await;
+        match result {
+            Ok((socket, peer, meta)) => Ok(RealmDial {
+                socket,
+                peer,
+                meta,
+                port_map: session,
+            }),
+            Err(error) => {
+                if let Some(session) = session {
+                    session.shutdown().await;
+                }
+                Err(error)
+            }
+        }
     }
 
     pub(super) fn listen(self, socket: UdpSocket) -> Result<Listener, TransportError> {
@@ -194,18 +261,59 @@ impl Plan {
         let handle = tokio::runtime::Handle::try_current()
             .map_err(|_| InvalidMask("REALM requires Tokio"))?;
         handle.spawn(async move {
+            let local_port = socket.local_addr().map(|addr| addr.port()).unwrap_or(0);
+            let mapper = match self.port_mapping {
+                None => None,
+                Some(config) => {
+                    let start = Instant::now();
+                    let init = PortMapper::new(i32::from(local_port), config);
+                    tokio::pin!(init);
+                    let outcome = tokio::select! {
+                        _ = tx.closed() => return,
+                        result = &mut init => result,
+                    };
+                    match outcome {
+                        Ok(mapper) => {
+                            let mapper = Arc::new(mapper);
+                            tracing::debug!(
+                                "[realm] [port mapping] [{}] gateway {}, external {:?}",
+                                mapper.internal_port(),
+                                mapper.gateway_type(),
+                                mapper.external_addr(),
+                            );
+                            tracing::debug!(
+                                "[realm] [port mapping] [{}] init success with {:?}",
+                                mapper.internal_port(),
+                                start.elapsed(),
+                            );
+                            Some(mapper)
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "[realm] [port mapping] [{local_port}] init failed after {:?}: {e}",
+                                start.elapsed(),
+                            );
+                            None
+                        }
+                    }
+                }
+            };
+            let session = mapper.clone().map(PortMapSession::start);
             let (stun_tx, mut stun_rx) = mpsc::channel(16);
             let (events_tx, events_rx) = mpsc::channel(MAX_ACTIVE);
             let mut sid = None;
             tokio::select! {
                 _ = tx.closed() => {}
                 _ = read_loop(&socket, &tx, stun_tx, events_rx) => {}
-                _ = self.signal(&socket, &mut stun_rx, events_tx, &mut sid) => {}
+                _ = self.signal(&socket, &mut stun_rx, events_tx, &mut sid, mapper.as_deref()) => {}
             }
             drop(socket);
             drop(tx);
             if let Some(id) = sid {
                 self.http.deregister(&id).await;
+            }
+            if let Some(session) = session {
+                session.shutdown().await;
             }
         });
         Ok(listener)
@@ -217,18 +325,19 @@ impl Plan {
         stun: &mut mpsc::Receiver<Binding>,
         events: mpsc::Sender<Attempt>,
         sid: &mut Option<String>,
+        mapper: Option<&PortMapper>,
     ) {
         let mut backoff = 1;
         loop {
             let attempt = async {
                 let servers = self.servers(Some(socket.local_addr()?)).await?;
-                let locals = discover(socket, &servers, Some(stun)).await?;
+                let locals = discover(socket, &servers, Some(stun), mapper).await?;
                 let session = self.http.register(&locals).await?;
                 *sid = Some(session.id.clone());
                 backoff = 1;
                 let (updates, addresses) = watch::channel(locals);
                 tokio::select! {
-                    result = self.heartbeats(socket, stun, &session, updates) => result,
+                    result = self.heartbeats(socket, stun, &session, updates, mapper) => result,
                     result = self.events(&session, addresses, &events) => result,
                 }
             };
@@ -244,24 +353,33 @@ impl Plan {
         stun: &mut mpsc::Receiver<Binding>,
         session: &Registration,
         addresses: watch::Sender<Vec<SocketAddr>>,
+        mapper: Option<&PortMapper>,
     ) -> Result<(), TransportError> {
         let mut ttl = session.ttl;
         let mut last = Instant::now();
         let mut discovered = last;
+        let mut last_external = mapper.and_then(PortMapper::external_addr);
         loop {
             sleep(ttl / 2).await;
             let mut update = None;
-            if discovered.elapsed() >= TIMEOUT
+            let current_external = mapper.and_then(PortMapper::external_addr);
+            let mut refreshed_external = None;
+            let external_changed = current_external != last_external;
+            if (discovered.elapsed() >= TIMEOUT || external_changed)
                 && let Ok(servers) = self.servers(Some(socket.local_addr()?)).await
-                && let Ok(locals) = discover(socket, &servers, Some(stun)).await
+                && let Ok(locals) = discover(socket, &servers, Some(stun), mapper).await
             {
                 discovered = Instant::now();
+                refreshed_external = Some(current_external);
                 if *addresses.borrow() != locals {
                     update = Some(locals);
                 }
             }
             match self.http.heartbeat(&session.id, update.as_deref()).await {
                 Ok(next) => {
+                    if let Some(external) = refreshed_external {
+                        last_external = external;
+                    }
                     if let Some(new) = update {
                         addresses.send_replace(new);
                     }
@@ -324,6 +442,7 @@ async fn discover(
     socket: &UdpSocket,
     servers: &[SocketAddr],
     mut queue: Option<&mut mpsc::Receiver<Binding>>,
+    mapper: Option<&PortMapper>,
 ) -> Result<Vec<SocketAddr>, TransportError> {
     let deadline = Instant::now() + STUN_TIMEOUT;
     let mut pending = HashMap::new();
@@ -358,6 +477,11 @@ async fn discover(
             pending.remove(&ev.transaction);
             result.push(ev.mapped);
         }
+    }
+    if let Some(mapper) = mapper
+        && let Some(external) = mapper.external_addr()
+    {
+        result.push(external);
     }
     if result.is_empty() {
         return Err(InvalidMask("no REALM STUN bindings"));
