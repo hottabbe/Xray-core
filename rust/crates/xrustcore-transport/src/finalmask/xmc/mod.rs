@@ -4,6 +4,7 @@
 mod padding;
 mod stream;
 mod wire;
+mod yggdrasil;
 
 use std::{
     collections::HashMap,
@@ -15,6 +16,7 @@ use std::{
 
 use rsa::{
     Pkcs1v15Encrypt, PrivateKey, PublicKey, pkcs1::DecodeRsaPrivateKey, pkcs8::DecodePublicKey,
+    traits::PublicKeyParts,
 };
 use subtle::ConstantTimeEq;
 use tokio::{
@@ -25,10 +27,7 @@ use tokio::{
 use xrustcore_util::fill_random;
 use zeroize::Zeroizing;
 
-use super::{
-    BoxStream, InvalidMask, StreamAddr, TransportError, UnsupportedSetting, XmcConfig, XmcProfile,
-    ip_socket,
-};
+use super::{BoxStream, InvalidMask, StreamAddr, TransportError, XmcConfig, XmcProfile, ip_socket};
 use wire::{Wire, bad, custom, field, put, take};
 pub use wire::{put_varint, varint};
 
@@ -65,8 +64,11 @@ fn channel(name: &mut String, fallback: &str) -> Result<(), TransportError> {
 
 pub(super) struct Plan {
     config: XmcConfig,
-    public: Arc<PublicKey>,
+    public: Option<Arc<PublicKey>>,
     private: Option<Arc<PrivateKey>>,
+    yggdrasil: Option<Arc<yggdrasil::Config>>,
+    yggdrasil_verifier: Option<Arc<yggdrasil::Verifier>>,
+    yggdrasil_allow: HashMap<[u8; 16], String>,
 }
 
 struct Link {
@@ -97,25 +99,23 @@ impl Link {
 
 impl Plan {
     pub(super) fn new(mut c: XmcConfig) -> Result<Self, TransportError> {
-        if c.yggdrasil.is_some() {
-            return Err(UnsupportedSetting("XMC Yggdrasil authentication"));
-        }
         if c.protocol_version != 0 && version_name(c.protocol_version).is_none() {
             return Err(InvalidMask("unsupported XMC protocol version"));
         }
-        if !(1..=113).contains(&c.password.len())
-            || c.hostname.len() > 4096
-            || c.profiles.is_empty()
-            || c.profiles.iter().any(|p| {
-                p.uuid.len() != 16
-                    || !(3..=16).contains(&p.username.len())
-                    || !p
-                        .username
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                    || !(1..=4096).contains(&p.textures_value.len())
-                    || !(1..=4096).contains(&p.textures_signature.len())
-            })
+        let legacy = c.yggdrasil.is_none();
+        let invalid_profile = |p: &XmcProfile| {
+            p.uuid.len() != 16
+                || !(3..=16).contains(&p.username.len())
+                || !p
+                    .username
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                || !(1..=4096).contains(&p.textures_value.len())
+                || !(1..=4096).contains(&p.textures_signature.len())
+        };
+        if c.hostname.len() > 4096
+            || c.profiles.iter().any(invalid_profile)
+            || legacy && (!(1..=113).contains(&c.password.len()) || c.profiles.is_empty())
         {
             return Err(InvalidMask("invalid XMC profile, hostname or password"));
         }
@@ -129,21 +129,36 @@ impl Plan {
         if c.rsa_public_key.len() > 1024 || c.rsa_private_key.len() > 4096 {
             return Err(InvalidMask("oversized XMC RSA key"));
         }
-        let public = PublicKey::from_public_key_der(&c.rsa_public_key).map_err(bad_key)?;
+        let public = if c.rsa_public_key.is_empty() {
+            if legacy {
+                return Err(InvalidMask("invalid XMC RSA public key"));
+            }
+            None
+        } else {
+            Some(Arc::new(
+                PublicKey::from_public_key_der(&c.rsa_public_key).map_err(bad_key)?,
+            ))
+        };
         let private = if c.rsa_private_key.is_empty() {
             None
         } else {
             let key = PrivateKey::from_pkcs1_der(&c.rsa_private_key)
                 .map_err(|_| InvalidMask("invalid XMC RSA private key"))?;
-            if key.as_public_key() != &public {
+            if let Some(public) = &public
+                && key.as_public_key() != public.as_ref()
+            {
                 return Err(InvalidMask("XMC RSA keys do not match"));
             }
             Some(Arc::new(key))
         };
+        let yggdrasil = yggdrasil::plan_yggdrasil(&c)?;
         Ok(Self {
             config: c,
-            public: Arc::new(public),
+            public,
             private,
+            yggdrasil: yggdrasil.config,
+            yggdrasil_verifier: yggdrasil.verifier,
+            yggdrasil_allow: yggdrasil.allow,
         })
     }
 
@@ -151,6 +166,12 @@ impl Plan {
         self: &Arc<Self>,
         stream: BoxStream,
     ) -> Result<BoxStream, TransportError> {
+        let auth = match &self.yggdrasil {
+            Some(config) => Some(
+                yggdrasil::auth_for(config.clone()).map_err(|e| io::Error::other(e.to_string()))?,
+            ),
+            None => None,
+        };
         let mut link = Link::new(stream)?;
         let peer = ip_socket(link.peer.clone());
         let host = if self.config.hostname.is_empty() {
@@ -165,10 +186,31 @@ impl Plan {
         };
         let hello = intention(version, &host, peer.map_or(25565, |p| p.port()), 2);
         link.writer.send(0, &hello).await?;
-        let profile = fastrand::choice(self.config.profiles.iter()).ok_or_else(bad)?;
+        let mut login_guard = match &auth {
+            Some(auth) => Some(auth.lock_login().await),
+            None => None,
+        };
+        let legacy_profile = if auth.is_none() {
+            Some(fastrand::choice(self.config.profiles.iter()).ok_or_else(bad)?)
+        } else {
+            None
+        };
+        let (mut selected_username, mut selected_uuid) = if let Some(auth) = &auth {
+            let token = auth
+                .login()
+                .await
+                .map_err(|e| io::Error::other(format!("yggdrasil login: {e}")))?;
+            let uuid = yggdrasil::normalize_minecraft_uuid(&token.profile.id)
+                .map_err(|e| io::Error::other(format!("yggdrasil login: {e}")))?;
+            (token.profile.name, uuid)
+        } else {
+            let profile = legacy_profile.ok_or_else(bad)?;
+            let uuid = profile.uuid.as_slice().try_into().map_err(|_| bad())?;
+            (profile.username.clone(), uuid)
+        };
         let mut login = Vec::new();
-        put(profile.username.as_bytes(), &mut login);
-        login.extend_from_slice(&profile.uuid);
+        put(selected_username.as_bytes(), &mut login);
+        login.extend_from_slice(&selected_uuid);
         link.writer.send(0, &login).await?;
         let mut encrypted = false;
         for _ in 0..64 {
@@ -185,20 +227,58 @@ impl Plan {
                     return Err(rejected().into());
                 }
                 1 if !encrypted => {
-                    let _server_id = field(&mut fields)?;
-                    if field(&mut fields)? != self.config.rsa_public_key {
-                        return Err(rejected().into());
-                    }
-                    let token = field(&mut fields)?;
+                    let server_id = field(&mut fields)?.to_vec();
+                    let public_key = field(&mut fields)?.to_vec();
+                    let token = field(&mut fields)?.to_vec();
                     if token.len() != 4 || fields.len() != 1 {
                         return Err(bad().into());
                     }
+                    let should_authenticate = match fields[0] {
+                        0 => false,
+                        1 => true,
+                        _ => return Err(bad().into()),
+                    };
+                    let server_key = if auth.is_some() {
+                        if !should_authenticate {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "server asked the client not to authenticate: offline-mode servers are not supported",
+                            )
+                            .into());
+                        }
+                        let key = PublicKey::from_public_key_der(&public_key).map_err(|e| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("parse server public key: {e}"),
+                            )
+                        })?;
+                        if key.n().bit_width() < 1024 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "server public key is too short: {} bits",
+                                    key.n().bit_width()
+                                ),
+                            )
+                            .into());
+                        }
+                        Arc::new(key)
+                    } else {
+                        if public_key != self.config.rsa_public_key {
+                            return Err(rejected().into());
+                        }
+                        self.public
+                            .clone()
+                            .ok_or(InvalidMask("invalid XMC RSA public key"))?
+                    };
                     let mut secret = Zeroizing::new([0; 16]);
                     fill_random(&mut *secret)?;
-                    let mut challenge = Zeroizing::new(token.to_vec());
-                    challenge.extend_from_slice(self.config.password.as_bytes());
+                    let mut challenge = Zeroizing::new(token);
+                    if auth.is_none() {
+                        challenge.extend_from_slice(self.config.password.as_bytes());
+                    }
                     let encrypt = |p: &[u8]| {
-                        self.public
+                        server_key
                             .encrypt(&mut getrandom::SysRng, Pkcs1v15Encrypt, p)
                             .map_err(io::Error::other)
                     };
@@ -208,9 +288,42 @@ impl Plan {
                     link.writer.send(1, &key).await?;
                     link.enable(&secret);
                     encrypted = true;
+                    if let Some(auth) = &auth {
+                        let server_id_hash = yggdrasil::minecraft_server_id(
+                            &server_id,
+                            secret.as_slice(),
+                            &public_key,
+                        );
+                        let token = auth.join(&server_id_hash).await.map_err(|e| {
+                            io::Error::other(format!("yggdrasil session join: {e}"))
+                        })?;
+                        selected_uuid = yggdrasil::normalize_minecraft_uuid(&token.profile.id)
+                            .map_err(|e| {
+                                io::Error::other(format!("yggdrasil session join: {e}"))
+                            })?;
+                        selected_username = token.profile.name;
+                    }
                 }
                 2 if encrypted => {
-                    verify_profile(profile, fields, version)?;
+                    if let Some(auth) = &auth {
+                        let received = parse_login_finished(&mut fields, version)?;
+                        drop(login_guard.take());
+                        if received.username != selected_username || received.uuid != selected_uuid
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "login profile mismatch",
+                            )
+                            .into());
+                        }
+                        auth.verify_login_profile(&received)
+                            .await
+                            .map_err(|e| io::Error::other(format!("verify login profile: {e}")))?;
+                    } else {
+                        let profile = legacy_profile.ok_or_else(bad)?;
+                        verify_profile(profile, fields, version)?;
+                        drop(login_guard.take());
+                    }
                     link.writer.send(3, &[]).await?;
                     return stream::start(link, self.clone(), true)
                         .await
@@ -296,6 +409,9 @@ impl Plan {
             .private
             .clone()
             .ok_or(InvalidMask("missing XMC RSA private key"))?;
+        self.public
+            .as_ref()
+            .ok_or(InvalidMask("missing XMC RSA public key"))?;
         let (id, login) = link.reader.read().await?;
         if id != 0 {
             return Err(bad().into());
@@ -305,11 +421,12 @@ impl Plan {
         if name.len() > 16 || !name.iter().all(|b| b.is_ascii_graphic()) || fields.len() != 16 {
             return Err(bad().into());
         }
+        let uuid: [u8; 16] = fields.try_into().map_err(|_| bad())?;
         let selected = self
             .config
             .profiles
             .iter()
-            .find(|p| p.username.as_bytes() == name && p.uuid == fields);
+            .find(|p| p.username.as_bytes() == name && p.uuid.as_slice() == uuid);
         let mut token = [0; 4];
         fill_random(&mut token)?;
         let mut request = vec![0];
@@ -329,13 +446,60 @@ impl Plan {
             return Ok(None);
         }
         link.enable(&secret);
-        if !bool::from(challenge[4..].ct_eq(self.config.password.as_bytes())) {
-            return reject(&mut link, "unverified_username").await;
-        }
-        let Some(profile) = selected else {
-            return reject(&mut link, "not_whitelisted").await;
+        let profile = if self.yggdrasil.is_some() {
+            if challenge.len() != 4 {
+                let reason = r#"{"translate":"disconnect.genericReason","with":["Internal Exception: java.lang.IllegalStateException: Protocol error"]}"#;
+                link.writer.send(0, &custom(reason, &[])).await?;
+                return Ok(None);
+            }
+            let username = std::str::from_utf8(name).map_err(|_| bad())?;
+            let server_id =
+                yggdrasil::minecraft_server_id(&[], secret.as_slice(), &self.config.rsa_public_key);
+            let verifier = self
+                .yggdrasil_verifier
+                .as_ref()
+                .ok_or(InvalidMask("invalid XMC Yggdrasil configuration"))?;
+            let profile = match yggdrasil::verify_login(verifier, username, uuid, &server_id).await
+            {
+                Ok(profile) => profile,
+                Err(error) => {
+                    let key = if error.is_verification_rejection() {
+                        "unverified_username"
+                    } else {
+                        "authservers_down"
+                    };
+                    return reject(&mut link, key).await;
+                }
+            };
+            if !self.yggdrasil_allow.is_empty() && !self.yggdrasil_allow.contains_key(&profile.uuid)
+            {
+                tracing::info!(
+                    "XMC: player {} ({}) passed Yggdrasil login but is not in the allow list",
+                    profile.username,
+                    yggdrasil::format_minecraft_uuid(profile.uuid)
+                );
+                return reject(&mut link, "not_whitelisted").await;
+            }
+            profile
+        } else {
+            if !bool::from(challenge[4..].ct_eq(self.config.password.as_bytes())) {
+                return reject(&mut link, "unverified_username").await;
+            }
+            let Some(selected) = selected else {
+                return reject(&mut link, "not_whitelisted").await;
+            };
+            yggdrasil::LoginProfile {
+                username: selected.username.clone(),
+                uuid: selected.uuid.as_slice().try_into().map_err(|_| bad())?,
+                properties: vec![yggdrasil::LoginProperty {
+                    name: "textures".into(),
+                    value: selected.textures_value.clone(),
+                    signature: selected.textures_signature.clone(),
+                    signed: true,
+                }],
+            }
         };
-        link.writer.send(2, &finished(profile, version)?).await?;
+        link.writer.send(2, &finished(&profile, version)?).await?;
         let (id, ack) = link.reader.read().await?;
         if id != 3 || !ack.is_empty() {
             return Err(bad().into());
@@ -390,15 +554,23 @@ fn intention(version: u32, host: &str, port: u16, next: u8) -> Vec<u8> {
     hello
 }
 
-fn finished(p: &XmcProfile, version: u32) -> io::Result<Vec<u8>> {
+fn finished(p: &yggdrasil::LoginProfile, version: u32) -> io::Result<Vec<u8>> {
     static SESSION: OnceLock<[u8; 16]> = OnceLock::new();
-    let mut login = p.uuid.clone();
+    let mut login = Vec::new();
+    login.extend_from_slice(&p.uuid);
     put(p.username.as_bytes(), &mut login);
-    login.push(1);
-    put(b"textures", &mut login);
-    put(p.textures_value.as_bytes(), &mut login);
-    login.push(1);
-    put(p.textures_signature.as_bytes(), &mut login);
+    put_varint(
+        u32::try_from(p.properties.len()).map_err(|_| bad())?,
+        &mut login,
+    );
+    for property in &p.properties {
+        put(property.name.as_bytes(), &mut login);
+        put(property.value.as_bytes(), &mut login);
+        login.push(u8::from(property.signed));
+        if property.signed {
+            put(property.signature.as_bytes(), &mut login);
+        }
+    }
     if version >= 776 {
         let mut id = [0; 16];
         if SESSION.get().is_none() {
@@ -444,6 +616,52 @@ fn verify_profile(p: &XmcProfile, mut input: &[u8], version: u32) -> io::Result<
         return Err(rejected());
     }
     Ok(())
+}
+
+fn parse_login_finished(input: &mut &[u8], version: u32) -> io::Result<yggdrasil::LoginProfile> {
+    let uuid: [u8; 16] = take(input, 16)?.try_into().map_err(|_| bad())?;
+    let username = std::str::from_utf8(field(input)?)
+        .map_err(|_| bad())?
+        .to_owned();
+    let count = varint(input)?;
+    if count > 16 {
+        return Err(bad());
+    }
+    let mut properties = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let name = std::str::from_utf8(field(input)?)
+            .map_err(|_| bad())?
+            .to_owned();
+        let value = std::str::from_utf8(field(input)?)
+            .map_err(|_| bad())?
+            .to_owned();
+        let signed = match take(input, 1)? {
+            [0] => false,
+            [1] => true,
+            _ => return Err(bad()),
+        };
+        let signature = if signed {
+            std::str::from_utf8(field(input)?)
+                .map_err(|_| bad())?
+                .to_owned()
+        } else {
+            String::new()
+        };
+        properties.push(yggdrasil::LoginProperty {
+            name,
+            value,
+            signature,
+            signed,
+        });
+    }
+    if version >= 776 {
+        take(input, 16)?;
+    }
+    Ok(yggdrasil::LoginProfile {
+        username,
+        uuid,
+        properties,
+    })
 }
 
 async fn status(link: &mut Link, release: &str, version: u32) -> io::Result<()> {

@@ -129,9 +129,7 @@ fn tunnel_order_invalid_proto_and_auth_mode() {
         memory(true, vec![TypedMessage::pack(&auth)])
             .finalmask
             .tcp_chain(),
-        Err(xrustcore_transport::TransportError::UnsupportedSetting(
-            "XMC Yggdrasil authentication"
-        ))
+        Err(xrustcore_transport::TransportError::InvalidMask(_))
     ));
 }
 
