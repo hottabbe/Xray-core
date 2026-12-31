@@ -166,8 +166,13 @@ fn spawn_http(
                 }
                 let (status, body) = handler(&request);
                 let status_text = if status == 200 { "OK" } else { "Error" };
+                let redirect = if status == 307 {
+                    "Location: /redirected\r\n"
+                } else {
+                    ""
+                };
                 let response = format!(
-                    "HTTP/1.1 {status} {status_text}\r\nContent-Type: application/ocsp-response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {status} {status_text}\r\n{redirect}Content-Type: application/ocsp-response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 let _ = socket.write_all(response.as_bytes()).await;
@@ -235,6 +240,15 @@ async fn handshake_capture(
     root_der: &[u8],
     versions: &[&'static rustls::SupportedProtocolVersion],
 ) -> Vec<u8> {
+    capture(listener, root_der, versions, None).await
+}
+
+async fn capture(
+    listener: &mut dyn Listener,
+    root_der: &[u8],
+    versions: &[&'static rustls::SupportedProtocolVersion],
+    ech: Option<&str>,
+) -> Vec<u8> {
     let addr = tcp(listener.local_addr());
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(root_der.to_vec())).unwrap();
@@ -244,9 +258,17 @@ async fn handshake_capture(
         .build()
         .unwrap();
     let captured = Arc::new(Mutex::new(Vec::new()));
-    let mut config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(versions)
-        .unwrap()
+    let builder = rustls::ClientConfig::builder_with_provider(provider);
+    let builder = match ech {
+        Some(encoded) => {
+            let list = data_encoding::BASE64.decode(encoded.as_bytes()).unwrap();
+            builder
+                .with_ech(xrustcore_tls::ech::client_config(&list).unwrap().into())
+                .unwrap()
+        }
+        None => builder.with_protocol_versions(versions).unwrap(),
+    };
+    let mut config = builder
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(CapturingVerifier {
             inner: verifier,
@@ -264,8 +286,30 @@ async fn handshake_capture(
     let client = client.unwrap().unwrap();
     let server = server.unwrap().unwrap();
     assert!(client.get_ref().1.alpn_protocol().is_some());
+    if ech.is_some() {
+        assert_eq!(
+            client.get_ref().1.ech_status(),
+            rustls::client::EchStatus::Accepted
+        );
+    }
     assert!(server.tls_info().is_some());
     captured.lock().unwrap().clone()
+}
+
+// The first fetch runs asynchronously, just like Go's setupOcspTicker.
+async fn wait_for_staple(listener: &mut dyn Listener, root: &Certificate, expected: &[u8]) {
+    timeout(LIMIT, async {
+        loop {
+            if handshake_capture(listener, &root.certificate, &[&rustls::version::TLS13]).await
+                == expected
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -285,10 +329,11 @@ async fn ocsp_stapling_fetches_from_bundled_issuer_for_tls12_and_tls13() {
     let entry = Certificate {
         certificate_path: cert_path.to_string_lossy().into_owned(),
         key_path: key_path.to_string_lossy().into_owned(),
-        ocsp_stapling: 1,
+        ocsp_stapling: 60,
         ..Default::default()
     };
     let mut listener = listen(&server(entry)).await;
+    wait_for_staple(&mut *listener, &root, &response).await;
 
     {
         let recorded = requests.lock().unwrap();
@@ -339,6 +384,7 @@ async fn ocsp_stapling_fetches_aia_issuer_and_hashes_it_in_cert_id() {
         ..identity
     };
     let mut listener = listen(&server(entry)).await;
+    wait_for_staple(&mut *listener, &root, &response).await;
 
     {
         let recorded = requests.lock().unwrap();
@@ -374,6 +420,94 @@ async fn ocsp_stapling_fetches_aia_issuer_and_hashes_it_in_cert_id() {
     )
     .await;
     assert_eq!(captured, response);
+}
+
+#[tokio::test]
+async fn ech_staples_the_leaf_after_authenticated_redirect() {
+    let fake = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://u:p%40ss@{}/ocsp", fake.local_addr().unwrap());
+    let (mut identity, root, _) = ocsp_identity(&url, None, true);
+    identity.ocsp_stapling = 60;
+    // OCSPResponseStatus.tryLater is a valid, opaque DER error response.
+    const RESPONSE: &[u8] = &[0x30, 3, 10, 1, 3];
+    let requests = spawn_http(
+        fake,
+        Arc::new(|r| match r.path.as_str() {
+            "/ocsp" => (307, vec![]),
+            "/redirected" => (200, RESPONSE.to_vec()),
+            _ => (404, vec![]),
+        }),
+    );
+    let (client, mut config) = ech::configs(1);
+    config.certificate = vec![identity];
+    let mut listener = listen(&config).await;
+    wait_for_staple(&mut *listener, &root, RESPONSE).await;
+    let observed = capture(
+        &mut *listener,
+        &root.certificate,
+        &[],
+        Some(&client.ech_config_list),
+    )
+    .await;
+    assert_eq!(observed, RESPONSE);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[0]
+            .headers
+            .contains("Authorization: Basic dTpwQHNz")
+    );
+    assert_eq!(requests[1].method, "POST");
+    assert_eq!(requests[1].body, requests[0].body);
+    assert!(!requests[1].headers.contains("u:p"));
+}
+
+#[tokio::test]
+async fn ticker_refreshes_retains_on_failure_and_stops_with_listener() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let fake = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/ocsp", fake.local_addr().unwrap());
+    let (mut identity, root, _) = ocsp_identity(&url, None, true);
+    identity.ocsp_stapling = 1;
+    let count = AtomicUsize::new(0);
+    let requests = spawn_http(
+        fake,
+        Arc::new(move |_| {
+            (
+                200,
+                match count.fetch_add(1, Ordering::SeqCst) {
+                    0 => b"first".to_vec(),
+                    1 => vec![1; 65536], // too large for CertificateEntry
+                    _ => b"second".to_vec(),
+                },
+            )
+        }),
+    );
+    let mut listener = listen(&server(identity)).await;
+    wait_for_staple(&mut *listener, &root, b"first").await;
+    timeout(LIMIT, async {
+        while requests.lock().unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        handshake_capture(
+            &mut *listener,
+            &root.certificate,
+            &[&rustls::version::TLS12]
+        )
+        .await,
+        b"first"
+    );
+    wait_for_staple(&mut *listener, &root, b"second").await;
+    let active = handshake(&mut *listener, &client(vec![root])).await;
+    listener.close().await;
+    let count = requests.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+    assert_eq!(requests.lock().unwrap().len(), count);
+    exchange(active.0, active.1).await;
 }
 
 #[tokio::test]
@@ -420,4 +554,86 @@ async fn ocsp_fetch_failure_keeps_listener_running_without_staple() {
     )
     .await;
     assert!(captured.is_empty());
+}
+
+#[tokio::test]
+async fn cancellation_interrupts_an_in_flight_fetch_before_listener_drop() {
+    let fake = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/ocsp", fake.local_addr().unwrap());
+    let (mut identity, root, _) = ocsp_identity(&url, None, true);
+    identity.ocsp_stapling = 3600;
+    let ctx = listen_ctx(memory(&server(identity)));
+    let cancel = ctx.cancel.clone();
+    let mut listener = TransportRegistry::new().listen(ctx).await.unwrap();
+    let (mut socket, _) = timeout(LIMIT, fake.accept()).await.unwrap().unwrap();
+    let mut request = vec![socket.read_u8().await.unwrap()];
+    let active = handshake(&mut *listener, &client(vec![root])).await;
+    cancel.cancel();
+    timeout(LIMIT, socket.read_to_end(&mut request))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(request.starts_with(b"POST /ocsp "));
+    exchange(active.0, active.1).await;
+}
+
+#[tokio::test]
+async fn live_reload_swaps_the_chain_key_and_staple_together() {
+    let fake = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", fake.local_addr().unwrap());
+    let (a, first, _) = ocsp_identity(&format!("{url}/first"), None, true);
+    let (b, second, _) = ocsp_identity(&format!("{url}/second"), None, true);
+    let requests = spawn_http(fake, Arc::new(|r| (200, r.path.as_bytes().to_vec())));
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("cert");
+    let key = dir.path().join("key");
+    fs::write(&cert, &a.certificate).unwrap();
+    fs::write(&key, &a.key).unwrap();
+    let entry = Certificate {
+        certificate_path: cert.to_string_lossy().into_owned(),
+        key_path: key.to_string_lossy().into_owned(),
+        ocsp_stapling: 1,
+        ..Default::default()
+    };
+    let mut fixed = listen(&server(Certificate {
+        one_time_loading: true,
+        ..entry.clone()
+    }))
+    .await;
+    let mut live = listen(&server(entry)).await;
+    wait_for_staple(&mut *live, &first, b"/first").await;
+    // A non-atomic deployment: the second key doesn't match the old leaf.
+    fs::write(&key, &b.key).unwrap();
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+    assert_eq!(
+        handshake_capture(&mut *live, &first.certificate, &[&rustls::version::TLS13]).await,
+        b"/first"
+    );
+    let tmp = dir.path().join("new");
+    fs::write(&tmp, &b.certificate).unwrap();
+    fs::rename(tmp, cert).unwrap();
+    timeout(LIMIT, async {
+        while !requests.lock().unwrap().iter().any(|r| r.path == "/second") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let config = Arc::new(memory(&client(vec![second.clone()])));
+    timeout(LIMIT, async {
+        while pair(&mut *live, config.clone()).await.0.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        handshake_capture(&mut *live, &second.certificate, &[&rustls::version::TLS12]).await,
+        b"/second"
+    );
+    assert!(
+        handshake_capture(&mut *fixed, &first.certificate, &[&rustls::version::TLS12])
+            .await
+            .is_empty()
+    );
 }

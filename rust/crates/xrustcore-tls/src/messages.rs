@@ -396,10 +396,28 @@ pub(crate) fn certificate(der: &[u8]) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn certificate_chain<'a>(chain: impl IntoIterator<Item = &'a [u8]>) -> Result<Vec<u8>> {
+    server_certificate(chain, None)
+}
+
+pub(crate) fn server_certificate<'a>(
+    chain: impl IntoIterator<Item = &'a [u8]>,
+    staple: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     let mut entry = Vec::new();
-    for der in chain {
+    for (index, der) in chain.into_iter().enumerate() {
         put24(&mut entry, der)?;
-        entry.extend([0, 0]);
+        if index == 0
+            && let Some(response) = staple.filter(|s| !s.is_empty())
+        {
+            // RFC 8446 §4.4.2.1: CertificateStatus belongs to the leaf entry.
+            let mut status = vec![1]; // ocsp
+            put24(&mut status, response)?;
+            let mut extensions = Vec::new();
+            extension(&mut extensions, 5, &status)?;
+            put16(&mut entry, &extensions)?;
+        } else {
+            entry.extend([0, 0]);
+        }
         if entry.len() > MAX_CERTIFICATE - 4 {
             return Err(INVALID);
         }

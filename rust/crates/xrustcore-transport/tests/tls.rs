@@ -253,7 +253,7 @@ async fn security_layer_wraps_tcp_with_pem_files_and_ip_without_sni() {
 }
 
 #[tokio::test]
-async fn authority_issue_signs_unknown_sni_and_caches_without_shadowing_static() {
+async fn authority_issue_takes_precedence_over_static_certificates() {
     use rcgen::KeyUsagePurpose;
 
     let (static_identity, _static_root) = self_signed("static.example");
@@ -282,6 +282,7 @@ async fn authority_issue_signs_unknown_sni_and_caches_without_shadowing_static()
     let mut listener = listen(&server_config).await;
 
     for name in [
+        "static.example",
         "dynamic.example",
         "other-dynamic.example",
         "dynamic.example",

@@ -618,7 +618,18 @@ impl SharedHandshake<'_> {
             let request = certificate_request(verifier, &requested)?;
             send(&mut hs, &mut out, &request)?;
         }
-        let cert = messages::certificate_chain(key.cert.iter().map(AsRef::as_ref))?;
+        let staple = match hello.extension(5) {
+            Some(request) => {
+                let mut status = Reader(request);
+                let kind = status.take(1)?;
+                status.vec16()?;
+                status.vec16()?;
+                status.end()?;
+                key.ocsp.as_deref().filter(|_| kind == [1])
+            }
+            None => None,
+        };
+        let cert = messages::server_certificate(key.cert.iter().map(AsRef::as_ref), staple)?;
         send(&mut hs, &mut out, &cert)?;
         let schemes: Vec<_> = vector(hello.extension(13).ok_or(INVALID)?)?
             .as_chunks::<2>()

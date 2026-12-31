@@ -19,7 +19,7 @@ fn vector(out: &mut Vec<u8>, value: &[u8]) {
     out.extend(value);
 }
 
-fn configs(aead: u8) -> (Config, Config) {
+pub(super) fn configs(aead: u8) -> (Config, Config) {
     let (identity, root) = issued(NAME);
     let mut server = server(identity);
     // The outer name is intentionally absent from the certificate.

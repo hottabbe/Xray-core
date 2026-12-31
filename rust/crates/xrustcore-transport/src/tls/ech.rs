@@ -112,6 +112,7 @@ pub(super) struct Server {
 pub(super) fn server(
     mut tls: Config,
     require_client_cert: bool,
+    cancel: &xrustcore_session::CancellationToken,
 ) -> Result<(ServerConfig, Option<Arc<Server>>), TransportError> {
     let tls13 = tls.max_version != "1.2";
     let keys = if tls.ech_server_keys.is_empty() {
@@ -125,7 +126,7 @@ pub(super) fn server(
     } else {
         None
     };
-    let (config, identities, client_verifier) = config::server(tls, require_client_cert)?;
+    let (config, identities, client_verifier) = config::server(tls, require_client_cert, cancel)?;
     let ech = keys.map(|keys| {
         Arc::new(Server {
             keys,

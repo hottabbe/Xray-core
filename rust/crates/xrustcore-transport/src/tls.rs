@@ -502,6 +502,8 @@ pub(crate) struct Server {
     acceptor: TlsAcceptor,
     ech: Option<Arc<ech::Server>>,
     vision_direct: bool,
+    // Established rustls connections retain ServerConfig, not this guard.
+    _refresh: Arc<tokio_util::sync::DropGuard>,
 }
 
 impl Server {
@@ -510,17 +512,19 @@ impl Server {
         let require = ctx.stream_config.tls.require_client_certificate;
         let vision_direct = ctx.stream_config.tls.vision_direct;
         let chimera = ctx.stream_config.protocol_name == "chimera";
+        let cancel = ctx.cancel.child_token();
         spawn_blocking(move || {
             let tls = settings.unpack()?;
             let (server, ech) = if chimera {
                 (config::chimera_server(tls, require)?, None)
             } else {
-                ech::server(tls, require)?
+                ech::server(tls, require, &cancel)?
             };
             Ok(Self {
                 acceptor: TlsAcceptor::from(Arc::new(server)),
                 ech,
                 vision_direct,
+                _refresh: Arc::new(cancel.drop_guard()),
             })
         })
         .await?

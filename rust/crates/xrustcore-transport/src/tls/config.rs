@@ -9,7 +9,7 @@ use rustls::{
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use xrustcore_proto::xray::transport::internet::tls::Config;
-use xrustcore_session::Mitm;
+use xrustcore_session::{CancellationToken, Mitm};
 
 use super::{
     PeerVerification,
@@ -346,8 +346,9 @@ type ServerParts = (
 pub(super) fn server(
     config: Config,
     require_client_certificate: bool,
+    cancel: &CancellationToken,
 ) -> Result<ServerParts, TransportError> {
-    server_with_provider(config, require_client_certificate, provider())
+    server_with_provider(config, require_client_certificate, provider(), cancel)
 }
 
 pub(crate) fn chimera_server(
@@ -366,13 +367,20 @@ pub(crate) fn x25519_server(
     // Prefer a first-flight share for quic-go and Go's custom tls13-full.
     let mut crypto = provider();
     Arc::make_mut(&mut crypto).kx_groups = vec![ring::kx_group::X25519, ring::kx_group::SECP256R1];
-    server_with_provider(config, require_client_certificate, crypto).map(|(server, _, _)| server)
+    server_with_provider(
+        config,
+        require_client_certificate,
+        crypto,
+        &CancellationToken::new(),
+    )
+    .map(|(server, _, _)| server)
 }
 
 fn server_with_provider(
     config: Config,
     require_client_certificate: bool,
     mut provider: Arc<CryptoProvider>,
+    cancel: &CancellationToken,
 ) -> Result<ServerParts, TransportError> {
     let versions = validate(&config)?;
     let protocols = alpn(&config)?;
@@ -385,7 +393,8 @@ fn server_with_provider(
         certs.identities,
         certs.authorities,
         config.reject_unknown_sni,
-        &provider,
+        provider.clone(),
+        cancel,
     )?;
     let builder = ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(versions)
