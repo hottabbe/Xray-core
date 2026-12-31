@@ -57,7 +57,7 @@ use xrustcore_dns::DnsClient;
 use xrustcore_lua::{
     LuaError, Module, NativeError, Pool, Program, StateSetup,
     geodata::GeodataService,
-    mlua::{self, MetaMethod, MultiValue, UserData, UserDataMethods, Value, Variadic},
+    mlua::{self, IntoLua, MetaMethod, MultiValue, UserData, UserDataMethods, Value, Variadic},
     push_error, push_ip_list, read_error, read_optional_string, wrap_function,
 };
 
@@ -1532,7 +1532,7 @@ pub(crate) fn router_module() -> Module {
                     target_port,
                 ) {
                     Ok(info) => Ok(MultiValue::from_vec(vec![
-                        Value::Integer(i64::from(info.pid)),
+                        info.pid.into_lua(lua)?,
                         Value::String(lua.create_string(&info.name)?),
                         Value::String(lua.create_string(&info.path)?),
                         Value::Nil,
@@ -1656,14 +1656,14 @@ impl RouterScriptEngine {
             let args = MultiValue::from_vec(vec![
                 Value::UserData(context),
                 Value::String(lua.create_string(&input.inbound_tag)?),
-                Value::Integer(i64::from(input.source_port)),
-                Value::Integer(i64::from(input.target_port)),
-                Value::Integer(i64::from(input.local_port)),
+                input.source_port.into_lua(lua)?,
+                input.target_port.into_lua(lua)?,
+                input.local_port.into_lua(lua)?,
                 Value::String(lua.create_string(&input.target_domain)?),
-                Value::Integer(i64::from(input.network)),
+                input.network.into_lua(lua)?,
                 Value::String(lua.create_string(&input.protocol)?),
                 Value::String(lua.create_string(&input.user)?),
-                Value::Integer(i64::from(input.vless_route)),
+                input.vless_route.into_lua(lua)?,
                 Value::Boolean(input.skip_dns_resolve),
             ]);
             let (outbound, rule, error) = function.call(args)?;

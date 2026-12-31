@@ -14,7 +14,9 @@ use tokio_util::sync::CancellationToken;
 use xrustcore_lua::{
     LuaError, Module, NativeError, Pool, Program, StateSetup,
     log::{NoopLogger, module as log_module},
-    mlua::{self, AnyUserData, Lua, MultiValue, UserData, UserDataMethods, Value, Variadic},
+    mlua::{
+        self, AnyUserData, IntoLua, Lua, MultiValue, UserData, UserDataMethods, Value, Variadic,
+    },
     read_error, wrap_function,
 };
 use xrustcore_util::{PlatformEnv, fill_random};
@@ -81,7 +83,7 @@ fn parse_delay(args: &[Value], index: usize) -> mlua::Result<Duration> {
     };
     match value {
         Value::Nil => Ok(Duration::ZERO),
-        Value::Integer(value) if (0..=NOISE_VALUE_LIMIT as i64).contains(value) => {
+        Value::Integer(value) if *value >= 0 && *value <= NOISE_VALUE_LIMIT as mlua::Integer => {
             Ok(Duration::from_millis(*value as u64))
         }
         Value::Number(value)
@@ -193,7 +195,7 @@ fn noise_module() -> Module {
         table.set("Random", random)?;
         let random_between_fn = wrap_function(
             lua,
-            lua.create_function(|_, args: Variadic<Value>| {
+            lua.create_function(|lua, args: Variadic<Value>| {
                 let message = "noise.RandomBetween requires 0 <= from <= to <= 65535";
                 let from = parse_number(args.first(), message)?;
                 let to = parse_number(args.get(1), message)?;
@@ -204,7 +206,7 @@ fn noise_module() -> Module {
                     random_between(from.trunc() as u64, to.trunc() as u64).map_err(|error| {
                         lua_runtime_error(format!("noise.RandomBetween failed: {error}"))
                     })?;
-                Ok(Value::Integer(value as i64))
+                value.into_lua(lua)
             })?,
         )?;
         table.set("RandomBetween", random_between_fn)?;

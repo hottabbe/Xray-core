@@ -190,9 +190,13 @@ fn pad_text(mut text: String, width: Option<usize>, flags: &str) -> String {
     }
 }
 
+#[allow(
+    clippy::useless_conversion,
+    reason = "mlua::Integer is i32 on 32-bit Android targets"
+)]
 fn number_as_i64(value: &Value) -> Option<i64> {
     match value {
-        Value::Integer(value) => Some(*value),
+        Value::Integer(value) => Some(i64::from(*value)),
         Value::Number(number)
             if number.is_finite()
                 && number.fract() == 0.0

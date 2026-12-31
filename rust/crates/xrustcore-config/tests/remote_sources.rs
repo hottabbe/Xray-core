@@ -532,6 +532,9 @@ fn unix_socket_sources_report_dial_and_status_errors() {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn linux_abstract_unix_socket_sources_support_single_and_padded_at() {
+    #[cfg(target_os = "android")]
+    use std::os::android::net::SocketAddrExt;
+    #[cfg(target_os = "linux")]
     use std::os::linux::net::SocketAddrExt;
     use std::os::unix::net::{SocketAddr, UnixListener};
 

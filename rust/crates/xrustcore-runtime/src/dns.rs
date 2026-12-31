@@ -19,7 +19,7 @@ use xrustcore_lua::{
     LuaError, LuaIpList, Module, NativeError, Pool, Program, StateSetup,
     geodata::GeodataService,
     log::{LogLevel, LuaLogger},
-    mlua::{self, Lua, MultiValue, Value, Variadic},
+    mlua::{self, IntoLua, Lua, MultiValue, Value, Variadic},
     push_error, push_ip_list, read_error, read_uint32, wrap_function,
 };
 use xrustcore_net::{Address, Destination, Network, Port};
@@ -388,7 +388,7 @@ fn query_result(
             let ips = push_ip_list(lua, Some(&ips))?;
             Ok(MultiValue::from_vec(vec![
                 ips,
-                Value::Integer(i64::from(ttl)),
+                ttl.into_lua(lua)?,
                 Value::Nil,
             ]))
         }

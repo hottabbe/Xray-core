@@ -12,7 +12,7 @@ use xrustcore_lua::{
     LuaError, MAX_IDLE_STATES, Module, NativeError, Pool, Program, StateSetup,
     geodata::GeodataService,
     log::{LogLevel, LuaLogger, module as log_module},
-    mlua::{self, Lua, Value},
+    mlua::{self, IntoLua, Lua, Value},
     push_error, push_ip_list, read_error, read_optional_string, read_uint32,
 };
 use xrustcore_proto::Message;
@@ -376,7 +376,7 @@ fn value_conversions_and_error_identity() {
         (f64::NEG_INFINITY, 0, false),
     ] {
         let value = if value.fract() == 0.0 && value >= 0.0 {
-            Value::Integer(value as i64)
+            (value as u64).into_lua(&lua).unwrap()
         } else {
             Value::Number(value)
         };

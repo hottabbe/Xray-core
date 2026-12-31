@@ -1757,6 +1757,9 @@ async fn routing_webhook_shutdown_cancels_in_flight_and_logs_failures() {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn routing_webhook_abstract_unix_socket_supports_padded_at() {
+    #[cfg(target_os = "android")]
+    use std::os::android::net::SocketAddrExt;
+    #[cfg(target_os = "linux")]
     use std::os::linux::net::SocketAddrExt;
     use std::os::unix::net::{SocketAddr as StdSocketAddr, UnixListener as StdUnixListener};
 

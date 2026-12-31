@@ -787,6 +787,9 @@ fn connect_unix(socket_path: &str) -> io::Result<std::os::unix::net::UnixStream>
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if let Some(rest) = socket_path.strip_prefix('@') {
+        #[cfg(target_os = "android")]
+        use std::os::android::net::SocketAddrExt;
+        #[cfg(target_os = "linux")]
         use std::os::linux::net::SocketAddrExt;
 
         let name = if let Some(padded) = rest.strip_prefix('@') {

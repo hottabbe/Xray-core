@@ -3,7 +3,9 @@ use std::{
     sync::Arc,
 };
 
-use mlua::{AnyUserData, Lua, MetaMethod, MultiValue, UserData, UserDataMethods, Value, Variadic};
+use mlua::{
+    AnyUserData, IntoLua, Lua, MetaMethod, MultiValue, UserData, UserDataMethods, Value, Variadic,
+};
 
 use crate::error::{NativeError, redact_memory_addresses};
 
@@ -46,12 +48,13 @@ pub fn ip_string(ip: IpAddr) -> String {
 
 fn parse_index_key(key: &Value, len: usize) -> mlua::Result<usize> {
     let index = match key {
-        Value::Integer(index) => *index,
-        Value::Number(number) if number.is_finite() && number.fract() == 0.0 => *number as i64,
+        Value::Integer(index) => usize::try_from(*index).ok(),
+        Value::Number(number) if number.is_finite() && number.fract() == 0.0 => {
+            usize::try_from(*number as i64).ok()
+        }
         _ => return Err(mlua::Error::runtime("slice index must be an integer")),
     };
-    usize::try_from(index)
-        .ok()
+    index
         .and_then(|index| index.checked_sub(1))
         .filter(|&index| index < len)
         .ok_or_else(|| mlua::Error::runtime("index out of range"))
@@ -166,7 +169,7 @@ fn make_ip_iterator(lua: &Lua, ips: Arc<[IpAddr]>) -> mlua::Result<mlua::Functio
             let next = index + 1;
             let userdata = lua.create_userdata(LuaIp(ip))?;
             return Ok(MultiValue::from_vec(vec![
-                Value::Integer(next),
+                next.into_lua(lua)?,
                 Value::UserData(userdata),
             ]));
         }
@@ -201,12 +204,12 @@ impl UserData for LuaIpList {
 impl UserData for LuaUIntList {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_meta_method(MetaMethod::Len, |_, this, ()| Ok(this.values.len() as i64));
-        methods.add_meta_method(MetaMethod::Index, |_, this, key: Value| {
+        methods.add_meta_method(MetaMethod::Index, |lua, this, key: Value| {
             if matches!(key, Value::String(_)) {
                 return Ok(Value::Nil);
             }
             let index = parse_index_key(&key, this.values.len())?;
-            Ok(Value::Integer(i64::from(this.values[index])))
+            this.values[index].into_lua(lua)
         });
         methods.add_meta_method(MetaMethod::NewIndex, |_, _, _: (Value, Value)| {
             Err::<(), _>(mlua::Error::runtime("slice is read-only"))
@@ -309,10 +312,14 @@ pub fn read_optional_string(
 }
 
 /// Read an integral Lua number in the uint32 range.
+#[allow(
+    clippy::useless_conversion,
+    reason = "mlua::Integer is i32 on 32-bit Android targets"
+)]
 pub fn read_uint32(value: &Value, invalid_message: &str) -> Result<u32, crate::LuaError> {
     let number = match value {
         Value::Integer(value) => {
-            if *value < 0 || *value > i64::from(u32::MAX) {
+            if *value < 0 || i64::from(*value) > i64::from(u32::MAX) {
                 return Err(crate::LuaError::message(invalid_message));
             }
             *value as f64
