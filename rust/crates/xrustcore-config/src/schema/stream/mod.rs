@@ -7,6 +7,8 @@ mod security;
 mod socket;
 mod xhttp;
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use xrustcore_proto::{
     Name,
@@ -94,7 +96,12 @@ pub(super) fn check_depth(depth: usize) -> Result<()> {
 }
 
 impl Stream {
-    pub(super) fn build(mut self, platform: &PlatformEnv, depth: usize) -> Result<StreamConfig> {
+    pub(super) fn build(
+        mut self,
+        platform: &PlatformEnv,
+        env: &mut HashMap<String, String>,
+        depth: usize,
+    ) -> Result<StreamConfig> {
         check_depth(depth)?;
         if self.tcp_masks.is_some() || self.udp_masks.is_some() {
             self.finalmask.get_or_insert_with(Default::default).extend(
@@ -161,7 +168,7 @@ impl Stream {
         if let Some(http) = self.xhttp_settings.or(self.splithttp_settings) {
             transports.push(transport(
                 "xhttp",
-                http.build(platform, depth)
+                http.build(platform, env, depth)
                     .context("Failed to build XHTTP config.")?,
             ));
         }
@@ -236,7 +243,7 @@ impl Stream {
             .transpose()
             .context("Failed to build sockopt.")?;
         if let Some(masks) = self.finalmask {
-            masks.apply(&mut stream, platform)?;
+            masks.apply(&mut stream, platform, env)?;
         }
         if xdrive_h3
             && stream

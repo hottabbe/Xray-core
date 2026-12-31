@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::{collections::HashMap, net::IpAddr};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -116,13 +116,18 @@ struct Resolver {
 }
 
 impl Resolver {
-    fn expand(self, platform: &PlatformEnv, out: &mut Vec<xdns::ResolverProto>) -> Result<()> {
+    fn expand(
+        self,
+        platform: &PlatformEnv,
+        env: &mut HashMap<String, String>,
+        out: &mut Vec<xdns::ResolverProto>,
+    ) -> Result<()> {
         let worker = if self.worker == 0 { 32 } else { self.worker };
         let tls_config = self
             .tls_config
             .map(|tls| tls.build("", platform))
             .transpose()?;
-        let quic_config = self.quic_config.map(Quic::build).transpose()?;
+        let quic_config = self.quic_config.map(|q| q.build(env)).transpose()?;
         if quic_config
             .as_ref()
             .is_some_and(|q| q.congestion == "brutal")
@@ -160,7 +165,11 @@ impl Resolver {
     }
 }
 
-pub(in super::super) fn xdns(settings: &Value, platform: &PlatformEnv) -> Result<TypedMessage> {
+pub(in super::super) fn xdns(
+    settings: &Value,
+    platform: &PlatformEnv,
+    env: &mut HashMap<String, String>,
+) -> Result<TypedMessage> {
     let c: Settings = decode(settings)?;
     if !(0..=3).contains(&c.extra_poll) {
         return Err(invalid("xdns extraPoll must be 0..3"));
@@ -173,7 +182,7 @@ pub(in super::super) fn xdns(settings: &Value, platform: &PlatformEnv) -> Result
         domain.expand(&mut config.domains)?;
     }
     for resolver in c.resolvers {
-        resolver.expand(platform, &mut config.resolvers)?;
+        resolver.expand(platform, env, &mut config.resolvers)?;
     }
     if config
         .resolvers
@@ -200,7 +209,7 @@ mod tests {
             "resolvers":[{"addrs":["dns.test","tcp://[::1]:54"]},
               {"addrs":["https://dns.test/query"],"worker":2,"tlsConfig":{"serverName":"dns.test"},"quicConfig":{"congestion":"bbr"}}],
             "extraPoll":2
-        }), &env).unwrap().unpack().unwrap();
+        }), &env, &mut Default::default()).unwrap().unpack().unwrap();
         assert_eq!(cfg.domains.len(), 2);
         assert_eq!(
             (cfg.domains[0].len_limit, cfg.domains[0].label_limit),
@@ -224,7 +233,7 @@ mod tests {
             json!({"domains":[{"names":["x"],"lenLimit":31}]}),
             json!({"resolvers":[{"addrs":["dot://dns"]}]}),
         ] {
-            assert!(xdns(&bad, &env).is_err());
+            assert!(xdns(&bad, &env, &mut Default::default()).is_err());
         }
         let cfg: xicmp::Config = xicmp(&json!({"ips":["::1","127.0.0.1"],"dgram":true}))
             .unwrap()

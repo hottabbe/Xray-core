@@ -143,8 +143,37 @@ pub(super) fn configure(t: &mut TransportConfig, packet_mode: bool, rate: &Arc<R
     }));
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct DebugFlags {
+    bbr: bool,
+    brutal: bool,
+}
+
+impl DebugFlags {
+    pub(super) fn from_env(env: &xrustcore_util::PlatformEnv) -> Self {
+        let enabled = |name| {
+            matches!(
+                env.get(name),
+                Some("1" | "t" | "T" | "true" | "True" | "TRUE")
+            )
+        };
+        Self {
+            bbr: enabled("HYSTERIA_BBR_DEBUG"),
+            brutal: enabled("HYSTERIA_BRUTAL_DEBUG"),
+        }
+    }
+}
+
+// Like the Go senders, report controller diagnostics directly on stdout.
+// A closed output pipe must not terminate the QUIC driver.
+fn diagnostic(sender: &str, message: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stdout().lock(), "[{sender}] {message}");
+}
+
 /// Negotiated congestion mode and the shared XHTTP application pacer.
 pub(crate) struct Rate {
+    debug: DebugFlags,
     mode: AtomicU8,
     bps: AtomicU64,
     disable_loss_compensation: AtomicBool,
@@ -156,6 +185,7 @@ pub(crate) struct Rate {
 impl Default for Rate {
     fn default() -> Self {
         Self {
+            debug: DebugFlags::default(),
             mode: AtomicU8::new(MODE_RENO),
             bps: AtomicU64::new(0),
             disable_loss_compensation: AtomicBool::new(false),
@@ -177,6 +207,13 @@ impl std::fmt::Debug for Rate {
 }
 
 impl Rate {
+    pub(super) fn new(debug: DebugFlags) -> Self {
+        Self {
+            debug,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn set_mode(&self, mode: Mode) {
         let (code, bps, disable) = match mode {
             Mode::Reno => (MODE_RENO, 0, false),
@@ -362,7 +399,12 @@ fn build_controller(
 ) -> Box<dyn Adaptive> {
     match mode {
         Mode::Reno => Box::new(RenoController::new(initial_mtu, now)),
-        Mode::Bbr(profile) => Box::new(BbrController::new(profile, initial_mtu, now)),
+        Mode::Bbr(profile) => Box::new(BbrController::new(
+            profile,
+            initial_mtu,
+            now,
+            rate.debug.bbr,
+        )),
         Mode::Brutal {
             bps,
             disable_loss_compensation,
@@ -582,6 +624,21 @@ impl Controller for Switchable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_flags_use_go_boolean_spellings_and_are_independent() {
+        let env = xrustcore_util::PlatformEnv::from_iter([
+            ("HYSTERIA_BBR_DEBUG", "TRUE"),
+            ("HYSTERIA_BRUTAL_DEBUG", "on"),
+        ]);
+        let flags = DebugFlags::from_env(&env);
+        assert!(flags.bbr);
+        assert!(!flags.brutal);
+        let env = xrustcore_util::PlatformEnv::from_iter([("HYSTERIA_BRUTAL_DEBUG", "1")]);
+        let flags = DebugFlags::from_env(&env);
+        assert!(!flags.bbr);
+        assert!(flags.brutal);
+    }
 
     #[test]
     fn asymmetric_brutal_negotiation_and_forced_rate() {

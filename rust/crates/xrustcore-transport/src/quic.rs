@@ -54,6 +54,7 @@ pub(crate) struct Setup {
 }
 
 struct Settings {
+    debug: congestion::DebugFlags,
     profile: Profile,
     params: QuicParams,
     stream_window: VarInt,
@@ -141,6 +142,7 @@ impl Settings {
             ));
         }
         Ok(Self {
+            debug: congestion::DebugFlags::default(),
             profile,
             params: q,
             stream_window,
@@ -148,6 +150,17 @@ impl Settings {
             initial_window,
             window: max,
         })
+    }
+
+    fn for_stream(
+        params: QuicParams,
+        profile: Profile,
+        memory: &MemoryStreamConfig,
+    ) -> Result<Arc<Self>, TransportError> {
+        let mut settings = Self::new(params, profile)?;
+        settings.debug =
+            congestion::DebugFlags::from_env(&memory.finalmask.resolved_platform_env());
+        Ok(Arc::new(settings))
     }
 
     fn chrome(&self, server: bool) -> bool {
@@ -470,7 +483,7 @@ impl Setup {
         let tls = tls::h3_settings(memory)?;
         let mut params = memory.quic_params.clone().unwrap_or_default();
         params.disable_gso |= !masks.is_empty();
-        let settings = Arc::new(Settings::new(params, profile)?);
+        let settings = Settings::for_stream(params, profile, memory)?;
         Ok(Self {
             settings,
             tls,
@@ -489,7 +502,7 @@ impl Setup {
         masks.validate_quic()?;
         let mut params = memory.quic_params.clone().unwrap_or_default();
         params.disable_gso |= !masks.is_empty();
-        let settings = Arc::new(Settings::new(params, profile)?);
+        let settings = Settings::for_stream(params, profile, memory)?;
         Ok(Self {
             settings,
             tls,
@@ -551,7 +564,7 @@ impl Setup {
         Fut: Future<Output = Result<PacketIo, TransportError>>,
     {
         let dest = udp(&ctx.destination)?;
-        let rate = Arc::new(Rate::default());
+        let rate = Arc::new(Rate::new(self.settings.debug));
         let config = self.settings.client_config(tls, &rate)?;
         let endpoint_config = self.settings.endpoint(false)?;
         let socket = open(self.masks, dest).await?.into_quic()?;
@@ -655,7 +668,7 @@ impl Bound {
                 let deadline = Instant::now() + self.budget;
                 tasks.spawn(async move {
                     // Failures and timeouts are local to the offending peer.
-                    let rate = Arc::new(Rate::default());
+                    let rate = Arc::new(Rate::new(settings.debug));
                     config.transport_config(settings.transport(true, &rate));
                     let connecting = incoming.accept_with(Arc::new(config))?;
                     let conn = timeout_at(deadline, connecting)

@@ -184,7 +184,7 @@ impl FinalMask {
                     return Err(InvalidMask("XDNS and XICMP require the last UDP position"));
                 }
                 tunnel = Some(if name == &proto::xdns::Config::full_name() {
-                    TunnelPlan::Dns(xdns::Plan::new(unpack(m)?, size)?)
+                    TunnelPlan::Dns(xdns::Plan::new(unpack(m)?, size, env)?)
                 } else {
                     TunnelPlan::Icmp(xicmp::Plan::new(unpack(m)?, size)?)
                 });

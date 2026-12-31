@@ -70,7 +70,7 @@ impl Inbound {
     pub(super) fn build(
         self,
         platform: &PlatformEnv,
-        env: &HashMap<String, String>,
+        env: &mut HashMap<String, String>,
     ) -> Result<InboundHandlerConfig> {
         let protocol = self.protocol.to_ascii_lowercase();
         let mut receiver = ReceiverConfig::default();
@@ -96,7 +96,7 @@ impl Inbound {
         }
         receiver.stream_settings = self
             .stream_settings
-            .map(|s| s.build(platform, 0))
+            .map(|s| s.build(platform, env, 0))
             .transpose()?;
         receiver.sniffing_settings = self
             .sniffing
@@ -148,7 +148,7 @@ impl Outbound {
     pub(super) fn build(
         self,
         platform: &PlatformEnv,
-        env: &HashMap<String, String>,
+        env: &mut HashMap<String, String>,
     ) -> Result<OutboundHandlerConfig> {
         if self.proxy_settings.is_some() {
             return Err(removed(
@@ -186,7 +186,7 @@ impl Outbound {
         }
         sender.stream_settings = self
             .stream_settings
-            .map(|s| s.build(platform, 0))
+            .map(|s| s.build(platform, env, 0))
             .transpose()
             .context("failed to build stream settings for outbound detour")?;
         let protocol = self.protocol.to_ascii_lowercase();

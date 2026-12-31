@@ -38,6 +38,7 @@ const INITIAL: Duration = Duration::from_millis(500);
 const MAX_DELAY: Duration = Duration::from_secs(10);
 
 pub(super) struct Plan {
+    env: xrustcore_util::PlatformEnv,
     domains: Vec<Domain>,
     resolvers: Vec<XdnsResolver>,
     extra: i32,
@@ -45,7 +46,11 @@ pub(super) struct Plan {
 }
 
 impl Plan {
-    pub(super) fn new(config: XdnsConfig, mtu: usize) -> Result<Self, TransportError> {
+    pub(super) fn new(
+        config: XdnsConfig,
+        mtu: usize,
+        env: &xrustcore_util::PlatformEnv,
+    ) -> Result<Self, TransportError> {
         if !(1..=256).contains(&config.domains.len())
             || config.resolvers.len() > 64
             || !(0..=3).contains(&config.extra_poll)
@@ -69,6 +74,7 @@ impl Plan {
         }
         resolver::validate(&config.resolvers)?;
         Ok(Self {
+            env: env.clone(),
             domains,
             resolvers: config.resolvers,
             extra: config.extra_poll,
@@ -89,7 +95,8 @@ impl Plan {
         let mut workers = JoinSet::new();
         let mut resolvers = Vec::new();
         for (index, c) in self.resolvers.into_iter().enumerate() {
-            let tx = resolver::start(&mut workers, options, c, index, incoming.clone()).await?;
+            let tx = resolver::start(&mut workers, options, c, index, incoming.clone(), &self.env)
+                .await?;
             resolvers.push(Resolver { tx, sends: 0 });
         }
         if resolvers.is_empty() {

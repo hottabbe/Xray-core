@@ -96,6 +96,7 @@ pub(super) async fn start(
     c: XdnsResolver,
     index: usize,
     incoming: Answers,
+    env: &xrustcore_util::PlatformEnv,
 ) -> Result<mpsc::Sender<Vec<u8>>, TransportError> {
     let (dest, uri) = endpoint(&c)?;
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
@@ -130,6 +131,7 @@ pub(super) async fn start(
             memory.security_settings = Some(TypedMessage::pack(&tls));
         }
         if h3 {
+            memory.finalmask.platform_env = Some(env.clone());
             memory.quic_params = c.quic_config;
             quic::Setup::parse(&memory, PROFILE)?;
         }

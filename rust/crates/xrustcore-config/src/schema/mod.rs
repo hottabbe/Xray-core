@@ -222,7 +222,7 @@ struct TextConfig {
 
 impl TextConfig {
     fn build(mut self) -> Result<BuiltConfig> {
-        let env = self.env.take().unwrap_or_default();
+        let mut env = self.env.take().unwrap_or_default();
         if env
             .iter()
             .any(|(k, v)| k.is_empty() || k.contains(['=', '\0']) || v.contains('\0'))
@@ -247,13 +247,13 @@ impl TextConfig {
             let context = format!("failed to build inbound config with tag {}", inbound.tag);
             config
                 .inbound
-                .push(inbound.build(&platform, &env).context(context)?);
+                .push(inbound.build(&platform, &mut env).context(context)?);
         }
         for outbound in self.outbounds.unwrap_or_default() {
             let context = format!("failed to build outbound config with tag {}", outbound.tag);
             config
                 .outbound
-                .push(outbound.build(&platform, &env).context(context)?);
+                .push(outbound.build(&platform, &mut env).context(context)?);
         }
         Ok(BuiltConfig { config, env })
     }

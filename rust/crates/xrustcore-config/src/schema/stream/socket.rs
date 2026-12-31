@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use xrustcore_proto::xray::transport::internet::{
@@ -168,7 +170,12 @@ pub(super) struct Mask {
 }
 
 impl Mask {
-    fn build(&self, tcp: bool, platform: &PlatformEnv) -> Result<TypedMessage> {
+    fn build(
+        &self,
+        tcp: bool,
+        platform: &PlatformEnv,
+        env: &mut HashMap<String, String>,
+    ) -> Result<TypedMessage> {
         let empty = Value::Object(Default::default());
         let settings = self.settings.as_ref().unwrap_or(&empty);
         match (tcp, self.r#type.to_ascii_lowercase().as_str()) {
@@ -181,7 +188,7 @@ impl Mask {
             (_, "sudoku") => masks::extra::sudoku(settings),
             (false, "turn") => masks::extra::turn(settings),
             (false, "realm") => masks::extra::realm(settings, platform),
-            (false, "xdns") => masks::tunnels::xdns(settings, platform),
+            (false, "xdns") => masks::tunnels::xdns(settings, platform, env),
             (false, "xicmp") => masks::tunnels::xicmp(settings),
             (true, "xmc") => masks::xmc::build(settings),
             (true, "proxy-protocol") => {
@@ -270,19 +277,24 @@ impl FinalMask {
             .any(|m| !m.r#type.eq_ignore_ascii_case("noise"))
     }
 
-    pub(super) fn apply(self, stream: &mut StreamConfig, platform: &PlatformEnv) -> Result<()> {
+    pub(super) fn apply(
+        self,
+        stream: &mut StreamConfig,
+        platform: &PlatformEnv,
+        env: &mut HashMap<String, String>,
+    ) -> Result<()> {
         for (masks, tcp, out) in [
             (self.tcp, true, &mut stream.tcpmasks),
             (self.udp, false, &mut stream.udpmasks),
         ] {
             for mask in masks.unwrap_or_default() {
                 out.push(
-                    mask.build(tcp, platform)
+                    mask.build(tcp, platform, env)
                         .context(format!("failed to build mask with type {}", mask.r#type))?,
                 );
             }
         }
-        stream.quic_params = self.quic_params.map(Quic::build).transpose()?;
+        stream.quic_params = self.quic_params.map(|q| q.build(env)).transpose()?;
         if stream.protocol_name == "xhttp"
             && stream
                 .quic_params
@@ -342,7 +354,7 @@ fn bandwidth(s: &str) -> Result<u64> {
 }
 
 impl Quic {
-    pub(super) fn build(self) -> Result<QuicParams> {
+    pub(super) fn build(self, env: &mut HashMap<String, String>) -> Result<QuicParams> {
         let bbr_profile = with_default(&self.bbr_profile, "standard").to_ascii_lowercase();
         if !matches!(
             bbr_profile.as_str(),
@@ -383,6 +395,13 @@ impl Quic {
             return Err(invalid(
                 "invalid QUIC timeout, keepalive or incoming stream limit",
             ));
+        }
+        // Go sets both process flags and never clears them on debug:false.
+        // Keep this side effect instance-wide, outside the wire protobuf.
+        if self.debug {
+            for name in ["HYSTERIA_BBR_DEBUG", "HYSTERIA_BRUTAL_DEBUG"] {
+                env.insert(name.into(), "true".into());
+            }
         }
         Ok(QuicParams {
             congestion,

@@ -96,7 +96,12 @@ pub(super) struct Xhttp {
 }
 
 impl Xhttp {
-    pub(super) fn build(mut self, platform: &PlatformEnv, depth: usize) -> Result<Config> {
+    pub(super) fn build(
+        mut self,
+        platform: &PlatformEnv,
+        env: &mut HashMap<String, String>,
+        depth: usize,
+    ) -> Result<Config> {
         if let Some(raw) = self.extra.take() {
             let mut extra: Self = decode(&raw)?;
             extra.host = self.host;
@@ -200,7 +205,7 @@ impl Xhttp {
             // permissive like infra/conf; the dialer validates the endpoint.
             Some(
                 decode::<Box<Stream>>(&raw)
-                    .and_then(|stream| stream.build(platform, depth + 1))
+                    .and_then(|stream| stream.build(platform, env, depth + 1))
                     .context("Failed to build \"downloadSettings\".")?,
             )
         } else {

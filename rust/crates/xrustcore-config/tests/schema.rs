@@ -48,6 +48,46 @@ fn sender(config: &Config, i: usize) -> SenderConfig {
 }
 
 #[test]
+fn quic_debug_is_an_instance_side_effect_not_a_wire_field() {
+    let make = |debug| {
+        ConfigValue::Json(json!({
+            "outbounds":[
+                {"protocol":"freedom","streamSettings":{"network":"xhttp","xhttpSettings":{
+                    "downloadSettings":{"network":"xhttp","address":"localhost","port":443,
+                        "finalmask":{"quicParams":{"debug":debug}}}
+                }}},
+                {"protocol":"freedom","streamSettings":{"finalmask":{"quicParams":{"debug":false}}}}
+            ]
+        }))
+    };
+    let enabled = build_config_with_env(&make(true)).unwrap();
+    let disabled = build_config_with_env(&make(false)).unwrap();
+    assert_eq!(enabled.config, disabled.config);
+    for key in ["HYSTERIA_BBR_DEBUG", "HYSTERIA_BRUTAL_DEBUG"] {
+        assert_eq!(enabled.platform_env().get(key), Some("true"));
+        assert!(!disabled.env.contains_key(key));
+    }
+}
+
+#[test]
+fn unrelated_proxy_fields_survive_dump_but_do_not_change_built_handlers() {
+    for protocol in ["http", "socks"] {
+        let mut raw = json!({"outbounds":[{"protocol":protocol,
+            "settings":{"address":"localhost","port":1080}}]});
+        let expected = build(raw.clone());
+        raw["outbounds"][0]["settings"] = json!({
+            "address":"localhost","port":1080,"server":{},"pass":"ignored",
+            "reverse":true,"clients":[{"reverse":{}}],"extension":{"value":true}
+        });
+        assert_eq!(build(raw.clone()), expected);
+        assert_eq!(
+            dump_config(&ConfigValue::Json(raw.clone())).unwrap()["outbounds"][0]["settings"],
+            raw["outbounds"][0]["settings"]
+        );
+    }
+}
+
+#[test]
 fn minimal_config_has_go_startup_order_and_default_logging() {
     let config = build(json!({"futureOption": 1}));
     assert_eq!(

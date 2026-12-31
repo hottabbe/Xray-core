@@ -155,6 +155,7 @@ enum BbrRecoveryState {
 
 #[derive(Clone, Debug)]
 pub(crate) struct BbrSender {
+    debug: bool,
     rtt_stats: RttStats,
     pacer: Pacer,
     mode: BbrMode,
@@ -223,6 +224,7 @@ impl BbrSender {
     ) -> Self {
         let init = initial_max_datagram_size;
         let mut b = Self {
+            debug: false,
             rtt_stats: RttStats::default(),
             pacer: Pacer::new(),
             mode: BbrMode::Startup,
@@ -366,6 +368,9 @@ impl BbrSender {
     pub(super) fn on_retransmission_timeout(&mut self, _packets_retransmitted: bool) {}
 
     pub(super) fn set_max_datagram_size(&mut self, s: ByteCount) {
+        if self.debug && s != self.max_datagram_size {
+            super::diagnostic("BBRSender", format_args!("Max Datagram Size: {s}"));
+        }
         if s <= self.max_datagram_size {
             // Go panics on a decrease; Quinn may report a smaller MTU after a
             // path change. Keep the invariant without panicking.
@@ -625,14 +630,27 @@ impl BbrSender {
         min_rtt_expired
     }
 
+    fn set_mode(&mut self, mode: BbrMode) {
+        self.mode = mode;
+        if self.debug {
+            let phase = match mode {
+                BbrMode::Startup => "STARTUP",
+                BbrMode::Drain => "DRAIN",
+                BbrMode::ProbeBw => "PROBE_BW",
+                BbrMode::ProbeRtt => "PROBE_RTT",
+            };
+            super::diagnostic("BBRSender", format_args!("Phase: {phase}"));
+        }
+    }
+
     fn enter_startup_mode(&mut self) {
-        self.mode = BbrMode::Startup;
+        self.set_mode(BbrMode::Startup);
         self.pacing_gain = self.high_gain;
         self.congestion_window_gain = self.high_cwnd_gain;
     }
 
     fn enter_probe_bandwidth_mode(&mut self, now: Time) {
-        self.mode = BbrMode::ProbeBw;
+        self.set_mode(BbrMode::ProbeBw);
         self.congestion_window_gain = self.congestion_window_gain_constant;
         let mut offset = (fastrand::u32(0..10000) % (GAIN_CYCLE_LENGTH as u32 - 1)) as usize;
         if offset >= 1 {
@@ -714,7 +732,7 @@ impl BbrSender {
 
     fn maybe_exit_startup_or_drain(&mut self, now: Time) {
         if self.mode == BbrMode::Startup && self.is_at_full_bandwidth {
-            self.mode = BbrMode::Drain;
+            self.set_mode(BbrMode::Drain);
             self.pacing_gain = self.drain_gain;
             self.congestion_window_gain = self.high_cwnd_gain;
         }
@@ -732,7 +750,7 @@ impl BbrSender {
         min_rtt_expired: bool,
     ) {
         if min_rtt_expired && !self.exiting_quiescence && self.mode != BbrMode::ProbeRtt {
-            self.mode = BbrMode::ProbeRtt;
+            self.set_mode(BbrMode::ProbeRtt);
             self.pacing_gain = 1.0;
             self.exit_probe_rtt_at = Duration::ZERO;
         }
@@ -1132,13 +1150,23 @@ impl std::fmt::Debug for BbrController {
 }
 
 impl BbrController {
-    pub(super) fn new(profile: BbrProfile, initial_mtu: u16, now: Instant) -> Self {
+    pub(super) fn new(profile: BbrProfile, initial_mtu: u16, now: Instant, debug: bool) -> Self {
         // Go's UseBBR seeds with
         // min(conn.InitialPacketSize(), bbr.GetInitialPacketSize(UDPAddr)) and
         // GetInitialPacketSize returns the protocol initial packet size 1280
         // for UDP addresses.
         let mtu = initial_mtu.min(1280) as ByteCount;
-        let sender = BbrSender::new(mtu, profile);
+        let mut sender = BbrSender::new(mtu, profile);
+        sender.debug = debug;
+        if debug {
+            let name = match profile {
+                BbrProfile::Standard => "standard",
+                BbrProfile::Aggressive => "aggressive",
+                BbrProfile::Conservative => "conservative",
+            };
+            super::diagnostic("BBRSender", format_args!("Profile: {name}"));
+            super::diagnostic("BBRSender", format_args!("Phase: STARTUP"));
+        }
         Self {
             state: Mutex::new(BbrState {
                 sender: Some(sender),

@@ -250,7 +250,7 @@ async fn doh_client(addr: SocketAddr, ca: Vec<u8>, protocol: &str) {
         }],
         extra_poll: 0,
     };
-    let tunnel = Plan::new(config, 0)
+    let tunnel = Plan::new(config, 0, &Default::default())
         .unwrap()
         .dial(
             &"udp:remote.invalid:53".parse().unwrap(),

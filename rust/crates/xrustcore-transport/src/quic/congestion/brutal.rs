@@ -28,6 +28,7 @@ struct PktInfo {
 
 #[derive(Clone, Debug)]
 pub(super) struct BrutalSender {
+    last_debug: Option<i64>,
     rtt_stats: RttStats,
     bps: ByteCount,
     max_datagram_size: ByteCount,
@@ -40,6 +41,7 @@ pub(super) struct BrutalSender {
 impl BrutalSender {
     pub(super) fn new(bps: u64, disable_loss_compensation: bool) -> Self {
         Self {
+            last_debug: None,
             rtt_stats: RttStats::default(),
             bps: bps.min(i64::MAX as u64) as ByteCount,
             max_datagram_size: INITIAL_PACKET_SIZE,
@@ -152,17 +154,28 @@ impl BrutalSender {
         }
         if ack_count + loss_count < MIN_SAMPLE_COUNT {
             self.ack_rate = 1.0;
-            return;
-        }
-        let rate = ack_count as f64 / (ack_count + loss_count) as f64;
-        if rate < MIN_ACK_RATE {
-            self.ack_rate = MIN_ACK_RATE;
         } else {
-            self.ack_rate = rate;
+            let rate = ack_count as f64 / (ack_count + loss_count) as f64;
+            self.ack_rate = rate.max(MIN_ACK_RATE);
+        }
+        if let Some(last) = &mut self.last_debug
+            && current_timestamp - *last >= 2
+        {
+            *last = current_timestamp;
+            super::diagnostic(
+                "BrutalSender",
+                format_args!(
+                    "ACK rate: {:.2} (ack={ack_count}, loss={loss_count})",
+                    self.ack_rate
+                ),
+            );
         }
     }
 
     pub(super) fn set_max_datagram_size(&mut self, size: ByteCount) {
+        if self.last_debug.is_some() {
+            super::diagnostic("BrutalSender", format_args!("SetMaxDatagramSize: {size}"));
+        }
         self.max_datagram_size = size.max(1);
         self.pacer.set_max_datagram_size(self.max_datagram_size);
     }
@@ -215,8 +228,10 @@ impl BrutalController {
         now: Instant,
         packet_mode: bool,
     ) -> Self {
+        let mut sender = BrutalSender::new(bps, disable_loss_compensation);
+        sender.last_debug = rate.debug.brutal.then_some(0);
         Self {
-            sender: BrutalSender::new(bps, disable_loss_compensation),
+            sender,
             rate,
             base: now,
             packet_mode,
