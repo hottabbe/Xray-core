@@ -83,6 +83,8 @@ fn server_tls(cert: &TestCert, alpn: &[&[u8]], tls13_only: bool) -> ServerConfig
 fn reply_for(query: &Message) -> Vec<u8> {
     let mut reply = query.clone();
     reply.header.flags |= Header::RESPONSE;
+    // A response carries its own OPT (if any), not the query's OPT TTL.
+    reply.additionals.clear();
     for question in &reply.questions {
         let data = match question.qtype {
             RecordType::A => RecordData::A(IPV4),
@@ -1017,6 +1019,105 @@ async fn doh_h2c_cleartext_reuses_connection() {
             .unwrap()
             .iter()
             .all(|query| query.header.id == 0)
+    );
+}
+
+fn check_doh_padding_query(query: &Message, with_ecs: bool, lengths: &mut Vec<usize>) {
+    assert_eq!(query.header.id, 0);
+    assert_eq!(query.additionals.len(), 1);
+    let opt = &query.additionals[0];
+    assert_eq!(opt.name.as_str(), ".");
+    assert_eq!(opt.class, RecordClass(1350));
+    assert_eq!(opt.ttl, 0xe000_8000);
+    let RecordData::Opt(options) = &opt.data else {
+        panic!("expected OPT record");
+    };
+    let expected_codes: &[u16] = if with_ecs { &[8, 12] } else { &[12] };
+    assert_eq!(
+        options.iter().map(|option| option.code).collect::<Vec<_>>(),
+        expected_codes
+    );
+    if with_ecs {
+        assert_eq!(options[0].data, [0x00, 0x01, 24, 0, 0xcb, 0x00, 0x71]);
+    }
+    let padding = options.last().unwrap();
+    assert_eq!(padding.code, 12);
+    let len = padding.data.len();
+    assert!(
+        (100..300).contains(&len),
+        "padding length {len} outside Go RandBetween(100, 300)"
+    );
+    assert!(padding.data.iter().all(|&byte| byte == 0));
+    lengths.push(len);
+}
+
+#[tokio::test]
+async fn doh_h2_and_h2c_queries_use_random_edns_padding() {
+    let cert = test_cert(&["127.0.0.1"]);
+    let log = Arc::new(DohLog::default());
+    let server = spawn_https_doh_server(
+        &cert,
+        &[b"h2".as_slice()],
+        standard_doh_handler(log.clone()),
+    )
+    .await;
+    let mut http = parsed_server(
+        &format!("https://127.0.0.1:{}/dns-query", server.addr.port()),
+        Duration::from_secs(2),
+    );
+    http.client_ip = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77)));
+    let client = client_for(http, vec![cert.der.clone()]);
+    for index in 0..8 {
+        assert_eq!(
+            client
+                .resolve_ip_with_strategy(&format!("h2-{index}.test"), DomainStrategy::UseIPv4)
+                .await
+                .unwrap(),
+            [IpAddr::V4(IPV4)]
+        );
+    }
+    let mut lengths = Vec::new();
+    {
+        let queries = log.queries.lock().unwrap();
+        assert_eq!(queries.len(), 8);
+        for query in queries.iter() {
+            check_doh_padding_query(query, true, &mut lengths);
+        }
+    }
+    assert!(
+        lengths.windows(2).any(|window| window[0] != window[1]),
+        "padding lengths must vary across queries: {lengths:?}"
+    );
+
+    let log = Arc::new(DohLog::default());
+    let server = spawn_h2c_doh_server(standard_doh_handler(log.clone())).await;
+    let client = client_for(
+        parsed_server(
+            &format!("h2c://127.0.0.1:{}/dns-query", server.addr.port()),
+            Duration::from_secs(2),
+        ),
+        Vec::new(),
+    );
+    for index in 0..8 {
+        assert_eq!(
+            client
+                .resolve_ip_with_strategy(&format!("h2c-{index}.test"), DomainStrategy::UseIPv4)
+                .await
+                .unwrap(),
+            [IpAddr::V4(IPV4)]
+        );
+    }
+    let mut lengths = Vec::new();
+    {
+        let queries = log.queries.lock().unwrap();
+        assert_eq!(queries.len(), 8);
+        for query in queries.iter() {
+            check_doh_padding_query(query, false, &mut lengths);
+        }
+    }
+    assert!(
+        lengths.windows(2).any(|window| window[0] != window[1]),
+        "padding lengths must vary across queries: {lengths:?}"
     );
 }
 

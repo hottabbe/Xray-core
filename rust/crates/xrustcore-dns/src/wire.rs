@@ -299,11 +299,24 @@ impl Message {
 /// (RFC 7871), matching Go Xray's `genEDNS0Options` and
 /// `ResourceHeader.SetEDNS0(1350, 0xfe00, true)`.
 pub fn edns_client_subnet(client_ip: IpAddr) -> Record {
-    const EDNS0_CLIENT_SUBNET: u16 = 8;
-    const EDNS0_UDP_PAYLOAD_SIZE: u16 = 1350;
-    // SetEDNS0(1350, 0xfe00, true): ((0xfe00 >> 4) << 24) | DNSSEC OK.
-    const EDNS0_TTL: u32 = 0xe000_8000;
+    Record {
+        name: Name(String::from(".")),
+        class: RecordClass(EDNS0_UDP_PAYLOAD_SIZE),
+        ttl: EDNS0_TTL,
+        data: RecordData::Opt(vec![OptOption {
+            code: EDNS0_CLIENT_SUBNET,
+            data: ecs_data(client_ip),
+        }]),
+    }
+}
 
+const EDNS0_CLIENT_SUBNET: u16 = 8;
+const EDNS0_PADDING: u16 = 12;
+const EDNS0_UDP_PAYLOAD_SIZE: u16 = 1350;
+// SetEDNS0(1350, 0xfe00, true): ((0xfe00 >> 4) << 24) | DNSSEC OK.
+const EDNS0_TTL: u32 = 0xe000_8000;
+
+fn ecs_data(client_ip: IpAddr) -> Vec<u8> {
     let mut data = Vec::with_capacity(16);
     match client_ip {
         IpAddr::V4(ip) => {
@@ -319,15 +332,36 @@ pub fn edns_client_subnet(client_ip: IpAddr) -> Record {
             data.extend_from_slice(&ip.octets()[..12]);
         }
     }
-    Record {
+    data
+}
+
+/// Builds the EDNS0 OPT record matching Go Xray's `genEDNS0Options(clientIP,
+/// padding)`: option 8 (ECS) is included when `client_ip` is set, followed by
+/// option 12 (padding) with `padding` zero bytes when `padding > 0`. Returns
+/// `None` when neither is requested, so no OPT record is added.
+pub fn edns_options(client_ip: Option<IpAddr>, padding: usize) -> Option<Record> {
+    if client_ip.is_none() && padding == 0 {
+        return None;
+    }
+    let mut options = Vec::with_capacity(2);
+    if let Some(client_ip) = client_ip {
+        options.push(OptOption {
+            code: EDNS0_CLIENT_SUBNET,
+            data: ecs_data(client_ip),
+        });
+    }
+    if padding > 0 {
+        options.push(OptOption {
+            code: EDNS0_PADDING,
+            data: vec![0; padding],
+        });
+    }
+    Some(Record {
         name: Name(String::from(".")),
         class: RecordClass(EDNS0_UDP_PAYLOAD_SIZE),
         ttl: EDNS0_TTL,
-        data: RecordData::Opt(vec![OptOption {
-            code: EDNS0_CLIENT_SUBNET,
-            data,
-        }]),
-    }
+        data: RecordData::Opt(options),
+    })
 }
 
 /// Checks the echoed question separately because a TC response may have an

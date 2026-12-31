@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use xrustcore_dns::DnsError;
 use xrustcore_dns::wire::{
     Header, MAX_MESSAGE_SIZE, Message, Name, OptOption, RCode, Record, RecordClass, RecordData,
-    RecordType, edns_client_subnet,
+    RecordType, edns_client_subnet, edns_options,
 };
 
 const QUERY: &[u8] = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\
@@ -211,6 +211,94 @@ fn edns_client_subnet_options_match_go() {
     assert_eq!(parsed, plain);
     assert_eq!(parsed.additionals.len(), 1);
     assert_eq!(parsed.additionals[0].class, RecordClass(1350));
+}
+
+#[test]
+fn edns_padding_options_match_go() {
+    const PADDING: usize = 128;
+    let ipv4: IpAddr = "203.0.113.77".parse().unwrap();
+    let ipv6: IpAddr = "2001:db8::1".parse().unwrap();
+    let ipv4_ecs = vec![0x00, 0x01, 24, 0, 0xcb, 0x00, 0x71];
+    let ipv6_ecs = vec![
+        0x00, 0x02, 96, 0, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+
+    assert_eq!(edns_options(None, 0), None);
+    assert_eq!(edns_options(Some(ipv4), 0), Some(edns_client_subnet(ipv4)));
+    assert_eq!(edns_options(Some(ipv6), 0), Some(edns_client_subnet(ipv6)));
+
+    let cases = [
+        (
+            None,
+            vec![OptOption {
+                code: 12,
+                data: vec![0; PADDING],
+            }],
+        ),
+        (
+            Some(ipv4),
+            vec![
+                OptOption {
+                    code: 8,
+                    data: ipv4_ecs.clone(),
+                },
+                OptOption {
+                    code: 12,
+                    data: vec![0; PADDING],
+                },
+            ],
+        ),
+        (
+            Some(ipv6),
+            vec![
+                OptOption {
+                    code: 8,
+                    data: ipv6_ecs,
+                },
+                OptOption {
+                    code: 12,
+                    data: vec![0; PADDING],
+                },
+            ],
+        ),
+    ];
+    for (client_ip, expected_options) in cases {
+        let opt = edns_options(client_ip, PADDING).unwrap();
+        assert_eq!(opt.name, Name::new(".").unwrap());
+        assert_eq!(opt.class, RecordClass(1350));
+        assert_eq!(opt.ttl, 0xe000_8000);
+        assert_eq!(opt.data, RecordData::Opt(expected_options));
+        if let Some(IpAddr::V4(_)) | Some(IpAddr::V6(_)) = client_ip {
+            let RecordData::Opt(options) = &opt.data else {
+                unreachable!();
+            };
+            assert_eq!(options[0].code, 8);
+            assert_eq!(options[1].code, 12);
+            assert_eq!(options[1].data.len(), PADDING);
+            assert!(options[1].data.iter().all(|&byte| byte == 0));
+        }
+    }
+
+    // Serialize a padded query and verify the option code and length on the wire.
+    let mut query = Message::query("example.test", RecordType::A).unwrap();
+    query.header.id = 0x1234;
+    query
+        .additionals
+        .push(edns_options(Some(ipv4), PADDING).unwrap());
+    let bytes = query.to_bytes().unwrap();
+    let parsed = Message::parse(&bytes).unwrap();
+    assert_eq!(parsed, query);
+    let mut ecs_option = vec![0x00, 0x08, 0x00, 0x07];
+    ecs_option.extend_from_slice(&ipv4_ecs);
+    assert!(
+        bytes
+            .windows(ecs_option.len())
+            .any(|window| window == ecs_option)
+    );
+    let mut padding_option = vec![0x00, 0x0c];
+    padding_option.extend_from_slice(&(PADDING as u16).to_be_bytes());
+    padding_option.resize(padding_option.len() + PADDING, 0);
+    assert!(bytes.ends_with(&padding_option));
 }
 
 #[test]

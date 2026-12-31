@@ -276,6 +276,49 @@ async fn reply_tcp(stream: &mut TcpStream) {
     send_tcp(stream, &answer(query, 60)).await;
 }
 
+fn assert_ecs_without_padding(query: &Message) {
+    let mut option_codes = Vec::new();
+    for record in &query.additionals {
+        if let RecordData::Opt(options) = &record.data {
+            assert_eq!(record.class, RecordClass(1350));
+            assert_eq!(record.ttl, 0xe000_8000);
+            option_codes.extend(options.iter().map(|option| option.code));
+        }
+    }
+    assert_eq!(option_codes, [8]);
+}
+
+#[tokio::test]
+async fn udp_and_tcp_queries_never_add_edns_padding() {
+    let client_ip = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77)));
+
+    let (socket, mut udp) = udp_server().await;
+    udp.client_ip = client_ip;
+    let task = tokio::spawn(async move {
+        let (query, peer) = udp_query(&socket).await;
+        assert_ecs_without_padding(&query);
+        let mut reply = answer(query, 60);
+        reply.additionals.clear();
+        send_udp(&socket, peer, &reply).await;
+    });
+    assert_lookup(&client(vec![udp], 0), "udp.test").await;
+    task.await.unwrap();
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let mut tcp = server(Network::Tcp, listener.local_addr().unwrap());
+    tcp.client_ip = client_ip;
+    let task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let query = tcp_query(&mut stream).await;
+        assert_ecs_without_padding(&query);
+        let mut reply = answer(query, 60);
+        reply.additionals.clear();
+        send_tcp(&mut stream, &reply).await;
+    });
+    assert_lookup(&client(vec![tcp], 0), "tcp.test").await;
+    task.await.unwrap();
+}
+
 #[tokio::test]
 async fn tcp_reuses_one_connection_and_drop_closes_it() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();

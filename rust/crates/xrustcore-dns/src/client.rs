@@ -21,8 +21,8 @@ use crate::doq::QuicClient;
 use crate::routes::{check_routes, family_allowed};
 use crate::tls::TlsContext;
 use crate::wire::{
-    MAX_MESSAGE_SIZE, Message, Name, RCode, RecordClass, RecordData, RecordType,
-    edns_client_subnet, matching_header,
+    MAX_MESSAGE_SIZE, Message, Name, RCode, RecordClass, RecordData, RecordType, edns_options,
+    matching_header,
 };
 use crate::{
     DnsError, FakeDnsHolder, TcpPoolConfig,
@@ -366,8 +366,13 @@ impl NameServer {
         runtime: &ServerRuntime,
     ) -> Result<Message, DnsError> {
         let mut query = Message::query_name(name, qtype);
-        if let Some(client_ip) = self.client_ip {
-            query.additionals.push(edns_client_subnet(client_ip));
+        let padding = if matches!(self.transport, Transport::Https(_)) {
+            doh_padding()?
+        } else {
+            0
+        };
+        if let Some(opt) = edns_options(self.client_ip, padding) {
+            query.additionals.push(opt);
         }
         if matches!(self.transport, Transport::Https(_) | Transport::Quic) {
             // RFC 8484 and RFC 9250 use a zero DNS ID for cacheability, as Go does.
@@ -492,6 +497,25 @@ impl NameServer {
             }
         }
         Err(last)
+    }
+}
+
+// Go's crypto.RandBetween(100, 300) draws uniformly from [100, 300), using
+// crypto/rand.Int with max = to - from = 200, so the upper bound is exclusive.
+const DOH_PADDING_RANGE: u16 = 200;
+const DOH_PADDING_MIN: usize = 100;
+
+/// Draws the random DoH EDNS0 padding length with an unbiased CSPRNG.
+fn doh_padding() -> Result<usize, DnsError> {
+    // 200 * 327 = 65400; reject the remaining 136 values to avoid modulo bias.
+    const LIMIT: u16 = 327 * DOH_PADDING_RANGE;
+    let mut bytes = [0; 2];
+    loop {
+        fill_random(&mut bytes)?;
+        let value = u16::from_be_bytes(bytes);
+        if value < LIMIT {
+            return Ok(DOH_PADDING_MIN + usize::from(value % DOH_PADDING_RANGE));
+        }
     }
 }
 
