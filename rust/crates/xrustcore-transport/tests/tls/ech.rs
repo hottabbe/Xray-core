@@ -6,6 +6,14 @@ use xrustcore_proto::xray::transport::internet::{HappyEyeballsConfig, SocketConf
 
 const OUTER: &str = "public.test";
 
+fn tls_error(result: StreamResult) -> std::io::Error {
+    match result {
+        Err(TransportError::TlsHandshake(err)) => err,
+        Err(err) => panic!("unexpected failure: {err}"),
+        Ok(_) => panic!("unexpected TLS success"),
+    }
+}
+
 fn vector(out: &mut Vec<u8>, value: &[u8]) {
     out.extend((value.len() as u16).to_be_bytes());
     out.extend(value);
@@ -61,6 +69,12 @@ async fn encrypted_inner_name_and_ordinary_tls_share_the_listener() {
 
 #[tokio::test]
 async fn browser_grease_uses_ordinary_tls_on_ech_listener() {
+    for unsupported in [None, Some(1), Some(3)] {
+        browser_grease(unsupported).await;
+    }
+}
+
+async fn browser_grease(unsupported: Option<usize>) {
     use xrustcore_utls::{ClientHelloParams, ClientHelloSpec, build_client_hello};
 
     let (client, server) = configs(1);
@@ -78,14 +92,15 @@ async fn browser_grease_uses_ordinary_tls_on_ech_listener() {
             .unwrap();
     let browser = xrustcore_tls::browser::Client::new(NAME.try_into().unwrap(), verifier);
     let spec = ClientHelloSpec::Chrome155;
-    let params = ClientHelloParams::new(spec, NAME).unwrap();
-    let raw = build_client_hello(spec, &params).unwrap();
-    assert!(
-        xrustcore_utls::parse_client_hello(&raw)
-            .unwrap()
-            .extension(0xfe0d)
-            .is_some()
-    );
+    let mut params = ClientHelloParams::new(spec, NAME).unwrap();
+    params.ech.config_id = 42;
+    let mut raw = build_client_hello(spec, &params).unwrap();
+    let hello = xrustcore_utls::parse_client_hello(&raw).unwrap();
+    let ech = hello.extension(0xfe0d).unwrap();
+    if let Some(field) = unsupported {
+        let start = raw.windows(ech.len()).position(|v| v == ech).unwrap();
+        raw[start + field] = 0xff; // unsupported KDF or AEAD, known config_id
+    }
     let dial = async {
         let io = TcpStream::connect(addr).await.unwrap();
         browser
@@ -109,6 +124,108 @@ async fn browser_grease_uses_ordinary_tls_on_ech_listener() {
 }
 
 #[tokio::test]
+async fn plaintext_inner_is_rejected_before_selecting_a_matching_certificate() {
+    use xrustcore_utls::{ClientHelloParams, ClientHelloSpec, build_client_hello};
+    let (_, server) = configs(1);
+    let mut listener = listen(&server).await;
+    let spec = ClientHelloSpec::Chrome155;
+    let params = ClientHelloParams::new(spec, NAME).unwrap();
+    let raw = build_client_hello(spec, &params).unwrap();
+    let hello = xrustcore_utls::parse_client_hello(&raw).unwrap();
+    let mut body = hello.raw[4..38].to_vec();
+    body.push(hello.session_id.len() as u8);
+    body.extend(hello.session_id);
+    vector(&mut body, hello.cipher_suites);
+    body.extend([1, 0]);
+    let mut exts = Vec::new();
+    for (id, value) in hello.extensions {
+        exts.extend(id.to_be_bytes());
+        vector(
+            &mut exts,
+            match id {
+                43 => &[2, 3, 4],
+                0xfe0d => &[1],
+                _ => value,
+            },
+        );
+    }
+    vector(&mut body, &exts);
+    let mut inner = vec![1, 0];
+    vector(&mut inner, &body);
+    let addr = tcp(listener.local_addr());
+    let dial = async {
+        let mut io = TcpStream::connect(addr).await.unwrap();
+        io.write_all(&xrustcore_utls::record(&inner).unwrap())
+            .await
+            .unwrap();
+        let mut alert = [0; 7];
+        io.read_exact(&mut alert).await.unwrap();
+        assert_eq!(alert, [21, 3, 3, 0, 2, 2, 47]);
+    };
+    let (_, result) = timeout(LIMIT, async { tokio::join!(dial, listener.accept()) })
+        .await
+        .unwrap();
+    assert_eq!(
+        tls_error(result).to_string(),
+        "TLS: expected outer ECH extension"
+    );
+}
+
+#[tokio::test]
+async fn stale_keys_get_authenticated_public_retry_configs() {
+    use rustls::{PeerIncompatible, internal::msgs::codec::Codec};
+    let (mut client, _) = configs(1);
+    let (current, mut server) = configs(3);
+    let (identity, root) = self_signed(OUTER);
+    server.certificate = vec![identity];
+    client.certificate = vec![root];
+    let mut listener = listen(&server).await;
+    let (c, s) = pair(&mut *listener, Arc::new(memory(&client))).await;
+    let err = tls_error(c);
+    let Some(rustls::Error::PeerIncompatible(
+        PeerIncompatible::ServerRejectedEncryptedClientHello(Some(configs)),
+    )) = err
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<rustls::Error>())
+    else {
+        panic!("missing authenticated retry configs: {err:?}");
+    };
+    assert_eq!(
+        BASE64.encode(&configs.get_encoding()),
+        current.ech_config_list
+    );
+    // rustls sends Finished before ech_required, under application keys.
+    let mut outer = s.unwrap();
+    assert_eq!(outer.tls_info().unwrap().server_name, Some(OUTER));
+    let err = outer.read_u8().await.unwrap_err();
+    assert_eq!(err.to_string(), "TLS peer alert 121");
+}
+
+#[tokio::test]
+async fn ech_authority_issue_selects_the_inner_identity() {
+    let (mut client, mut server) = configs(1);
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let key = KeyPair::generate().unwrap();
+    let cert = params.self_signed(&key).unwrap();
+    server.certificate = vec![
+        self_signed(OUTER).0,
+        Certificate {
+            usage: Usage::AuthorityIssue.into(),
+            certificate: cert.der().to_vec(),
+            key: key.serialize_der(),
+            build_chain: true,
+            ..Default::default()
+        },
+    ];
+    client.certificate = vec![trust(cert.der())];
+    let mut listener = listen(&server).await;
+    let (c, s) = handshake(&mut *listener, &client).await;
+    assert_eq!(s.tls_info().unwrap().server_name, Some(NAME));
+    exchange(c, s).await;
+}
+
+#[tokio::test]
 async fn rejected_ech_never_delivers_a_stream_or_retries_with_the_private_name() {
     let (mut client, ech_server) = configs(1);
     let (identity, root) = self_signed(OUTER);
@@ -117,7 +234,11 @@ async fn rejected_ech_never_delivers_a_stream_or_retries_with_the_private_name()
     let mut listener = listen(&server(identity)).await;
     let (c, s) = pair(&mut *listener, Arc::new(memory(&client))).await;
     assert!(matches!(c, Err(TransportError::TlsHandshake(_))));
-    assert!(s.is_err());
+    assert!(
+        tls_error(s)
+            .to_string()
+            .contains("EncryptedClientHelloRequired")
+    );
     let sink = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ctx = dial_ctx(sink.local_addr().unwrap(), Arc::new(memory(&client)));
     let inspect = async {
@@ -433,13 +554,35 @@ async fn encrypted_ech_client_certificate_authentication_requires_explicit_ca() 
         .unwrap();
 
     client.certificate = vec![ca_root.clone()];
-    let (_, s) = pair(&mut *listener, Arc::new(memory(&client))).await;
-    assert!(s.is_err(), "missing client certificate must fail");
+    let (c, s) = pair(&mut *listener, Arc::new(memory(&client))).await;
+    assert_eq!(tls_error(s).to_string(), "TLS: client certificate required");
+    let err = c.unwrap().read_u8().await.unwrap_err();
+    assert!(
+        matches!(
+            err.get_ref()
+                .and_then(|e| e.downcast_ref::<rustls::Error>()),
+            Some(rustls::Error::AlertReceived(
+                rustls::AlertDescription::CertificateRequired
+            ))
+        ),
+        "{err:?}"
+    );
 
+    // Same issuer DN as the trusted CA, but a different signing key.
     let (other, _) = issued("other.test");
     client.certificate = vec![ca_root.clone(), other];
     let (_, s) = pair(&mut *listener, Arc::new(memory(&client))).await;
-    assert!(s.is_err(), "client certificate from another CA must fail");
+    let err = tls_error(s);
+    assert!(
+        matches!(
+            err.get_ref()
+                .and_then(|e| e.downcast_ref::<xrustcore_tls::Error>()),
+            Some(xrustcore_tls::Error::Verification(
+                rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature)
+            ))
+        ),
+        "{err:?}"
+    );
 
     client.certificate = vec![ca_root, client_identity];
     let (c, s) = handshake(&mut *listener, &client).await;
@@ -464,5 +607,5 @@ async fn ech_server_keys_allow_ordinary_tls12_listener() {
     let mut ech = client(vec![root]);
     ech.ech_config_list = std::mem::take(&mut keyed_client.ech_config_list);
     let (_, s) = pair(&mut *listener, Arc::new(memory(&ech))).await;
-    assert!(s.is_err(), "ECH must still require TLS 1.3");
+    assert_eq!(tls_error(s).to_string(), "TLS: ECH requires TLS 1.3");
 }

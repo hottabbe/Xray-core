@@ -16,21 +16,26 @@ use rustls::{
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::{Error, Result, messages::Reader};
-pub use server::{Inner, Negotiated, ServerStream};
+pub use server::{Inner, Negotiated, ServerStream, SharedHandshake};
 
 const INVALID: Error = Error::Protocol("invalid or unsupported ECH config");
 
 /// Parse a complete binary ECHConfigList. Reject an unconsumed suffix
 /// (including bytes hidden inside a known, length-delimited ECHConfig).
 pub fn client_config(list: &[u8]) -> Result<EchConfig> {
+    check_config_list(list)?;
+    Ok(EchConfig::new(list.into(), hpke::SUITES)?)
+}
+
+pub(crate) fn check_config_list(list: &[u8]) -> Result<()> {
     if list.len() > u16::MAX as usize + 2 {
         return Err(INVALID);
     }
     let configs = Vec::<EchConfigPayload>::read_bytes(list).map_err(|_| INVALID)?;
-    if configs.get_encoding() != list {
+    if configs.is_empty() || configs.get_encoding() != list {
         return Err(INVALID);
     }
-    Ok(EchConfig::new(list.into(), hpke::SUITES)?)
+    Ok(())
 }
 
 struct Key {
@@ -40,7 +45,10 @@ struct Key {
     info: Vec<u8>,
 }
 
-pub struct ServerKeys(Vec<Key>);
+pub struct ServerKeys {
+    keys: Vec<Key>,
+    retry_configs: Vec<u8>,
+}
 
 impl ServerKeys {
     /// Xray `tls ech`: repeated (uint16 private key, uint16 ECHConfig)
@@ -48,6 +56,7 @@ impl ServerKeys {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let mut r = Reader(bytes);
         let mut keys = Vec::new();
+        let mut public = Vec::new();
         let mut entries = 0usize;
         while !r.0.is_empty() {
             if entries >= 16 {
@@ -80,10 +89,25 @@ impl ServerKeys {
                 suites: key.symmetric_cipher_suites,
                 info: [b"tls ech\0".as_slice(), raw].concat(),
             });
+            // Xray's key set has no SendAsRetry bit. Advertise the usable
+            // public configs in order, within the EncryptedExtensions budget
+            // (including the vector headers, SNI and a maximal ALPN).
+            const MAX_PUBLIC: usize = u16::MAX as usize - 2 - 4 - 264 - 4 - 2;
+            if public.len() + raw.len() <= MAX_PUBLIC {
+                public.extend_from_slice(raw);
+            }
         }
         if entries == 0 {
             return Err(INVALID);
         }
-        Ok(Self(keys))
+        if !keys.is_empty() && public.is_empty() {
+            return Err(INVALID);
+        }
+        let mut retry_configs = Vec::new();
+        crate::messages::put16(&mut retry_configs, &public)?;
+        Ok(Self {
+            keys,
+            retry_configs,
+        })
     }
 }

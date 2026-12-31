@@ -1,5 +1,5 @@
 use rustls::{
-    DigitallySignedStruct,
+    AlertDescription as Alert, DigitallySignedStruct, SignatureScheme,
     crypto::hpke::{EncapsulatedSecret, HpkeOpener},
     internal::msgs::codec::Codec,
     pki_types::{CertificateDer, UnixTime},
@@ -11,8 +11,8 @@ use xrustcore_utls::{ClientHello, parse_client_hello, server_key_share};
 
 use super::{ServerKeys, hpke};
 use crate::{
-    Error, Result, ServerOptions,
-    crypto::Handshake,
+    CipherSuite, Error, Result, ServerOptions,
+    crypto::{Handshake, Traffic},
     handshake::{Flight, finished, send, verify_finished},
     messages::{
         self, CERTIFICATE, CERTIFICATE_REQUEST, CERTIFICATE_VERIFY, ENCRYPTED_CLIENT_HELLO,
@@ -27,17 +27,86 @@ const OUTER_EXTENSIONS: u16 = 0xfd00;
 /// Only created by opening an authenticated ECH payload.
 pub struct Inner {
     hello: Vec<u8>,
-    ech: Ech,
+    ech: Opened,
 }
 
-enum Ech {
-    Outer {
-        opener: Box<dyn HpkeOpener>,
-        kdf: u16,
-        aead: u16,
-        config_id: u8,
-    },
-    Inner,
+struct Opened {
+    opener: Box<dyn HpkeOpener>,
+    kdf: u16,
+    aead: u16,
+    config_id: u8,
+}
+
+/// TLS 1.3 over either an authenticated inner or the original public
+/// outer transcript. Only the former gets ECH acceptance confirmations.
+pub struct SharedHandshake<'a> {
+    hello: Vec<u8>,
+    mode: Mode<'a>,
+}
+
+enum Mode<'a> {
+    Accepted(Opened),
+    Rejected(&'a [u8]),
+}
+
+impl From<Inner> for SharedHandshake<'_> {
+    fn from(inner: Inner) -> Self {
+        Self {
+            hello: inner.hello,
+            mode: Mode::Accepted(inner.ech),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Failure(Alert, Error);
+type Checked<T> = std::result::Result<T, Failure>;
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        Self(Alert::DecodeError, error)
+    }
+}
+
+impl Failure {
+    fn protocol(alert: Alert, reason: &'static str) -> Self {
+        Self(alert, Error::Protocol(reason))
+    }
+
+    fn illegal(error: impl Into<Error>) -> Self {
+        Self(Alert::IllegalParameter, error.into())
+    }
+
+    fn unexpected(error: Error) -> Self {
+        Self(Alert::UnexpectedMessage, error)
+    }
+}
+
+// Preserve the original diagnostic even if the peer has already closed.
+async fn report<T>(
+    io: &mut (impl AsyncWrite + Unpin),
+    tx: Option<&mut Traffic>,
+    result: Checked<T>,
+) -> Result<T> {
+    let Failure(alert, error) = match result {
+        Ok(value) => return Ok(value),
+        Err(failure) => failure,
+    };
+    if !matches!(error, Error::Io(_) | Error::Alert(_)) {
+        let payload = [2, u8::from(alert)];
+        let mut wire = Vec::new();
+        if let Some(tx) = tx {
+            if record::seal(tx, record::ALERT, &payload, &mut wire).is_err() {
+                return Err(error);
+            }
+        } else {
+            wire.extend([record::ALERT, 3, 3, 0, 2]);
+            wire.extend(payload);
+        }
+        let _ = io.write_all(&wire).await;
+        let _ = io.flush().await;
+    }
+    Err(error)
 }
 
 pub struct Negotiated {
@@ -50,7 +119,6 @@ pub struct Negotiated {
 pub type ServerStream<S> = Stream<S, Negotiated>;
 
 struct ParsedEch<'a> {
-    kind: u8,
     kdf: u16,
     aead: u16,
     config_id: u8,
@@ -58,31 +126,25 @@ struct ParsedEch<'a> {
     payload: &'a [u8],
 }
 
-fn parse_ech(data: &[u8]) -> Result<ParsedEch<'_>> {
+fn parse_ech(data: &[u8]) -> Checked<ParsedEch<'_>> {
     let mut r = Reader(data);
-    let kind = r.take(1)?[0];
-    if kind == 1 {
-        r.end()?;
-        return Ok(ParsedEch {
-            kind,
-            kdf: 0,
-            aead: 0,
-            config_id: 0,
-            enc: &[],
-            payload: &[],
-        });
-    }
-    if kind != 0 {
-        return Err(INVALID);
+    // RFC 9849 §7: a shared listener must never accept a plaintext inner.
+    if r.take(1)? != [0] {
+        return Err(Failure::protocol(
+            Alert::IllegalParameter,
+            "expected outer ECH extension",
+        ));
     }
     let kdf = r.u16()?;
     let aead = r.u16()?;
-    let config_id = r.take(1)?[0];
+    let config_id = r.u8()?;
     let enc = r.vec16()?;
     let payload = r.vec16()?;
     r.end()?;
+    if payload.is_empty() {
+        return Err(INVALID.into());
+    }
     Ok(ParsedEch {
-        kind,
         kdf,
         aead,
         config_id,
@@ -94,7 +156,7 @@ fn parse_ech(data: &[u8]) -> Result<ParsedEch<'_>> {
 fn outer_aad(outer: &ClientHello<'_>, payload: &[u8]) -> Result<Vec<u8>> {
     // ECH is a field in the outer ClientHello. Locate the exact byte range
     // by layout, even if the ciphertext occurs elsewhere too.
-    let mut aad = outer.raw[4..].to_vec();
+    let mut aad = outer.raw.get(4..).ok_or(INVALID)?.to_vec();
     let trailing: usize = outer
         .extensions
         .iter()
@@ -109,33 +171,67 @@ fn outer_aad(outer: &ClientHello<'_>, payload: &[u8]) -> Result<Vec<u8>> {
 }
 
 impl ServerKeys {
-    /// None means ordinary TLS, GREASE or an unknown config. In that case
-    /// the caller may pass the unmodified outer records to a TLS acceptor.
+    /// Only successful HPKE opens produce an Inner. Shared listeners should
+    /// use `prepare` to also send alerts and authenticated retry_configs.
     pub fn open(&self, raw: &[u8]) -> Result<Option<Inner>> {
         let outer = parse_client_hello(raw)?;
         let Some(data) = outer.extension(ENCRYPTED_CLIENT_HELLO) else {
             return Ok(None);
         };
-        let parsed = parse_ech(data)?;
-        if parsed.kind == 1 {
-            validate_inner(&outer)?;
-            return Ok(Some(Inner {
-                hello: outer.raw.to_vec(),
-                ech: Ech::Inner,
-            }));
+        self.open_outer(&outer, data).map_err(|e| e.1)
+    }
+
+    /// None delegates the unmodified records to the standard acceptor.
+    /// rustls 0.23 cannot add retry_configs to server EncryptedExtensions.
+    pub async fn prepare<'a>(
+        &'a self,
+        io: &mut (impl AsyncWrite + Unpin),
+        raw: &[u8],
+        tls13: bool,
+    ) -> Result<Option<SharedHandshake<'a>>> {
+        let result = self.classify(raw, tls13);
+        report(io, None, result).await
+    }
+
+    fn classify(&self, raw: &[u8], tls13: bool) -> Checked<Option<SharedHandshake<'_>>> {
+        let outer = parse_client_hello(raw).map_err(Error::from)?;
+        let Some(data) = outer.extension(ENCRYPTED_CLIENT_HELLO) else {
+            return Ok(None);
+        };
+        if let Some(inner) = self.open_outer(&outer, data)? {
+            if !tls13 {
+                return Err(Failure::protocol(
+                    Alert::ProtocolVersion,
+                    "ECH requires TLS 1.3",
+                ));
+            }
+            return Ok(Some(inner.into()));
         }
-        if self.0.is_empty() {
+        // Only the standard acceptor supports discarding 0-RTT records.
+        if !tls13
+            || !outer.supported_versions.contains(&0x0304)
+            || self.keys.is_empty()
+            || outer.extension(42).is_some()
+        {
             return Ok(None);
         }
+        Ok(Some(SharedHandshake {
+            hello: outer.raw.to_vec(),
+            mode: Mode::Rejected(&self.retry_configs),
+        }))
+    }
+
+    fn open_outer(&self, outer: &ClientHello<'_>, data: &[u8]) -> Checked<Option<Inner>> {
+        let parsed = parse_ech(data)?;
         let Some(suite) = hpke::SUITES.iter().find(|suite| {
             let sym = suite.suite().sym;
             u16::from(sym.kdf_id) == parsed.kdf && u16::from(sym.aead_id) == parsed.aead
         }) else {
-            return Err(Error::Protocol("unsupported ECH HPKE suite"));
+            return Ok(None);
         };
         let enc = EncapsulatedSecret(parsed.enc.to_vec());
-        let aad = outer_aad(&outer, parsed.payload)?;
-        for key in &self.0 {
+        let aad = outer_aad(outer, parsed.payload)?;
+        for key in &self.keys {
             if key.id != parsed.config_id || !key.suites.contains(&suite.suite().sym) {
                 continue;
             }
@@ -146,8 +242,8 @@ impl ServerKeys {
                 continue;
             };
             return Ok(Some(Inner {
-                hello: reconstruct(&outer, &encoded)?,
-                ech: Ech::Outer {
+                hello: reconstruct(outer, &encoded).map_err(Failure::illegal)?,
+                ech: Opened {
                     opener,
                     kdf: parsed.kdf,
                     aead: parsed.aead,
@@ -225,42 +321,149 @@ fn reconstruct(outer: &ClientHello<'_>, encoded: &[u8]) -> Result<Vec<u8>> {
     Ok(raw)
 }
 
-fn illegal_client_hello_change(first: &ClientHello<'_>, second: &ClientHello<'_>) -> bool {
-    // RFC 8446 §4.1.2 / Go crypto/tls illegalClientHelloChange. Only
-    // key_share, cookie, early_data (rejected separately) and PSK binders
-    // may change after HelloRetryRequest.
-    if first.supported_versions != second.supported_versions
-        || first.cipher_suites != second.cipher_suites
-        || first.raw.get(4..6) != second.raw.get(4..6)
-        || first.random != second.random
-        || first.session_id != second.session_id
-        || first.server_name != second.server_name
-        || [5u16, 18]
-            .into_iter()
-            .any(|id| first.extension(id).is_some() != second.extension(id).is_some())
-    {
-        return true;
+// We do not resume PSKs. Still bind the offered identities and hash lengths
+// across HRR, ignoring only the recomputed ages and binder bytes.
+fn psks<'a>(hello: &ClientHello<'a>) -> Result<Vec<(&'a [u8], usize)>> {
+    let Some(data) = hello.extension(41) else {
+        return Ok(Vec::new());
+    };
+    let mut offer = Reader(data);
+    let mut ids = Reader(offer.vec16()?);
+    let mut binders = Reader(offer.vec16()?);
+    offer.end()?;
+    let mut result = Vec::new();
+    while !ids.0.is_empty() {
+        let id = ids.vec16()?;
+        ids.take(4)?;
+        let binder = binders.vec8()?;
+        if id.is_empty() || binder.len() < 32 {
+            return Err(INVALID);
+        }
+        result.push((id, binder.len()));
     }
-    [10u16, 11, 13, 16, 35, 44, 45, 50, 0xff01]
-        .into_iter()
-        .any(|id| first.extension(id) != second.extension(id))
+    binders.end()?;
+    if result.is_empty() {
+        return Err(INVALID);
+    }
+    Ok(result)
 }
 
-fn certificate_request(verifier: &dyn ClientCertVerifier) -> Result<Vec<u8>> {
-    let schemes = verifier.supported_verify_schemes();
-    if schemes.is_empty() {
+fn check_retry(
+    first: &ClientHello<'_>,
+    second: &ClientHello<'_>,
+    suite: CipherSuite,
+    group: u16,
+) -> Checked<()> {
+    if !matches!(second.key_shares.as_slice(), [share] if share.group == group) {
+        return Err(Failure::protocol(
+            Alert::IllegalParameter,
+            "unexpected client key share after HelloRetryRequest",
+        ));
+    }
+    // Both hellos have fixed legacy_version and compression. We never
+    // request a cookie or accept early data. Compare every other extension,
+    // including unknown ones, in wire order (RFC 8446 §4.1.2).
+    let unchanged = |(id, _): &&(u16, &[u8])| !matches!(id, 21 | 41 | 51);
+    let changed = Failure::protocol(
+        Alert::IllegalParameter,
+        "client illegally modified second ClientHello",
+    );
+    if first.cipher_suites != second.cipher_suites
+        || first.random != second.random
+        || first.session_id != second.session_id
+        || first
+            .extensions
+            .iter()
+            .filter(unchanged)
+            .ne(second.extensions.iter().filter(unchanged))
+        || second
+            .extension(21)
+            .is_some_and(|p| p.iter().any(|&v| v != 0))
+    {
+        return Err(changed);
+    }
+    let offers = psks(second)?;
+    let mut remaining = offers.as_slice();
+    for offer in psks(first)? {
+        if let Some((next, rest)) = remaining.split_first()
+            && *next == offer
+        {
+            remaining = rest;
+        } else if offer.1 == suite.hash().output_len() {
+            // Only identities incompatible with the selected hash can go.
+            return Err(changed);
+        }
+    }
+    if !remaining.is_empty() {
+        return Err(changed);
+    }
+    Ok(())
+}
+
+impl Opened {
+    fn second(&mut self, raw: &[u8]) -> Checked<Vec<u8>> {
+        // The second outer may omit or change extensions (RFC 9849 §6.1.5).
+        let outer = parse_client_hello(raw).map_err(Error::from)?;
+        let data = outer.extension(ENCRYPTED_CLIENT_HELLO).ok_or_else(|| {
+            Failure::protocol(
+                Alert::MissingExtension,
+                "second ECH ClientHello is missing encrypted_client_hello",
+            )
+        })?;
+        let parsed = parse_ech(data)?;
+        if parsed.kdf != self.kdf
+            || parsed.aead != self.aead
+            || parsed.config_id != self.config_id
+            || !parsed.enc.is_empty()
+        {
+            return Err(Failure::protocol(
+                Alert::IllegalParameter,
+                "inconsistent second ECH ClientHello",
+            ));
+        }
+        let aad = outer_aad(&outer, parsed.payload)?;
+        let encoded = self.opener.open(&aad, parsed.payload).map_err(|_| {
+            Failure::protocol(
+                Alert::DecryptError,
+                "failed to decrypt second ECH ClientHello",
+            )
+        })?;
+        reconstruct(&outer, &encoded).map_err(Failure::illegal)
+    }
+}
+
+fn tls13_scheme(scheme: &SignatureScheme) -> bool {
+    matches!(
+        u16::from(*scheme),
+        0x0403 | 0x0503 | 0x0603 | 0x0804..=0x080b
+    )
+}
+
+fn certificate_request(
+    verifier: &dyn ClientCertVerifier,
+    schemes: &[SignatureScheme],
+) -> Result<Vec<u8>> {
+    if !schemes.iter().any(tls13_scheme) {
         return Err(Error::Protocol("no client certificate signature schemes"));
     }
     let mut list = Vec::with_capacity(schemes.len() * 2);
     for scheme in schemes {
-        list.extend_from_slice(&u16::from(scheme).to_be_bytes());
+        list.extend_from_slice(&u16::from(*scheme).to_be_bytes());
     }
     let mut sig_algs = Vec::new();
     put16(&mut sig_algs, &list)?;
     let mut exts = Vec::new();
     extension(&mut exts, 13, &sig_algs)?;
     let authorities = verifier.root_hint_subjects();
-    if !authorities.is_empty() {
+    // The entire extensions vector must fit, including the CA extension
+    // and its own vector lengths. Hints are optional; omit them rather
+    // than truncate a name or fail authentication for a large trust store.
+    let names_len = authorities.iter().try_fold(0usize, |n, name| {
+        n.checked_add(2)?.checked_add(name.as_ref().len())
+    });
+    if !authorities.is_empty()
+        && names_len.is_some_and(|n| n <= 65535usize.saturating_sub(3 + exts.len() + 6))
+    {
         let mut names = Vec::new();
         for name in authorities {
             put16(&mut names, name.as_ref())?;
@@ -285,130 +488,134 @@ impl Inner {
     /// ignored and a full handshake is performed.
     pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
         self,
-        mut io: S,
+        io: S,
         options: &ServerOptions,
         key: &CertifiedKey,
     ) -> Result<ServerStream<S>> {
-        let Inner {
-            hello: mut hello_raw,
-            mut ech,
-        } = self;
-        let (suite, group, alpn) = {
-            let hello = parse_client_hello(&hello_raw)?;
-            let (suite, group) = messages::select(&hello, options)?;
-            let alpn = messages::select_alpn(&hello, options)?;
-            (suite, group, alpn)
-        };
-        let mut prefix = Vec::new();
-        let mut retried = false;
-        let need_retry = {
-            let hello = parse_client_hello(&hello_raw)?;
-            hello.key_share(group).is_none()
-        };
-        if need_retry {
-            let hrr = {
-                let hello = parse_client_hello(&hello_raw)?;
+        SharedHandshake::from(self)
+            .accept(io, options, Some(key))
+            .await
+    }
+}
+
+impl SharedHandshake<'_> {
+    /// Name from the effective transcript, never from an unopened payload.
+    pub fn server_name(&self) -> Result<Option<&str>> {
+        Ok(parse_client_hello(&self.hello)?.server_name)
+    }
+
+    async fn retry<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        io: &mut S,
+        suite: CipherSuite,
+        group: u16,
+    ) -> Checked<Vec<u8>> {
+        let first = parse_client_hello(&self.hello).map_err(Error::from)?;
+        if first.key_share(group).is_some() {
+            return Ok(Vec::new());
+        }
+        let hrr = match self.mode {
+            Mode::Accepted(_) => {
                 let mut hrr =
-                    messages::server_hello_with_ech(&hello, suite, group, &[], Some(&[0; 8]))?;
-                Handshake::confirm_ech_hrr(suite, &hello, &mut hrr)?;
-                prefix = retry::transcript_prefix(suite, &hello_raw, &hrr)?;
+                    messages::server_hello_with_ech(&first, suite, group, &[], Some(&[0; 8]))?;
+                Handshake::confirm_ech_hrr(suite, &first, &mut hrr)?;
                 hrr
-            };
-            let mut out = record::plain_handshake(&hrr)?;
-            out.extend_from_slice(record::DUMMY_CCS);
-            io.write_all(&out).await?;
-            io.flush().await?;
-
-            let second_outer = Flight::default().read(&mut io, None, 1).await?;
-            let second_inner = match &mut ech {
-                Ech::Outer {
-                    opener,
-                    kdf,
-                    aead,
-                    config_id,
-                } => {
-                    let outer = parse_client_hello(&second_outer)?;
-                    let data = outer
-                        .extension(ENCRYPTED_CLIENT_HELLO)
-                        .ok_or(Error::Protocol(
-                            "second ECH ClientHello is missing encrypted_client_hello",
-                        ))?;
-                    let parsed = parse_ech(data)?;
-                    if parsed.kind != 0
-                        || parsed.kdf != *kdf
-                        || parsed.aead != *aead
-                        || parsed.config_id != *config_id
-                        || !parsed.enc.is_empty()
-                    {
-                        return Err(Error::Protocol("inconsistent second ECH ClientHello"));
-                    }
-                    let aad = outer_aad(&outer, parsed.payload)?;
-                    let encoded = opener
-                        .open(&aad, parsed.payload)
-                        .map_err(|_| Error::Protocol("failed to decrypt second ECH ClientHello"))?;
-                    reconstruct(&outer, &encoded)?
-                }
-                Ech::Inner => {
-                    let ok = {
-                        let outer = parse_client_hello(&second_outer)?;
-                        outer.extension(ENCRYPTED_CLIENT_HELLO) == Some(&[1])
-                    };
-                    if !ok {
-                        return Err(Error::Protocol(
-                            "second ECH ClientHello changed extension type",
-                        ));
-                    }
-                    second_outer
-                }
-            };
-            {
-                let first = parse_client_hello(&hello_raw)?;
-                let second = parse_client_hello(&second_inner)?;
-                if second.key_shares.len() != 1 || second.key_shares[0].group != group {
-                    return Err(Error::Protocol(
-                        "unexpected client key share after HelloRetryRequest",
-                    ));
-                }
-                if second.extension(42).is_some() {
-                    return Err(Error::Protocol("early data after HelloRetryRequest"));
-                }
-                if illegal_client_hello_change(&first, &second) {
-                    return Err(Error::Protocol(
-                        "client illegally modified second ClientHello",
-                    ));
-                }
             }
-            hello_raw = second_inner;
-            retried = true;
-        }
+            Mode::Rejected(_) => messages::server_hello(&first, suite, group, &[])?,
+        };
+        let prefix = retry::transcript_prefix(suite, &self.hello, &hrr)?;
+        let mut out = record::plain_handshake(&hrr)?;
+        out.extend_from_slice(record::DUMMY_CCS);
+        io.write_all(&out).await.map_err(Error::from)?;
+        io.flush().await.map_err(Error::from)?;
+        let raw = Flight::default()
+            .read(io, None, 1)
+            .await
+            .map_err(Failure::unexpected)?;
+        let effective = match &mut self.mode {
+            Mode::Accepted(ech) => ech.second(&raw)?,
+            Mode::Rejected(_) => raw, // Never attempt another open after rejection.
+        };
+        let second = parse_client_hello(&effective).map_err(Error::from)?;
+        check_retry(&first, &second, suite, group)?;
+        self.hello = effective;
+        Ok(prefix)
+    }
 
-        let hello = parse_client_hello(&hello_raw)?;
-        let offered = hello.key_share(group).ok_or(if retried {
-            Error::Protocol("missing key share after HelloRetryRequest")
-        } else {
-            Error::Protocol("ECH requires a first-flight key share")
-        })?;
-        let share = server_key_share(group, offered)?;
+    /// Pass the identity selected for `server_name`, or None to reject an
+    /// unrecognized SNI with a fatal alert.
+    pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
+        mut self,
+        mut io: S,
+        options: &ServerOptions,
+        key: Option<&CertifiedKey>,
+    ) -> Result<ServerStream<S>> {
+        let Some(key) = key else {
+            return report(
+                &mut io,
+                None,
+                Err(Failure::protocol(
+                    Alert::UnrecognisedName,
+                    "no certificate for ECH server name",
+                )),
+            )
+            .await;
+        };
+        let first = parse_client_hello(&self.hello)?;
+        let selection = messages::select(&first, options).map_err(|err| {
+            let missing = [10, 13, 51].iter().any(|&id| first.extension(id).is_none())
+                || (first.extension(41).is_some() && first.extension(45).is_none());
+            Failure(
+                if missing {
+                    Alert::MissingExtension
+                } else {
+                    Alert::HandshakeFailure
+                },
+                err,
+            )
+        });
+        let (suite, group) = report(&mut io, None, selection).await?;
+        let alpn = messages::select_alpn(&first, options)
+            .map_err(|e| Failure(Alert::NoApplicationProtocol, e));
+        let alpn = report(&mut io, None, alpn).await?;
+        let prefix = self.retry(&mut io, suite, group).await;
+        let prefix = report(&mut io, None, prefix).await?;
+        let hello = parse_client_hello(&self.hello)?;
+        let offered = hello.key_share(group).ok_or(INVALID)?;
+        let share = report(
+            &mut io,
+            None,
+            server_key_share(group, offered).map_err(Failure::illegal),
+        )
+        .await?;
         let mut sh = messages::server_hello(&hello, suite, group, &share.data)?;
-        if prefix.is_empty() {
-            Handshake::confirm_ech(suite, &hello, &mut sh)?;
-        } else {
-            Handshake::confirm_ech_with_prefix(suite, &prefix, &hello, &mut sh)?;
-        }
+        let extra = match self.mode {
+            Mode::Accepted(_) => {
+                if prefix.is_empty() {
+                    Handshake::confirm_ech(suite, &hello, &mut sh)?;
+                } else {
+                    Handshake::confirm_ech_with_prefix(suite, &prefix, &hello, &mut sh)?;
+                }
+                None
+            }
+            Mode::Rejected(configs) => Some((ENCRYPTED_CLIENT_HELLO, configs)),
+        };
         let mut hs = Handshake::new_with_prefix(suite, &share.secret, &prefix, hello.raw, &sh)?;
         let mut out = record::plain_handshake(&sh)?;
-        if !retried && !hello.session_id.is_empty() {
+        if prefix.is_empty() && !hello.session_id.is_empty() {
             out.extend_from_slice(record::DUMMY_CCS);
         }
         let ee =
-            messages::encrypted_extensions(hello.server_name.is_some(), alpn.as_deref(), None)?;
+            messages::encrypted_extensions(hello.server_name.is_some(), alpn.as_deref(), extra)?;
         send(&mut hs, &mut out, &ee)?;
         let verifier = options
             .client_cert_verifier
             .as_deref()
             .filter(|v| v.offer_client_auth());
+        let mut requested = Vec::new();
         if let Some(verifier) = verifier {
-            let request = certificate_request(verifier)?;
+            requested = verifier.supported_verify_schemes();
+            let request = certificate_request(verifier, &requested)?;
             send(&mut hs, &mut out, &request)?;
         }
         let cert = messages::certificate_chain(key.cert.iter().map(AsRef::as_ref))?;
@@ -419,13 +626,14 @@ impl Inner {
             .iter()
             .copied()
             .map(u16::from_be_bytes)
-            .filter(|id| matches!(id, 0x0403 | 0x0503 | 0x0603 | 0x0804..=0x080b))
             .map(rustls::SignatureScheme::from)
+            .filter(tls13_scheme)
             .collect();
         let signer = key
             .key
             .choose_scheme(&schemes)
-            .ok_or(Error::Protocol("no ECH signing algorithm"))?;
+            .ok_or_else(|| Failure::protocol(Alert::HandshakeFailure, "no ECH signing algorithm"));
+        let signer = report(&mut io, None, signer).await?;
         let mut signed = vec![0x20; 64];
         signed.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
         signed.extend_from_slice(hs.hash().as_ref());
@@ -437,47 +645,11 @@ impl Inner {
         io.write_all(&out).await?;
         io.flush().await?;
 
-        let (rx, tx) = hs.application()?;
-        let mut flight = Flight::default();
-        let mut peer_certificate = None;
-        if let Some(verifier) = verifier {
-            let cert = flight
-                .read(&mut io, Some(&mut hs.client), CERTIFICATE)
-                .await?;
-            if cert.first() != Some(&CERTIFICATE) {
-                return Err(Error::Protocol(
-                    "compressed client certificate is unsupported",
-                ));
-            }
-            let chain = messages::client_certificate(&cert[4..])?;
-            hs.update(&cert);
-            if chain.is_empty() {
-                if verifier.client_auth_mandatory() {
-                    return Err(Error::Protocol("client certificate required"));
-                }
-            } else {
-                let leaf = CertificateDer::from(chain[0].clone());
-                let intermediates: Vec<CertificateDer<'static>> = chain[1..]
-                    .iter()
-                    .cloned()
-                    .map(CertificateDer::from)
-                    .collect();
-                verifier.verify_client_cert(&leaf, &intermediates, UnixTime::now())?;
-                let cv = flight
-                    .read(&mut io, Some(&mut hs.client), CERTIFICATE_VERIFY)
-                    .await?;
-                let dss = DigitallySignedStruct::read_bytes(&cv[4..])
-                    .map_err(|_| Error::Protocol("invalid client CertificateVerify"))?;
-                let mut signed = vec![0x20; 64];
-                signed.extend_from_slice(b"TLS 1.3, client CertificateVerify\0");
-                signed.extend_from_slice(hs.hash().as_ref());
-                verifier.verify_tls13_signature(&signed, &leaf, &dss)?;
-                hs.update(&cv);
-                peer_certificate = Some(chain[0].clone());
-            }
-        }
-        let fin = flight.read(&mut io, Some(&mut hs.client), FINISHED).await?;
-        verify_finished(&hs.client, &hs, &fin)?;
+        // After our Finished, alerts use server application traffic keys,
+        // while the peer's flight is still under client handshake keys.
+        let (rx, mut tx) = hs.application()?;
+        let result = client_flight(&mut io, &mut hs, verifier, &requested).await;
+        let peer_certificate = report(&mut io, Some(&mut tx), result).await?;
         Ok(Stream::new(
             io,
             Negotiated {
@@ -489,6 +661,79 @@ impl Inner {
             rx,
         ))
     }
+}
+
+fn client_signature(body: &[u8], requested: &[SignatureScheme]) -> Checked<DigitallySignedStruct> {
+    let dss = DigitallySignedStruct::read_bytes(body)
+        .map_err(|_| Failure::protocol(Alert::DecodeError, "invalid client CertificateVerify"))?;
+    if !tls13_scheme(&dss.scheme) || !requested.contains(&dss.scheme) {
+        return Err(Failure::protocol(
+            Alert::IllegalParameter,
+            "invalid client CertificateVerify scheme",
+        ));
+    }
+    Ok(dss)
+}
+
+async fn client_flight(
+    io: &mut (impl AsyncRead + Unpin),
+    hs: &mut Handshake,
+    verifier: Option<&dyn ClientCertVerifier>,
+    requested: &[SignatureScheme],
+) -> Checked<Option<Vec<u8>>> {
+    let mut flight = Flight::default();
+    let mut peer_certificate = None;
+    if let Some(verifier) = verifier {
+        let cert = flight
+            .read(io, Some(&mut hs.client), CERTIFICATE)
+            .await
+            .map_err(Failure::unexpected)?;
+        let [CERTIFICATE, _, _, _, body @ ..] = cert.as_slice() else {
+            return Err(Failure::protocol(
+                Alert::UnexpectedMessage,
+                "compressed client certificate is unsupported",
+            ));
+        };
+        let chain = messages::client_certificate(body)?;
+        hs.update(&cert);
+        if let Some((&leaf, rest)) = chain.split_first() {
+            let der = CertificateDer::from(leaf);
+            let intermediates: Vec<_> = rest.iter().copied().map(CertificateDer::from).collect();
+            verifier
+                .verify_client_cert(&der, &intermediates, UnixTime::now())
+                .map_err(|err| {
+                    let alert = match &err {
+                        rustls::Error::InvalidCertificate(reason) => reason.clone().into(),
+                        _ => Alert::BadCertificate,
+                    };
+                    Failure(alert, err.into())
+                })?;
+            let cv = flight
+                .read(io, Some(&mut hs.client), CERTIFICATE_VERIFY)
+                .await
+                .map_err(Failure::unexpected)?;
+            let dss = client_signature(cv.get(4..).ok_or(INVALID)?, requested)?;
+            let mut signed = vec![0x20; 64];
+            signed.extend_from_slice(b"TLS 1.3, client CertificateVerify\0");
+            signed.extend_from_slice(hs.hash().as_ref());
+            verifier
+                .verify_tls13_signature(&signed, &der, &dss)
+                .map_err(|err| Failure(Alert::DecryptError, err.into()))?;
+            hs.update(&cv);
+            peer_certificate = Some(leaf.to_vec());
+        } else if verifier.client_auth_mandatory() {
+            return Err(Failure::protocol(
+                Alert::CertificateRequired,
+                "client certificate required",
+            ));
+        }
+    }
+    let fin = flight
+        .read(io, Some(&mut hs.client), FINISHED)
+        .await
+        .map_err(Failure::unexpected)?;
+    verify_finished(&hs.client, hs, &fin).map_err(|e| Failure(Alert::DecryptError, e))?;
+    Ok(peer_certificate)
 }
 
 #[cfg(test)]
@@ -544,6 +789,166 @@ mod tests {
             (10, &[0, 2, 0, 23]),
             (ENCRYPTED_CLIENT_HELLO, &[0]),
         ])
+    }
+
+    #[test]
+    fn shared_listener_rejects_plaintext_inner_and_malformed_offers() {
+        let keys = ServerKeys {
+            keys: vec![],
+            retry_configs: vec![],
+        };
+        let raw = outer(&[(43, &[2, 3, 4]), (ENCRYPTED_CLIENT_HELLO, &[1])]);
+        assert!(matches!(
+            keys.open(&raw),
+            Err(Error::Protocol("expected outer ECH extension"))
+        ));
+        assert!(matches!(
+            keys.classify(&raw, true),
+            Err(Failure(Alert::IllegalParameter, _))
+        ));
+        for data in [&[][..], &[0, 0, 1], &[0, 0, 1, 0, 1, 42, 0, 0, 0, 0]] {
+            let raw = outer(&[(ENCRYPTED_CLIENT_HELLO, data)]);
+            assert!(matches!(
+                keys.classify(&raw, true),
+                Err(Failure(Alert::DecodeError, _))
+            ));
+        }
+    }
+
+    #[test]
+    fn requires_key_share_and_psk_modes_but_allows_empty_shares() {
+        let options = ServerOptions::default();
+        let mut exts = vec![(10, &[0, 2, 0, 29][..]), (13, &[0, 2, 4, 3])];
+        let select = |exts: &[(u16, &[u8])]| {
+            messages::select(&parse_client_hello(&outer(exts)).unwrap(), &options)
+        };
+        assert!(matches!(
+            select(&exts),
+            Err(Error::Protocol("missing key_share"))
+        ));
+        exts.push((51, &[0, 0]));
+        assert_eq!(select(&exts).unwrap().1, crate::X25519);
+        exts.push((41, &[0]));
+        assert!(matches!(
+            select(&exts),
+            Err(Error::Protocol("missing psk_key_exchange_modes"))
+        ));
+    }
+
+    #[test]
+    fn retry_binds_every_extension_and_psk_identity() {
+        let share = vector(&[&[0, 29, 0, 32][..], &[5; 32]].concat());
+        let offer = |ids: &[(u8, u8)], value| {
+            let mut names = Vec::new();
+            let mut binders = Vec::new();
+            for &(id, len) in ids {
+                names.extend([0, 1, id, 0, 0, 0, value]);
+                binders.push(len);
+                binders.extend(vec![value; usize::from(len)]);
+            }
+            [vector(&names), vector(&binders)].concat()
+        };
+        let original = offer(&[(1, 48), (2, 32)], 1);
+        let updated = offer(&[(2, 32)], 2);
+        let first = outer(&[
+            (51, &[0, 0]),
+            (47, &[0, 3, 0, 1, 4]),
+            (27, &[2, 0, 2]),
+            (0xabcd, &[9]),
+            (45, &[1, 1]),
+            (41, &original),
+        ]);
+        let first = parse_client_hello(&first).unwrap();
+        let valid = vec![
+            (51, &share[..]),
+            (47, &[0, 3, 0, 1, 4]),
+            (27, &[2, 0, 2]),
+            (0xabcd, &[9]),
+            (21, &[0, 0]),
+            (45, &[1, 1]),
+            (41, &updated),
+        ];
+        let check = |exts: &[(u16, &[u8])]| {
+            let raw = outer(exts);
+            check_retry(
+                &first,
+                &parse_client_hello(&raw).unwrap(),
+                CipherSuite::Aes128GcmSha256,
+                crate::X25519,
+            )
+        };
+        check(&valid).unwrap();
+        for index in [1, 2, 3, 5, 6] {
+            let mut exts = valid.clone();
+            exts.remove(index);
+            assert!(check(&exts).is_err());
+            let mut exts = valid.clone();
+            exts[index].1 = &[1];
+            assert!(check(&exts).is_err());
+        }
+        let replacement = offer(&[(3, 32)], 2);
+        let mut exts = valid.clone();
+        exts[6].1 = &replacement;
+        assert!(check(&exts).is_err());
+        for extra in [(44, &[0, 1, 2][..]), (42, &[]), (0x1234, &[])] {
+            let mut exts = valid.clone();
+            exts.insert(1, extra);
+            assert!(check(&exts).is_err());
+        }
+    }
+
+    #[test]
+    fn client_verify_requires_a_requested_tls13_scheme() {
+        let requested = [SignatureScheme::RSA_PKCS1_SHA256, SignatureScheme::ED25519];
+        for scheme in [0x0401u16, 0x0403, 0x0807] {
+            let data = [&scheme.to_be_bytes()[..], &[0, 1, 3]].concat();
+            assert_eq!(
+                client_signature(&data, &requested).is_ok(),
+                scheme == 0x0807
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn second_outer_metadata_and_decryption_alerts() {
+        let suite = hpke::SUITES[0];
+        let (pk, sk) = suite.generate_key_pair().unwrap();
+        let (enc, mut sealer) = suite.setup_sealer(b"test", &pk).unwrap();
+        let mut ech = Opened {
+            opener: suite.setup_opener(&enc, b"test", &sk).unwrap(),
+            kdf: 1,
+            aead: 1,
+            config_id: 42,
+        };
+        let first = sealer.seal(&[], b"first").unwrap();
+        ech.opener.open(&[], &first).unwrap();
+        let encoded = inner(&[(43, &[2, 3, 4]), (ENCRYPTED_CLIENT_HELLO, &[1])], &[]);
+        let mut data = vec![0, 0, 1, 0, 1, 42, 0, 0];
+        data.extend(vector(&vec![0; encoded.len() + 16]));
+        let packet = |v: &[u8]| outer(&[(ENCRYPTED_CLIENT_HELLO, v)]);
+        let mut raw = packet(&data);
+        let payload = sealer.seal(&raw[4..], &encoded).unwrap();
+        let start = raw.len() - payload.len();
+        raw[start..].copy_from_slice(&payload);
+        let mut cases = vec![(outer(&[]), 109), (packet(&[0]), 50), (packet(&[1]), 47)];
+        for index in [2, 4, 5] {
+            let mut wrong = data.clone();
+            wrong[index] ^= 1;
+            cases.push((packet(&wrong), 47));
+        }
+        let mut nonempty = data.clone();
+        nonempty.splice(6..8, [0, 1, 5]);
+        cases.push((packet(&nonempty), 47));
+        for (bad, expected) in cases {
+            let mut wire = Vec::new();
+            report(&mut wire, None, ech.second(&bad)).await.unwrap_err();
+            assert_eq!(wire, [21, 3, 3, 0, 2, 2, expected]);
+        }
+        ech.second(&raw).unwrap();
+        // A replay cannot be opened with the advanced context.
+        let mut wire = Vec::new();
+        report(&mut wire, None, ech.second(&raw)).await.unwrap_err();
+        assert_eq!(wire, [21, 3, 3, 0, 2, 2, 51]);
     }
 
     fn inner_exts<'a>(

@@ -131,6 +131,43 @@ async fn coalesced_and_fragmented_encrypted_handshake_with_ccs() {
 }
 
 #[tokio::test]
+async fn fragmented_client_chain_coalesces_with_verify_and_finished() {
+    let suite = CipherSuite::Aes128GcmSha256;
+    let mut sender = keys(suite);
+    let mut receiver = keys(suite);
+    let chain = [vec![1; 70000], vec![2; 3000]];
+    let cert = messages::certificate_chain(chain.iter().map(Vec::as_slice)).unwrap();
+    let cv = messages::certificate_verify(&[7; 64]).unwrap();
+    sender.update(&cert);
+    sender.update(&cv);
+    let fin = finished(&sender.client, &sender).unwrap();
+    let mut wire = Vec::new();
+    for chunk in [cert, cv, fin].concat().chunks(record::MAX_PLAIN) {
+        record::seal(&mut sender.client, HANDSHAKE, chunk, &mut wire).unwrap();
+    }
+    let mut io = wire.as_slice();
+    let mut flight = Flight::default();
+    for kind in [CERTIFICATE, CERTIFICATE_VERIFY, FINISHED] {
+        let raw = flight
+            .read(&mut io, Some(&mut receiver.client), kind)
+            .await
+            .unwrap();
+        if kind == CERTIFICATE {
+            assert_eq!(messages::client_certificate(&raw[4..]).unwrap(), chain);
+        }
+        if kind == FINISHED {
+            verify_finished(&receiver.client, &receiver, &raw).unwrap();
+        }
+        receiver.update(&raw);
+    }
+    assert!(io.is_empty());
+    assert_eq!(messages::size(&[CERTIFICATE, 4, 0, 0]).unwrap(), 262148);
+    assert!(messages::size(&[CERTIFICATE, 4, 0, 1]).is_err());
+    assert!(messages::size(&[CERTIFICATE_VERIFY, 1, 0, 1]).is_err());
+    assert!(messages::size(&[1, 0, 64, 0]).is_err());
+}
+
+#[tokio::test]
 async fn rejects_interleaving_and_data_across_key_boundary() {
     let mut tx = keys(CipherSuite::Aes128GcmSha256).client;
     let mut rx = keys(CipherSuite::Aes128GcmSha256).client;

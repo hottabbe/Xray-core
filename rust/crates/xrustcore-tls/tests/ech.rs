@@ -99,7 +99,7 @@ async fn ech_hello_retry_request_accepts_and_preserves_inner_transcript() {
         let mut roots = RootCertStore::empty();
         roots.add(leaf).unwrap();
         let material = material(1);
-        let keys = ech::ServerKeys::parse(&material.keys).unwrap();
+        let keys = with_unknown_version(&material);
 
         #[allow(deprecated)]
         let mut crypto = ring::default_provider();
@@ -154,10 +154,21 @@ fn mtls_material(provider: &Arc<CryptoProvider>) -> Mtls {
     let ca = ca_params.self_signed(&ca_key).unwrap();
     let issuer = rcgen::Issuer::new(ca_params, ca_key);
     let server_key = rcgen::KeyPair::generate().unwrap();
-    let server_cert = rcgen::CertificateParams::new(vec![NAME.into()])
-        .unwrap()
-        .signed_by(&server_key, &issuer)
-        .unwrap();
+    // A non-critical extension forces record fragmentation in both
+    // directions without relying on repeated or unverified intermediates.
+    let large_leaf = |name: &str| {
+        let mut params = rcgen::CertificateParams::new(vec![name.into()]).unwrap();
+        let mut value = vec![4, 0x82, 0x50, 0];
+        value.resize(4 + 0x5000, 0);
+        params
+            .custom_extensions
+            .push(rcgen::CustomExtension::from_oid_content(
+                &[1, 3, 6, 1, 4, 1, 32473, 1],
+                value,
+            ));
+        params
+    };
+    let server_cert = large_leaf(NAME).signed_by(&server_key, &issuer).unwrap();
     let server = CertifiedKey::from_der(
         vec![server_cert.der().clone()],
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_key.serialize_der())),
@@ -165,8 +176,7 @@ fn mtls_material(provider: &Arc<CryptoProvider>) -> Mtls {
     )
     .unwrap();
     let client_key = rcgen::KeyPair::generate().unwrap();
-    let client_cert = rcgen::CertificateParams::new(vec!["client.test".into()])
-        .unwrap()
+    let client_cert = large_leaf("client.test")
         .signed_by(&client_key, &issuer)
         .unwrap();
     Mtls {
@@ -178,7 +188,7 @@ fn mtls_material(provider: &Arc<CryptoProvider>) -> Mtls {
 }
 
 #[tokio::test]
-async fn ech_inner_handshake_authenticates_client_certificate() {
+async fn ech_hrr_fragmented_certificates_and_large_ca_hints() {
     timeout(Duration::from_secs(10), async {
         let provider = ring_provider();
         let certs = mtls_material(&provider);
@@ -206,8 +216,11 @@ async fn ech_inner_handshake_authenticates_client_certificate() {
         client_config.alpn_protocols = vec![b"h2".to_vec()];
         let mut roots = RootCertStore::empty();
         roots.add(certs.root.clone()).unwrap();
+        let hints = vec![roots.subjects().pop().unwrap(); 1024];
+        assert!(hints.iter().map(|name| name.as_ref().len()).sum::<usize>() > 16384);
         let verifier =
             rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .add_root_hint_subjects(hints)
                 .build()
                 .unwrap();
         let options = ServerOptions {
@@ -248,15 +261,125 @@ async fn ech_inner_handshake_authenticates_client_certificate() {
     .unwrap();
 }
 
-#[tokio::test]
-async fn ech_server_keys_skip_unknown_config_versions() {
-    let material = material(1);
+fn with_unknown_version(material: &Material) -> ech::ServerKeys {
     let mut unknown = vec![0xba, 0xdd];
     vector(&mut unknown, &[1, 2, 3, 4, 5]);
     let mut entries = Vec::new();
     vector(&mut entries, &[7; 32]);
     vector(&mut entries, &unknown);
     entries.extend_from_slice(&material.keys);
-    ech::ServerKeys::parse(&entries).unwrap();
     assert!(ech::ServerKeys::parse(&[]).is_err());
+    ech::ServerKeys::parse(&entries).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires Go with crypto/tls ECH support"]
+async fn go_client_hrr_mtls() {
+    use std::process::Stdio;
+    use tokio::{net::TcpListener, process::Command};
+
+    timeout(Duration::from_secs(120), async {
+        let provider = ring_provider();
+        let certs = mtls_material(&provider);
+        let material = material(1);
+        let keys = with_unknown_version(&material);
+        let mut roots = RootCertStore::empty();
+        roots.add(certs.root.clone()).unwrap();
+        let verifier =
+            rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .unwrap();
+        let options = ServerOptions {
+            groups: vec![P256],
+            client_cert_verifier: Some(verifier),
+            ..Default::default()
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut go = Command::new("go")
+            .env("GO111MODULE", "off")
+            .args(["run", "tests/ech/go_client.go"])
+            .arg(listener.local_addr().unwrap().to_string())
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut input = go.stdin.take().unwrap();
+        for data in [
+            certs.root.as_ref(),
+            &material.list,
+            &certs.client_cert,
+            &certs.client_key,
+        ] {
+            input
+                .write_all(base16ct::lower::encode_string(data).as_bytes())
+                .await
+                .unwrap();
+            input.write_all(b"\n").await.unwrap();
+        }
+        drop(input);
+        let mut io = tokio::select! {
+            result = listener.accept() => result.unwrap().0,
+            status = go.wait() => panic!("Go exited before connecting: {status:?}"),
+        };
+        let (raw, _) = xrustcore_tls::browser::read_client_hello(&mut io)
+            .await
+            .unwrap();
+        let first = xrustcore_utls::parse_client_hello(&raw).unwrap();
+        assert!(first.key_share(P256).is_none());
+        let inner = keys.open(&raw).unwrap().unwrap();
+        let mut stream = inner.accept(io, &options, &certs.server).await.unwrap();
+        assert_eq!(
+            stream.negotiated().peer_certificate.as_deref(),
+            Some(certs.client_cert.as_ref())
+        );
+        let mut ping = [0; 4];
+        stream.read_exact(&mut ping).await.unwrap();
+        assert_eq!(&ping, b"ping");
+        stream.write_all(b"pong").await.unwrap();
+        stream.flush().await.unwrap();
+        assert!(go.wait().await.unwrap().success());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn optional_empty_client_certificate_completes_finished() {
+    let provider = ring_provider();
+    let certs = mtls_material(&provider);
+    let material = material(1);
+    let keys = ech::ServerKeys::parse(&material.keys).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(certs.root).unwrap();
+    let client = ech_client(provider.clone(), &material.list, roots.clone());
+    let verifier =
+        rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+            .allow_unauthenticated()
+            .build()
+            .unwrap();
+    let options = ServerOptions {
+        client_cert_verifier: Some(verifier),
+        ..Default::default()
+    };
+    let (client_io, mut server_io) = duplex(4096);
+    let connector = TlsConnector::from(Arc::new(client));
+    let dial = connector.connect(NAME.try_into().unwrap(), client_io);
+    let accept = async {
+        let (raw, _) = xrustcore_tls::browser::read_client_hello(&mut server_io)
+            .await
+            .unwrap();
+        keys.open(&raw)
+            .unwrap()
+            .unwrap()
+            .accept(server_io, &options, &certs.server)
+            .await
+            .unwrap()
+    };
+    let (client, mut server) = timeout(Duration::from_secs(10), async {
+        tokio::join!(dial, accept)
+    })
+    .await
+    .unwrap();
+    assert!(server.negotiated().peer_certificate.is_none());
+    exchange(&mut client.unwrap(), &mut server).await;
 }

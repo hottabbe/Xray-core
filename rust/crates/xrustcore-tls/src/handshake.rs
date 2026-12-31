@@ -64,7 +64,7 @@ impl Flight {
             let kind =
                 poll_fn(|cx| self.record.poll_record(io, cx, rx.as_deref_mut(), true)).await?;
             match kind {
-                CCS if self.ccs < 16 => self.ccs += 1,
+                CCS if self.buffered.is_empty() && self.ccs < 16 => self.ccs += 1,
                 HANDSHAKE => self.buffered.extend_from_slice(&self.record.payload),
                 _ => return Err(Error::Protocol("unexpected record during handshake")),
             }
@@ -351,5 +351,8 @@ fn server_flight(
 
 pub(crate) fn send(hs: &mut Handshake, out: &mut Vec<u8>, message: &[u8]) -> Result<()> {
     hs.update(message);
-    record::seal(&mut hs.server, HANDSHAKE, message, out)
+    for fragment in message.chunks(record::MAX_PLAIN) {
+        record::seal(&mut hs.server, HANDSHAKE, fragment, out)?;
+    }
+    Ok(())
 }

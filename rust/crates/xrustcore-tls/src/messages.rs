@@ -20,18 +20,35 @@ pub(crate) const HRR: [u8; 32] = [
 ];
 pub(crate) const INVALID: Error = Error::Protocol("invalid TLS handshake encoding");
 
+// Body limits, independent of the 16 KiB record limit. Match Go's
+// maxHandshakeCertificateMsg and maxHandshake for the larger messages.
+const MAX_CERTIFICATE: usize = 256 * 1024;
+fn limit(kind: u8) -> usize {
+    match kind {
+        CERTIFICATE => MAX_CERTIFICATE,
+        CERTIFICATE_REQUEST | CERTIFICATE_VERIFY | ENCRYPTED_EXTENSIONS => 64 * 1024,
+        FINISHED => 48,
+        _ => MAX_HELLO_LEN - 4,
+    }
+}
+
 pub(crate) fn message(kind: u8, body: &[u8]) -> Result<Vec<u8>> {
+    if body.len() > limit(kind) {
+        return Err(INVALID);
+    }
     let mut raw = vec![kind];
     put24(&mut raw, body)?;
     Ok(raw)
 }
 
 fn put24(out: &mut Vec<u8>, data: &[u8]) -> Result<()> {
-    if data.len() > MAX_HELLO_LEN {
+    if data.len() > MAX_CERTIFICATE {
         return Err(INVALID);
     }
-    out.push(0);
-    put16(out, data)
+    let [_, hi, mid, lo] = (data.len() as u32).to_be_bytes();
+    out.extend([hi, mid, lo]);
+    out.extend_from_slice(data);
+    Ok(())
 }
 
 pub(crate) fn put16(out: &mut Vec<u8>, data: &[u8]) -> Result<()> {
@@ -47,14 +64,14 @@ pub(crate) fn extension(out: &mut Vec<u8>, id: u16, data: &[u8]) -> Result<()> {
 }
 
 pub(crate) fn size(raw: &[u8]) -> Result<usize> {
-    let [_, 0, hi, lo, ..] = raw else {
+    let [kind, hi, mid, lo, ..] = raw else {
         return Err(INVALID);
     };
-    let n = 4 + usize::from(u16::from_be_bytes([*hi, *lo]));
-    if n > MAX_HELLO_LEN {
+    let n = u32::from_be_bytes([0, *hi, *mid, *lo]) as usize;
+    if n > limit(*kind) {
         return Err(Error::Protocol("oversized TLS handshake message"));
     }
-    Ok(n)
+    Ok(n + 4)
 }
 
 pub(crate) struct Reader<'a>(pub(crate) &'a [u8]);
@@ -66,6 +83,13 @@ impl<'a> Reader<'a> {
         Ok(field)
     }
 
+    pub(crate) fn u8(&mut self) -> Result<u8> {
+        let [value] = self.take(1)? else {
+            return Err(INVALID);
+        };
+        Ok(*value)
+    }
+
     pub(crate) fn u16(&mut self) -> Result<u16> {
         Ok(u16::from_be_bytes(
             self.take(2)?.try_into().map_err(|_| INVALID)?,
@@ -73,7 +97,7 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn vec8(&mut self) -> Result<&'a [u8]> {
-        let len = self.take(1)?[0];
+        let len = self.u8()?;
         self.take(usize::from(len))
     }
 
@@ -83,10 +107,10 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn vec24(&mut self) -> Result<&'a [u8]> {
-        if self.take(1)? != [0] {
+        let [hi, mid, lo] = self.take(3)? else {
             return Err(INVALID);
-        }
-        self.vec16()
+        };
+        self.take(u32::from_be_bytes([0, *hi, *mid, *lo]) as usize)
     }
 
     pub(crate) fn end(&self) -> Result<()> {
@@ -130,6 +154,12 @@ pub(crate) fn select(
     hello: &ClientHello<'_>,
     options: &ServerOptions,
 ) -> Result<(CipherSuite, u16)> {
+    if hello.extension(51).is_none() {
+        return Err(Error::Protocol("missing key_share"));
+    }
+    if hello.extension(41).is_some() && hello.extension(45).is_none() {
+        return Err(Error::Protocol("missing psk_key_exchange_modes"));
+    }
     if hello.extension(42).is_some() {
         return Err(Error::Protocol("early data is unsupported"));
     }
@@ -291,7 +321,7 @@ pub(crate) fn select_alpn(
 pub(crate) fn encrypted_extensions(
     sni: bool,
     alpn: Option<&[u8]>,
-    alps: Option<(u16, &[u8])>,
+    extra: Option<(u16, &[u8])>,
 ) -> Result<Vec<u8>> {
     let mut exts = Vec::new();
     if let Some(protocol) = alpn {
@@ -304,7 +334,7 @@ pub(crate) fn encrypted_extensions(
     if sni {
         extension(&mut exts, 0, &[])?;
     }
-    if let Some((id, data)) = alps {
+    if let Some((id, data)) = extra {
         extension(&mut exts, id, data)?;
     }
     let mut body = Vec::new();
@@ -343,6 +373,10 @@ pub(crate) fn parse_encrypted_extensions<'a>(
             }
             // RFC 8446 §4.2.7: advisory supported_groups from the server.
             10 if vector(data)?.len().is_multiple_of(2) => {}
+            // GREASE clients check syntax but never cache or use retry_configs.
+            ENCRYPTED_CLIENT_HELLO if offered.first() == Some(&0) => {
+                crate::ech::check_config_list(data)?;
+            }
             _ => return Err(Error::Protocol("unsupported EncryptedExtensions field")),
         }
     }
@@ -361,7 +395,7 @@ pub(crate) fn certificate_chain<'a>(chain: impl IntoIterator<Item = &'a [u8]>) -
     for der in chain {
         put24(&mut entry, der)?;
         entry.extend([0, 0]);
-        if entry.len() > MAX_HELLO_LEN - 8 {
+        if entry.len() > MAX_CERTIFICATE - 4 {
             return Err(INVALID);
         }
     }
@@ -370,7 +404,7 @@ pub(crate) fn certificate_chain<'a>(chain: impl IntoIterator<Item = &'a [u8]>) -
     message(CERTIFICATE, &body)
 }
 
-pub(crate) fn client_certificate(body: &[u8]) -> Result<Vec<Vec<u8>>> {
+pub(crate) fn client_certificate(body: &[u8]) -> Result<Vec<&[u8]>> {
     let mut cert = Reader(body);
     if !cert.vec8()?.is_empty() {
         return Err(Error::Protocol("unsupported client certificate context"));
@@ -387,7 +421,7 @@ pub(crate) fn client_certificate(body: &[u8]) -> Result<Vec<Vec<u8>>> {
         if !extensions.is_empty() {
             return Err(Error::Protocol("unsolicited client certificate extension"));
         }
-        chain.push(der.to_vec());
+        chain.push(der);
     }
     Ok(chain)
 }

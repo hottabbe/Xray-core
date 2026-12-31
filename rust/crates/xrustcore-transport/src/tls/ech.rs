@@ -1,6 +1,6 @@
 //! TLS/ECH transport adapter. Resolve the config before dialing, never
-//! retry in cleartext. Only an authenticated inner hello selects the ECH
-//! server path; ordinary TLS and GREASE still use the standard acceptor.
+//! retry in cleartext. TLS 1.3 rejection authenticates retry_configs on
+//! the public transcript; ordinary TLS uses the standard acceptor.
 
 mod dns;
 
@@ -144,21 +144,17 @@ impl Server {
         let (raw, wire) = xrustcore_tls::browser::read_client_hello(&mut io)
             .await
             .map_err(handshake)?;
-        if let Some(inner) = self.keys.open(&raw).map_err(handshake)? {
-            if !self.tls13 {
-                return Err(handshake(xrustcore_tls::Error::Protocol(
-                    "ECH requires TLS 1.3",
-                )));
-            }
-            let name = inner.server_name().map_err(handshake)?;
-            let key = self.identities.for_name(name).ok_or_else(|| {
-                TransportError::TlsHandshake(io::Error::other(
-                    "no certificate for ECH inner server name",
-                ))
-            })?;
+        if let Some(hello) = self
+            .keys
+            .prepare(&mut io, &raw, self.tls13)
+            .await
+            .map_err(handshake)?
+        {
+            let name = hello.server_name().map_err(handshake)?;
+            let key = self.identities.for_name(name);
             return Ok(Box::new(
-                inner
-                    .accept(io, &self.options, &key)
+                hello
+                    .accept(io, &self.options, key.as_deref())
                     .await
                     .map_err(handshake)?
                     .with_vision_direct(tls.vision_direct),
