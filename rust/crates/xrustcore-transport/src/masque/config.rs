@@ -13,10 +13,13 @@ use xrustcore_proto::xray::transport::internet::{
     tls::Config as TlsConfig,
 };
 
+use xrustcore_util::browser::{
+    chrome_user_agent, curl_user_agent, edge_user_agent, firefox_user_agent, safari_user_agent,
+};
+
 use crate::{
     MemoryStreamConfig, SecurityType, TransportError, TransportSettings,
     connectip::{DEFAULT_PATH, IpPrefix, MIN_PACKET_SIZE, WARP_HOST, WARP_PATH},
-    http_common::{browser_agent, days},
 };
 use TransportError::InvalidConfig;
 
@@ -366,17 +369,11 @@ pub(crate) fn set_user_agent(headers: &mut HeaderMap) {
             headers.remove(http::header::USER_AGENT);
             return;
         }
-        "chrome" => Some(browser_agent("chrome", days())),
-        "firefox" => Some(browser_agent("firefox", days())),
-        "edge" => Some(browser_agent("edge", days())),
-        "safari" => Some(
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.1 Safari/605.1.15"
-                .to_owned(),
-        ),
-        "curl" => Some(format!(
-            "curl/8.{}.0",
-            days().saturating_sub(19436 + 60) / 57
-        )),
+        "chrome" => Some(chrome_user_agent()),
+        "firefox" => Some(firefox_user_agent()),
+        "edge" => Some(edge_user_agent()),
+        "safari" => Some(safari_user_agent()),
+        "curl" => Some(curl_user_agent()),
         "golang" => {
             headers.remove(http::header::USER_AGENT);
             return;
@@ -384,7 +381,7 @@ pub(crate) fn set_user_agent(headers: &mut HeaderMap) {
         _ => None,
     };
     if let Some(value) = replacement
-        && let Ok(parsed) = HeaderValue::from_str(&value)
+        && let Ok(parsed) = HeaderValue::from_str(value)
     {
         headers.insert(http::header::USER_AGENT, parsed);
     }

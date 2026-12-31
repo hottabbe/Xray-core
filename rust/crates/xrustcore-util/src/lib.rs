@@ -1,13 +1,15 @@
 //! Shared Xray identifiers, encodings, OS randomness and environment settings.
 
 pub mod base64;
+pub mod browser;
 pub mod input;
+pub mod padding;
 pub mod platform;
 mod random;
 mod uuid;
 
 pub use platform::PlatformEnv;
-pub use random::{fill_random, random_bytes, random_nonzero_u16};
+pub use random::{fill_random, random_between, random_bytes, random_nonzero_u16};
 pub use uuid::{ParseUuidError, Uuid};
 
 /// Whether a header's value should be omitted from diagnostic output.

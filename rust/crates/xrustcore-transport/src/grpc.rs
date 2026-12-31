@@ -12,10 +12,9 @@ use http::{HeaderMap, HeaderValue, header::CONTENT_TYPE};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode, utf8_percent_encode};
 use xrustcore_proto::xray::transport::internet::grpc::encoding::Config;
 
-use crate::{
-    MemoryStreamConfig, TransportError, TransportSettings,
-    http_common::{authority, browser_agent, days},
-};
+use xrustcore_util::browser::{chrome_user_agent, edge_user_agent, firefox_user_agent};
+
+use crate::{MemoryStreamConfig, TransportError, TransportSettings, http_common::authority};
 
 #[derive(Default)]
 pub(crate) struct Grpc {
@@ -102,7 +101,9 @@ impl Settings {
             return Err(TransportError::InvalidConfig("invalid gRPC authority"));
         }
         let ua = match config.user_agent.as_str() {
-            "" | "chrome" | "edge" | "firefox" => browser_agent(&config.user_agent, days()),
+            "" | "chrome" => chrome_user_agent().to_owned(),
+            "edge" => edge_user_agent().to_owned(),
+            "firefox" => firefox_user_agent().to_owned(),
             "golang" => String::new(),
             other => other.to_owned(),
         };

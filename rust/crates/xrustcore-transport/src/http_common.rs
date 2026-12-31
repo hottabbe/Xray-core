@@ -6,7 +6,6 @@ use std::{
     collections::VecDeque,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Weak},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use http::{HeaderMap, uri::Authority};
@@ -51,36 +50,6 @@ pub(crate) fn forwarded(headers: &HeaderMap, trusted: &[String]) -> Option<Strea
     let value = headers.get("x-forwarded-for")?.to_str().ok()?;
     let ip = value.split(',').next()?.trim().parse().ok()?;
     Some(StreamAddr::Ip(SocketAddr::new(ip, 0)))
-}
-
-pub(crate) fn days() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        / 86400
-}
-
-pub(crate) fn chrome_version(days: u64) -> usize {
-    153 + (days.saturating_sub(20704 + 7) / 16) as usize
-}
-
-pub(crate) fn browser_agent(browser: &str, days: u64) -> String {
-    if browser == "firefox" {
-        let major = 155 + days.saturating_sub(20704) / 16;
-        return format!(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:{major}.0) Gecko/20100101 Firefox/{major}.0"
-        );
-    }
-    let major = chrome_version(days);
-    let suffix = if browser == "edge" {
-        format!(" Edg/{major}.0.0.0")
-    } else {
-        String::new()
-    };
-    format!(
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36{suffix}"
-    )
 }
 
 /// Snapshot before passing the socket to a connection driver.

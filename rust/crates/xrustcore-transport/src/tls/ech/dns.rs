@@ -13,6 +13,7 @@ use xrustcore_dns::wire::{
     Message, Name, OptOption, RCode, Record, RecordClass, RecordData, RecordType,
 };
 use xrustcore_net::{Address, Destination, DialOptions, Network, Port, TcpKeepAliveConfig};
+use xrustcore_util::{padding::h2_base62_pad, random_between};
 use xrustcore_utls::{ClientHelloParams, ClientHelloSpec, build_client_hello};
 
 use crate::{TransportError, http_common::headers, tls::config};
@@ -123,15 +124,13 @@ async fn doh(
             .map_err(|_| INVALID)?;
         let mut defaults = HashMap::from([("Accept".into(), "application/dns-message".into())]);
         headers::defaults(&mut defaults, headers::Profile::Fetch);
+        let padding_len = usize::try_from(random_between(100, 1000).map_err(|_| INVALID)?)
+            .map_err(|_| INVALID)?;
+        let padding = h2_base62_pad(padding_len).map_err(|_| INVALID)?;
         let mut req = Request::post(url)
             .version(http::Version::HTTP_2)
             .header("content-type", "application/dns-message")
-            .header(
-                "x-padding",
-                (0..fastrand::usize(100..1000))
-                    .map(|_| fastrand::alphanumeric())
-                    .collect::<String>(),
-            );
+            .header("x-padding", padding);
         for (k, v) in defaults {
             req = req.header(k, v);
         }

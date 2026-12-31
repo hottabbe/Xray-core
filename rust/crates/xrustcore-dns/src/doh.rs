@@ -10,8 +10,8 @@ use std::{
 
 use bytes::Bytes;
 use http::{
-    HeaderValue, Method, Request, Response, StatusCode, Uri,
-    header::{ACCEPT, CACHE_CONTROL, CONTENT_TYPE, HOST, LOCATION, PRAGMA},
+    HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri,
+    header::{ACCEPT, CONTENT_TYPE, HOST, LOCATION, REFERER},
 };
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::{
@@ -25,6 +25,11 @@ use tokio::{sync::Mutex, task::JoinHandle};
 use tokio_rustls::TlsConnector;
 use url::Url;
 use xrustcore_net::Destination;
+use xrustcore_util::{
+    browser::{HeaderTarget, HeaderVariant, try_default_headers},
+    padding::h2_base62_pad,
+    random_between,
+};
 
 use crate::{
     DnsError, DnsStream, client::parse_authority, tls, upstream::Upstream, wire::MAX_MESSAGE_SIZE,
@@ -161,6 +166,8 @@ impl DohClient {
         let mut body = Bytes::from(body);
         let mut uri = self.full_uri.clone();
         let mut method = Method::POST;
+        let mut headers = request_headers()?;
+        let mut referer = None;
         let mut alternate: Option<Self> = None;
         let mut seen = HashSet::new();
         for _ in 0..MAX_REQUESTS {
@@ -168,14 +175,23 @@ impl DohClient {
                 return Err(DnsError::HttpRedirect);
             }
             let client = alternate.as_ref().unwrap_or(self);
-            match client.exchange(&uri, &method, &body, timeout).await? {
+            match client
+                .exchange(&uri, &method, &body, &headers, referer.as_ref(), timeout)
+                .await?
+            {
                 Reply::Answer(reply) => return Ok(reply),
                 Reply::Redirect(status, location) => {
+                    let next = redirect_target(&uri, &location)?;
                     if matches!(status.as_u16(), 301..=303) {
                         method = Method::GET;
                         body = Bytes::new();
+                        headers.remove(CONTENT_TYPE);
                     }
-                    uri = redirect_target(&uri, &location)?;
+                    referer = Some(
+                        HeaderValue::from_str(&uri.to_string())
+                            .map_err(|error| DnsError::Io(io::Error::other(error)))?,
+                    );
+                    uri = next;
                     if uri.authority() == self.full_uri.authority() {
                         alternate = None;
                     } else if uri.authority() != client.full_uri.authority() {
@@ -209,6 +225,8 @@ impl DohClient {
         uri: &Uri,
         method: &Method,
         body: &Bytes,
+        headers: &HeaderMap,
+        referer: Option<&HeaderValue>,
         timeout: Duration,
     ) -> Result<Reply, DnsError> {
         let mut last = None;
@@ -216,7 +234,10 @@ impl DohClient {
             match self.acquire(timeout).await? {
                 Connection::H2(mut sender, id) => {
                     match self
-                        .h2_exchange(&mut sender, self.request(uri, method, body, true)?)
+                        .h2_exchange(
+                            &mut sender,
+                            self.request(uri, method, body, headers, referer, true)?,
+                        )
                         .await
                     {
                         Ok(reply) => return Ok(reply),
@@ -229,7 +250,10 @@ impl DohClient {
                 }
                 Connection::H1(mut sender, driver) => {
                     let result = self
-                        .h1_exchange(&mut sender, self.request(uri, method, body, false)?)
+                        .h1_exchange(
+                            &mut sender,
+                            self.request(uri, method, body, headers, referer, false)?,
+                        )
                         .await;
                     match result {
                         Ok(reply) => {
@@ -386,31 +410,37 @@ impl DohClient {
         uri: &Uri,
         method: &Method,
         body: &Bytes,
+        headers: &HeaderMap,
+        referer: Option<&HeaderValue>,
         h2: bool,
     ) -> Result<Request<Body>, DnsError> {
         let mut builder = Request::builder().method(method.clone());
         builder = if h2 {
             builder.uri(uri.clone())
         } else {
-            let host = uri.authority().ok_or(DnsError::HttpRedirect)?;
             let path = uri
                 .path_and_query()
                 .map_or("/", http::uri::PathAndQuery::as_str);
-            builder.uri(path).header(HOST, host.as_str())
+            builder.uri(path)
         };
-        if *method == Method::POST {
-            builder = builder.header(http::header::CONTENT_LENGTH, body.len());
-        }
-        builder
-            .header(ACCEPT, "application/dns-message")
-            .header(CONTENT_TYPE, "application/dns-message")
-            .header(CACHE_CONTROL, "no-cache")
-            .header(PRAGMA, "no-cache")
-            .header("Sec-Fetch-Mode", "cors")
-            .header("Sec-Fetch-Dest", "empty")
-            .header("Sec-Fetch-Site", "same-origin")
+        let mut request = builder
             .body(Full::new(body.clone()))
-            .map_err(|error| DnsError::Io(io::Error::other(error)))
+            .map_err(|error| DnsError::Io(io::Error::other(error)))?;
+        let request_headers = request.headers_mut();
+        *request_headers = headers.clone();
+        if let Some(referer) = referer {
+            request_headers.insert(REFERER, referer.clone());
+        }
+        if !h2 {
+            let host = uri.authority().ok_or(DnsError::HttpRedirect)?;
+            let host = HeaderValue::from_str(host.as_str())
+                .map_err(|error| DnsError::Io(io::Error::other(error)))?;
+            request_headers.insert(HOST, host);
+        }
+        if *method == Method::POST {
+            request_headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from(body.len()));
+        }
+        Ok(request)
     }
 
     async fn read_response(&self, response: Response<Incoming>) -> Result<Reply, Failure> {
@@ -451,6 +481,46 @@ impl DohClient {
             return Err(Failure::Terminal(DnsError::MessageTooLarge));
         }
         Ok(Reply::Answer(bytes.to_vec()))
+    }
+}
+
+fn request_headers() -> Result<HeaderMap, DnsError> {
+    let mut headers = HeaderMap::new();
+    headers.append(ACCEPT, HeaderValue::from_static("application/dns-message"));
+    headers.append(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/dns-message"),
+    );
+    try_default_headers(&mut DohHeaders(&mut headers), HeaderVariant::Fetch);
+    let expected_len = usize::try_from(random_between(100, 1000)?)
+        .map_err(|error| DnsError::Io(io::Error::other(error)))?;
+    let padding = h2_base62_pad(expected_len)?;
+    let padding =
+        HeaderValue::from_str(&padding).map_err(|error| DnsError::Io(io::Error::other(error)))?;
+    headers.insert("x-padding", padding);
+    Ok(headers)
+}
+
+struct DohHeaders<'a>(&'a mut HeaderMap);
+
+impl HeaderTarget for DohHeaders<'_> {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.0.get(name).and_then(|value| value.to_str().ok())
+    }
+
+    fn has_header(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+
+    fn set_header(&mut self, name: &str, value: &str) {
+        let name = HeaderName::from_bytes(name.as_bytes()).expect("static HTTP header name");
+        let value = HeaderValue::from_str(value).expect("generated HTTP header value");
+        self.0.insert(name, value);
+    }
+
+    fn remove_header(&mut self, name: &str) {
+        let name = HeaderName::from_bytes(name.as_bytes()).expect("static HTTP header name");
+        self.0.remove(name);
     }
 }
 
