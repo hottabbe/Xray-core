@@ -7,6 +7,7 @@
 use std::{future::Future, sync::OnceLock};
 
 use tokio::runtime::Runtime;
+use xrustcore_runtime::tokio_runtime_builder;
 
 fn runtime() -> Result<&'static Runtime, String> {
     static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
@@ -14,10 +15,9 @@ fn runtime() -> Result<&'static Runtime, String> {
         let workers = std::thread::available_parallelism()
             .map(|count| count.get().clamp(2, 8))
             .unwrap_or(2);
-        tokio::runtime::Builder::new_multi_thread()
+        tokio_runtime_builder()
             .worker_threads(workers)
             .thread_name("xrustcore-libxray")
-            .enable_all()
             .build()
             .map_err(|error| format!("failed to start XRustCore runtime: {error}"))
     }) {

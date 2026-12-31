@@ -7,7 +7,7 @@ use xrustcore_config::{
     build_config_with_env, discover_sources, dump_config, load_sources, merge_sources,
     validate_run_file_extension,
 };
-use xrustcore_runtime::Runtime;
+use xrustcore_runtime::{Runtime, tokio_runtime_builder};
 
 use super::{CliError, CliResult, Flag, file_error, write_line};
 
@@ -72,8 +72,7 @@ pub(super) fn execute(mut args: &[OsString]) -> CliResult {
             return write_line("Configuration OK.");
         }
         let runtime = Runtime::from_built_config(&built).map_err(start_error)?;
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
+        tokio_runtime_builder()
             .build()
             .map_err(start_error)?
             .block_on(serve(runtime))

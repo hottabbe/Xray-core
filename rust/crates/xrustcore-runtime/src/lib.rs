@@ -51,6 +51,15 @@ use xrustcore_util::PlatformEnv;
 use inbound::{Listeners, Protocol};
 pub use tun::TunFlowAdmission;
 
+/// Return a multithreaded Tokio builder configured for serving proxy traffic.
+pub fn tokio_runtime_builder() -> tokio::runtime::Builder {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    // Unoptimized connection futures (e.g. VLESS Vision over TLS or REALITY)
+    // need more stack space to be polled than Tokio's default worker provides.
+    builder.thread_stack_size(16 * 1024 * 1024).enable_all();
+    builder
+}
+
 /// Failure to build or run a proxy instance.
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {

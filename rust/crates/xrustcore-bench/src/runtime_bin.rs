@@ -5,7 +5,7 @@
 use std::{process::ExitCode, time::Duration};
 
 use xrustcore_config::{FormatArg, LoadOptions, load_file};
-use xrustcore_runtime::Runtime;
+use xrustcore_runtime::{Runtime, tokio_runtime_builder};
 
 fn usage() -> ! {
     eprintln!("usage: xrustcore-bench-runtime <config.json>");
@@ -56,10 +56,7 @@ fn main() -> ExitCode {
     if args.next().is_some() {
         usage();
     }
-    let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    else {
+    let Ok(rt) = tokio_runtime_builder().build() else {
         eprintln!("failed to create Tokio runtime");
         return ExitCode::FAILURE;
     };

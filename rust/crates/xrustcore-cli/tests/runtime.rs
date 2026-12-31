@@ -6,10 +6,11 @@ use serde_json::json;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    process::Command,
+    process::{Child, Command},
     time::{sleep, timeout},
 };
 use xrustcore_config::ConfigValue;
+use xrustcore_proxy::socks::{Socks5ClientConfig, connect_socks5};
 use xrustcore_runtime::Runtime;
 
 const LIMIT: Duration = Duration::from_secs(8);
@@ -32,6 +33,19 @@ fn cli(dir: &Path) -> Command {
     command
 }
 
+async fn connect_to_cli(child: &mut Child, address: SocketAddr) -> TcpStream {
+    loop {
+        if let Ok(stream) = TcpStream::connect(address).await {
+            return stream;
+        }
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "proxy exited before listening"
+        );
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
 async fn run_proxies_tcp_and_shuts_down_on_sigint_and_sigterm() {
     for signal in ["-INT", "-TERM"] {
@@ -47,16 +61,7 @@ async fn run_proxies_tcp_and_shuts_down_on_sigint_and_sigterm() {
                 .args(["run", "-test=false", "-c", "config.json"])
                 .spawn()
                 .unwrap();
-            let mut client = loop {
-                if let Ok(stream) = TcpStream::connect(address).await {
-                    break stream;
-                }
-                assert!(
-                    child.try_wait().unwrap().is_none(),
-                    "proxy exited before listening"
-                );
-                sleep(Duration::from_millis(10)).await;
-            };
+            let mut client = connect_to_cli(&mut child, address).await;
             client.write_all(&[5, 1, 0]).await.unwrap();
             let mut method = [0; 2];
             client.read_exact(&mut method).await.unwrap();
@@ -94,6 +99,84 @@ async fn run_proxies_tcp_and_shuts_down_on_sigint_and_sigterm() {
         .await
         .unwrap();
     }
+}
+
+#[tokio::test]
+async fn run_proxies_vision_over_tls_without_stack_env() {
+    const ID: &str = "66ad4540-b58c-4ad2-9926-ea63445a9b57";
+    const NAME: &str = "vision.test";
+    const FLOW: &str = "xtls-rprx-vision";
+
+    timeout(LIMIT, async {
+        let identity = rcgen::generate_simple_self_signed(vec![NAME.into()]).unwrap();
+        let cert = identity.cert.pem();
+        let key = identity.signing_key.serialize_pem();
+        let remote = Runtime::from_config_value(&ConfigValue::Json(json!({
+            "inbounds": [{
+                "listen": "127.0.0.1", "port": 0, "protocol": "vless",
+                "settings": {"decryption": "none", "clients": [{"id": ID, "flow": FLOW}]},
+                "streamSettings": {
+                    "security": "tls",
+                    "tlsSettings": {"certificates": [{
+                        "certificate": cert.lines().collect::<Vec<_>>(),
+                        "key": key.lines().collect::<Vec<_>>()
+                    }]}
+                }
+            }],
+            "outbounds": [{"protocol": "freedom", "settings": {"firewall": [{"action": "allow"}]}}]
+        })))
+        .unwrap();
+        remote.start().await.unwrap();
+        let remote_port = remote.local_addrs()[0].addr.port();
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = origin.local_addr().unwrap().to_string().parse().unwrap();
+        let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = reserved.local_addr().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config = json!({
+            "inbounds": [{"listen": "127.0.0.1", "port": address.port(), "protocol": "socks"}],
+            "outbounds": [{
+                "protocol": "vless",
+                "settings": {
+                    "address": "127.0.0.1", "port": remote_port,
+                    "id": ID, "encryption": "none", "flow": FLOW
+                },
+                "streamSettings": {
+                    "security": "tls",
+                    "tlsSettings": {
+                        "serverName": NAME, "fingerprint": "firefox", "disableSystemRoot": true,
+                        "certificates": [{"usage": "verify",
+                            "certificate": cert.lines().collect::<Vec<_>>()}]
+                    }
+                }
+            }]
+        });
+        fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+
+        drop(reserved);
+        // cli() clears the Cargo-provided RUST_MIN_STACK from the child.
+        let mut child = cli(dir.path())
+            .args(["run", "-c", "config.json"])
+            .spawn()
+            .unwrap();
+        let stream = connect_to_cli(&mut child, address).await;
+        let mut client = connect_socks5(stream, &Socks5ClientConfig::default(), target)
+            .await
+            .unwrap();
+        client.write_all(b"ping").await.unwrap();
+        let (mut server, _) = origin.accept().await.unwrap();
+        let mut bytes = [0; 4];
+        server.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"ping");
+        server.write_all(b"pong").await.unwrap();
+        client.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"pong");
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().await.unwrap();
+        remote.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
