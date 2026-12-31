@@ -18,13 +18,17 @@ use super::{
 };
 use crate::{SecurityType, TransportError};
 
-fn provider() -> Arc<CryptoProvider> {
+pub(super) fn provider() -> Arc<CryptoProvider> {
     // Explicit provider: no process-global defaults or provider ambiguity.
     #[allow(
         deprecated,
         reason = "M2 uses classical TLS with ring; PQ profiles are a separate backend"
     )]
     Arc::new(ring::default_provider())
+}
+
+fn is_from_mitm(name: &str) -> bool {
+    name.eq_ignore_ascii_case("fromMitm")
 }
 
 pub(super) fn validate(
@@ -58,12 +62,15 @@ pub(super) fn alpn(config: &Config) -> Result<Vec<Vec<u8>>, TransportError> {
     if config.next_protocol.is_empty() {
         return Ok(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
     }
+    if config.next_protocol.len() > 1 && config.next_protocol.iter().any(|name| is_from_mitm(name))
+    {
+        return Err(TransportError::InvalidConfig(
+            "only one element is allowed in \"alpn\" when using \"fromMitm\" in it",
+        ));
+    }
     let mut total = 0;
     let mut protocols = Vec::new();
     for name in &config.next_protocol {
-        if name.eq_ignore_ascii_case("fromMitm") {
-            return Err(TransportError::UnsupportedSetting("TLS fromMitm"));
-        }
         if name == "h3" && config.max_version == "1.2" {
             return Err(TransportError::InvalidConfig("h3 requires TLS 1.3"));
         }
@@ -78,10 +85,25 @@ pub(super) fn alpn(config: &Config) -> Result<Vec<Vec<u8>>, TransportError> {
     Ok(protocols)
 }
 
+/// Client-side ALPN. Go's RAW dialer expands a single `fromMitm` entry to
+/// the default h2/http1.1 list when no inbound protocol was forwarded, then
+/// requires h2 to be negotiated. The inbound-derived http/1.1 case needs
+/// transport context that is not part of the TLS layer.
+fn client_alpn(config: &Config) -> Result<(Vec<Vec<u8>>, bool), TransportError> {
+    let from_mitm = config.next_protocol.len() == 1
+        && config
+            .next_protocol
+            .first()
+            .is_some_and(|name| is_from_mitm(name));
+    let protocols = if from_mitm {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    } else {
+        alpn(config)?
+    };
+    Ok((protocols, from_mitm))
+}
+
 pub(super) fn server_name(name: &str) -> Result<ServerName<'static>, TransportError> {
-    if name.eq_ignore_ascii_case("fromMitm") {
-        return Err(TransportError::UnsupportedSetting("TLS fromMitm"));
-    }
     if let Some(ip) = name
         .strip_prefix('[')
         .and_then(|n| n.strip_suffix(']'))
@@ -169,7 +191,7 @@ pub(super) fn client(
     config: Config,
     policy: PeerVerification,
     ech: Option<rustls::client::EchConfig>,
-) -> Result<(ClientConfig, Option<ServerName<'static>>), TransportError> {
+) -> Result<(ClientConfig, Option<ServerName<'static>>, bool), TransportError> {
     build_client(config, policy, None, None, ech)
 }
 
@@ -178,7 +200,7 @@ pub(super) fn client_with(
     policy: PeerVerification,
     override_identity: Option<ClientIdentity>,
     warp_spki: Option<Vec<u8>>,
-) -> Result<(ClientConfig, Option<ServerName<'static>>), TransportError> {
+) -> Result<(ClientConfig, Option<ServerName<'static>>, bool), TransportError> {
     build_client(config, policy, override_identity, warp_spki, None)
 }
 
@@ -188,16 +210,25 @@ fn build_client(
     override_identity: Option<ClientIdentity>,
     warp_spki: Option<Vec<u8>>,
     ech: Option<rustls::client::EchConfig>,
-) -> Result<(ClientConfig, Option<ServerName<'static>>), TransportError> {
+) -> Result<(ClientConfig, Option<ServerName<'static>>, bool), TransportError> {
     let versions = validate(&config)?;
-    let protocols = alpn(&config)?;
-    let name = (!config.server_name.is_empty())
+    let (protocols, require_h2) = client_alpn(&config)?;
+    let name = (!config.server_name.is_empty() && !is_from_mitm(&config.server_name))
         .then(|| server_name(&config.server_name))
         .transpose()?;
     let names = config
         .verify_peer_cert_by_name
         .iter()
-        .map(|name| server_name(name))
+        .map(|name| {
+            if is_from_mitm(name) {
+                // Forwarding the inbound SNI suffix list requires session
+                // context supplied by the transport, not just the TLS config.
+                return Err(TransportError::UnsupportedSetting(
+                    "TLS verifyPeerCertByName fromMitm",
+                ));
+            }
+            server_name(name)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     if config
         .pinned_peer_cert_sha256
@@ -274,7 +305,7 @@ fn build_client(
     } else {
         Resumption::disabled()
     };
-    Ok((client, name))
+    Ok((client, name, require_h2))
 }
 
 pub(super) fn server(

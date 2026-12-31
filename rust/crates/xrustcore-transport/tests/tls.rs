@@ -3,6 +3,9 @@ use std::{fs, net::SocketAddr, sync::Arc, time::Duration};
 #[path = "tls/ech.rs"]
 mod ech;
 
+#[path = "tls/ocsp.rs"]
+mod ocsp;
+
 use rcgen::{
     BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, generate_simple_self_signed,
 };
@@ -819,4 +822,119 @@ async fn silent_peer_does_not_block_accept_and_is_closed_on_cancel() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn from_mitm_server_name_defers_to_destination_and_defers_verify_list() {
+    let (identity, root) = self_signed(NAME);
+    let mut listener = listen(&server(identity)).await;
+    let bound = tcp(listener.local_addr());
+    for server_name in ["fromMitm", "FROMMITM"] {
+        let mut config = client(vec![root.clone()]);
+        config.server_name = server_name.into();
+        let mut ctx = DialContext::new(
+            format!("{NAME}:{}", bound.port()).parse().unwrap(),
+            Arc::new(memory(&config)),
+            CancellationToken::new(),
+        );
+        ctx.resolved_addr = Some(bound.ip());
+        let registry = TransportRegistry::new();
+        let (c, s) = tokio::try_join!(registry.dial(ctx), listener.accept()).unwrap();
+        assert_eq!(s.tls_info().unwrap().server_name, Some(NAME));
+        exchange(c, s).await;
+    }
+    let mut config = client(vec![root]);
+    config.server_name = "fromMitm".into();
+    config.verify_peer_cert_by_name = vec!["fromMitm".into()];
+    assert!(matches!(
+        invalid_dial(memory(&config)).await,
+        TransportError::UnsupportedSetting("TLS verifyPeerCertByName fromMitm")
+    ));
+}
+
+#[tokio::test]
+async fn from_mitm_alpn_rejects_multi_lists_and_requires_default_h2() {
+    const MULTI_FROM_MITM: &str =
+        "only one element is allowed in \"alpn\" when using \"fromMitm\" in it";
+    for config in [
+        Config {
+            next_protocol: vec!["h2".into(), "fromMitm".into()],
+            ..Default::default()
+        },
+        Config {
+            next_protocol: vec!["fromMitm".into(), "mirror".into()],
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            invalid_dial(memory(&config)).await,
+            TransportError::InvalidConfig(MULTI_FROM_MITM)
+        ));
+        assert!(matches!(
+            TransportRegistry::new()
+                .listen(listen_ctx(memory(&config)))
+                .await,
+            Err(TransportError::InvalidConfig(MULTI_FROM_MITM))
+        ));
+    }
+
+    let (identity, root) = self_signed(NAME);
+    let mut server_config = server(identity);
+    server_config.next_protocol = vec!["h2".into(), "http/1.1".into()];
+    let mut listener = listen(&server_config).await;
+    let mut client_config = client(vec![root.clone()]);
+    client_config.next_protocol = vec!["fromMitm".into()];
+    let (c, s) = handshake(&mut *listener, &client_config).await;
+    assert_eq!(c.tls_info().unwrap().alpn, Some(b"h2".as_slice()));
+    assert_eq!(s.tls_info().unwrap().alpn, Some(b"h2".as_slice()));
+    exchange(c, s).await;
+
+    let (identity, root) = self_signed(NAME);
+    let mut server_config = server(identity);
+    server_config.next_protocol = vec!["http/1.1".into()];
+    let mut listener = listen(&server_config).await;
+    let mut client_config = client(vec![root]);
+    client_config.next_protocol = vec!["fromMitm".into()];
+    let (c, _s) = pair(&mut *listener, Arc::new(memory(&client_config))).await;
+    assert!(matches!(c, Err(TransportError::TlsHandshake(_))));
+}
+
+#[tokio::test]
+async fn from_mitm_alpn_is_preserved_verbatim_on_server() {
+    let (identity, root) = self_signed(NAME);
+    let mut config = server(identity);
+    config.next_protocol = vec!["fromMitm".into()];
+    let mut listener = listen(&config).await;
+    let addr = tcp(listener.local_addr());
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(
+            root.certificate.clone(),
+        ))
+        .unwrap();
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut client_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    client_config.alpn_protocols = vec![b"fromMitm".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+    let tcp_stream = TcpStream::connect(addr).await.unwrap();
+    let name = rustls::pki_types::ServerName::try_from(NAME.to_owned()).unwrap();
+    let (client, server) = tokio::join!(
+        timeout(LIMIT, connector.connect(name, tcp_stream)),
+        timeout(LIMIT, listener.accept()),
+    );
+    let client = client.unwrap().unwrap();
+    let server = server.unwrap().unwrap();
+    assert_eq!(
+        client.get_ref().1.alpn_protocol(),
+        Some(b"fromMitm".as_slice())
+    );
+    assert_eq!(
+        server.tls_info().unwrap().alpn,
+        Some(b"fromMitm".as_slice())
+    );
 }

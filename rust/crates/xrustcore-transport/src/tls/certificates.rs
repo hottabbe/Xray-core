@@ -69,6 +69,7 @@ fn private_key(bytes: Vec<u8>) -> Result<PrivateKeyDer<'static>, TransportError>
 pub(super) struct Identity {
     pub chain: Vec<CertificateDer<'static>>,
     pub key: PrivateKeyDer<'static>,
+    pub ocsp: Option<Vec<u8>>,
 }
 
 pub(super) struct Certificates {
@@ -132,9 +133,11 @@ pub(super) fn load(
     for entry in entries {
         let usage =
             Usage::try_from(entry.usage).map_err(|_| invalid("unknown certificate usage"))?;
-        if entry.ocsp_stapling != 0 {
-            return Err(TransportError::UnsupportedSetting("TLS OCSP stapling"));
-        }
+        // Go's setupOcspTicker returns immediately for one-time-loaded
+        // entries, so they never fetch or staple OCSP. It also refreshes the
+        // file-backed certificate and OCSP response every ocsp_stapling
+        // seconds; XRustCore loads one snapshot per listener configuration.
+        let staple_ocsp = server && entry.ocsp_stapling != 0 && !entry.one_time_loading;
         let chain = chain(material(entry.certificate, &entry.certificate_path)?)?;
         if usage == Usage::AuthorityIssue {
             let key_material = material(entry.key, &entry.key_path)?;
@@ -165,7 +168,19 @@ pub(super) fn load(
             }
         } else {
             let key = private_key(material(entry.key, &entry.key_path)?)?;
-            identities.push(Identity { chain, key });
+            let ocsp = if staple_ocsp {
+                match super::ocsp::fetch(&chain) {
+                    Ok(response) if !response.is_empty() => Some(response),
+                    Ok(_) => None,
+                    Err(error) => {
+                        tracing::warn!(%error, "ignoring invalid OCSP");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            identities.push(Identity { chain, key, ocsp });
         }
     }
     Ok(Certificates {
@@ -211,8 +226,9 @@ impl ServerKeys {
             return Err(invalid("TLS server needs a certificate and private key"));
         }
         let mut keys = Vec::with_capacity(identities.len());
-        for Identity { chain, key } in identities {
-            let key = CertifiedKey::from_der(chain, key, provider).map_err(invalid)?;
+        for Identity { chain, key, ocsp } in identities {
+            let mut key = CertifiedKey::from_der(chain, key, provider).map_err(invalid)?;
+            key.ocsp = ocsp;
             let (_, cert) = parse_x509_certificate(key.end_entity_cert().map_err(invalid)?)
                 .map_err(|_| invalid("invalid server certificate"))?;
             let mut names: Vec<_> = cert

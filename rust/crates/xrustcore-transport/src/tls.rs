@@ -9,6 +9,7 @@ mod certificates;
 mod config;
 mod ech;
 mod keylog;
+mod ocsp;
 pub(crate) mod reality;
 mod verify;
 mod vision;
@@ -292,7 +293,7 @@ pub(crate) fn masque_client_config(
         tls.next_protocol = vec!["h2".into()];
     }
     let policy = ctx.stream_config.tls.verification;
-    let (client, configured_name) = config::client_with(tls, policy, identity, warp_spki)?;
+    let (client, configured_name, _) = config::client_with(tls, policy, identity, warp_spki)?;
     let name = match (&configured_name, &ctx.destination.address) {
         (Some(name), _) => name.clone(),
         (_, Address::Domain(name)) => config::server_name(name)?,
@@ -315,6 +316,7 @@ struct CachedClient {
     name: Option<ServerName<'static>>,
     discovery: Option<ech::Discovery>,
     ech: bool,
+    require_h2: bool,
 }
 
 impl CachedClient {
@@ -327,7 +329,7 @@ impl CachedClient {
         let (ech, discovery) = ech::client(&mut tls, ctx).await?;
         spawn_blocking(move || {
             let encrypted = ech.is_some();
-            let (client, name) = config::client(tls, verification, ech)?;
+            let (client, name, require_h2) = config::client(tls, verification, ech)?;
             Ok(Self {
                 settings,
                 verification,
@@ -335,6 +337,7 @@ impl CachedClient {
                 name,
                 discovery,
                 ech: encrypted,
+                require_h2,
             })
         })
         .await?
@@ -346,6 +349,7 @@ pub(crate) struct Client {
     name: ServerName<'static>,
     ech: bool,
     vision_direct: bool,
+    require_h2: bool,
     pub(crate) explicit_name: bool,
 }
 
@@ -428,6 +432,7 @@ impl Client {
             name,
             ech: cached.ech,
             vision_direct: config.tls.vision_direct,
+            require_h2: cached.require_h2,
             explicit_name: cached.name.is_some(),
         })
     }
@@ -453,6 +458,7 @@ impl Client {
         stream: S,
         protocol: Option<&[u8]>,
     ) -> Result<TlsStream<S>, TransportError> {
+        let require_h2 = self.require_h2 && protocol.is_none();
         let stream = match protocol {
             Some(protocol) => self
                 .connector
@@ -465,6 +471,11 @@ impl Client {
         if self.ech && stream.get_ref().1.ech_status() != rustls::client::EchStatus::Accepted {
             return Err(TransportError::TlsHandshake(io::Error::other(
                 "ECH was not accepted",
+            )));
+        }
+        if require_h2 && stream.get_ref().1.alpn_protocol() != Some(b"h2".as_slice()) {
+            return Err(TransportError::TlsHandshake(io::Error::other(
+                "fromMitm ALPN requires negotiated h2",
             )));
         }
         Ok(TlsStream::Client(stream))
