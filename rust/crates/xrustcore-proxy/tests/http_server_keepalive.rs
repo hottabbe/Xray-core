@@ -6,8 +6,9 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
+use xrustcore_net::Destination;
 use xrustcore_proxy::{
-    DirectConnector, ProxyError,
+    BoxStream, Connector, DirectConnector, ProxyError,
     http::{
         BasicAuth, HttpResponse, MAX_HEADER_BYTES, decode_response,
         server::{HttpServerConfig, handle_http},
@@ -281,7 +282,7 @@ async fn http_keep_alive_http11_multiple_get_and_post() {
     client
         .send(
             format!(
-                "GET http://{address}/one HTTP/1.1\r\nHost: ignored.invalid\r\nX-Test: 1\r\n\r\n"
+                "GET http://{address}/one HTTP/1.1\r\nHost: ignored.invalid\r\nProxy-Connection: keep-alive\r\nX-Test: 1\r\n\r\n"
             )
             .as_bytes(),
         )
@@ -323,7 +324,7 @@ async fn http_keep_alive_close_and_http10_rules() {
         let (response, body, _) = client.read_response().await;
         assert_eq!(response.status, 200);
         assert_eq!(body, b"ok");
-        assert_eq!(response.headers.get("Connection"), Some("close"));
+        assert_eq!(response.headers.get("Connection"), Some("keep-alive"));
 
         assert!(client.read_to_eof().await.is_empty());
         join(origin).await;
@@ -342,7 +343,7 @@ async fn http_keep_alive_close_and_http10_rules() {
         let (response, body, _) = client.read_response().await;
         assert_eq!(response.status, 200);
         assert_eq!(body, b"ok");
-        assert_eq!(response.headers.get("Connection"), Some("close"));
+        assert_eq!(response.headers.get("Connection"), Some("keep-alive"));
         assert!(client.read_to_eof().await.is_empty());
         join(origin).await;
         join(proxy).await.unwrap();
@@ -356,7 +357,7 @@ async fn http_keep_alive_close_and_http10_rules() {
             let (stream, _) = target.accept().await.unwrap();
             let mut reader = BufReader::new(stream);
             let head = read_origin_head(&mut reader).await;
-            assert!(head.starts_with("GET /first HTTP/1.0\r\n"), "{head:?}");
+            assert!(head.starts_with("GET /first HTTP/1.1\r\n"), "{head:?}");
             reader
                 .get_mut()
                 .write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nfirst")
@@ -365,7 +366,7 @@ async fn http_keep_alive_close_and_http10_rules() {
             let (stream, _) = target.accept().await.unwrap();
             let mut reader = BufReader::new(stream);
             let head = read_origin_head(&mut reader).await;
-            assert!(head.starts_with("GET /second HTTP/1.0\r\n"), "{head:?}");
+            assert!(head.starts_with("GET /second HTTP/1.1\r\n"), "{head:?}");
             reader
                 .get_mut()
                 .write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 6\r\n\r\nsecond")
@@ -376,7 +377,7 @@ async fn http_keep_alive_close_and_http10_rules() {
         client
             .send(
                 format!(
-                    "GET http://{address}/first HTTP/1.0\r\nProxy-Connection: keep-alive\r\n\r\n"
+                    "GET http://{address}/first HTTP/1.0\r\nProxy-Connection: KeEp-AlIvE\r\nConnection: close\r\n\r\n"
                 )
                 .as_bytes(),
             )
@@ -389,7 +390,7 @@ async fn http_keep_alive_close_and_http10_rules() {
             .await;
         let (response, body, _) = client.read_response().await;
         assert_eq!(body, b"second");
-        assert_eq!(response.headers.get("Connection"), Some("close"));
+        assert_eq!(response.headers.get("Connection"), Some("keep-alive"));
         assert!(client.read_to_eof().await.is_empty());
         join(origin).await;
         join(proxy).await.unwrap();
@@ -409,7 +410,7 @@ async fn http_keep_alive_close_and_http10_rules() {
             .await;
         let (response, body, _) = client.read_response().await;
         assert_eq!(body, b"ok");
-        assert_eq!(response.headers.get("Connection"), Some("close"));
+        assert_eq!(response.headers.get("Connection"), Some("keep-alive"));
         assert!(client.read_to_eof().await.is_empty());
         join(origin).await;
         join(proxy).await.unwrap();
@@ -442,8 +443,9 @@ async fn http_pipelined_requests_on_one_connection() {
         }
     });
     let (mut client, proxy) = start_proxy(HttpServerConfig::default()).await;
-    let requests =
-        format!("GET http://{address}/a HTTP/1.1\r\n\r\nGET http://{address}/b HTTP/1.1\r\n\r\n");
+    let requests = format!(
+        "GET http://{address}/a HTTP/1.1\r\nProxy-Connection: keep-alive\r\n\r\nGET http://{address}/b HTTP/1.1\r\n\r\n"
+    );
     client.send(requests.as_bytes()).await;
     let (first, body, _) = client.read_response().await;
     assert_eq!(first.status, 200);
@@ -473,7 +475,7 @@ async fn http_chunked_request_streaming_extensions_trailers_and_keep_alive() {
                 Some("chunked")
             );
             assert_no_header(&head, "Content-Length");
-            assert_no_header(&head, "Trailer");
+            assert_eq!(header_line(&head, "Trailer").as_deref(), Some("X-Trail"));
             let (body, trailers) = read_chunked(&mut reader).await;
             assert_eq!(body, b"hello world");
             assert_eq!(trailers, vec![("x-trail".to_owned(), "end".to_owned())]);
@@ -498,7 +500,7 @@ async fn http_chunked_request_streaming_extensions_trailers_and_keep_alive() {
     let (mut client, proxy) = start_proxy(HttpServerConfig::default()).await;
     let request = format!(
         "POST http://{address}/upload HTTP/1.1\r\n\
-         Transfer-Encoding: chunked\r\nTrailer: X-Trail\r\n\r\n\
+         Proxy-Connection: keep-alive\r\nTransfer-Encoding: chunked\r\nTrailer: X-Trail\r\n\r\n\
          5;foo=bar\r\nhello\r\n6\r\n world\r\n0\r\nX-Trail: end\r\n\r\n"
     );
     client.send(request.as_bytes()).await;
@@ -519,7 +521,7 @@ async fn http_chunked_request_streaming_extensions_trailers_and_keep_alive() {
 }
 
 #[tokio::test]
-async fn http_chunked_response_forwarded_with_trailers_and_keep_alive() {
+async fn http_chunked_response_forwards_trailers_and_closes() {
     let target = listener().await;
     let address = target.local_addr().unwrap();
     let origin = tokio::spawn(async move {
@@ -538,21 +540,15 @@ async fn http_chunked_response_forwarded_with_trailers_and_keep_alive() {
                 .await
                 .unwrap();
         }
-        {
-            let (stream, _) = target.accept().await.unwrap();
-            let mut reader = BufReader::new(stream);
-            let head = read_origin_head(&mut reader).await;
-            assert!(head.starts_with("GET /second HTTP/1.1\r\n"), "{head:?}");
-            reader
-                .get_mut()
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nagain")
-                .await
-                .unwrap();
-        }
     });
     let (mut client, proxy) = start_proxy(HttpServerConfig::default()).await;
     client
-        .send(format!("GET http://{address}/chunked HTTP/1.1\r\n\r\n").as_bytes())
+        .send(
+            format!(
+                "GET http://{address}/chunked HTTP/1.1\r\nProxy-Connection: keep-alive\r\n\r\n"
+            )
+            .as_bytes(),
+        )
         .await;
     let (response, body, trailers) = client.read_response().await;
     assert_eq!(response.status, 200);
@@ -560,8 +556,8 @@ async fn http_chunked_response_forwarded_with_trailers_and_keep_alive() {
     assert_eq!(trailers, vec![("x-end".to_owned(), "yes".to_owned())]);
     assert_eq!(response.headers.get("X-Keep"), Some("yes"));
     assert!(!response.headers.contains("X-Hop"));
-    assert!(!response.headers.contains("Trailer"));
-    assert_eq!(response.headers.get("Connection"), Some("keep-alive"));
+    assert_eq!(response.headers.get("Trailer"), Some("X-End"));
+    assert_eq!(response.headers.get("Connection"), Some("close"));
     assert!(
         response
             .headers
@@ -569,19 +565,13 @@ async fn http_chunked_response_forwarded_with_trailers_and_keep_alive() {
             .is_some_and(|value| value.eq_ignore_ascii_case("chunked"))
     );
 
-    client
-        .send(format!("GET http://{address}/second HTTP/1.1\r\n\r\n").as_bytes())
-        .await;
-    let (response, body, _) = client.read_response().await;
-    assert_eq!(response.status, 200);
-    assert_eq!(body, b"again");
-    client.shutdown().await;
+    assert!(client.read_to_eof().await.is_empty());
     join(origin).await;
     join(proxy).await.unwrap();
 }
 
 #[tokio::test]
-async fn http_basic_auth_407_keeps_connection_then_authorized_request() {
+async fn http_basic_auth_407_closes_and_first_authorization_value_wins() {
     let target = listener().await;
     let address = target.local_addr().unwrap();
     let origin = tokio::spawn(async move {
@@ -601,7 +591,8 @@ async fn http_basic_auth_407_keeps_connection_then_authorized_request() {
         ..Default::default()
     };
     let (mut client, proxy) = start_proxy(config.clone()).await;
-    let request = format!("GET http://{address}/auth HTTP/1.1\r\n\r\n");
+    let request =
+        format!("GET http://{address}/auth HTTP/1.1\r\nProxy-Connection: keep-alive\r\n\r\n");
     client.send(request.as_bytes()).await;
     let (response, body, _) = client.read_response().await;
     assert_eq!(response.status, 407);
@@ -610,14 +601,15 @@ async fn http_basic_auth_407_keeps_connection_then_authorized_request() {
         response.headers.get("Proxy-Authenticate"),
         Some("Basic realm=\"proxy\"")
     );
-    assert_eq!(response.headers.get("Connection"), Some("keep-alive"));
-    assert_eq!(response.headers.get("Content-Length"), Some("0"));
+    assert_eq!(response.headers.len(), 1);
+    join(proxy).await.unwrap();
 
+    let (mut client, proxy) = start_proxy(config.clone()).await;
     let authorization = BasicAuth::new("user", "test-pass").to_header_value();
     client
         .send(
             format!(
-                "GET http://{address}/auth HTTP/1.1\r\nProxy-Authorization: {authorization}\r\n\r\n"
+                "GET http://{address}/auth HTTP/1.1\r\nProxy-Authorization: {authorization}\r\nProxy-Authorization: invalid\r\n\r\n"
             )
             .as_bytes(),
         )
@@ -639,32 +631,32 @@ async fn http_basic_auth_407_keeps_connection_then_authorized_request() {
         .await;
     let (response, _, _) = client.read_response().await;
     assert_eq!(response.status, 407);
-    assert_eq!(response.headers.get("Connection"), Some("close"));
+    assert_eq!(response.headers.len(), 1);
     assert!(client.read_to_eof().await.is_empty());
-    assert!(matches!(join(proxy).await, Err(ProxyError::Authentication)));
+    join(proxy).await.unwrap();
 }
 
 #[tokio::test]
-async fn http_405_keeps_connection_alive() {
+async fn http_other_methods_are_forwarded() {
     let target = listener().await;
     let address = target.local_addr().unwrap();
-    let origin = tokio::spawn(respond_fixed(target, "200 OK", b"ok"));
+    let origin = tokio::spawn(async move {
+        let (stream, _) = target.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        assert!(
+            read_origin_head(&mut reader)
+                .await
+                .starts_with("dElEtE / HTTP/1.1\r\n")
+        );
+        reader
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+    });
     let (mut client, proxy) = start_proxy(HttpServerConfig::default()).await;
     client
-        .send(format!("DELETE http://{address}/ HTTP/1.1\r\n\r\n").as_bytes())
-        .await;
-    let (response, body, _) = client.read_response().await;
-    assert_eq!(response.status, 405);
-    assert!(body.is_empty());
-    assert_eq!(response.headers.get("Connection"), Some("keep-alive"));
-    assert!(
-        response
-            .headers
-            .get("Allow")
-            .is_some_and(|value| value.contains("CONNECT") && value.contains("GET"))
-    );
-    client
-        .send(format!("GET http://{address}/ HTTP/1.1\r\n\r\n").as_bytes())
+        .send(format!("dElEtE http://{address}/ HTTP/1.1\r\n\r\n").as_bytes())
         .await;
     let (response, body, _) = client.read_response().await;
     assert_eq!(response.status, 200);
@@ -690,11 +682,14 @@ async fn http_hop_by_hop_headers_removed_and_connection_headers_rewritten() {
             "TE",
             "Trailer",
             "Upgrade",
-            "Keep-Alive",
             "X-Remove",
         ] {
             assert_no_header(&head, name);
         }
+        assert_eq!(
+            header_line(&head, "Keep-Alive").as_deref(),
+            Some("timeout=5")
+        );
         assert_eq!(header_line(&head, "X-End").as_deref(), Some("kept"));
         assert_eq!(header_line(&head, "Connection").as_deref(), Some("close"));
         reader
@@ -741,7 +736,7 @@ async fn http_hop_by_hop_headers_removed_and_connection_headers_rewritten() {
 }
 
 #[tokio::test]
-async fn http_502_bad_gateway_can_keep_connection_alive() {
+async fn http_503_dial_failure_can_keep_connection_alive() {
     let reserved = unlistening_socket();
     let reserved_address = reserved.local_addr().unwrap();
     let target = listener().await;
@@ -749,12 +744,17 @@ async fn http_502_bad_gateway_can_keep_connection_alive() {
     let origin = tokio::spawn(respond_fixed(target, "200 OK", b"up"));
     let (mut client, proxy) = start_proxy(HttpServerConfig::default()).await;
     client
-        .send(format!("GET http://{reserved_address}/ HTTP/1.1\r\n\r\n").as_bytes())
+        .send(
+            format!(
+                "GET http://{reserved_address}/ HTTP/1.1\r\nProxy-Connection: keep-alive\r\n\r\n"
+            )
+            .as_bytes(),
+        )
         .await;
     let (response, body, _) = client.read_response().await;
-    assert_eq!(response.status, 502);
+    assert_eq!(response.status, 503);
     assert!(body.is_empty());
-    assert_eq!(response.headers.get("Connection"), Some("keep-alive"));
+    assert_eq!(response.headers.get("Connection"), Some("close"));
     client
         .send(format!("GET http://{address}/ HTTP/1.1\r\n\r\n").as_bytes())
         .await;
@@ -765,7 +765,7 @@ async fn http_502_bad_gateway_can_keep_connection_alive() {
     join(origin).await;
     join(proxy).await.unwrap();
 
-    // Connection: close still closes after 502 and surfaces the dial error.
+    // Without Proxy-Connection: keep-alive, the same response ends the session.
     let (mut client, proxy) = start_proxy(HttpServerConfig::default()).await;
     client
         .send(
@@ -774,10 +774,10 @@ async fn http_502_bad_gateway_can_keep_connection_alive() {
         )
         .await;
     let (response, _, _) = client.read_response().await;
-    assert_eq!(response.status, 502);
+    assert_eq!(response.status, 503);
     assert_eq!(response.headers.get("Connection"), Some("close"));
     assert!(client.read_to_eof().await.is_empty());
-    assert!(matches!(join(proxy).await, Err(ProxyError::Socket(_))));
+    join(proxy).await.unwrap();
 }
 
 #[tokio::test]
@@ -838,7 +838,7 @@ async fn http_body_limits_truncated_and_malformed_chunked_upload() {
         join(origin).await;
     }
 
-    // Truncated Content-Length request body returns 400 and closes.
+    // Truncated Content-Length request body ends the exchange without a reply.
     {
         let target = listener().await;
         let address = target.local_addr().unwrap();
@@ -857,14 +857,12 @@ async fn http_body_limits_truncated_and_malformed_chunked_upload() {
             )
             .await;
         client.shutdown().await;
-        let (response, _, _) = client.read_response().await;
-        assert_eq!(response.status, 400);
-        assert_eq!(response.headers.get("Connection"), Some("close"));
+        assert!(client.read_to_eof().await.is_empty());
         assert!(matches!(join(proxy).await, Err(ProxyError::Io(_))));
         join(origin).await;
     }
 
-    // Malformed chunk size and oversized chunk-size line both return 400.
+    // Malformed or oversized chunk-size lines close without a reply.
     let long_chunk_line = format!("{}\r\n", "a".repeat(9000));
     for chunk_line in ["Z\r\n", long_chunk_line.as_str()] {
         let target = listener().await;
@@ -881,9 +879,7 @@ async fn http_body_limits_truncated_and_malformed_chunked_upload() {
             "POST http://{address}/ HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{chunk_line}"
         );
         client.send(request.as_bytes()).await;
-        let (response, _, _) = client.read_response().await;
-        assert_eq!(response.status, 400);
-        assert_eq!(response.headers.get("Connection"), Some("close"));
+        assert!(client.read_to_eof().await.is_empty());
         assert!(matches!(
             join(proxy).await,
             Err(ProxyError::InvalidMessage(_))
@@ -940,6 +936,40 @@ async fn http_expect_100_continue_is_forwarded_and_body_uploaded() {
     assert_eq!(response.status, 200);
     assert_eq!(body, b"ok");
     client.shutdown().await;
+    join(origin).await;
+    join(proxy).await.unwrap();
+}
+
+#[tokio::test]
+async fn http_upgrade_head_is_forwarded_before_the_origin_closes() {
+    let target = listener().await;
+    let address = target.local_addr().unwrap();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let origin = tokio::spawn(async move {
+        let (socket, _) = target.accept().await.unwrap();
+        let mut reader = BufReader::new(socket);
+        assert_no_header(&read_origin_head(&mut reader).await, "Upgrade");
+        reader.get_mut().write_all(
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: custom\r\n\r\n",
+        ).await.unwrap();
+        wait.await.unwrap();
+        reader.get_mut().write_all(b"opaque").await.unwrap();
+    });
+    let (mut client, proxy) = start_proxy(HttpServerConfig::default()).await;
+    client
+        .send(
+            format!(
+                "GET http://{address}/ HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: custom\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+    let info = client.read_head().await;
+    assert_eq!(info.status, 101);
+    assert_eq!(info.headers.get("Upgrade"), Some("custom"));
+    release.send(()).unwrap();
+    assert_eq!(client.read_head().await.status, 503);
+    assert!(client.read_to_eof().await.is_empty());
     join(origin).await;
     join(proxy).await.unwrap();
 }
@@ -1053,16 +1083,102 @@ async fn http_multiple_clients_and_aborted_handler_closes_streams() {
 }
 
 #[tokio::test]
-async fn http_headers_too_large_still_rejected_400() {
+async fn http_headers_too_large_close_without_a_response() {
     let oversized = format!(
         "GET http://127.0.0.1/ HTTP/1.1\r\nX: {}\r\n\r\n",
         "a".repeat(MAX_HEADER_BYTES)
     );
     let (mut client, proxy) = start_proxy(HttpServerConfig::default()).await;
     client.send(oversized.as_bytes()).await;
-    let (response, _, _) = client.read_response().await;
-    assert_eq!(response.status, 400);
-    assert_eq!(response.headers.get("Connection"), Some("close"));
     assert!(client.read_to_eof().await.is_empty());
     assert!(matches!(join(proxy).await, Err(ProxyError::Http(_))));
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlainParityCase {
+    name: String,
+    request: String,
+    origin_request: String,
+    origin_reply: String,
+    reply: String,
+    reusable: bool,
+}
+
+struct LoopbackOrigin(std::net::SocketAddr);
+
+#[async_trait::async_trait]
+impl Connector for LoopbackOrigin {
+    async fn connect(&self, dest: Destination) -> Result<BoxStream, ProxyError> {
+        assert_eq!(dest.to_string(), "tcp:example.test:80");
+        Ok(Box::new(TcpStream::connect(self.0).await?))
+    }
+}
+
+#[tokio::test]
+async fn http_plain_wire_matches_go() {
+    let cases: Vec<PlainParityCase> = serde_json::from_str(include_str!(
+        "../../../../proxy/http/testdata/plain_parity.json"
+    ))
+    .unwrap();
+    const SECOND_REPLY: &str = "HTTP/1.1 200 Again\r\nContent-Length: 1\r\nConnection: keep-alive\r\nKeep-Alive: timeout=60\r\nProxy-Connection: keep-alive\r\n\r\nx";
+    for case in cases {
+        let target = listener().await;
+        let connector = Arc::new(LoopbackOrigin(target.local_addr().unwrap()));
+        let inbound = listener().await;
+        let mut client = TestClient::new(
+            TcpStream::connect(inbound.local_addr().unwrap())
+                .await
+                .unwrap(),
+        );
+        let proxy = tokio::spawn(async move {
+            let (socket, _) = inbound.accept().await.unwrap();
+            handle_http(socket, connector, &HttpServerConfig::default()).await
+        });
+        let reusable = case.reusable;
+        let name = case.name.clone();
+        let origin = tokio::spawn(async move {
+            let (mut socket, _) = target.accept().await.unwrap();
+            let mut request = vec![0; case.origin_request.len()];
+            socket.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, case.origin_request.as_bytes(), "{}", case.name);
+            socket
+                .write_all(case.origin_reply.as_bytes())
+                .await
+                .unwrap();
+            drop(socket);
+            if reusable {
+                let (socket, _) = target.accept().await.unwrap();
+                let mut reader = BufReader::new(socket);
+                assert!(
+                    read_origin_head(&mut reader)
+                        .await
+                        .starts_with("GET /again HTTP/1.1\r\n")
+                );
+                reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 200 Again\r\nContent-Length: 1\r\n\r\nx")
+                    .await
+                    .unwrap();
+            }
+        });
+        let request = if case.request.contains("\r\n\r\n") {
+            case.request
+                .replacen("\r\n\r\n", "\r\nProxy-Connection: keep-alive\r\n\r\n", 1)
+        } else {
+            case.request
+                .replacen("\n\n", "\nProxy-Connection: keep-alive\n\n", 1)
+        };
+        client
+            .send(format!("{request}GET http://example.test/again HTTP/1.1\r\n\r\n").as_bytes())
+            .await;
+        assert_eq!(
+            String::from_utf8(client.read_to_eof().await).unwrap(),
+            format!("{}{}", case.reply, if reusable { SECOND_REPLY } else { "" }),
+            "{}",
+            name,
+        );
+        join(origin).await;
+        join(proxy).await.unwrap();
+    }
 }

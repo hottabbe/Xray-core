@@ -1,0 +1,140 @@
+[
+  {
+    "name": "default source and destination Stringer",
+    "target": "tcp:Example.org:443",
+    "template": "{{.Source}} -> {{.Target.String}} ({{.Target.NetAddr}})",
+    "value": "tcp:0.0.0.0:0 -> tcp:Example.org:443 (Example.org:443)"
+  },
+  {
+    "name": "trim markers, comments and quoted delimiters",
+    "target": "tcp:example.org:443",
+    "template": "a \n {{- /* ignore }} */ -}} \t{{`{{still inside}}`}}{{ print \"}}\" }}",
+    "value": "a{{still inside}}}}"
+  },
+  {
+    "name": "declaration, reassignment, condition, with and method chain",
+    "source": "tcp:127.0.0.1:42",
+    "target": "tcp:example.org:443",
+    "template": "{{ $endpoint := .Target }}{{ if and ($endpoint.IsValid) (eq $endpoint.Port 443) }}{{ with $endpoint.Address }}{{$endpoint = $.Source}}{{printf \"%s@%s\" .Domain $endpoint.RawNetAddr.Network}}{{ else }}invalid{{ end }}{{else if true}}other{{end}}",
+    "value": "example.org@tcp"
+  },
+  {
+    "name": "printf Stringer, typed numeric and chained pipelines",
+    "target": "tcp:[2001:db8::1]:443",
+    "template": "{{.Target.Port | printf \"%04d\" | printf \"[%s]\"}} {{printf \"%T %s %d %q\" .Target.Network .Target.Network .Target.Network .Target.Address}}",
+    "value": "[0443] net.Network TCP 2 \"[2001:db8::1]\""
+  },
+  {
+    "name": "niladic address methods and byte iteration",
+    "source": "udp:192.0.2.1:53",
+    "target": "tcp:example.org:443",
+    "template": "{{with .Source}}{{.Network.SystemString}}/{{.Network.Enum.Number}} {{range $i, $b := .Address.IP}}{{if $i}}.{{end}}{{$b}}{{else}}none{{end}} {{.Address.Family.IsIPv4}} {{.RawNetAddr.Port}} {{.RawNetAddr.IP.DefaultMask}}{{end}}",
+    "value": "udp/3 192.0.2.1 true 53 ffffff00"
+  },
+  {
+    "name": "methods with arguments, typed byte index and nil IP slices",
+    "source": "udp:192.0.2.1:53",
+    "target": "tcp:[2001:db8::1]:443",
+    "template": "{{.Source.Address.IP.Equal .Source.RawNetAddr.IP.To16}} {{eq .Target.Address.IP.To4 nil}} {{printf \"%T/%#v\" (index \"abc\" 0) (index .Source.Address 0)}}",
+    "value": "true true uint8/0xc0"
+  },
+  {
+    "name": "bad execution: net.IP is a non-comparable slice",
+    "source": "udp:192.0.2.1:53",
+    "target": "tcp:[2001:db8::1]:443",
+    "template": "{{eq .Source.Address.IP .Source.Address.IP}}",
+    "error": true
+  },
+  {
+    "name": "named template and integer range",
+    "source": "tcp:127.0.0.1:3",
+    "target": "tcp:example.org:443",
+    "template": "{{define \"port\"}}{{range .Port.Value}}{{.}}{{else}}empty{{end}}{{end}}{{template \"port\" .Source}}",
+    "value": "012"
+  },
+  {
+    "name": "short-circuit, comparison, numeric literals, len, index, print and println",
+    "target": "tcp:example.org:443",
+    "template": "{{if and (not (eq .Target.RawNetAddr false)) (or true .Target.Address.IP) (gt .Target.Port 0x10) (ge .Target.Port 443) (le 0b111 7) (lt 2.5 3.0) (ne 1 2)}}{{println (len .Target.Address.Domain) (index `abc` 1) (print \"p\" .Target.Port.Value)}}{{end}}",
+    "value": "11 98 p443\n"
+  },
+  {
+    "name": "nil interface and Unix address",
+    "source": "unix:@source",
+    "target": "tcp:example.org:443",
+    "template": "{{if eq .Target.RawNetAddr nil}}{{.Source}} {{.Source.Address}} {{.Source.RawNetAddr.Name}} {{printf \"%s/%d\" .Source.Network.Enum .Source.Port}}{{end}}",
+    "value": "unix:@source @source @source UNIX/0"
+  },
+  {
+    "name": "protobuf network descriptor",
+    "target": "tcp:example.org:443",
+    "template": "{{.Target.Network.Type.Descriptor.FullName}} {{.Target.Network.Descriptor.Syntax}}",
+    "value": "xray.common.net.Network proto3"
+  },
+  {
+    "name": "range else binds the pipeline and assignment persists",
+    "target": "tcp:example.org:443",
+    "template": "{{ $x := 9 }}{{ range $x = 0 }}unreachable{{ else }}{{$x}}{{ end }}:{{$x}}",
+    "value": "0:0"
+  },
+  {
+    "name": "bad parse: stray end",
+    "target": "tcp:example.org:443",
+    "template": "prefix{{end}}suffix",
+    "error": true
+  },
+  {
+    "name": "bad parse: undefined variable in untaken branch",
+    "target": "tcp:example.org:443",
+    "template": "{{if false}}{{$missing}}{{end}}",
+    "error": true
+  },
+  {
+    "name": "bad execution: assignment to an unbound variable",
+    "target": "tcp:example.org:443",
+    "template": "{{$missing = .Target}}",
+    "error": true
+  },
+  {
+    "name": "bad parse: unclosed action",
+    "target": "tcp:example.org:443",
+    "template": "{{if .Target}}",
+    "error": true
+  },
+  {
+    "name": "bad parse: unknown function even in untaken branch",
+    "target": "tcp:example.org:443",
+    "template": "{{ if false }}{{ foo }}{{ end }}",
+    "error": true
+  },
+  {
+    "name": "bad execution: missing struct field",
+    "target": "tcp:example.org:443",
+    "template": "{{.Target.Missing}}",
+    "error": true
+  },
+  {
+    "name": "bad execution: call on a niladic method result",
+    "target": "tcp:example.org:443",
+    "template": "{{call .Target.IsValid}}",
+    "error": true
+  },
+  {
+    "name": "bad execution: method panic on wrong address family",
+    "target": "tcp:example.org:443",
+    "template": "{{.Target.Address.IP}}",
+    "error": true
+  },
+  {
+    "name": "bad execution: range cannot iterate a struct",
+    "target": "tcp:example.org:443",
+    "template": "{{range .Target}}{{.}}{{end}}",
+    "error": true
+  },
+  {
+    "name": "bad execution: legacy descriptor invalid method signature",
+    "target": "tcp:example.org:443",
+    "template": "{{.Target.Network.EnumDescriptor}}",
+    "error": true
+  }
+]

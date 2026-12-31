@@ -1,36 +1,35 @@
 //! Asynchronous HTTP/1.x CONNECT and plain HTTP proxy server.
 //!
 //! Plain HTTP requests are forwarded over one upstream connection per request
-//! and support HTTP/1.1 keep-alive (including sequential/pipelined requests),
-//! HTTP/1.0 close/keep-alive rules, Content-Length and streaming chunked
-//! bodies. CONNECT creates a single bidirectional tunnel.
+//! with streaming request and response bodies. As in Go, only
+//! `Proxy-Connection: keep-alive` requests opt into client connection reuse.
+//! CONNECT creates a single bidirectional tunnel.
 
 mod body;
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
     copy_bidirectional, join, split,
 };
+use tokio::try_join;
 use xrustcore_net::Destination;
 use xrustcore_transport::PrefixedStream;
 
 use super::{
-    HTTP_DEFAULT_PORT, Headers, HttpError, HttpRequest, HttpResponse, HttpVersion,
-    MAX_HEADER_BYTES, MAX_REQUEST_LINE_LEN, MAX_STATUS_LINE_LEN, RequestTarget, constant_time_eq,
-    decode_request, decode_response, encode_request, encode_response, parse_basic_authorization,
+    HTTP_DEFAULT_PORT, Header, Headers, HttpError, HttpResponse, HttpVersion, MAX_HEADER_BYTES,
+    MAX_REQUEST_LINE_LEN, MAX_STATUS_LINE_LEN, RequestTarget, constant_time_eq, encode_request,
+    parse_basic_authorization,
+    request::{ProxyRequestHead, decode_proxy_request},
+    response::{decode_proxy_response, encode_proxy_response},
 };
 use crate::{
     BoxStream, Connector, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_RELAY_TIMEOUT, ProxyError, timed,
 };
-use body::{Framing, RelayError, copy_request_body, copy_response_body, read_framing};
-
-const MAX_INFORMATIONAL: usize = 8;
+use body::{
+    Framing, RelayError, copy_request_body, copy_response_body, read_framing, trailer_names,
+};
 
 #[derive(Clone)]
 pub struct HttpServerConfig {
@@ -66,8 +65,8 @@ impl Default for HttpServerConfig {
 /// Handles one client connection.
 ///
 /// CONNECT creates one tunnel and closes after it. Plain HTTP supports
-/// multiple requests on the same connection according to HTTP/1.1/1.0
-/// keep-alive rules and `Connection`/`Proxy-Connection` headers. Drop the
+/// multiple requests on the same connection according to `Proxy-Connection`
+/// and upstream response framing. Drop the
 /// future to cancel the session and close both streams.
 pub async fn handle_http<S, C>(
     stream: S,
@@ -84,54 +83,38 @@ where
     let mut request_head = HeadBuffer::new(MAX_REQUEST_LINE_LEN + 2 + MAX_HEADER_BYTES);
 
     loop {
-        let parsed: Result<Option<HttpRequest>, ProxyError> =
-            timed(config.handshake_timeout, "HTTP request head", async {
-                let Some(head) = request_head.read(&mut reader).await? else {
-                    return Ok(None);
-                };
-                let (request, _) = decode_request(&head)?;
-                Ok(Some(request))
-            })
-            .await;
-        let request = match parsed {
-            Ok(Some(request)) => request,
-            Ok(None) => return Ok(()),
-            Err(error) => {
-                let response = error_response(&error);
-                timed(
-                    config.handshake_timeout,
-                    "HTTP reply",
-                    reject(&mut writer, response),
-                )
-                .await?;
-                return Err(error);
-            }
+        let Some(head) = timed(
+            config.handshake_timeout,
+            "HTTP request head",
+            request_head.read(&mut reader),
+        )
+        .await?
+        else {
+            return Ok(());
         };
+        let request = decode_proxy_request(&normalize_head(&head))?;
 
         let (action, username) = match prepare_request(request, config) {
             Ok(action) => action,
-            Err(failure) => {
-                let PrepareFailure { error, recoverable } = failure;
-                if recoverable && can_keep_alive_after_error(&error) {
-                    let mut response = error_response(&error);
-                    response.headers.set("Content-Length", "0");
-                    set_keep_alive_headers(&mut response);
-                    timed(
-                        config.handshake_timeout,
-                        "HTTP reply",
-                        write_response(&mut writer, &response),
-                    )
-                    .await?;
-                    continue;
-                }
-                let response = error_response(&error);
+            Err(error) => {
+                let response = match &error {
+                    ProxyError::Authentication => HttpResponse::proxy_auth_required(),
+                    ProxyError::Http(HttpError::UnsupportedScheme(_)) => {
+                        HttpResponse::not_implemented()
+                    }
+                    ProxyError::Unsupported("transparent HTTP proxy request") => {
+                        HttpResponse::bad_request()
+                    }
+                    // net/http's parser and ParseHost close without a reply.
+                    _ => return Err(error),
+                };
                 timed(
                     config.handshake_timeout,
                     "HTTP reply",
                     reject(&mut writer, response),
                 )
                 .await?;
-                return Err(error);
+                return Ok(());
             }
         };
 
@@ -143,7 +126,7 @@ where
                 }
                 return handle_connect(reader, writer, connector.as_ref(), config, dest).await;
             }
-            RequestAction::Plain(plain) => {
+            RequestAction::Plain(mut plain) => {
                 if let Some(limit) = config.max_request_body_bytes
                     && let Framing::Length(length) = &plain.framing
                     && *length > limit
@@ -157,56 +140,45 @@ where
                     return Err(ProxyError::InvalidMessage("HTTP request body too large"));
                 }
                 let keep_alive_requested = plain.keep_alive;
-                let dial = timed(config.handshake_timeout, "dial", async {
+                let target = timed(config.handshake_timeout, "dial", async {
                     let dest = plain.dest.clone();
+                    let attrs = std::mem::take(&mut plain.attributes);
                     match &session {
-                        Some(session) => session.connect_http(dest).await,
-                        None => connector.connect_http(dest).await,
+                        Some(session) => session.connect_http_request(dest, attrs).await,
+                        None => connector.connect_http_request(dest, attrs).await,
                     }
                 })
                 .await;
-                let target = match dial {
-                    Ok(target) => target,
-                    Err(error) => {
-                        if keep_alive_requested && plain.framing.is_empty() {
-                            let mut response =
-                                HttpResponse::new(HttpVersion::Http11, 502, "Bad Gateway");
-                            response.headers.set("Content-Length", "0");
-                            set_keep_alive_headers(&mut response);
-                            timed(
-                                config.handshake_timeout,
-                                "HTTP reply",
-                                write_response(&mut writer, &response),
-                            )
-                            .await?;
-                            continue;
-                        }
-                        let response = HttpResponse::new(HttpVersion::Http11, 502, "Bad Gateway");
+                let target = match target {
+                    // Go's dispatcher hands back a link before the origin dial.
+                    // A dial failure therefore takes the response-read 503 path.
+                    Err(_) => {
                         timed(
                             config.handshake_timeout,
                             "HTTP reply",
-                            reject(&mut writer, response),
+                            write_response(&mut writer, &HttpResponse::service_unavailable()),
                         )
                         .await?;
-                        return Err(error);
+                        if keep_alive_requested
+                            && matches!(plain.framing, Framing::Unspecified | Framing::Length(0))
+                        {
+                            continue;
+                        }
+                        return Ok(());
                     }
+                    Ok(target) => target,
                 };
-                let outcome = timed(
+                let reusable = timed(
                     config.relay_timeout,
                     "relay",
                     forward_http(&mut reader, &mut writer, target, plain, config),
                 )
-                .await;
-                match outcome {
-                    Ok(reusable) => {
-                        if reusable && keep_alive_requested {
-                            continue;
-                        }
-                        let _ = writer.shutdown().await;
-                        return Ok(());
-                    }
-                    Err(error) => return Err(error),
+                .await?;
+                if reusable && keep_alive_requested {
+                    continue;
                 }
+                writer.shutdown().await?;
+                return Ok(());
             }
         }
     }
@@ -216,8 +188,10 @@ struct PlainRequest {
     dest: Destination,
     head: Vec<u8>,
     framing: Framing,
+    declared_trailers: bool,
     keep_alive: bool,
-    version: HttpVersion,
+    method: String,
+    attributes: HashMap<String, String>,
 }
 
 enum RequestAction {
@@ -225,130 +199,107 @@ enum RequestAction {
     Plain(PlainRequest),
 }
 
-struct PrepareFailure {
-    error: ProxyError,
-    recoverable: bool,
-}
-
-impl PrepareFailure {
-    fn fatal(error: impl Into<ProxyError>) -> Self {
-        Self {
-            error: error.into(),
-            recoverable: false,
-        }
-    }
-}
-
 fn prepare_request(
-    mut request: HttpRequest,
+    parsed: ProxyRequestHead,
     config: &HttpServerConfig,
-) -> Result<(RequestAction, Option<String>), PrepareFailure> {
-    let is_connect = request.is_connect();
-    let keep_alive = !is_connect && request_wants_keep_alive(&request);
-    let body_empty_hint = request_has_no_body(&request);
+) -> Result<(RequestAction, Option<String>), ProxyError> {
+    let ProxyRequestHead {
+        mut request,
+        authority,
+        scheme_without_authority,
+    } = parsed;
+    let (framing, _) = read_framing(&request.headers, request.version)?;
+    let trailers = trailer_names(&request.headers, framing)?;
 
     let username = if !config.accounts.is_empty() {
-        let authorization = request.headers.get_all("Proxy-Authorization");
-        let credentials = match authorization.as_slice() {
-            [value] => parse_basic_authorization(value).ok(),
-            _ => None,
-        };
+        let credentials = request
+            .proxy_authorization()
+            .and_then(|value| parse_basic_authorization(value).ok());
         let Some(credentials) = credentials.filter(|auth| {
             config.accounts.get(&auth.username).is_some_and(|password| {
                 constant_time_eq(auth.password.as_bytes(), password.as_bytes())
             })
         }) else {
-            return Err(PrepareFailure {
-                error: ProxyError::Authentication,
-                recoverable: keep_alive && body_empty_hint,
-            });
+            return Err(ProxyError::Authentication);
         };
         Some(credentials.username)
     } else {
         None
     };
 
-    let dest = request
-        .destination(HTTP_DEFAULT_PORT)
-        .map_err(PrepareFailure::fatal)?;
-    if dest.port.get() == 0 {
-        return Err(PrepareFailure::fatal(ProxyError::InvalidMessage(
-            "zero HTTP destination port",
-        )));
+    if let Some(scheme) = scheme_without_authority
+        && !scheme.eq_ignore_ascii_case("http")
+    {
+        return Err(HttpError::UnsupportedScheme(scheme).into());
     }
-    let framing = read_framing(&request.headers).map_err(PrepareFailure::fatal)?;
-    if is_connect {
-        if !framing.is_empty() {
-            return Err(PrepareFailure::fatal(ProxyError::InvalidMessage(
-                "CONNECT request body",
-            )));
-        }
+    if !request.is_connect() && !config.allow_transparent && authority.is_empty() {
+        return Err(ProxyError::Unsupported("transparent HTTP proxy request"));
+    }
+    let dest = request.destination(HTTP_DEFAULT_PORT)?;
+    if request.is_connect() {
         return Ok((RequestAction::Connect { dest }, username));
     }
-    if !matches!(request.method.as_str(), "GET" | "POST") {
-        return Err(PrepareFailure {
-            error: ProxyError::MethodNotAllowed,
-            recoverable: keep_alive && framing.is_empty(),
-        });
-    }
-    if request.version == HttpVersion::Http10 && matches!(framing, Framing::Chunked) {
-        return Err(PrepareFailure::fatal(ProxyError::InvalidMessage(
-            "chunked HTTP/1.0 request",
-        )));
-    }
-    if request.headers.contains("Expect") {
-        let expectations = request.headers.get_all("Expect");
-        if !expectations
-            .iter()
-            .all(|value| value.trim().eq_ignore_ascii_case("100-continue"))
-        {
-            return Err(PrepareFailure::fatal(ProxyError::Unsupported(
-                "HTTP expectations",
-            )));
-        }
-    }
-    let (path, authority) = match &request.target {
-        RequestTarget::Absolute {
-            address,
-            port,
-            path,
-            ..
-        } => {
-            let authority =
-                super::request::format_authority(address, *port).map_err(PrepareFailure::fatal)?;
-            (path.clone(), authority)
-        }
-        RequestTarget::Origin(path) if config.allow_transparent && path.starts_with('/') => {
-            let host = request
-                .headers
-                .get("Host")
-                .ok_or_else(|| PrepareFailure::fatal(HttpError::MissingHost))?;
-            (path.clone(), host.to_owned())
-        }
+    let keep_alive = request.proxy_connection_keep_alive();
+    let path = match request.target {
+        RequestTarget::Absolute { path, .. } => path,
+        RequestTarget::Origin(path) if config.allow_transparent => path,
         _ => {
-            return Err(PrepareFailure::fatal(HttpError::InvalidRequestTarget));
+            return Err(ProxyError::Unsupported("transparent HTTP proxy request"));
         }
     };
 
+    let mut attributes = HashMap::new();
+    let raw_path = path.split('?').next().unwrap_or_default();
+    attributes.insert(
+        ":path".into(),
+        percent_encoding::percent_decode_str(raw_path)
+            .decode_utf8_lossy()
+            .into_owned(),
+    );
+    attributes.insert(":method".into(), request.method.to_ascii_uppercase());
     request.target = RequestTarget::Origin(path);
+    request.version = HttpVersion::Http11;
     strip_hop_headers(&mut request.headers);
-    request.headers.set("Host", authority);
-    match &framing {
-        Framing::Length(length) => request.headers.set("Content-Length", length.to_string()),
-        Framing::Chunked => request.headers.set("Transfer-Encoding", "chunked"),
-        Framing::Unspecified => {}
+    for header in request.headers.entries() {
+        if !header.name.eq_ignore_ascii_case("Host") {
+            attributes
+                .entry(header.name.to_ascii_lowercase())
+                .or_insert_with(|| header.value.clone());
+        }
     }
+    attributes.entry("user-agent".into()).or_default();
+    let mut headers = Headers::new();
+    headers.set("Host", authority);
+    if let Some(ua) = request
+        .headers
+        .get("User-Agent")
+        .filter(|ua| !ua.is_empty())
+    {
+        headers.set("User-Agent", ua);
+    }
+    request.headers.remove("Host");
+    request.headers.remove("User-Agent");
+    let zero_length = sends_zero_length(&request.method);
+    let wire_framing = if matches!(framing, Framing::Unspecified) {
+        Framing::Length(0)
+    } else {
+        framing
+    };
+    add_framing_headers(&mut headers, wire_framing, &trailers, zero_length);
     request.headers.set("Connection", "close");
-    let version = request.version;
+    append_sorted(&mut headers, &request.headers);
+    request.headers = headers;
     let mut head = Vec::new();
-    encode_request(&request, &mut head).map_err(PrepareFailure::fatal)?;
+    encode_request(&request, &mut head)?;
     Ok((
         RequestAction::Plain(PlainRequest {
             dest,
             head,
             framing,
+            declared_trailers: !trailers.is_empty(),
             keep_alive,
-            version,
+            method: request.method,
+            attributes,
         }),
         username,
     ))
@@ -362,53 +313,10 @@ fn header_has_token(headers: &Headers, name: &str, token: &str) -> bool {
         .any(|part| part.trim().eq_ignore_ascii_case(token))
 }
 
-fn request_wants_keep_alive(request: &HttpRequest) -> bool {
-    if header_has_token(&request.headers, "Connection", "close")
-        || header_has_token(&request.headers, "Proxy-Connection", "close")
-    {
-        return false;
-    }
-    match request.version {
-        HttpVersion::Http11 => true,
-        HttpVersion::Http10 => {
-            header_has_token(&request.headers, "Connection", "keep-alive")
-                || header_has_token(&request.headers, "Proxy-Connection", "keep-alive")
-        }
-    }
-}
-
-fn request_has_no_body(request: &HttpRequest) -> bool {
-    if request.headers.contains("Transfer-Encoding") {
-        return false;
-    }
-    match request.headers.get_all("Content-Length").as_slice() {
-        [] => true,
-        [value] => value.trim() == "0",
-        _ => false,
-    }
-}
-
-fn can_keep_alive_after_error(error: &ProxyError) -> bool {
-    matches!(
-        error,
-        ProxyError::Authentication | ProxyError::MethodNotAllowed
-    )
-}
-
-fn error_response(error: &ProxyError) -> HttpResponse {
-    match error {
-        ProxyError::Authentication => HttpResponse::proxy_auth_required(),
-        ProxyError::MethodNotAllowed => HttpResponse::method_not_allowed("CONNECT, GET, POST"),
-        ProxyError::Unsupported(_) | ProxyError::Http(HttpError::UnsupportedScheme(_)) => {
-            HttpResponse::not_implemented()
-        }
-        ProxyError::Timeout(_) => HttpResponse::new(HttpVersion::Http11, 408, "Request Timeout"),
-        _ => HttpResponse::bad_request(),
-    }
-}
-
 fn payload_too_large() -> HttpResponse {
     let mut response = HttpResponse::new(HttpVersion::Http11, 413, "Content Too Large");
+    response.headers.set("Connection", "close");
+    response.headers.set("Proxy-Connection", "close");
     response.headers.set("Content-Length", "0");
     response
 }
@@ -425,40 +333,19 @@ where
     W: AsyncWrite + Unpin + Send,
     C: Connector + ?Sized,
 {
-    let mut early_reply = false;
-    let reply = Box::pin(async {
-        early_reply = true;
-        write_response(&mut writer, &HttpResponse::connect_established()).await
-    });
+    timed(
+        config.handshake_timeout,
+        "HTTP reply",
+        write_response(&mut writer, &HttpResponse::connect_established()),
+    )
+    .await?;
     let mut prefix = Vec::new();
-    let dial = timed(
+    let mut target = timed(
         config.handshake_timeout,
         "dial",
-        connector.connect_tunnel(dest, &mut reader, &mut prefix, reply),
+        connector.connect_tunnel(dest, &mut reader, &mut prefix, Box::pin(async { Ok(()) })),
     )
-    .await;
-    let mut target = match dial {
-        Ok(target) => target,
-        Err(error) if early_reply => return Err(error),
-        Err(error) => {
-            let response = HttpResponse::new(HttpVersion::Http11, 502, "Bad Gateway");
-            timed(
-                config.handshake_timeout,
-                "HTTP reply",
-                reject(&mut writer, response),
-            )
-            .await?;
-            return Err(error);
-        }
-    };
-    if !early_reply {
-        timed(
-            config.handshake_timeout,
-            "HTTP reply",
-            write_response(&mut writer, &HttpResponse::connect_established()),
-        )
-        .await?;
-    }
+    .await?;
     let mut replay = prefix;
     replay.extend_from_slice(reader.buffer());
     let read_half = reader.into_inner();
@@ -473,7 +360,7 @@ where
 async fn forward_http<R, W>(
     client_reader: &mut R,
     client_writer: &mut W,
-    mut target: BoxStream,
+    target: BoxStream,
     request: PlainRequest,
     config: &HttpServerConfig,
 ) -> Result<bool, ProxyError>
@@ -481,184 +368,173 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let send_head = async {
-        target.write_all(&request.head).await?;
-        target.flush().await
-    };
-    if let Err(error) = send_head.await {
-        reject(client_writer, HttpResponse::service_unavailable()).await?;
-        return Err(error.into());
-    }
-
     let (target_read, mut target_write) = split(target);
     let mut target_reader = BufReader::new(target_read);
-    let keep_alive_requested = request.keep_alive;
-    let client_version = request.version;
-    let upload = copy_request_body(
-        client_reader,
-        &mut target_write,
-        &request.framing,
-        config.max_request_body_bytes,
-    );
-    tokio::pin!(upload);
-    let mut upload_done = false;
     let mut response_started = false;
-    let mut informational_count = 0usize;
-    let mut upstream_head = HeadBuffer::new(MAX_STATUS_LINE_LEN + 2 + MAX_HEADER_BYTES);
-
-    let (mut response, response_framing) = loop {
-        if upload_done {
-            match read_response_head(&mut upstream_head, &mut target_reader).await {
-                Ok(ResponseHead::Informational(response)) => {
-                    if informational_count >= MAX_INFORMATIONAL {
-                        let error = ProxyError::InvalidMessage("too many informational responses");
-                        reject(client_writer, HttpResponse::service_unavailable()).await?;
-                        return Err(error);
-                    }
-                    let mut response = response;
-                    strip_hop_headers(&mut response.headers);
-                    write_response(client_writer, &response).await?;
-                    response_started = true;
-                    informational_count += 1;
-                }
-                Ok(ResponseHead::Final(response, framing)) => break (response, framing),
-                Err(error) => {
-                    reject(client_writer, HttpResponse::service_unavailable()).await?;
-                    return Err(error);
-                }
+    let upload = async {
+        target_write.write_all(&request.head).await?;
+        target_write.flush().await?;
+        copy_request_body(
+            client_reader,
+            &mut target_write,
+            &request.framing,
+            request.declared_trailers,
+            config.max_request_body_bytes,
+        )
+        .await
+        .map_err(|error| match error {
+            RelayError::TooLarge => ProxyError::InvalidMessage("HTTP request body too large"),
+            _ => error.into_proxy(),
+        })?;
+        target_write.flush().await?;
+        Ok(())
+    };
+    let download = async {
+        let response =
+            read_response_head(&mut target_reader, client_writer, &mut response_started).await;
+        response_started = true;
+        match response {
+            Ok(response) => {
+                forward_response(target_reader, client_writer, &request.method, response).await
             }
-        } else {
-            tokio::select! {
-                result = &mut upload => {
-                    upload_done = true;
-                    if let Err(error) = result {
-                        return Err(
-                            upload_error(client_writer, error, response_started).await,
-                        );
-                    }
-                }
-                result = read_response_head(&mut upstream_head, &mut target_reader) => {
-                    match result {
-                        Ok(ResponseHead::Informational(response)) => {
-                            if informational_count >= MAX_INFORMATIONAL {
-                                let error = ProxyError::InvalidMessage(
-                                    "too many informational responses",
-                                );
-                                reject(client_writer, HttpResponse::service_unavailable()).await?;
-                                return Err(error);
-                            }
-                            let mut response = response;
-                            strip_hop_headers(&mut response.headers);
-                            write_response(client_writer, &response).await?;
-                            response_started = true;
-                            informational_count += 1;
-                        }
-                        Ok(ResponseHead::Final(response, framing)) => break (response, framing),
-                        Err(error) => {
-                            reject(client_writer, HttpResponse::service_unavailable()).await?;
-                            return Err(error);
-                        }
-                    }
-                }
+            Err(_) => {
+                write_response(client_writer, &HttpResponse::service_unavailable()).await?;
+                Ok(true)
             }
         }
     };
-
-    let upload_incomplete = !upload_done;
-    let status = response.status;
-    let content_length_header = match &response_framing {
-        Framing::Length(length) => Some(*length),
-        _ => None,
-    };
-    let body_framing = if matches!(status, 204 | 304) {
-        Framing::Length(0)
-    } else {
-        response_framing
-    };
-    let forward_chunked =
-        matches!(body_framing, Framing::Chunked) && client_version == HttpVersion::Http11;
-    let keep_alive = keep_alive_requested
-        && !upload_incomplete
-        && match &body_framing {
-            Framing::Length(_) => true,
-            Framing::Chunked => client_version == HttpVersion::Http11,
-            Framing::Unspecified => false,
-        };
-
-    strip_hop_headers(&mut response.headers);
-    if status != 204
-        && let Some(length) = content_length_header
-    {
-        response.headers.set("Content-Length", length.to_string());
+    // As with Go task.Run, a successful response does not cancel the request
+    // writer. The client can finish its upload after receiving the response.
+    match try_join!(upload, download) {
+        Ok(((), reusable)) => Ok(reusable),
+        Err(error) => {
+            if !response_started
+                && matches!(
+                    error,
+                    ProxyError::InvalidMessage("HTTP request body too large")
+                )
+            {
+                reject(client_writer, payload_too_large()).await?;
+            }
+            Err(error)
+        }
     }
-    if matches!(body_framing, Framing::Chunked) && forward_chunked {
-        response.headers.set("Transfer-Encoding", "chunked");
-    }
-    if keep_alive {
-        response.headers.set("Connection", "keep-alive");
-        response.headers.set("Proxy-Connection", "keep-alive");
-        response.headers.set("Keep-Alive", "timeout=60");
-    } else {
-        response.headers.set("Connection", "close");
-        response.headers.set("Proxy-Connection", "close");
-        response.headers.remove("Keep-Alive");
-    }
-    write_response(client_writer, &response).await?;
-    copy_response_body(
-        &mut target_reader,
-        client_writer,
-        &body_framing,
-        forward_chunked,
-    )
-    .await?;
-    client_writer.flush().await?;
-    Ok(keep_alive)
 }
 
-async fn upload_error(
+struct ResponseHead {
+    response: HttpResponse,
+    framing: Framing,
+    content_length: Option<u64>,
+    trailers: String,
+}
+
+async fn forward_response(
+    mut target_reader: impl AsyncBufRead + Unpin,
     client_writer: &mut (impl AsyncWrite + Unpin),
-    error: RelayError,
-    response_started: bool,
-) -> ProxyError {
-    if !response_started {
-        match &error {
-            RelayError::TooLarge => {
-                let _ = reject(client_writer, payload_too_large()).await;
-                return ProxyError::InvalidMessage("HTTP request body too large");
-            }
-            RelayError::Read(_) => {
-                let _ = reject(client_writer, HttpResponse::bad_request()).await;
-                return error.into_proxy();
-            }
-            RelayError::Write(_) => return error.into_proxy(),
+    method: &str,
+    parsed: ResponseHead,
+) -> Result<bool, ProxyError> {
+    let ResponseHead {
+        mut response,
+        framing,
+        content_length,
+        trailers,
+    } = parsed;
+    let status_has_body =
+        !(100..200).contains(&response.status) && !matches!(response.status, 204 | 304);
+    let head = method == "HEAD";
+    let body_allowed = !head && status_has_body;
+    let content_length = if head {
+        content_length
+    } else if status_has_body {
+        match framing {
+            Framing::Length(length) => Some(length),
+            _ => None,
         }
-    }
-    error.into_proxy()
-}
+    } else {
+        Some(0)
+    };
+    let reusable = content_length.is_some();
+    let wire_framing = match framing {
+        Framing::Chunked => Framing::Chunked,
+        _ => content_length.map_or(Framing::Unspecified, Framing::Length),
+    };
 
-enum ResponseHead {
-    Informational(HttpResponse),
-    Final(HttpResponse, Framing),
+    // ReadResponse removes the complete Connection field if any value says
+    // close (HTTP/1.1); the proxy's hop-header filter runs after that.
+    if response.version == HttpVersion::Http11
+        && header_has_token(&response.headers, "Connection", "close")
+    {
+        response.headers.remove("Connection");
+    }
+    strip_hop_headers(&mut response.headers);
+    let mut headers = Headers::new();
+    if reusable {
+        set_keep_alive_headers(&mut response);
+    } else {
+        headers.set("Connection", "close");
+    }
+    let zero_length = sends_zero_length(method);
+    add_framing_headers(&mut headers, wire_framing, &trailers, zero_length);
+    append_sorted(&mut headers, &response.headers);
+    if matches!(wire_framing, Framing::Length(0)) && !zero_length && status_has_body {
+        headers.set("Content-Length", "0");
+    }
+    response.headers = headers;
+    write_response(client_writer, &response).await?;
+    if body_allowed {
+        copy_response_body(
+            &mut target_reader,
+            client_writer,
+            &framing,
+            !trailers.is_empty(),
+        )
+        .await?;
+    } else if !head && matches!(wire_framing, Framing::Chunked) {
+        // net/http writes a last chunk for its empty NoBody reader here.
+        client_writer.write_all(b"0\r\n\r\n").await?;
+        client_writer.flush().await?;
+    }
+    Ok(reusable)
 }
 
 async fn read_response_head(
-    head_buffer: &mut HeadBuffer,
     target: &mut (impl AsyncBufRead + Unpin),
+    client: &mut (impl AsyncWrite + Unpin),
+    response_started: &mut bool,
 ) -> Result<ResponseHead, ProxyError> {
-    let head = head_buffer
-        .read(target)
-        .await?
-        .ok_or(HttpError::Truncated)?;
-    let (response, _) = decode_response(&head)?;
-    let framing = read_framing(&response.headers)?;
-    if response.status == 101 {
-        return Err(ProxyError::Unsupported("HTTP upgrade"));
+    let mut buffer = HeadBuffer::new(MAX_STATUS_LINE_LEN + 2 + MAX_HEADER_BYTES);
+    let mut head = buffer.read(target).await?.ok_or(HttpError::Truncated)?;
+    if head
+        .get(..56.min(head.len()))
+        .and_then(|prefix| prefix.split(|&byte| byte == b'\n').next())
+        .is_some_and(|line| {
+            line.splitn(2, |&byte| byte == b' ')
+                .nth(1)
+                .is_some_and(|status| status.starts_with(b"1"))
+        })
+    {
+        // Go forwards only the first 1xx head verbatim. It then invokes
+        // ReadResponse once, which does not implement switching protocols.
+        if !head.ends_with(b"\r\n\r\n") || head.len() > 1024 + 2 {
+            return Err(ProxyError::InvalidMessage(
+                "invalid HTTP informational response head",
+            ));
+        }
+        *response_started = true;
+        let _ = client.write_all(&head).await;
+        let _ = client.flush().await;
+        head = buffer.read(target).await?.ok_or(HttpError::Truncated)?;
     }
-    if (100..200).contains(&response.status) {
-        Ok(ResponseHead::Informational(response))
-    } else {
-        Ok(ResponseHead::Final(response, framing))
-    }
+    let response = decode_proxy_response(&normalize_head(&head))?;
+    let (framing, content_length) = read_framing(&response.headers, response.version)?;
+    let trailers = trailer_names(&response.headers, framing)?;
+    Ok(ResponseHead {
+        response,
+        framing,
+        content_length,
+        trailers,
+    })
 }
 
 struct HeadBuffer {
@@ -674,24 +550,14 @@ impl HeadBuffer {
         }
     }
 
-    /// Reads one complete HTTP head into `data`. Cancellation-safe: bytes
-    /// already consumed into `data` remain available on the next call.
+    /// Reads one complete HTTP head, retaining the line endings for 1xx relay.
     async fn read(
         &mut self,
         reader: &mut (impl AsyncBufRead + Unpin),
     ) -> Result<Option<Vec<u8>>, ProxyError> {
         loop {
-            if let Some(index) = self
-                .data
-                .windows(4)
-                .position(|window| window == b"\r\n\r\n")
-            {
-                let end = index.checked_add(4).ok_or(HttpError::HeadersTooLarge)?;
-                let head = self.data.get(..end).ok_or(HttpError::Truncated)?.to_vec();
-                self.data.clear();
-                return Ok(Some(head));
-            }
-            let remaining = self.limit.saturating_sub(self.data.len());
+            let start = self.data.len();
+            let remaining = self.limit - start;
             if remaining == 0 {
                 self.data.clear();
                 return Err(HttpError::HeadersTooLarge.into());
@@ -707,34 +573,112 @@ impl HeadBuffer {
                 self.data.clear();
                 return Err(HttpError::Truncated.into());
             }
+            if start != 0 && matches!(&self.data[start..], b"\n" | b"\r\n") {
+                return Ok(Some(std::mem::take(&mut self.data)));
+            }
         }
     }
 }
 
+// ReadRequest and ReadResponse accept LF and unfold MIME continuation lines.
+fn normalize_head(head: &[u8]) -> Vec<u8> {
+    let mut wire = Vec::with_capacity(head.len());
+    for (index, line) in head
+        .strip_suffix(b"\n")
+        .unwrap_or(head)
+        .split(|&byte| byte == b'\n')
+        .enumerate()
+    {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if index > 1 && matches!(line.first(), Some(b' ' | b'\t')) {
+            wire.truncate(wire.len() - 2);
+            while matches!(wire.last(), Some(b' ' | b'\t')) {
+                wire.pop();
+            }
+            wire.push(b' ');
+            let start = line
+                .iter()
+                .position(|byte| !matches!(byte, b' ' | b'\t'))
+                .unwrap_or(line.len());
+            let content = &line[start..];
+            wire.extend_from_slice(content);
+        } else {
+            wire.extend_from_slice(line);
+        }
+        wire.extend_from_slice(b"\r\n");
+    }
+    wire
+}
+
 fn strip_hop_headers(headers: &mut Headers) {
-    let mut hop: HashSet<_> = headers
-        .get_all("Connection")
-        .into_iter()
-        .flat_map(|value| value.split(','))
-        .map(|name| name.trim().to_ascii_lowercase())
+    let connection = headers.get("Connection").unwrap_or_default().to_owned();
+    for name in [
+        "Connection",
+        "Proxy-Connection",
+        "Proxy-Authorization",
+        "Proxy-Authenticate",
+        "Te",
+        "Trailers",
+        "Upgrade",
+        // net/http's transfer writer emits these separately.
+        "Content-Length",
+        "Transfer-Encoding",
+        "Trailer",
+    ]
+    .into_iter()
+    .chain(connection.split(',').map(str::trim))
+    {
+        headers.remove(name);
+    }
+}
+
+fn canonical_name(name: &str) -> String {
+    let mut start = true;
+    name.chars()
+        .map(|character| {
+            let normalized = if start {
+                character.to_ascii_uppercase()
+            } else {
+                character.to_ascii_lowercase()
+            };
+            start = character == '-';
+            normalized
+        })
+        .collect()
+}
+
+fn append_sorted(output: &mut Headers, headers: &Headers) {
+    let mut sorted: Vec<_> = headers
+        .entries()
+        .iter()
+        .map(|header| Header {
+            name: canonical_name(&header.name),
+            value: header.value.clone(),
+        })
         .collect();
-    hop.extend(
-        [
-            "connection",
-            "keep-alive",
-            "proxy-connection",
-            "proxy-authorization",
-            "proxy-authenticate",
-            "te",
-            "trailer",
-            "trailers",
-            "transfer-encoding",
-            "upgrade",
-            "content-length", // Regenerated from the framing selected for the next hop.
-        ]
-        .map(str::to_owned),
-    );
-    headers.retain(|header| !hop.contains(&header.name.to_ascii_lowercase()));
+    sorted.sort_by(|first, second| first.name.cmp(&second.name));
+    for header in sorted {
+        output.append(header.name, header.value);
+    }
+}
+
+fn sends_zero_length(method: &str) -> bool {
+    matches!(method, "POST" | "PUT" | "PATCH")
+}
+
+fn add_framing_headers(headers: &mut Headers, framing: Framing, trailers: &str, zero_length: bool) {
+    match framing {
+        Framing::Length(length) if length > 0 || zero_length => {
+            headers.set("Content-Length", length.to_string());
+        }
+        Framing::Chunked => {
+            headers.set("Transfer-Encoding", "chunked");
+            if !trailers.is_empty() {
+                headers.set("Trailer", trailers);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn set_keep_alive_headers(response: &mut HttpResponse) {
@@ -745,11 +689,8 @@ fn set_keep_alive_headers(response: &mut HttpResponse) {
 
 async fn reject(
     stream: &mut (impl AsyncWrite + Unpin),
-    mut response: HttpResponse,
+    response: HttpResponse,
 ) -> Result<(), ProxyError> {
-    response.headers.set("Connection", "close");
-    response.headers.set("Proxy-Connection", "close");
-    response.headers.set("Content-Length", "0");
     write_response(stream, &response).await?;
     stream.shutdown().await?;
     Ok(())
@@ -760,7 +701,7 @@ async fn write_response(
     response: &HttpResponse,
 ) -> Result<(), ProxyError> {
     let mut wire = Vec::new();
-    encode_response(response, &mut wire)?;
+    encode_proxy_response(response, &mut wire)?;
     stream.write_all(&wire).await?;
     stream.flush().await?;
     Ok(())

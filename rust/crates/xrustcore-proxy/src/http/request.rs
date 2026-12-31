@@ -1,5 +1,6 @@
 use std::net::{IpAddr, Ipv6Addr};
 
+use percent_encoding::percent_decode_str;
 use xrustcore_net::{Address, Destination, Network, Port};
 
 use super::auth::{BasicAuth, encode_basic_authorization, parse_basic_authorization};
@@ -186,6 +187,155 @@ pub fn decode_request(input: &[u8]) -> Result<(HttpRequest, usize), HttpError> {
     ))
 }
 
+/// Inbound proxy parsing follows ReadRequest's case-sensitive interpretation of
+/// the CONNECT target. The handler itself dispatches CONNECT case-insensitively.
+pub(super) fn decode_proxy_request(input: &[u8]) -> Result<ProxyRequestHead, HttpError> {
+    let (line, position) = read_line(
+        input,
+        0,
+        MAX_REQUEST_LINE_LEN,
+        HttpError::RequestLineTooLong,
+    )?;
+    let (method, raw_target, version) = request_line_parts(line)?;
+    let (mut headers, _) = parse_headers(input, position)?;
+    if headers.get_all("Host").len() > 1 {
+        return Err(HttpError::DuplicateHost);
+    }
+
+    let mut scheme_without_authority = None;
+    let (target, host) = if method == "CONNECT" && !raw_target.starts_with('/') {
+        let host = uri_authority(raw_target);
+        let (address, port) = parse_proxy_authority(host)?;
+        (
+            RequestTarget::Connect {
+                address,
+                port: port.unwrap_or(super::HTTP_DEFAULT_PORT),
+            },
+            host,
+        )
+    } else if let Some((scheme, rest)) = raw_target
+        .split_once("://")
+        .filter(|(scheme, _)| is_valid_scheme(scheme))
+    {
+        let host = uri_authority(rest);
+        let suffix = &rest[rest.find(['/', '?']).unwrap_or(rest.len())..];
+        let (address, port) = parse_proxy_authority(host)?;
+        let path = if suffix.starts_with('/') {
+            proxy_path(suffix)?
+        } else {
+            format!("/{suffix}")
+        };
+        (
+            RequestTarget::Absolute {
+                scheme: scheme.to_owned(),
+                address,
+                port,
+                path,
+            },
+            host,
+        )
+    } else if raw_target.starts_with('/') || raw_target == "*" {
+        (
+            RequestTarget::Origin(proxy_path(raw_target)?),
+            headers.get("Host").unwrap_or_default(),
+        )
+    } else if let Some((scheme, path)) = raw_target
+        .split_once(':')
+        .filter(|(scheme, _)| is_valid_scheme(scheme))
+    {
+        scheme_without_authority = Some(scheme.to_owned());
+        (
+            RequestTarget::Origin(proxy_path(path)?),
+            headers.get("Host").unwrap_or_default(),
+        )
+    } else {
+        return Err(HttpError::InvalidRequestTarget);
+    };
+    let host = host.to_owned();
+    if headers.get("Pragma") == Some("no-cache") && !headers.contains("Cache-Control") {
+        headers.set("Cache-Control", "no-cache");
+    }
+    Ok(ProxyRequestHead {
+        request: HttpRequest {
+            method: method.to_owned(),
+            target,
+            version,
+            headers,
+        },
+        authority: host,
+        scheme_without_authority,
+    })
+}
+
+pub(super) struct ProxyRequestHead {
+    pub(super) request: HttpRequest,
+    pub(super) authority: String,
+    pub(super) scheme_without_authority: Option<String>,
+}
+
+fn proxy_path(target: &str) -> Result<String, HttpError> {
+    let (path, query) = target
+        .split_once('?')
+        .map_or((target, ""), |(path, _)| (path, &target[path.len()..]));
+    let mut escapes = path.split('%');
+    let _ = escapes.next();
+    if escapes.any(|escape| {
+        escape
+            .as_bytes()
+            .get(..2)
+            .is_none_or(|digits| !digits.iter().all(u8::is_ascii_hexdigit))
+    }) {
+        return Err(HttpError::InvalidRequestTarget);
+    }
+    let unescaped = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.~$&+,/:;=@".contains(&byte);
+    if path
+        .bytes()
+        .all(|byte| unescaped(byte) || b"!'()*[]%".contains(&byte))
+    {
+        return Ok(target.to_owned());
+    }
+    // Go preserves RawPath if it is valid, otherwise re-escapes URL.Path.
+    use std::fmt::Write as _;
+    let mut escaped = String::new();
+    for byte in percent_decode_str(path) {
+        if unescaped(byte) {
+            escaped.push(char::from(byte));
+        } else {
+            let _ = write!(escaped, "%{byte:02X}");
+        }
+    }
+    escaped.push_str(query);
+    Ok(escaped)
+}
+
+fn uri_authority(uri: &str) -> &str {
+    let authority = uri.split(['/', '?']).next().unwrap_or_default();
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host)
+}
+
+fn parse_proxy_authority(authority: &str) -> Result<(Address, Option<Port>), HttpError> {
+    let end = if authority.starts_with('[') {
+        authority.find(']').ok_or(HttpError::InvalidRequestTarget)? + 1
+    } else {
+        authority.find(':').unwrap_or(authority.len())
+    };
+    let (host, rest) = authority.split_at(end);
+    let port = if matches!(rest, "" | ":") {
+        None
+    } else {
+        let port = rest
+            .strip_prefix(':')
+            .filter(|port| port.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|port| port.parse::<i64>().ok())
+            .ok_or(HttpError::InvalidRequestTarget)?;
+        // Go's ParseHost converts strconv.Atoi's result to the uint16 Port.
+        Some(Port::new(port as u16))
+    };
+    Ok((Address::parse_host(host)?, port))
+}
+
 /// Encodes an HTTP request head and appends it to `output`.
 ///
 /// Leaves `output` unchanged on error.
@@ -246,6 +396,12 @@ pub fn encode_absolute_request(
 }
 
 fn parse_request_line(line: &[u8]) -> Result<(String, RequestTarget, HttpVersion), HttpError> {
+    let (method, target, version) = request_line_parts(line)?;
+    let target = parse_request_target(method, target)?;
+    Ok((method.to_owned(), target, version))
+}
+
+fn request_line_parts(line: &[u8]) -> Result<(&str, &str, HttpVersion), HttpError> {
     let line = std::str::from_utf8(line).map_err(|_| HttpError::InvalidRequestLine)?;
     let mut parts = line.split(' ');
     let method = parts.next().ok_or(HttpError::InvalidRequestLine)?;
@@ -258,8 +414,10 @@ fn parse_request_line(line: &[u8]) -> Result<(String, RequestTarget, HttpVersion
         return Err(HttpError::InvalidMethod);
     }
     let version = HttpVersion::parse(version)?;
-    let target = parse_request_target(method, target)?;
-    Ok((method.to_owned(), target, version))
+    if target.bytes().any(|byte| byte <= 0x20 || byte == 0x7f) {
+        return Err(HttpError::InvalidRequestTarget);
+    }
+    Ok((method, target, version))
 }
 
 fn parse_request_target(method: &str, target: &str) -> Result<RequestTarget, HttpError> {

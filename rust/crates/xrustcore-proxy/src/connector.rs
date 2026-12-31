@@ -112,6 +112,16 @@ pub trait Connector: Send + Sync {
     async fn connect_http(&self, dest: Destination) -> Result<BoxStream, ProxyError> {
         self.connect(dest).await
     }
+
+    /// Dial a plain HTTP request with its routing attributes. Connectors that
+    /// do not use request metadata can implement just `connect_http`.
+    async fn connect_http_request(
+        &self,
+        dest: Destination,
+        _attributes: std::collections::HashMap<String, String>,
+    ) -> Result<BoxStream, ProxyError> {
+        self.connect_http(dest).await
+    }
 }
 
 /// Direct TCP dial via the system resolver and xrustcore-net.

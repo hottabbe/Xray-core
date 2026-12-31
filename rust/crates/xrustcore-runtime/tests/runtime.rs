@@ -249,6 +249,52 @@ async fn http_basic_connect_and_absolute_get() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn http_plain_routing_uses_method_path_and_first_end_to_end_header() {
+    timeout(LIMIT, async {
+        let target = listener().await;
+        let address = target.local_addr().unwrap();
+        let runtime = runtime(json!({
+            "inbounds":[{"listen":"127.0.0.1","port":0,"protocol":"http"}],
+            "outbounds":[
+                {"tag":"blocked","protocol":"blackhole"},
+                {"tag":"direct","protocol":"freedom"}
+            ],
+            "routing":{"rules":[{
+                "attrs":{":method":"^PUT$",":path":"^/one/two$","x-route":"^ok$"},
+                "outboundTag":"direct"
+            }]}
+        }));
+        runtime.start().await.unwrap();
+        let origin = tokio::spawn(async move {
+            let mut socket = BufReader::new(target.accept().await.unwrap().0);
+            let request = read_head(&mut socket).await;
+            assert!(
+                request.starts_with("pUt /one%2Ftwo?q=1 HTTP/1.1\r\n"),
+                "{request}"
+            );
+            socket
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let mut client = BufReader::new(
+            TcpStream::connect(runtime.local_addrs()[0].addr)
+                .await
+                .unwrap(),
+        );
+        client.get_mut().write_all(format!(
+            "pUt http://{address}/one%2Ftwo?q=1 HTTP/1.1\r\nX-Route: ok\r\nX-Route: other\r\n\r\n"
+        ).as_bytes()).await.unwrap();
+        assert!(read_head(&mut client).await.starts_with("HTTP/1.1 200 "));
+        origin.await.unwrap();
+        runtime.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 async fn read_head(stream: &mut BufReader<TcpStream>) -> String {
     let mut head = String::new();
     loop {

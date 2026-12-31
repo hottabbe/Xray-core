@@ -87,8 +87,25 @@ impl HttpResponse {
 /// Returns the response and the number of consumed bytes. Bytes after the
 /// header terminator may contain a response body or tunneled early data.
 pub fn decode_response(input: &[u8]) -> Result<(HttpResponse, usize), HttpError> {
+    decode_response_with(input, parse_status_line)
+}
+
+pub(super) fn decode_proxy_response(input: &[u8]) -> Result<HttpResponse, HttpError> {
+    let (mut response, _) = decode_response_with(input, parse_proxy_status_line)?;
+    if response.headers.get("Pragma") == Some("no-cache")
+        && !response.headers.contains("Cache-Control")
+    {
+        response.headers.set("Cache-Control", "no-cache");
+    }
+    Ok(response)
+}
+
+fn decode_response_with(
+    input: &[u8],
+    parse_status: fn(&[u8]) -> Result<(HttpVersion, u16, String), HttpError>,
+) -> Result<(HttpResponse, usize), HttpError> {
     let (line, position) = read_line(input, 0, MAX_STATUS_LINE_LEN, HttpError::StatusLineTooLong)?;
-    let (version, status, reason) = parse_status_line(line)?;
+    let (version, status, reason) = parse_status(line)?;
     let (headers, consumed) = parse_headers(input, position)?;
     Ok((
         HttpResponse {
@@ -105,8 +122,18 @@ pub fn decode_response(input: &[u8]) -> Result<(HttpResponse, usize), HttpError>
 ///
 /// Leaves `output` unchanged on error.
 pub fn encode_response(response: &HttpResponse, output: &mut Vec<u8>) -> Result<(), HttpError> {
+    if !(100..=599).contains(&response.status) {
+        return Err(HttpError::InvalidStatusCode(response.status));
+    }
+    encode_proxy_response(response, output)
+}
+
+pub(super) fn encode_proxy_response(
+    response: &HttpResponse,
+    output: &mut Vec<u8>,
+) -> Result<(), HttpError> {
     write_atomic(output, |out| {
-        if !(100..=599).contains(&response.status) {
+        if response.status > 999 {
             return Err(HttpError::InvalidStatusCode(response.status));
         }
         if !is_field_value(&response.reason) {
@@ -125,6 +152,27 @@ pub fn encode_response(response: &HttpResponse, output: &mut Vec<u8>) -> Result<
         out.extend_from_slice(b"\r\n");
         Ok(())
     })
+}
+
+fn parse_proxy_status_line(line: &[u8]) -> Result<(HttpVersion, u16, String), HttpError> {
+    let text = std::str::from_utf8(line).map_err(|_| HttpError::InvalidStatusLine)?;
+    let (version, status_text) = text.split_once(' ').ok_or(HttpError::InvalidStatusLine)?;
+    let status_text = status_text.trim_start_matches(' ');
+    let code = status_text
+        .split(' ')
+        .next()
+        .filter(|code| code.len() == 3)
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or(HttpError::InvalidStatusLine)?;
+    // Response.Write strips the parsed number and one following space.
+    // A status with no reason repeats the status code in the reason slot.
+    let reason = status_text
+        .strip_prefix(&format!("{code} "))
+        .unwrap_or(status_text);
+    if !is_field_value(reason) {
+        return Err(HttpError::InvalidReason);
+    }
+    Ok((HttpVersion::parse(version)?, code, reason.to_owned()))
 }
 
 fn parse_status_line(line: &[u8]) -> Result<(HttpVersion, u16, String), HttpError> {

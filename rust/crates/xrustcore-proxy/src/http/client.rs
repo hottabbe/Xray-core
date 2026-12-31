@@ -172,10 +172,10 @@ impl TryFrom<&proto::ClientConfig> for HttpProxyClientConfig {
             if !is_token(&header.key) {
                 return Err(HttpError::InvalidHeaderName.into());
             }
-            if !is_field_value(&header.value) {
+            if !header.value.contains("{{") && !is_field_value(&header.value) {
                 return Err(HttpError::InvalidHeaderValue.into());
             }
-            headers.set(header.key.clone(), header.value.clone());
+            headers.append(header.key.clone(), header.value.clone());
         }
         Ok(Self {
             auth,

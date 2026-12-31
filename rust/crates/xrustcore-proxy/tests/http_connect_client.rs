@@ -358,10 +358,7 @@ async fn http_connect_basic_auth_ok_and_407_over_rust_server() {
             }
             other => panic!("unexpected error: {other:?}"),
         }
-        assert!(matches!(
-            join(server).await,
-            Err(ProxyError::Authentication)
-        ));
+        join(server).await.unwrap();
     }
 }
 
@@ -875,9 +872,8 @@ fn http_proxy_proto_config_conversion_and_errors() {
     let converted = HttpProxyClientConfig::try_from(&config).unwrap();
     assert_eq!(converted.auth, Some(BasicAuth::new("user", "pass")));
     assert_eq!(converted.headers.get("User-Agent"), Some("xrustcore"));
-    // Later proto headers overwrite earlier values, matching Go's Header.Set.
-    assert_eq!(converted.headers.get("X-Test"), Some("two"));
-    assert_eq!(converted.headers.get_all("X-Test"), vec!["two"]);
+    // Both configured templates are evaluated before the last value is put on the wire.
+    assert_eq!(converted.headers.get_all("X-Test"), vec!["one", "two"]);
     assert_eq!(
         converted.server,
         Some(tcp(Address::Ipv4("127.0.0.1".parse().unwrap()), 8080))

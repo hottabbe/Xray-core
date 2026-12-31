@@ -64,7 +64,14 @@ async fn authenticated_connect_proxy_negotiates_and_verifies_origin_http2() {
                 TokioIo::new(tls),
                 service_fn(|request: Request<Incoming>| async move {
                     assert_eq!(request.version(), Version::HTTP_2);
-                    assert_eq!(request.uri(), "https://origin.test/config.json");
+                    assert_eq!(request.uri().authority().unwrap(), "origin.test");
+                    let agent = request.headers().get(header::USER_AGENT);
+                    match request.uri().path() {
+                        "/default" => assert_eq!(agent.unwrap(), "Go-http-client/2.0"),
+                        "/explicit" => assert_eq!(agent.unwrap(), "test-agent"),
+                        "/empty" => assert!(agent.is_none()),
+                        path => panic!("unexpected path {path}"),
+                    }
                     assert_eq!(
                         request.headers()[header::AUTHORIZATION],
                         "Basic dXNlcjpzZWNyZXQ="
@@ -82,17 +89,27 @@ async fn authenticated_connect_proxy_negotiates_and_verifies_origin_http2() {
         LIMIT,
         Connector::new(LIMIT, None, proxies).with_roots(roots),
     );
-    let response = client
-        .send(
-            Url::parse("https://user:secret@origin.test/config.json").unwrap(),
-            Method::GET,
-            HeaderMap::new(),
-            None,
-            true,
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.read(BodyLimit::Reject(1024)).await.unwrap(), b"{}");
+    for (path, ua) in [
+        ("default", None),
+        ("explicit", Some("test-agent")),
+        ("empty", Some("")),
+    ] {
+        let mut headers = HeaderMap::new();
+        if let Some(ua) = ua {
+            headers.insert(header::USER_AGENT, HeaderValue::from_static(ua));
+        }
+        let response = client
+            .send(
+                Url::parse(&format!("https://user:secret@origin.test/{path}")).unwrap(),
+                Method::GET,
+                headers,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.read(BodyLimit::Reject(1024)).await.unwrap(), b"{}");
+    }
     drop(client);
     proxy.abort();
     origin.abort();
@@ -189,6 +206,100 @@ async fn stale_connection_retries_get_but_does_not_replay_post() {
         } else {
             assert!(result.is_err());
         }
+        tokio::time::timeout(LIMIT, server).await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn http1_user_agent_and_small_redirect_bodies_reuse_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = Url::parse(&format!("http://{}/start", listener.local_addr().unwrap())).unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_head(&mut socket).await;
+        assert!(request.starts_with("GET /start "));
+        assert!(request.contains("\r\nUser-Agent: Go-http-client/1.1\r\n"));
+        let mut reply =
+            b"HTTP/1.1 302 Found\r\nLocation: /chunked\r\nContent-Length: 2048\r\n\r\n".to_vec();
+        reply.resize(reply.len() + 2048, b'a');
+        socket.write_all(&reply).await.unwrap();
+        let request = read_head(&mut socket).await;
+        assert!(request.starts_with("GET /chunked "));
+        assert!(request.contains("\r\nUser-Agent: Go-http-client/1.1\r\n"));
+        socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: /end\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n").await.unwrap();
+        for (path, agent) in [
+            ("/end", Some("Go-http-client/1.1")),
+            ("/start", Some("explicit")),
+            ("/start", None),
+        ] {
+            let request = read_head(&mut socket).await;
+            assert!(request.starts_with(&format!("GET {path} ")));
+            let agent_header = request
+                .lines()
+                .find(|line| line.starts_with("User-Agent: "));
+            assert_eq!(
+                agent_header.and_then(|line| line.strip_prefix("User-Agent: ")),
+                agent
+            );
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        }
+    });
+    let client = HttpClient::new(LIMIT, None);
+    for ua in [None, Some("explicit"), Some("")] {
+        let mut headers = HeaderMap::new();
+        if let Some(ua) = ua {
+            headers.insert(header::USER_AGENT, HeaderValue::from_static(ua));
+        }
+        let response = client
+            .send(endpoint.clone(), Method::GET, headers, None, false)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.read(BodyLimit::Discard).await.unwrap().is_empty());
+    }
+    tokio::time::timeout(LIMIT, server).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn truncate_caps_a_crossing_frame_and_decompressed_gzip() {
+    for gzip in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_head(&mut socket).await;
+            let mut body = b"first-rest".to_vec();
+            if gzip {
+                let mut encoder =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                encoder.write_all(&body).unwrap();
+                body = encoder.finish().unwrap();
+            }
+            let encoding = if gzip {
+                "Content-Encoding: gzip\r\n"
+            } else {
+                ""
+            };
+            let mut wire = format!(
+                "HTTP/1.1 200 OK\r\n{encoding}Content-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            wire.extend(body);
+            socket.write_all(&wire).await.unwrap();
+        });
+        let client = HttpClient::new(LIMIT, None);
+        let response = client
+            .send(endpoint, Method::GET, HeaderMap::new(), None, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            response.read(BodyLimit::Truncate(5)).await.unwrap(),
+            b"first"
+        );
         tokio::time::timeout(LIMIT, server).await.unwrap().unwrap();
     }
 }

@@ -523,7 +523,9 @@ async fn http_custom_headers_and_early_tunnel_data() {
         let mock = listener().await;
         let mut http = outbound("proxy", "http", mock.local_addr().unwrap());
         http["settings"]["headers"] = json!({
-            "X-Route":"custom", "Host":"ignored", "X-Target":"{{.Target.NetAddr}}"
+            "X-Route":"{{ if eq .Target.Port 8080 }}{{ println \"custom\" }}{{ else }}unexpected{{ end }}",
+            "Host":"ignored",
+            "X-Target":"{{- with .Target -}}\n {{ printf \"%s:%d\" .Address.Domain .Port.Value }} {{- end -}}"
         });
         let local = start(json!([inbound("entry", "socks")]), json!([http])).await;
         let target: Destination = "target.test:8080".parse().unwrap();

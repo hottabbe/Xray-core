@@ -252,23 +252,31 @@ async fn socks_handshake_deadline() {
 
 #[tokio::test]
 async fn http_connect_preserves_early_data_and_half_close() {
-    let target = listener().await;
-    let address = target.local_addr().unwrap();
-    let echo = echo_after_eof(target);
-    let (mut client, proxy) = connect_http(HttpServerConfig::default()).await;
-    let request = format!("CONNECT {address} HTTP/1.1\r\nHost: {address}\r\n\r\nearly data");
-    client.write_all(request.as_bytes()).await.unwrap();
-    client.shutdown().await.unwrap();
-    let reply = read_closed(&mut client).await;
-    let (head, end) = decode_response(&reply).unwrap();
-    assert_eq!(head.status, 200);
-    assert_eq!(&reply[end..], b"early data");
-    assert_eq!(join(echo).await, b"early data");
-    join(proxy).await.unwrap();
+    for lowercase in [false, true] {
+        let target = listener().await;
+        let address = target.local_addr().unwrap();
+        let echo = echo_after_eof(target);
+        let (mut client, proxy) = connect_http(HttpServerConfig::default()).await;
+        let request_line = if lowercase {
+            format!("connect http://{address}/ HTTP/1.1")
+        } else {
+            format!("CONNECT {address} HTTP/1.1")
+        };
+        let request =
+            format!("{request_line}\r\nHost: {address}\r\nContent-Length: 10\r\n\r\nearly data");
+        client.write_all(request.as_bytes()).await.unwrap();
+        client.shutdown().await.unwrap();
+        let reply = read_closed(&mut client).await;
+        let (head, end) = decode_response(&reply).unwrap();
+        assert_eq!(head.status, 200);
+        assert_eq!(&reply[end..], b"early data");
+        assert_eq!(join(echo).await, b"early data");
+        join(proxy).await.unwrap();
+    }
 }
 
 #[tokio::test]
-async fn http_connect_dial_failure_is_502() {
+async fn http_connect_acknowledges_before_dial_failure() {
     let reserved = unlistening_socket();
     let (mut client, proxy) = connect_http(HttpServerConfig::default()).await;
     let request = format!(
@@ -277,7 +285,7 @@ async fn http_connect_dial_failure_is_502() {
     );
     client.write_all(request.as_bytes()).await.unwrap();
     let (response, _) = decode_response(&read_closed(&mut client).await).unwrap();
-    assert_eq!(response.status, 502);
+    assert_eq!(response.status, 200);
     assert!(matches!(join(proxy).await, Err(ProxyError::Socket(_))));
 }
 
@@ -299,7 +307,7 @@ async fn http_get_rewrites_target_and_strips_hop_headers_in_both_directions() {
         assert_eq!(
             read_origin_head(&mut stream).await,
             format!(
-                "GET /path?key=value HTTP/1.1\r\nX-End: kept\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+                "GET /path?key=value HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nKeep-Alive: timeout=42\r\nX-End: kept\r\nX-Other: gone\r\n\r\n"
             )
         );
         stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: X-Hop\r\nConnection: X-Other\r\nX-Hop: gone\r\nX-Other: gone\r\nKeep-Alive: timeout=42\r\nX-End: kept\r\n\r\nhellonot part of body").await.unwrap();
@@ -326,11 +334,11 @@ async fn http_get_rewrites_target_and_strips_hop_headers_in_both_directions() {
     let reply = read_closed(&mut client).await;
     let (head, end) = decode_response(&reply).unwrap();
     assert_eq!(head.status, 200);
-    assert_eq!(head.headers.get("Connection"), Some("close"));
+    assert_eq!(head.headers.get("Connection"), Some("keep-alive"));
+    assert_eq!(head.headers.get("Keep-Alive"), Some("timeout=60"));
     assert_eq!(head.headers.get("X-End"), Some("kept"));
-    for name in ["X-Hop", "X-Other", "Keep-Alive"] {
-        assert!(!head.headers.contains(name));
-    }
+    assert_eq!(head.headers.get("X-Other"), Some("gone"));
+    assert!(!head.headers.contains("X-Hop"));
     assert_eq!(&reply[end..], b"hello");
     join(origin).await;
     join(proxy).await.unwrap();
@@ -344,7 +352,7 @@ async fn http_post_origin_form_and_chunked_response() {
         let (stream, _) = target.accept().await.unwrap();
         let mut stream = BufReader::new(stream);
         let head = read_origin_head(&mut stream).await;
-        assert!(head.starts_with("POST /events HTTP/1.0\r\n"));
+        assert!(head.starts_with("POST /events HTTP/1.1\r\n"));
         assert!(head.contains("Content-Length: 4\r\n"));
         let mut body = [0; 4];
         stream.read_exact(&mut body).await.unwrap();
@@ -371,15 +379,18 @@ async fn http_post_origin_form_and_chunked_response() {
     assert_eq!(hint.status, 103);
     let (head, end) = decode_response(&reply[offset..]).unwrap();
     assert_eq!(head.status, 200);
-    assert!(!head.headers.contains("Transfer-Encoding"));
-    assert!(!head.headers.contains("Trailer"));
-    assert_eq!(&reply[offset + end..], b"pong");
+    assert_eq!(head.headers.get("Transfer-Encoding"), Some("chunked"));
+    assert_eq!(head.headers.get("Trailer"), Some("X-Trace"));
+    assert_eq!(
+        &reply[offset + end..],
+        b"2\r\npo\r\n2\r\nng\r\n0\r\nX-Trace: end\r\n\r\n"
+    );
     join(origin).await;
     join(proxy).await.unwrap();
 }
 
 #[tokio::test]
-async fn http_final_response_can_end_incomplete_upload() {
+async fn http_final_response_does_not_cancel_incomplete_upload() {
     let target = listener().await;
     let address = target.local_addr().unwrap();
     let origin = tokio::spawn(async move {
@@ -390,16 +401,19 @@ async fn http_final_response_can_end_incomplete_upload() {
             .write_all(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n")
             .await
             .unwrap();
-        assert_eq!(
-            stream.read_u8().await.unwrap_err().kind(),
-            std::io::ErrorKind::UnexpectedEof
-        );
+        let mut upload = [0; 4];
+        stream.read_exact(&mut upload).await.unwrap();
+        assert_eq!(&upload, b"body");
     });
-    let (mut client, proxy) = connect_http(HttpServerConfig::default()).await;
-    let request = format!("POST http://{address}/ HTTP/1.1\r\nContent-Length: 9999\r\n\r\n");
+    let (client, proxy) = connect_http(HttpServerConfig::default()).await;
+    let mut client = BufReader::new(client);
+    let request = format!("POST http://{address}/ HTTP/1.1\r\nContent-Length: 4\r\n\r\n");
     client.write_all(request.as_bytes()).await.unwrap();
-    let (response, _) = decode_response(&read_closed(&mut client).await).unwrap();
+    let reply = timeout(WAIT, read_origin_head(&mut client)).await.unwrap();
+    let (response, _) = decode_response(reply.as_bytes()).unwrap();
     assert_eq!(response.status, 413);
+    client.write_all(b"body").await.unwrap();
+    assert!(read_closed(client.get_mut()).await.is_empty());
     join(origin).await;
     join(proxy).await.unwrap();
 }
@@ -420,7 +434,8 @@ async fn http_basic_auth_challenges_missing_and_invalid_credentials() {
             response.headers.get("Proxy-Authenticate"),
             Some("Basic realm=\"proxy\"")
         );
-        assert!(matches!(join(proxy).await, Err(ProxyError::Authentication)));
+        assert_eq!(response.headers.len(), 1);
+        join(proxy).await.unwrap();
     }
 }
 
@@ -431,28 +446,32 @@ async fn http_rejects_invalid_and_unsupported_requests() {
         "a".repeat(MAX_HEADER_BYTES)
     );
     for (request, status) in [
-        ("bad\r\n\r\n", 400),
-        ("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", 400),
+        ("bad\r\n\r\n", None),
+        ("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", Some(400)),
         (
-            "POST http://127.0.0.1/ HTTP/1.1\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n",
-            400,
+            "POST http://127.0.0.1/ HTTP/1.1\r\nContent-Length: 4\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+            None,
         ),
-        (oversized.as_str(), 400),
-        (
-            "DELETE http://127.0.0.1/ HTTP/1.1\r\nConnection: close\r\n\r\n",
-            405,
-        ),
-        ("GET https://127.0.0.1/ HTTP/1.1\r\n\r\n", 501),
+        (oversized.as_str(), None),
+        ("GET https://127.0.0.1/ HTTP/1.1\r\n\r\n", Some(501)),
+        ("connect example.test:80 HTTP/1.1\r\n\r\n", Some(501)),
         (
             "POST http://127.0.0.1/ HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n",
-            501,
+            None,
         ),
     ] {
         let (mut client, proxy) = connect_http(HttpServerConfig::default()).await;
         client.write_all(request.as_bytes()).await.unwrap();
-        let (response, _) = decode_response(&read_closed(&mut client).await).unwrap();
-        assert_eq!(response.status, status);
-        assert!(join(proxy).await.is_err());
+        let wire = read_closed(&mut client).await;
+        if let Some(status) = status {
+            let (response, _) = decode_response(&wire).unwrap();
+            assert_eq!(response.status, status);
+            assert_eq!(response.headers.contains("Proxy-Connection"), status == 400);
+            join(proxy).await.unwrap();
+        } else {
+            assert!(wire.is_empty());
+            assert!(join(proxy).await.is_err());
+        }
     }
 }
 
@@ -474,7 +493,7 @@ async fn http_malformed_upstream_head_is_503() {
     client.write_all(request.as_bytes()).await.unwrap();
     let (response, _) = decode_response(&read_closed(&mut client).await).unwrap();
     assert_eq!(response.status, 503);
-    assert!(join(proxy).await.is_err());
+    join(proxy).await.unwrap();
     join(origin).await;
 }
 
@@ -489,8 +508,7 @@ async fn http_handshake_deadline() {
         .write_all(b"GET http://127.0.0.1/ HTTP/1.1\r\n")
         .await
         .unwrap();
-    let (response, _) = decode_response(&read_closed(&mut client).await).unwrap();
-    assert_eq!(response.status, 408);
+    assert!(read_closed(&mut client).await.is_empty());
     assert!(matches!(
         join(proxy).await,
         Err(ProxyError::Timeout("HTTP request head"))

@@ -20,7 +20,7 @@ use http::{Extensions, HeaderMap, HeaderValue, Method, Request, StatusCode, Uri,
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Bytes, Incoming};
 use hyper_util::{
-    client::legacy::Client,
+    client::legacy::{Client, UserAgentDefaults},
     rt::{TokioExecutor, TokioTimer},
 };
 use percent_encoding::percent_decode_str;
@@ -228,15 +228,15 @@ impl HttpClient {
                 );
             }
             // Go only drains small redirect bodies so the connection can be reused.
-            if response.gzip
-                || response
-                    .response
-                    .body()
-                    .size_hint()
-                    .exact()
-                    .is_none_or(|len| len <= 2048)
-            {
-                let _ = response.read(BodyLimit::Truncate(2048)).await;
+            let size = response.response.body().size_hint().exact();
+            match size {
+                Some(len) if !response.gzip && len <= 2048 => {
+                    let _ = response.read(BodyLimit::Discard).await;
+                }
+                _ if response.gzip || size.is_none() => {
+                    let _ = response.read(BodyLimit::Truncate(2048)).await;
+                }
+                _ => {}
             }
             url = next;
         }
@@ -323,16 +323,12 @@ impl HttpClient {
         {
             headers.insert(header::PROXY_AUTHORIZATION, auth);
         }
+        let default_user_agent = !headers.contains_key(header::USER_AGENT);
         if headers
             .get(header::USER_AGENT)
             .is_some_and(HeaderValue::is_empty)
         {
             headers.remove(header::USER_AGENT);
-        } else {
-            // The pooled client selects the protocol after headers are built.
-            headers
-                .entry(header::USER_AGENT)
-                .or_insert(HeaderValue::from_static("Go-http-client/1.1"));
         }
         let gzip = method != Method::HEAD
             && !headers.contains_key(header::RANGE)
@@ -356,6 +352,12 @@ impl HttpClient {
         *request.uri_mut() = uri;
         *request.method_mut() = method.clone();
         *request.headers_mut() = headers;
+        if default_user_agent {
+            request.extensions_mut().insert(UserAgentDefaults {
+                http1: HeaderValue::from_static("Go-http-client/1.1"),
+                http2: HeaderValue::from_static("Go-http-client/2.0"),
+            });
+        }
         Ok((request, gzip))
     }
 }
@@ -392,6 +394,9 @@ impl HttpResponse {
     }
 
     async fn read_inner(self, policy: BodyLimit) -> io::Result<Vec<u8>> {
+        if matches!(policy, BodyLimit::Truncate(0)) {
+            return Ok(Vec::new());
+        }
         let mut body = self.response.into_body();
         if let BodyLimit::Reject(limit) = policy
             && body
@@ -512,7 +517,7 @@ impl Write for BodyBuffer {
         };
         let count = data.len().min(limit.saturating_sub(self.bytes.len()));
         self.bytes.extend_from_slice(&data[..count]);
-        if count != data.len() {
+        if count != data.len() && matches!(self.policy, BodyLimit::Reject(_)) {
             return Err(oversized(limit));
         }
         Ok(data.len())

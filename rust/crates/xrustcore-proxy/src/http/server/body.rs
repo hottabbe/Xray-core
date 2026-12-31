@@ -5,21 +5,16 @@ use tokio::io::{
 };
 
 use super::super::{
-    Header, Headers, HttpError, MAX_CHUNK_LINE_LEN, MAX_HEADER_BYTES, MAX_HEADER_COUNT,
-    headers::{encode_header, parse_header_line},
+    Header, Headers, HttpError, HttpVersion, MAX_CHUNK_LINE_LEN, MAX_HEADER_COUNT,
+    headers::{encode_header, is_token, parse_header_line},
 };
 use crate::ProxyError;
 
+#[derive(Clone, Copy)]
 pub(super) enum Framing {
     Unspecified,
     Length(u64),
     Chunked,
-}
-
-impl Framing {
-    pub(super) fn is_empty(&self) -> bool {
-        matches!(self, Self::Unspecified | Self::Length(0))
-    }
 }
 
 pub(super) enum RelayError {
@@ -37,41 +32,69 @@ impl RelayError {
     }
 }
 
-pub(super) fn read_framing(headers: &Headers) -> Result<Framing, ProxyError> {
+pub(super) fn read_framing(
+    headers: &Headers,
+    version: HttpVersion,
+) -> Result<(Framing, Option<u64>), ProxyError> {
     let lengths = headers.get_all("Content-Length");
-    let encodings = headers.get_all("Transfer-Encoding");
-    if !lengths.is_empty() && !encodings.is_empty() {
-        return Err(ProxyError::InvalidMessage("ambiguous HTTP body framing"));
-    }
-    if !encodings.is_empty() {
-        let mut codings = Vec::new();
-        for value in encodings {
-            for coding in value.split(',') {
-                let coding = coding.trim();
-                if coding.is_empty() {
-                    return Err(ProxyError::InvalidMessage("invalid HTTP Transfer-Encoding"));
-                }
-                codings.push(coding);
+    let length =
+        match lengths.as_slice() {
+            [] => None,
+            [length, rest @ ..]
+                if !length.is_empty()
+                    && length.bytes().all(|byte| byte.is_ascii_digit())
+                    && rest.iter().all(|other| other == length) =>
+            {
+                Some(length.parse::<i64>().map_err(|_| {
+                    ProxyError::InvalidMessage("HTTP Content-Length is out of range")
+                })? as u64)
             }
-        }
-        return match codings.as_slice() {
-            [coding] if coding.eq_ignore_ascii_case("chunked") => Ok(Framing::Chunked),
-            _ => Err(ProxyError::Unsupported("transfer coding")),
+            _ => {
+                return Err(ProxyError::InvalidMessage(
+                    "invalid or conflicting HTTP Content-Length",
+                ));
+            }
         };
-    }
-
-    match lengths.as_slice() {
-        [] => Ok(Framing::Unspecified),
-        [length] if !length.is_empty() && length.bytes().all(|byte| byte.is_ascii_digit()) => {
-            length
-                .parse()
-                .map(Framing::Length)
-                .map_err(|_| ProxyError::InvalidMessage("HTTP Content-Length is out of range"))
+    if version == HttpVersion::Http11 {
+        match headers.get_all("Transfer-Encoding").as_slice() {
+            [] => {}
+            [coding] if coding.eq_ignore_ascii_case("chunked") => {
+                // net/http validates Content-Length first, then lets the sole
+                // chunked coding take precedence and removes the length.
+                return Ok((Framing::Chunked, length));
+            }
+            _ => return Err(ProxyError::Unsupported("transfer coding")),
         }
-        _ => Err(ProxyError::InvalidMessage(
-            "invalid or duplicate HTTP Content-Length",
-        )),
     }
+    Ok((length.map_or(Framing::Unspecified, Framing::Length), length))
+}
+
+pub(super) fn trailer_names(headers: &Headers, framing: Framing) -> Result<String, ProxyError> {
+    if !matches!(framing, Framing::Chunked) {
+        return Ok(String::new());
+    }
+    let mut names = Vec::new();
+    for value in headers.get_all("Trailer") {
+        for name in value
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            let name = super::canonical_name(name);
+            if !is_token(&name)
+                || matches!(
+                    name.as_str(),
+                    "Content-Length" | "Transfer-Encoding" | "Trailer"
+                )
+            {
+                return Err(ProxyError::InvalidMessage("invalid HTTP trailer name"));
+            }
+            names.push(name);
+        }
+    }
+    names.sort_unstable();
+    names.dedup();
+    Ok(names.join(","))
 }
 
 /// Streams a request body to the upstream connection.
@@ -79,6 +102,7 @@ pub(super) async fn copy_request_body(
     reader: &mut (impl AsyncBufRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
     framing: &Framing,
+    declared_trailers: bool,
     max_bytes: Option<u64>,
 ) -> Result<(), RelayError> {
     match framing {
@@ -89,26 +113,23 @@ pub(super) async fn copy_request_body(
             }
             copy_exact(reader, writer, *length).await
         }
-        Framing::Chunked => relay_chunked(reader, writer, true, max_bytes).await,
+        Framing::Chunked => relay_chunked(reader, writer, declared_trailers, max_bytes).await,
     }
 }
 
 /// Streams a response body to the client connection.
 ///
-/// With `forward_chunked = true` chunks and trailers are re-encoded with
-/// canonical chunk framing (for an HTTP/1.1 keep-alive client). Otherwise a
-/// chunked upstream body is decoded into a close-delimited body.
 pub(super) async fn copy_response_body(
     reader: &mut (impl AsyncBufRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
     framing: &Framing,
-    forward_chunked: bool,
+    declared_trailers: bool,
 ) -> Result<(), ProxyError> {
     match framing {
         Framing::Length(length) => copy_exact(reader, writer, *length)
             .await
             .map_err(RelayError::into_proxy)?,
-        Framing::Chunked => relay_chunked(reader, writer, forward_chunked, None)
+        Framing::Chunked => relay_chunked(reader, writer, declared_trailers, None)
             .await
             .map_err(RelayError::into_proxy)?,
         Framing::Unspecified => {
@@ -150,25 +171,35 @@ async fn copy_exact(
 async fn relay_chunked(
     reader: &mut (impl AsyncBufRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
-    forward_chunked: bool,
+    declared_trailers: bool,
     max_bytes: Option<u64>,
 ) -> Result<(), RelayError> {
     let mut line = Vec::new();
     let mut total = 0u64;
+    let mut excess = 0u64;
     loop {
-        read_line(reader, &mut line, MAX_CHUNK_LINE_LEN)
+        // net/http's internal chunk reader caps the line below 4096 bytes,
+        // and bounds accumulated framing overhead relative to body size.
+        let line_bytes = read_line(reader, &mut line, MAX_CHUNK_LINE_LEN)
             .await
             .map_err(RelayError::Read)?;
         let size = parse_chunk_size(&line).map_err(RelayError::Read)?;
+        excess = (excess + line_bytes as u64 + 2)
+            .saturating_sub(size.saturating_mul(2).saturating_add(16));
+        if excess > 16 * 1024 {
+            return Err(RelayError::Read(ProxyError::InvalidMessage(
+                "excessive HTTP chunk overhead",
+            )));
+        }
         if size == 0 {
             let trailers = read_trailers(reader, &mut line)
                 .await
                 .map_err(RelayError::Read)?;
-            if forward_chunked {
-                write_trailers(writer, &trailers)
-                    .await
-                    .map_err(RelayError::Write)?;
-            }
+            // transferWriter captures the Trailer map before reading the body.
+            // A Trailer declaration is needed for that map to exist.
+            write_trailers(writer, if declared_trailers { &trailers } else { &[] })
+                .await
+                .map_err(RelayError::Write)?;
             return Ok(());
         }
         if let Some(limit) = max_bytes {
@@ -177,13 +208,11 @@ async fn relay_chunked(
                 return Err(RelayError::TooLarge);
             }
         }
-        if forward_chunked {
-            let header = format!("{size:x}\r\n");
-            writer
-                .write_all(header.as_bytes())
-                .await
-                .map_err(|error| RelayError::Write(ProxyError::Io(error)))?;
-        }
+        let header = format!("{size:x}\r\n");
+        writer
+            .write_all(header.as_bytes())
+            .await
+            .map_err(|error| RelayError::Write(ProxyError::Io(error)))?;
         copy_exact(reader, writer, size).await?;
         let mut crlf = [0u8; 2];
         reader
@@ -195,37 +224,25 @@ async fn relay_chunked(
                 "missing HTTP chunk delimiter",
             )));
         }
-        if forward_chunked {
-            writer
-                .write_all(b"\r\n")
-                .await
-                .map_err(|error| RelayError::Write(ProxyError::Io(error)))?;
-        }
+        writer
+            .write_all(b"\r\n")
+            .await
+            .map_err(|error| RelayError::Write(ProxyError::Io(error)))?;
     }
 }
 
 fn parse_chunk_size(line: &[u8]) -> Result<u64, ProxyError> {
-    let (digits, extension) = match line.iter().position(|&byte| byte == b';') {
-        Some(index) => {
-            let digits = line
-                .get(..index)
-                .ok_or(ProxyError::InvalidMessage("invalid HTTP chunk size"))?;
-            let extension = line
-                .get(index + 1..)
-                .ok_or(ProxyError::InvalidMessage("invalid HTTP chunk size"))?;
-            (digits, Some(extension))
-        }
-        None => (line, None),
-    };
-    if digits.is_empty() || !digits.iter().all(u8::is_ascii_hexdigit) {
-        return Err(ProxyError::InvalidMessage("invalid HTTP chunk size"));
+    if line.contains(&b'\r') {
+        return Err(ProxyError::InvalidMessage("invalid HTTP chunk delimiter"));
     }
-    if let Some(extension) = extension
-        && extension
-            .iter()
-            .any(|&byte| byte != b'\t' && (byte < 0x20 || byte == 0x7f))
-    {
-        return Err(ProxyError::InvalidMessage("invalid HTTP chunk extension"));
+    let end = line
+        .iter()
+        .rposition(|byte| !matches!(byte, b' ' | b'\t'))
+        .map_or(0, |end| end + 1);
+    let line = &line[..end];
+    let digits = line.split(|&byte| byte == b';').next().unwrap_or_default();
+    if digits.is_empty() || digits.len() > 16 || !digits.iter().all(u8::is_ascii_hexdigit) {
+        return Err(ProxyError::InvalidMessage("invalid HTTP chunk size"));
     }
     let digits = std::str::from_utf8(digits)
         .map_err(|_| ProxyError::InvalidMessage("invalid HTTP chunk size"))?;
@@ -240,20 +257,23 @@ async fn read_trailers(
     let mut trailers = Vec::new();
     let mut total = 0usize;
     loop {
-        let consumed = read_line(reader, line, MAX_HEADER_BYTES).await?;
+        let consumed = read_line(reader, line, 8192).await?;
         total = total
             .checked_add(consumed)
             .ok_or(HttpError::HeadersTooLarge)?;
-        if total > MAX_HEADER_BYTES {
+        if total > 8192 {
             return Err(HttpError::HeadersTooLarge.into());
         }
         if line.is_empty() {
+            trailers.sort_by(|first: &Header, second| first.name.cmp(&second.name));
             return Ok(trailers);
         }
         if trailers.len() >= MAX_HEADER_COUNT {
             return Err(HttpError::TooManyHeaders.into());
         }
-        trailers.push(parse_header_line(line)?);
+        let mut header = parse_header_line(line)?;
+        header.name = super::canonical_name(&header.name);
+        trailers.push(header);
     }
 }
 

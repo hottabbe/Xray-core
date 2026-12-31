@@ -44,8 +44,8 @@ pub const MAX_STATUS_LINE_LEN: usize = 8 * 1024;
 pub const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// Maximum number of HTTP header fields.
 pub const MAX_HEADER_COUNT: usize = 512;
-/// Maximum length of one chunk-size line, including chunk extensions (8 KiB).
-pub const MAX_CHUNK_LINE_LEN: usize = 8 * 1024;
+/// Maximum length of one chunk-size line, excluding the terminating CRLF.
+pub const MAX_CHUNK_LINE_LEN: usize = 4095;
 /// Default HTTP proxy destination port.
 pub const HTTP_DEFAULT_PORT: Port = Port::new(80);
 

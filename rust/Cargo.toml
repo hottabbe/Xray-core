@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-exclude = ["vendor/quinn-proto", "vendor/rustls"]
+exclude = ["vendor/gotmpl", "vendor/hyper-util", "vendor/quinn-proto", "vendor/rustls"]
 members = [
     "crates/xrustcore-proto",
     "crates/xrustcore-buf",
@@ -150,6 +150,8 @@ x509-parser = "0.18"
 zeroize = "1"
 
 [patch.crates-io]
+gotmpl = { path = "vendor/gotmpl" }
+hyper-util = { path = "vendor/hyper-util" }
 quinn-proto = { path = "vendor/quinn-proto" }
 rustls = { path = "vendor/rustls" }
 

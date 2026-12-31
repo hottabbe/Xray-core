@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     future::Future,
     io,
     net::{IpAddr, SocketAddr},
@@ -243,7 +244,15 @@ impl HttpOutbound {
         }
         let mut client = self.client.clone();
         let source = connector.inbound.source.as_ref();
-        client.headers = expand_http_headers(&client.headers, source, &target)?;
+        let filled = http_template::expand_http_headers(&client.headers, source, &target)?;
+        client.headers = Headers::new();
+        for header in filled.entries() {
+            // Go fills every entry before applying the case-insensitive
+            // Header.Set replacements to the outbound request.
+            client
+                .headers
+                .set(header.name.clone(), header.value.clone());
+        }
         if !client.headers.contains("user-agent") {
             client
                 .headers
@@ -327,6 +336,12 @@ impl HttpOutbound {
         mut client: HttpProxyClientConfig,
         target: Destination,
     ) -> Result<(BoxStream, usize), ProxyError> {
+        let mut headers = Headers::new();
+        for header in client.headers.entries() {
+            let value = header.value.replace(['\r', '\n'], " ");
+            headers.append(header.name.clone(), value.trim_matches([' ', '\t']));
+        }
+        client.headers = headers;
         match client.headers.get("user-agent") {
             None => client.headers.set("User-Agent", "Go-http-client/1.1"),
             Some("") => client.headers.remove("User-Agent"),
@@ -345,65 +360,7 @@ impl HttpOutbound {
     }
 }
 
-fn expand_http_headers(
-    headers: &Headers,
-    source: Option<&Destination>,
-    target: &Destination,
-) -> Result<Headers, ProxyError> {
-    let placeholder = Destination {
-        network: Network::Tcp,
-        address: Address::Ipv4(std::net::Ipv4Addr::UNSPECIFIED),
-        port: Port::default(),
-    };
-    let source = source.unwrap_or(&placeholder);
-    let mut expanded = Headers::new();
-    for header in headers.entries() {
-        let mut value = String::new();
-        let mut tail = header.value.as_str();
-        while let Some((literal, action)) = tail.split_once("{{") {
-            let (action, rest) = action.split_once("}}").ok_or(ProxyError::InvalidMessage(
-                "unclosed HTTP proxy header template",
-            ))?;
-            value.push_str(literal);
-            let action = action
-                .trim()
-                .strip_prefix('.')
-                .ok_or(ProxyError::InvalidMessage(
-                    "unsupported HTTP proxy header template",
-                ))?;
-            let (field, property) = action.split_once('.').unwrap_or((action, ""));
-            let destination = match field {
-                "Source" => source,
-                "Target" => target,
-                _ => {
-                    return Err(ProxyError::InvalidMessage(
-                        "unsupported HTTP proxy header template",
-                    ));
-                }
-            };
-            let field = match property {
-                "" | "String" => destination.to_string(),
-                "Address" => destination.address.to_string(),
-                "Port" => destination.port.to_string(),
-                "Network" => destination.network.to_string().to_ascii_uppercase(),
-                "NetAddr" if destination.network == Network::Unix => {
-                    destination.address.to_string()
-                }
-                "NetAddr" => format!("{}:{}", destination.address, destination.port),
-                _ => {
-                    return Err(ProxyError::InvalidMessage(
-                        "unsupported HTTP proxy header template",
-                    ));
-                }
-            };
-            value.push_str(&field);
-            tail = rest;
-        }
-        value.push_str(tail);
-        expanded.set(header.name.clone(), value);
-    }
-    Ok(expanded)
-}
+mod http_template;
 
 pub(crate) struct TrojanOutbound {
     pub(crate) server: Destination,
@@ -2289,8 +2246,20 @@ impl Connector for RoutedConnector {
             .await
     }
 
-    async fn connect_http(&self, target: Destination) -> Result<BoxStream, ProxyError> {
-        self.connect_routed(target, None, "http/1.1").await
+    async fn connect_http_request(
+        &self,
+        target: Destination,
+        attributes: HashMap<String, String>,
+    ) -> Result<BoxStream, ProxyError> {
+        let mut content = Content {
+            protocol: "http/1.1".into(),
+            ..Content::default()
+        };
+        for (key, value) in attributes {
+            content.attributes.insert(key, value);
+        }
+        self.connect_routed_with_payload(target, None, content, None, None, 0)
+            .await
     }
 }
 
@@ -2315,7 +2284,7 @@ impl RoutedConnector {
         self.connect_routed_with_payload(
             target,
             sniffed,
-            "",
+            Content::default(),
             Some(TcpPayload {
                 reader: uplink,
                 prefix,
@@ -2467,7 +2436,11 @@ impl RoutedConnector {
         sniffed: Option<Sniffed>,
         protocol: &str,
     ) -> Result<BoxStream, ProxyError> {
-        self.connect_routed_with_payload(original, sniffed, protocol, None, None, 0)
+        let content = Content {
+            protocol: protocol.to_owned(),
+            ..Content::default()
+        };
+        self.connect_routed_with_payload(original, sniffed, content, None, None, 0)
             .await
     }
 
@@ -2500,16 +2473,16 @@ impl RoutedConnector {
         &self,
         mut original: Destination,
         mut sniffed: Option<Sniffed>,
-        protocol: &str,
+        mut request_content: Content,
         mut payload: Option<TcpPayload<'_>>,
         mut reply: Option<TunnelReply<'_>>,
         initial_hop: usize,
     ) -> Result<BoxStream, ProxyError> {
         let mut connector = self.clone();
-        let mut protocol = protocol.to_owned();
         for hop in initial_hop..=MAX_LOOPBACK_HOPS {
-            let (target, mut session, content) =
-                connector.route_targets(&original, sniffed.take(), &protocol);
+            let (target, mut session, mut content) =
+                connector.route_targets(&original, sniffed.take(), &request_content.protocol);
+            content.attributes = std::mem::take(&mut request_content.attributes);
             if hop > 0 {
                 session.name = "loopback".to_owned();
             }
@@ -2540,7 +2513,7 @@ impl RoutedConnector {
                 original = target;
                 connector.inbound.tag = inbound_tag;
                 connector.sniffing = sniffing.clone();
-                protocol.clear();
+                request_content.protocol.clear();
                 sniffed = None;
                 if sniffing.request.enabled {
                     sniffed = connector.sniff_fake_dns(&original);
@@ -2612,7 +2585,14 @@ impl RoutedConnector {
                 None
             };
             return outbound
-                .dispatch(connector.connect_routed_with_payload(target, sniffed, "", None, None, 1))
+                .dispatch(connector.connect_routed_with_payload(
+                    target,
+                    sniffed,
+                    Content::default(),
+                    None,
+                    None,
+                    1,
+                ))
                 .await;
         }
         outbound

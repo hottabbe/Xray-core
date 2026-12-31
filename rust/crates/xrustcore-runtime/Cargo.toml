@@ -11,6 +11,7 @@ blake3.workspace = true
 data-encoding.workspace = true
 flate2.workspace = true
 futures-util.workspace = true
+gotmpl = { version = "0.6.1", default-features = false, features = ["std"] }
 http.workspace = true
 http-body-util = "0.1"
 hyper = { workspace = true, features = ["client", "http1", "http2", "server"] }
