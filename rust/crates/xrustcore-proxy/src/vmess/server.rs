@@ -89,11 +89,10 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     C: Connector + ?Sized + 'static,
 {
-    let now = unix_timestamp_secs()?;
     let parsed = timed(
         config.handshake_timeout,
         "VMess handshake",
-        read_request_header(&mut stream, config, now),
+        read_request_header(&mut stream, config),
     )
     .await?;
 
@@ -450,7 +449,6 @@ struct ParsedRequest {
 async fn read_request_header<S>(
     stream: &mut S,
     config: &VmessServerConfig,
-    now: i64,
 ) -> Result<ParsedRequest, ProxyError>
 where
     S: AsyncRead + Unpin,
@@ -461,14 +459,14 @@ where
 
     let mut auth_id = [0u8; AUTH_ID_LEN];
     read_exact_header(stream, &mut auth_id).await?;
-    let user_index = match find_auth_user(&config.users, &auth_id, now) {
-        Ok(index) => index,
+    let (user_index, timestamp, now) = match find_auth_user(&config.users, &auth_id) {
+        Ok(auth) => auth,
         Err(error) => {
             drain_header_failure(stream, config, AUTH_ID_LEN).await;
             return Err(error);
         }
     };
-    if !config.accept_auth_id(auth_id, now) {
+    if !config.accept_auth_id(auth_id, timestamp, now) {
         drain_header_failure(stream, config, AUTH_ID_LEN).await;
         return Err(VmessError::AuthIdReplay.into());
     }
@@ -549,7 +547,7 @@ where
         key: header.body_key,
         nonce: header.body_iv,
     };
-    if !config.accept_session(session, now) {
+    if !config.accept_session(session, unix_timestamp_secs()?) {
         return Err(VmessError::SessionReplay.into());
     }
 
@@ -563,8 +561,7 @@ where
 fn find_auth_user(
     users: &[VmessUser],
     auth_id: &[u8; AUTH_ID_LEN],
-    now: i64,
-) -> Result<usize, ProxyError> {
+) -> Result<(usize, i64, i64), ProxyError> {
     let mut matched: Option<(usize, AuthIdData)> = None;
     for (index, user) in users.iter().enumerate() {
         let key = user.cmd_key();
@@ -575,8 +572,9 @@ fn find_auth_user(
     let Some((index, data)) = matched else {
         return Err(ProxyError::Authentication);
     };
+    let now = unix_timestamp_secs()?;
     validate_auth_id_time(data.time, now)?;
-    Ok(index)
+    Ok((index, data.time, now))
 }
 
 async fn drain_header_failure<S>(stream: &mut S, config: &VmessServerConfig, acknowledged: usize)

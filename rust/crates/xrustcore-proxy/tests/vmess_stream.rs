@@ -515,15 +515,46 @@ fn replay_cache_ttl_capacity_and_safety() {
     let mut bounded = ReplayCache::<u32>::new(2);
     assert!(bounded.check_and_insert(1, 0, 10));
     assert!(bounded.check_and_insert(2, 5, 20));
-    assert!(bounded.check_and_insert(3, 6, 30));
+    assert!(!bounded.check_and_insert(3, 6, 30));
     assert_eq!(bounded.len(), 2);
     assert_eq!(bounded.capacity(), 2);
-    assert!(!bounded.contains(&1, 6));
+    assert!(bounded.contains(&1, 6));
     assert!(bounded.contains(&2, 6));
-    assert!(bounded.contains(&3, 6));
+    assert!(!bounded.contains(&3, 6));
+    assert!(!bounded.check_and_insert(1, 10, 30));
+    assert!(!bounded.check_and_insert(3, 10, 30));
+    assert!(bounded.check_and_insert(3, 11, 30));
+    assert!(!bounded.check_and_insert(1, 10, 30)); // Clock stepped back.
+    assert!(bounded.contains(&2, 11));
+
+    // Pruning an expired entry frees its slot without evicting active keys,
+    // and a full cache rejects new claims until an entry expires.
+    let mut heap = ReplayCache::<u32>::new(3);
+    assert!(heap.check_and_insert(1, 0, 10));
+    assert!(heap.check_and_insert(2, 0, 30));
+    assert!(heap.check_and_insert(3, 5, 20));
+    assert!(!heap.check_and_insert(4, 10, 10)); // 1 expires at 10 (inclusive).
+    assert!(heap.contains(&1, 10));
+    assert!(heap.check_and_insert(4, 11, 10));
+    assert_eq!(heap.len(), 3);
+    assert!(!heap.contains(&1, 11));
+    assert!(heap.contains(&2, 11));
+    assert!(heap.contains(&3, 11));
+    assert!(heap.contains(&4, 11));
+    assert!(!heap.check_and_insert(5, 11, 10));
+    // Re-inserting an expired key replaces its stale expiry window.
+    assert!(heap.check_and_insert(3, 26, 5));
+    assert!(heap.contains(&3, 26));
+    assert!(!heap.check_and_insert(3, 31, 5));
+    assert!(heap.check_and_insert(3, 32, 5));
+    heap.prune(40);
+    assert!(heap.is_empty());
+    assert_eq!(heap.len(), 0);
 
     let mut zero = ReplayCache::<u32>::new(0);
     assert!(!zero.check_and_insert(1, 0, 10));
+    assert!(!zero.contains(&1, 0));
+    assert!(zero.is_empty());
 
     let session = VmessSessionId {
         user: [1u8; 16],

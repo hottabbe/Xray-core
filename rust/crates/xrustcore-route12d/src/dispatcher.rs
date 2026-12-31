@@ -24,7 +24,7 @@ use crate::{
     config::{Route, RuntimeConfig},
     gate::forward_hello,
     hello::{ClientHello, HelloError, parse_client_hello, read_client_hello},
-    replay::{ReplayError, claim_replay},
+    replay::{MAX_REPLAYS_PER_BUCKET, ReplayError, claim_replay},
 };
 
 pub const ROUTE12_LABEL: &[u8] = b"Hray/route12/v1\0";
@@ -198,7 +198,7 @@ impl Dispatcher {
             }
             seen.retain(|&bucket, _| bucket >= current - 1);
             let replays = seen.entry(matched).or_default();
-            if replays.contains(&sum) {
+            if replays.len() >= MAX_REPLAYS_PER_BUCKET || replays.contains(&sum) {
                 return Ok(false);
             }
             let ok = claim_replay(&dir, matched, replays, sum, deadline)?;
@@ -393,7 +393,10 @@ fn admit_in_memory(
     }
     seen.retain(|&bucket, _| bucket >= current - 1);
     let replays = seen.entry(matched).or_default();
-    if replays.contains(&sum) {
+    if replays.len() >= MAX_REPLAYS_PER_BUCKET
+        || replays.contains(&sum)
+        || replays.try_reserve(1).is_err()
+    {
         return false;
     }
     replays.insert(sum);
@@ -644,6 +647,40 @@ mod tests {
                 .unwrap()
         );
         assert!(d.seen.lock().unwrap().get(&201).is_none());
+    }
+
+    #[test]
+    fn in_memory_bucket_cap_is_bounded_and_rotates() {
+        let now = Arc::new(AtomicI64::new(200 * 30));
+        let clock = {
+            let now = now.clone();
+            move || now.load(Ordering::SeqCst)
+        };
+        let mut seen = SeenMap::new();
+        for index in 0..MAX_REPLAYS_PER_BUCKET {
+            let mut sum = [0u8; 32];
+            sum[..8].copy_from_slice(&(index as u64).to_be_bytes());
+            assert!(admit_in_memory(&clock, &mut seen, 200, sum));
+        }
+        assert_eq!(
+            seen.get(&200).map(HashSet::len),
+            Some(MAX_REPLAYS_PER_BUCKET)
+        );
+        let extra = [0xff; 32];
+        assert!(!admit_in_memory(&clock, &mut seen, 200, extra));
+        assert!(!seen.get(&200).unwrap().contains(&extra));
+        assert!(!admit_in_memory(&clock, &mut seen, 200, [0u8; 32]));
+        assert_eq!(seen.get(&200).unwrap().len(), MAX_REPLAYS_PER_BUCKET);
+        // The bucket stays active through `matched + 1` and is retired after.
+        now.store(201 * 30, Ordering::SeqCst);
+        assert!(!admit_in_memory(&clock, &mut seen, 200, extra));
+        now.store(202 * 30, Ordering::SeqCst);
+        assert!(!admit_in_memory(&clock, &mut seen, 200, extra));
+        now.store(203 * 30, Ordering::SeqCst);
+        let fresh = [0x77; 32];
+        assert!(admit_in_memory(&clock, &mut seen, 203, fresh));
+        assert!(!seen.contains_key(&200));
+        assert!(!admit_in_memory(&clock, &mut seen, 203, fresh));
     }
 
     #[test]

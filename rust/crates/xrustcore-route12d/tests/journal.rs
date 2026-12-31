@@ -251,6 +251,76 @@ async fn journal_shared_between_two_dispatchers() {
     shutdown_server(srv_b).await;
 }
 
+#[tokio::test]
+async fn journal_many_records_rotation_restart_and_two_dispatchers() {
+    let dir = private_tempdir();
+    let (target, _) = spawn_echo().await;
+    let (local, local_seen) = spawn_local_tls12(b"local").await;
+    let cfg = replay_config(dir.path(), "1s");
+    let srv_a = start_at(build(&cfg, target.addr, local.addr), 6000).await;
+    let srv_b = start_at(build(&cfg, target.addr, local.addr), 6000).await;
+    let journal = dir.path().join("route12-v1-2");
+
+    // Alternating first-time claims through two dispatchers share one journal.
+    let records: Vec<Vec<u8>> = (0..32)
+        .map(|index| {
+            signed_test_hello(
+                "site.test",
+                &KEY_ZERO,
+                200,
+                Some(format!("many-{index}").as_bytes()),
+                true,
+            )
+        })
+        .collect();
+    for (index, record) in records.iter().enumerate() {
+        let addr = if index % 2 == 0 {
+            srv_a.addr
+        } else {
+            srv_b.addr
+        };
+        exchange_local(addr, record).await;
+    }
+    let bytes = std::fs::read(&journal).unwrap();
+    assert_eq!(bytes.len(), 16 + 32 * records.len());
+    assert_eq!(&bytes[8..16], &200u64.to_be_bytes());
+    assert_eq!(local_seen.lock().unwrap().len(), records.len());
+
+    // Every record is rejected as a replay by the opposite dispatcher.
+    for (index, record) in records.iter().enumerate().step_by(4) {
+        let addr = if index % 2 == 0 {
+            srv_b.addr
+        } else {
+            srv_a.addr
+        };
+        let mut c = connect(addr).await;
+        c.write_all(record).await.unwrap();
+        let got = read_exact_timeout(&mut c, record.len()).await;
+        assert_eq!(&got, record);
+    }
+    assert_eq!(local_seen.lock().unwrap().len(), records.len());
+    shutdown_server(srv_a).await;
+    shutdown_server(srv_b).await;
+
+    // Restart: a fresh dispatcher still rejects the first and last digests.
+    let srv = start_at(build(&cfg, target.addr, local.addr), 6000).await;
+    for record in [&records[0], &records[records.len() - 1]] {
+        let mut c = connect(srv.addr).await;
+        c.write_all(record).await.unwrap();
+        let got = read_exact_timeout(&mut c, record.len()).await;
+        assert_eq!(&got, record);
+    }
+    // New bucket recycles the slot and bounds the journal to one record.
+    shutdown_server(srv).await;
+    let srv = start_at(build(&cfg, target.addr, local.addr), 203 * 30).await;
+    let fresh = signed_test_hello("site.test", &KEY_ZERO, 203, Some(b"rotated"), true);
+    exchange_local(srv.addr, &fresh).await;
+    let bytes = std::fs::read(&journal).unwrap();
+    assert_eq!(&bytes[8..16], &203u64.to_be_bytes());
+    assert_eq!(bytes.len(), 16 + 32);
+    shutdown_server(srv).await;
+}
+
 #[test]
 fn replay_dir_config_validation() {
     let dir = private_tempdir();

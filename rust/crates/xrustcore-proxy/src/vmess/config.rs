@@ -145,16 +145,88 @@ impl VmessReplay {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn accept_auth_id(&self, auth_id: [u8; 16], now: i64) -> bool {
-        self.state()
-            .auth_ids
-            .check_and_insert(auth_id, now, AUTH_ID_REPLAY_TTL_SECS)
+    fn accept_auth_id(&self, auth_id: [u8; 16], timestamp: i64, now: i64) -> bool {
+        self.state().auth_ids.insert_until(
+            auth_id,
+            now,
+            timestamp.saturating_add(AUTH_ID_REPLAY_TTL_SECS),
+        )
     }
 
     fn accept_session(&self, session: VmessSessionId, now: i64) -> bool {
         self.state()
             .sessions
             .check_and_insert(session, now, SESSION_HISTORY_TTL_SECS)
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+
+    #[test]
+    fn auth_id_is_retained_through_latest_accepted_timestamp() {
+        let replay = VmessReplay::new(1);
+        let auth_id = [1; 16];
+        let future_timestamp = 1120;
+        // First received at the earliest valid second.
+        assert!(super::super::validate_auth_id_time(future_timestamp, 1000).is_ok());
+        assert!(replay.accept_auth_id(auth_id, future_timestamp, 1000));
+        for now in [1000, 1121, 1240] {
+            assert!(super::super::validate_auth_id_time(future_timestamp, now).is_ok());
+            assert!(
+                !replay
+                    .clone()
+                    .accept_auth_id(auth_id, future_timestamp, now)
+            );
+            assert!(!replay.accept_auth_id([2; 16], now, now));
+        }
+        assert!(super::super::validate_auth_id_time(future_timestamp, 1241).is_err());
+        assert!(replay.accept_auth_id([2; 16], 1241, 1241));
+        assert!(!replay.accept_auth_id(auth_id, future_timestamp, 1240));
+    }
+
+    #[test]
+    fn saturation_does_not_evict_session_triples() {
+        let replay = VmessReplay::new(1);
+        let first = VmessSessionId {
+            user: [1; 16],
+            key: [2; 16],
+            nonce: [3; 16],
+        };
+        let next = VmessSessionId {
+            nonce: [4; 16],
+            ..first
+        };
+        assert!(replay.accept_session(first, 1000));
+        assert!(!replay.accept_session(next, 1180));
+        assert!(!replay.clone().accept_session(first, 1180));
+        assert!(replay.accept_session(next, 1181));
+    }
+
+    #[test]
+    fn full_auth_id_cache_keeps_active_entries_and_recovers() {
+        let replay = VmessReplay::new(2);
+        let a = [1; 16];
+        let b = [2; 16];
+        let c = [3; 16];
+        assert!(replay.accept_auth_id(a, 1000, 1000));
+        assert!(replay.accept_auth_id(b, 1100, 1100));
+        // Both entries are active; a new claim and a replay are both rejected.
+        assert!(!replay.accept_auth_id(c, 1120, 1120));
+        assert!(!replay.accept_auth_id(a, 1000, 1120));
+        // `a` expires at 1120 inclusive and frees one slot at 1121.
+        assert!(replay.accept_auth_id(c, 1121, 1121));
+        // `a` was dropped after expiry, so a stale sample cannot reopen it.
+        assert!(!replay.accept_auth_id(a, 1000, 1120));
+        // The still-active `b` has not been evicted.
+        assert!(!replay.accept_auth_id(b, 1100, 1220));
+        assert!(!replay.accept_auth_id([4; 16], 1220, 1220));
+        assert!(replay.accept_auth_id([4; 16], 1221, 1221));
+        assert!(!replay.accept_auth_id([4; 16], 1221, 1221));
+        assert!(!replay.accept_auth_id(c, 1121, 1241));
+        assert!(!replay.accept_auth_id([5; 16], 1241, 1241));
+        assert!(replay.accept_auth_id([5; 16], 1242, 1242));
     }
 }
 
@@ -316,8 +388,8 @@ impl VmessServerConfig {
     }
 
     /// Records an AuthID and returns `true` if it was new within the window.
-    pub(crate) fn accept_auth_id(&self, auth_id: [u8; 16], now: i64) -> bool {
-        self.replay.accept_auth_id(auth_id, now)
+    pub(crate) fn accept_auth_id(&self, auth_id: [u8; 16], timestamp: i64, now: i64) -> bool {
+        self.replay.accept_auth_id(auth_id, timestamp, now)
     }
 
     /// Records a `(user, key, iv)` session and returns `true` if it was new.

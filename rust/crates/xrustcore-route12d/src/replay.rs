@@ -7,6 +7,8 @@
 
 use std::collections::HashSet;
 
+pub(crate) const MAX_REPLAYS_PER_BUCKET: usize = 16_384;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ReplayError {
     #[error("{0}")]
@@ -29,6 +31,10 @@ pub enum ReplayError {
     Truncated,
     #[error("duplicate replay journal entry")]
     DuplicateEntry,
+    #[error("replay journal exceeds the bucket capacity")]
+    JournalTooLarge,
+    #[error("could not reserve replay tracking memory")]
+    Capacity,
     #[error("replay lock: deadline exceeded")]
     DeadlineExceeded,
     #[error("replay journal task failed")]
@@ -46,12 +52,13 @@ mod imp {
 
     use rustix::{fs::OFlags, process::geteuid};
 
-    use super::{HashSet, ReplayError};
+    use super::{HashSet, MAX_REPLAYS_PER_BUCKET, ReplayError};
 
     const MAGIC: &[u8; 8] = b"HrayR12\x01";
     const HEADER_SIZE: u64 = 16;
     const SLOTS: i64 = 3;
     const DIGEST_SIZE: usize = 32;
+    const MAX_FILE_SIZE: u64 = HEADER_SIZE + (MAX_REPLAYS_PER_BUCKET * DIGEST_SIZE) as u64;
 
     fn clean_absolute(path: &str) -> bool {
         if !path.starts_with('/') {
@@ -130,7 +137,7 @@ mod imp {
             .write(true)
             .create(true)
             .mode(0o600)
-            .custom_flags(OFlags::NOFOLLOW.bits() as i32);
+            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
         let f = options.open(&name)?;
         lock_journal(&f, deadline)?;
         let mut size = metadata_private(&f)?;
@@ -169,6 +176,9 @@ mod imp {
             f.write_all_at(&header, 0)?;
             size = HEADER_SIZE;
         }
+        if size > MAX_FILE_SIZE {
+            return Err(ReplayError::JournalTooLarge);
+        }
         let offset = HEADER_SIZE
             .checked_add(
                 (known.len() as u64)
@@ -179,24 +189,37 @@ mod imp {
         if size < offset || (size - offset) % DIGEST_SIZE as u64 != 0 {
             return Err(ReplayError::Truncated);
         }
+        if size == MAX_FILE_SIZE {
+            return Ok(false);
+        }
         let mut pos = offset;
         let mut buf = [0u8; 8192];
+        // A bad tail or failed read must not advance the cached file offset.
+        let tail_len = ((size - offset) / DIGEST_SIZE as u64) as usize;
+        let mut tail = HashSet::new();
+        tail.try_reserve(tail_len)
+            .map_err(|_| ReplayError::Capacity)?;
         while pos < size {
             let remaining = (size - pos) as usize;
             let chunk_len = remaining.min(buf.len());
             let chunk = &mut buf[..chunk_len];
             f.read_exact_at(chunk, pos)?;
             for digest in chunk.as_chunks::<DIGEST_SIZE>().0 {
-                if !known.insert(*digest) {
+                if known.contains(digest) || !tail.insert(*digest) {
                     return Err(ReplayError::DuplicateEntry);
                 }
                 pos += DIGEST_SIZE as u64;
             }
         }
-        if known.contains(&sum) {
+        known
+            .try_reserve(tail_len + 1)
+            .map_err(|_| ReplayError::Capacity)?;
+        if known.contains(&sum) || tail.contains(&sum) {
+            known.extend(tail);
             return Ok(false);
         }
         f.write_all_at(&sum, size)?;
+        known.extend(tail);
         Ok(true)
     }
 }
@@ -375,5 +398,174 @@ mod tests {
         ));
         holder.unlock().unwrap();
         assert!(claim_replay(&dir, 200, &mut fresh, [2u8; 32], Some(now)).unwrap());
+    }
+
+    #[test]
+    fn journal_capacity_and_rotation() {
+        let (_tmp, dir) = private_dir();
+        let file = dir.join("route12-v1-2");
+        let mut bytes = b"HrayR12\x01".to_vec();
+        bytes.extend_from_slice(&200u64.to_be_bytes());
+        for index in 0..MAX_REPLAYS_PER_BUCKET - 1 {
+            let mut digest = [0; 32];
+            digest[..8].copy_from_slice(&(index as u64).to_be_bytes());
+            bytes.extend_from_slice(&digest);
+        }
+        std::fs::write(&file, &bytes).unwrap();
+        set_mode(&file, 0o600);
+        let mut seen = HashSet::new();
+        assert!(claim_replay(&dir, 200, &mut seen, [1; 32], None).unwrap());
+        let full = std::fs::read(&file).unwrap();
+        assert_eq!(&full[..bytes.len()], bytes);
+        assert_eq!(full.len(), 16 + 32 * MAX_REPLAYS_PER_BUCKET);
+        assert!(!claim_replay(&dir, 200, &mut seen, [2; 32], None).unwrap());
+        let mut second = HashSet::new();
+        assert!(!claim_replay(&dir, 200, &mut second, [0; 32], None).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), full);
+
+        bytes = full;
+        bytes.extend_from_slice(&[0; 32]);
+        std::fs::write(&file, bytes).unwrap();
+        assert!(matches!(
+            claim_replay(&dir, 200, &mut second, [3; 32], None),
+            Err(ReplayError::JournalTooLarge)
+        ));
+        assert!(second.is_empty());
+        assert!(claim_replay(&dir, 203, &mut second, [3; 32], None).unwrap());
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), 48);
+    }
+
+    #[test]
+    fn journal_tail_sync_symlink_and_directory_errors() {
+        let (_tmp, dir) = private_dir();
+        let file = dir.join("route12-v1-2");
+        let a = [0x11; 32];
+        let b = [0x22; 32];
+        let c = [0x33; 32];
+        let mut bytes = b"HrayR12\x01".to_vec();
+        bytes.extend_from_slice(&200u64.to_be_bytes());
+        bytes.extend_from_slice(&a);
+        bytes.extend_from_slice(&b);
+        std::fs::write(&file, &bytes).unwrap();
+        set_mode(&file, 0o600);
+        // A restarted process with one cached entry reads the remaining tail,
+        // appends a new digest, and keeps the local index in sync.
+        let mut seen = HashSet::new();
+        seen.insert(a);
+        assert!(claim_replay(&dir, 200, &mut seen, c, None).unwrap());
+        assert_eq!(seen.len(), 2);
+        assert!(seen.contains(&a) && seen.contains(&b));
+        seen.insert(c);
+        assert_eq!(seen.len(), 3);
+        let full = std::fs::read(&file).unwrap();
+        assert_eq!(full.len(), 16 + 3 * 32);
+        // A fresh process sees the whole journal and recognizes duplicates.
+        let mut fresh = HashSet::new();
+        assert!(!claim_replay(&dir, 200, &mut fresh, c, None).unwrap());
+        assert_eq!(fresh.len(), 3);
+        assert!(fresh.contains(&c));
+        let d = [0x44; 32];
+        assert!(claim_replay(&dir, 200, &mut fresh, d, None).unwrap());
+        assert!(!fresh.contains(&d)); // Caller adds the accepted digest.
+        fresh.insert(d);
+        assert_eq!(std::fs::read(&file).unwrap().len(), 16 + 4 * 32);
+
+        // O_NOFOLLOW rejects a symlink journal instead of following it.
+        let link_target = dir.join("target");
+        std::fs::write(&link_target, &full).unwrap();
+        set_mode(&link_target, 0o600);
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&link_target, &file).unwrap();
+        let mut symlink_seen = HashSet::new();
+        assert!(matches!(
+            claim_replay(&dir, 200, &mut symlink_seen, [0x55; 32], None),
+            Err(ReplayError::Io(_))
+        ));
+        assert!(symlink_seen.is_empty());
+        // A directory in place of the journal is not a private regular file.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let mut dir_seen = HashSet::new();
+        assert!(matches!(
+            claim_replay(&dir, 200, &mut dir_seen, [0x66; 32], None),
+            Err(ReplayError::Io(_) | ReplayError::JournalPermissions)
+        ));
+    }
+
+    #[test]
+    fn arbitrary_journal_tails_never_panic_or_partially_advance_known() {
+        let (_tmp, dir) = private_dir();
+        let file = dir.join("route12-v1-2");
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for iteration in 0..512u32 {
+            let mut next = || {
+                state ^= state >> 12;
+                state ^= state << 25;
+                state ^= state >> 27;
+                state.wrapping_mul(0x2545_f491_4f6c_dd1d)
+            };
+            let mut bytes = if iteration % 17 == 0 {
+                // Random malformed header and tail.
+                let len = next() as usize % 200;
+                (0..len).map(|_| next() as u8).collect::<Vec<_>>()
+            } else {
+                let mut bytes = b"HrayR12\x01".to_vec();
+                let bucket = if iteration % 11 == 0 {
+                    let stale = 197 + (iteration as i64 % 3) * 3;
+                    stale.max(0)
+                } else {
+                    200
+                };
+                bytes.extend_from_slice(&(bucket as u64).to_be_bytes());
+                let tail = next() as usize % 1024;
+                for _ in 0..tail {
+                    bytes.push(next() as u8);
+                }
+                bytes
+            };
+            if iteration % 31 == 0 {
+                bytes.truncate(bytes.len().min(16));
+            }
+            std::fs::write(&file, &bytes).unwrap();
+            set_mode(&file, 0o600);
+            let mut known = HashSet::new();
+            let result = claim_replay(&dir, 200, &mut known, [0xab; 32], None);
+            match result {
+                Ok(accepted) => {
+                    assert!(known.len() <= MAX_REPLAYS_PER_BUCKET);
+                    assert!(accepted || known.contains(&[0xab; 32]) || bytes.len() == 16);
+                    let written = std::fs::read(&file).unwrap();
+                    assert!(written.len() <= 16 + MAX_REPLAYS_PER_BUCKET * 32);
+                    assert!(written.len() >= 16);
+                }
+                Err(_) => {
+                    assert!(known.is_empty(), "failed claim leaked cached entries");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn corrupt_tail_does_not_advance_the_cached_offset() {
+        let (_tmp, dir) = private_dir();
+        let file = dir.join("route12-v1-2");
+        let mut bytes = b"HrayR12\x01".to_vec();
+        bytes.extend_from_slice(&200u64.to_be_bytes());
+        bytes.extend_from_slice(&[1; 32]);
+        bytes.extend_from_slice(&[1; 32]);
+        std::fs::write(&file, &bytes).unwrap();
+        set_mode(&file, 0o600);
+        let mut seen = HashSet::new();
+        for _ in 0..2 {
+            assert!(matches!(
+                claim_replay(&dir, 200, &mut seen, [2; 32], None),
+                Err(ReplayError::DuplicateEntry)
+            ));
+            assert!(seen.is_empty());
+        }
+        bytes.truncate(48);
+        std::fs::write(&file, bytes).unwrap();
+        assert!(claim_replay(&dir, 200, &mut seen, [2; 32], None).unwrap());
+        assert!(seen.contains(&[1; 32]));
     }
 }

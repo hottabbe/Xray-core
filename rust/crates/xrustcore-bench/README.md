@@ -20,9 +20,9 @@ Dev-only crate. It contains no production code.
 ```sh
 cd rust
 CARGO_TARGET_DIR=/root/tmp/m10-bench-target CARGO_INCREMENTAL=0 \
-  cargo test --release --locked -p xrustcore-bench --test fuzz_property -- --nocapture
+  cargo test --release --locked -p xrustcore-bench --tests -- --nocapture
 CARGO_TARGET_DIR=/root/tmp/m10-bench-target CARGO_INCREMENTAL=0 cargo test \
-  -p xrustcore-bench --test stress -- --nocapture
+  -p xrustcore-bench --tests -- --nocapture
 ```
 
 `tests/fuzz_property.rs` exercises 19 deterministic fuzz targets plus one round-trip property test (VLESS, VMess,
@@ -30,13 +30,20 @@ Trojan, SOCKS/HTTP, Shadowsocks legacy/SS2022, mux/XUDP, Hysteria, DNS wire,
 geodata protobuf, config formats + Build, protobuf/TypedMessage, uTLS/Route12/
 Chimera front door, FinalMask/XDNS, TUN packet parsers, WireGuard wire/device,
 Vision padding/TLS filter, util/base64/UUID/ECH, VLESS Encryption config).
-Own xorshift PRNG + fixed seeds + bounded mutations; no external fuzz crates.
-Override iterations with `XRUSTCORE_FUZZ_ITERS=N` (defaults 1000–2500 per
-target).
+`tests/fuzz_property_extra.rs` adds 11 targets for Route12d hello/config/key
+helpers, TUN virtio/GSO/GRO/Engine frames, XHTTP downloadSettings/h2Params,
+VMess replay cache/auth helpers, CONNECT-IP capsules/IP/ICMP, MASQUE/WARP
+config and users, WireGuard config/prefixes/LPM, ECH/REALITY server keys/open,
+encrypted DNS endpoint parsing, FinalMask chains/XICMP/REALM, and XUDP
+GlobalID/payload round-trips. Own xorshift PRNG + fixed seeds + bounded
+mutations; no external fuzz crates. Override iterations with
+`XRUSTCORE_FUZZ_ITERS=N` (defaults 1000–2500 per target).
 
 `tests/stress.rs` runs loopback TCP (SOCKS5→freedom), a two-runtime
 SOCKS→VLESS→freedom chain, UDP dokodemo-door echo, repeated shutdown/rebind,
-and checks RSS/fd bounds after all tasks stop.
+plus TUN virtio GRO/multi-queue echo, Route12d shared-journal rotation/restart,
+XHTTP downloadSettings flow/rollback, WireGuard live peers/packets and MASQUE
+XMUX pool churn, and checks RSS/fd/thread bounds after all tasks stop.
 
 Because Chimera's H2/HPACK parser is private, an independent deterministic
 fuzz test lives in `xrustcore-transport/src/chimera/h2/fuzz_tests.rs` and runs
