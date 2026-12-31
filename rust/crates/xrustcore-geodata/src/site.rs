@@ -4,25 +4,29 @@ use regex::Regex;
 
 use crate::{Domain, MatcherError, domain::Type, normalize_ascii};
 
-/// Membership in a union of domain patterns, ignoring GeoSite attributes.
+#[derive(Clone, Debug)]
+struct SiteEntry {
+    kind: Type,
+    pattern: String,
+    attributes: Vec<String>,
+}
+
+/// Membership in a union of domain patterns. Attribute-filtered views are
+/// built with [`Self::filtered`] for `geosite:code@attr1@attr2` rules.
 #[derive(Debug)]
 pub struct GeoSiteMatcher {
     full: HashSet<String>,
     suffixes: HashSet<String>,
     substrings: Vec<String>,
     regexes: Vec<Regex>,
+    entries: Vec<SiteEntry>,
 }
 
 impl GeoSiteMatcher {
     /// Compile raw domain entries. Regex syntax is preserved and only the
     /// queried name is lowercased, as in the Go router.
     pub fn new(domains: impl IntoIterator<Item = Domain>) -> Result<Self, MatcherError> {
-        let mut matcher = Self {
-            full: HashSet::new(),
-            suffixes: HashSet::new(),
-            substrings: Vec::new(),
-            regexes: Vec::new(),
-        };
+        let mut entries = Vec::new();
         for (index, domain) in domains.into_iter().enumerate() {
             let kind = Type::try_from(domain.r#type).map_err(|_| MatcherError::DomainType {
                 index,
@@ -40,18 +44,61 @@ impl GeoSiteMatcher {
             if kind != Type::Regex {
                 pattern.make_ascii_lowercase();
             }
-            match kind {
+            entries.push(SiteEntry {
+                kind,
+                pattern,
+                attributes: domain
+                    .attribute
+                    .into_iter()
+                    .map(|attribute| attribute.key)
+                    .collect(),
+            });
+        }
+        Self::build(entries)
+    }
+
+    /// Build a matcher containing only domains that carry every
+    /// `@`-separated attribute in `attrs`, matching Go
+    /// `geodat_loader.newSiteDecoder` (attributes are ANDed).
+    pub fn filtered(&self, attrs: &str) -> Result<Self, MatcherError> {
+        if attrs.is_empty() {
+            return Self::build(self.entries.clone());
+        }
+        let wanted: Vec<&str> = attrs.split('@').collect();
+        let entries = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                wanted
+                    .iter()
+                    .all(|want| entry.attributes.iter().any(|attribute| attribute == want))
+            })
+            .cloned()
+            .collect();
+        Self::build(entries)
+    }
+
+    fn build(entries: Vec<SiteEntry>) -> Result<Self, MatcherError> {
+        let mut matcher = Self {
+            full: HashSet::new(),
+            suffixes: HashSet::new(),
+            substrings: Vec::new(),
+            regexes: Vec::new(),
+            entries,
+        };
+        for (index, entry) in matcher.entries.iter().enumerate() {
+            match entry.kind {
                 Type::Regex => {
-                    let regex = Regex::new(&pattern)
+                    let regex = Regex::new(&entry.pattern)
                         .map_err(|source| MatcherError::Regex { index, source })?;
                     matcher.regexes.push(regex);
                 }
-                Type::Substr => matcher.substrings.push(pattern),
+                Type::Substr => matcher.substrings.push(entry.pattern.clone()),
                 Type::Domain => {
-                    matcher.suffixes.insert(pattern);
+                    matcher.suffixes.insert(entry.pattern.clone());
                 }
                 Type::Full => {
-                    matcher.full.insert(pattern);
+                    matcher.full.insert(entry.pattern.clone());
                 }
             }
         }
@@ -94,4 +141,51 @@ fn is_domain(name: &str) -> bool {
     name.len() <= 253
         && name.bytes().all(is_name_byte)
         && name.split('.').all(|label| (1..=63).contains(&label.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::Attribute;
+
+    fn domain(value: &str, attrs: &[&str]) -> Domain {
+        Domain {
+            r#type: Type::Domain as i32,
+            value: value.into(),
+            attribute: attrs
+                .iter()
+                .map(|key| Attribute {
+                    key: (*key).into(),
+                    typed_value: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn attributes_are_anded_and_preserve_base_matcher() {
+        let base = GeoSiteMatcher::new(vec![
+            domain("attrs.example", &["ads", "cn"]),
+            domain("cn.example", &["cn"]),
+            domain("plain.example", &[]),
+        ])
+        .unwrap();
+        for name in ["attrs.example", "cn.example", "plain.example"] {
+            assert!(base.contains(name));
+        }
+
+        let ads_cn = base.filtered("ads@cn").unwrap();
+        assert!(ads_cn.contains("attrs.example"));
+        assert!(!ads_cn.contains("cn.example"));
+        assert!(!ads_cn.contains("plain.example"));
+
+        let cn = base.filtered("cn").unwrap();
+        assert!(cn.contains("cn.example"));
+        assert!(!cn.contains("plain.example"));
+
+        let none = base.filtered("missing").unwrap();
+        assert!(!none.contains("attrs.example"));
+        let empty = base.filtered("").unwrap();
+        assert!(empty.contains("plain.example"));
+    }
 }

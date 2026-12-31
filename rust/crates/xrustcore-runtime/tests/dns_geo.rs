@@ -305,14 +305,30 @@ fn assets() -> TempDir {
         }],
     }
     .encode_to_vec();
+    let attr = |key: &str| domain::Attribute {
+        key: key.into(),
+        typed_value: None,
+    };
     let site = GeoSiteList {
         entry: vec![GeoSite {
             code: "CATEGORY-ADS".into(),
-            domain: vec![Domain {
-                r#type: domain::Type::Domain.into(),
-                value: "ads.test".into(),
-                attribute: vec![],
-            }],
+            domain: vec![
+                Domain {
+                    r#type: domain::Type::Domain.into(),
+                    value: "ads.test".into(),
+                    attribute: vec![attr("ads")],
+                },
+                Domain {
+                    r#type: domain::Type::Domain.into(),
+                    value: "double.test".into(),
+                    attribute: vec![attr("ads"), attr("cn")],
+                },
+                Domain {
+                    r#type: domain::Type::Domain.into(),
+                    value: "cn.test".into(),
+                    attribute: vec![attr("cn")],
+                },
+            ],
         }],
     }
     .encode_to_vec();
@@ -353,11 +369,29 @@ async fn geoip_geosite_external_assets_and_inversion() {
             "ads.test",
             "allowed.test",
         ),
+        (
+            "domain",
+            "geosite:category-ads@ads",
+            "double.test",
+            "cn.test",
+        ),
+        (
+            "domain",
+            "geosite:category-ads@ads@cn",
+            "double.test",
+            "ads.test",
+        ),
     ] {
         let mut value = config();
         value["env"] = json!({"xray.location.asset":dir.path()});
         value["geodata"] = json!({});
-        value["dns"] = json!({"hosts":{"allowed.test":"127.0.0.1","domain:ads.test":"127.0.0.1"}});
+        value["dns"] = json!({"hosts":{
+            "allowed.test":"127.0.0.1",
+            "ads.test":"127.0.0.1",
+            "cn.test":"127.0.0.1",
+            "double.test":"127.0.0.1",
+            "domain:ads.test":"127.0.0.1"
+        }});
         if rule == "geoip:!cn" {
             value["outbounds"][0]["settings"]["redirect"] = json!("127.0.0.1:0");
         }

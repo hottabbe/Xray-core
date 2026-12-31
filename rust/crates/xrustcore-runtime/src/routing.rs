@@ -446,7 +446,12 @@ fn domain(rule: DomainRule, geo: &mut GeoAssets<'_>) -> SettingsResult<String> {
     match rule.value.ok_or("missing domain rule value")? {
         domain_rule::Value::Geosite(rule) => {
             geo.site(&rule)?;
-            Ok(format!("ext:{}:{}", site_file(&rule), rule.code))
+            let code = if rule.attrs.is_empty() {
+                rule.code.clone()
+            } else {
+                format!("{}@{}", rule.code, rule.attrs)
+            };
+            Ok(format!("ext:{}:{}", site_file(&rule), code))
         }
         domain_rule::Value::Custom(domain) => {
             let prefix = match Type::try_from(domain.r#type)? {

@@ -39,9 +39,6 @@ impl<'a> GeoAssets<'a> {
         &mut self,
         rule: &GeoSiteRule,
     ) -> SettingsResult<(Arc<GeoSiteMatcher>, bool)> {
-        if !rule.attrs.is_empty() {
-            return Err("unsupported GeoSite attribute filter".into());
-        }
         let file = site_file(rule);
         let code = rule.code.trim_start_matches('!');
         let reversed = (rule.code.len() - code.len()) % 2 == 1;
@@ -53,6 +50,14 @@ impl<'a> GeoAssets<'a> {
             .data
             .shared_geosite_in(file, code)
             .ok_or_else(|| format!("{path:?}: unknown GeoSite code {code:?}"))?;
+        let matcher =
+            if rule.attrs.is_empty() {
+                matcher
+            } else {
+                Arc::new(matcher.filtered(&rule.attrs).map_err(|error| {
+                    format!("{path:?}: invalid GeoSite entry {code:?}: {error}")
+                })?)
+            };
         Ok((matcher, reversed))
     }
 }

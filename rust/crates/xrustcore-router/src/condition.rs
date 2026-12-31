@@ -348,7 +348,13 @@ impl Domains {
             let (rule, invert) = inversion(&value);
             if let Some((file, code)) = geo_reference(rule, "geosite:") {
                 let (code, code_invert) = inversion(code);
-                if code.is_empty() || code.contains([':', '@']) {
+                let (code, attrs) = code.split_once('@').unwrap_or((code, ""));
+                if code.is_empty()
+                    || code.contains([':', '@'])
+                    || attrs.starts_with('@')
+                    || attrs.ends_with('@')
+                    || attrs.contains("@@")
+                {
                     return Err(invalid("domain", &value));
                 }
                 let matcher = geo
@@ -357,6 +363,17 @@ impl Domains {
                         None => geo.shared_geosite(code),
                     })
                     .ok_or_else(|| unknown_geo("domain", "GeoSite", rule))?;
+                let matcher =
+                    if attrs.is_empty() {
+                        matcher
+                    } else {
+                        Arc::new(matcher.filtered(attrs).map_err(|source| {
+                            ConditionError::Matcher {
+                                field: "domain",
+                                source,
+                            }
+                        })?)
+                    };
                 sites.push((matcher, invert ^ code_invert));
                 continue;
             }
