@@ -85,7 +85,7 @@ pub(crate) fn validate_transport(memory: &MemoryStreamConfig) -> Result<(), Tran
     {
         return Err(UnsupportedSecurity(memory.security_type));
     }
-    if memory.network != Network::Tcp || memory.quic_params.is_some() {
+    if memory.network != Network::Tcp {
         return Err(InvalidConfig("REALITY requires a TCP stream"));
     }
     if memory.tls.require_client_certificate || memory.tls.verification != PeerVerification::Xray {

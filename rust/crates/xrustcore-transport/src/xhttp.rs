@@ -331,11 +331,6 @@ impl Settings {
         } else {
             Default::default()
         };
-        if !browser && !h3 && memory.quic_params.is_some() {
-            return Err(UnsupportedSetting(
-                "XHTTP quicParams require TLS with ALPN [\"h3\"]",
-            ));
-        }
         let mode = match c.mode.as_str() {
             "" | "auto" => Mode::Auto,
             "stream-one" => Mode::One,
@@ -359,9 +354,7 @@ impl Settings {
             Method::from_bytes(c.uplink_http_method.to_ascii_uppercase().as_bytes())
                 .map_err(|_| InvalidConfig("invalid XHTTP uplinkHTTPMethod"))?
         };
-        if (method == Method::GET && mode != Mode::Packet)
-            || matches!(method, Method::HEAD | Method::CONNECT)
-        {
+        if method == Method::GET && mode != Mode::Packet {
             return Err(InvalidConfig("incompatible XHTTP uplinkHTTPMethod"));
         }
         let session = Location::parse(&c.session_id_placement, c.session_id_key, "session")?;

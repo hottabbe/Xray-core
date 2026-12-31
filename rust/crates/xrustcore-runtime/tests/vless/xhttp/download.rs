@@ -378,7 +378,8 @@ async fn http3_separate_xmux_and_quic_params() {
 fn invalid_nested_endpoint_security_and_typed_payload_fail_at_load() {
     let mut tunnel = outbound("127.0.0.1:12345".parse().unwrap());
     tunnel["streamSettings"] = stream_json("auto");
-    let down = json!({"network":"xhttp","address":"localhost","port":443});
+    let down = json!({"network":"xhttp","address":"localhost","port":443,
+        "finalmask":{"quicParams":{"congestion":"reno"}}});
     for (key, value, reason) in [
         ("network", json!("ws"), "network xhttp"),
         ("network", json!("httpupgrade"), "network xhttp"),
@@ -393,11 +394,6 @@ fn invalid_nested_endpoint_security_and_typed_payload_fail_at_load() {
             "xhttpSettings",
             json!({"xmux":{"hKeepAlivePeriod":2147483648_i64}}),
             "hKeepAlivePeriod",
-        ),
-        (
-            "finalmask",
-            json!({"quicParams":{"congestion":"reno"}}),
-            "quicParams",
         ),
     ] {
         let mut bad = down.clone();

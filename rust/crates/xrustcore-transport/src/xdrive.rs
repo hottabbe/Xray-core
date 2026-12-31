@@ -150,7 +150,6 @@ impl Backend {
                 if memory.security_type != SecurityType::None
                     || !memory.finalmask.tcp.is_empty()
                     || !memory.finalmask.udp.is_empty()
-                    || memory.quic_params.is_some()
                 {
                     return Err(UnsupportedSetting(
                         "security or socket masks on XDrive local",

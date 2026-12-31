@@ -659,17 +659,8 @@ fn rejects_invalid_settings_and_proto_before_bind() {
             json!({"address":"localhost"}),
             "server endpoint port",
         ),
-        (
-            "socks",
-            json!({"address":"localhost","port":1080,"server":{}}),
-            "unknown proxy outbound setting",
-        ),
         ("http", json!({"servers":null}), "settings.servers"),
-        (
-            "socks",
-            json!({"address":"localhost","port":1080,"pass":"secret"}),
-            "pass requires a user",
-        ),
+        ("socks", json!({"servers":null}), "settings.servers"),
         (
             "socks",
             json!({"address":"localhost","port":1080,"user":"u","pass":"a".repeat(256)}),

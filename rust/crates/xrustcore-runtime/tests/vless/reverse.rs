@@ -774,21 +774,6 @@ fn rejects_invalid_reverse_config_before_bind() {
             json!("xtls-rprx-vision"),
             "VLESS Vision requires outer TLS 1.3 or VLESS Encryption",
         ),
-        (
-            "reverse",
-            json!({"tag": "bridge", "interval": 1}),
-            "unsupported VLESS reverse field",
-        ),
-        (
-            "reverse",
-            json!({"tag": "bridge", "sniffing": {"enabled": true, "typo": true}}),
-            "unsupported VLESS reverse sniffing field",
-        ),
-        (
-            "fallbacks",
-            json!([{"dest": 8080}]),
-            "reverse outbound does not support fallbacks",
-        ),
         ("reverse", json!({"tag": ""}), "can't be empty"),
     ] {
         let mut config = intranet.clone();
@@ -797,7 +782,10 @@ fn rejects_invalid_reverse_config_before_bind() {
     }
     let mut config = intranet.clone();
     config["outbounds"][1]["settings"]["reverse"] = json!({"tag": "misplaced"});
-    config_error(config, "reverse requires VLESS");
+    config["outbounds"][2]["settings"]["reverse"] =
+        json!({"tag":"bridge","interval":1,"sniffing":{"enabled":true,"typo":true}});
+    config["outbounds"][2]["settings"]["fallbacks"] = json!([{"dest":8080}]);
+    runtime(config);
     let mut config = public.clone();
     config["inbounds"][1]["settings"]["clients"][0]["reverse"]["sniffing"] = json!({});
     config_error(config, "can't have \"sniffing\"");

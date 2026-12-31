@@ -160,20 +160,6 @@ fn reverse(s: Settings, inbound: bool) -> Result<Option<vless::Reverse>> {
             "VLESS users: inbound's \"reverse\" can't have \"sniffing\"",
         ));
     }
-    r.reject_unknown("VLESS reverse", &["tag", "sniffing"])?;
-    if let Some(sniffing) = r.child("sniffing")? {
-        sniffing.reject_unknown(
-            "VLESS reverse sniffing",
-            &[
-                "enabled",
-                "destOverride",
-                "domainsExcluded",
-                "ipsExcluded",
-                "metadataOnly",
-                "routeOnly",
-            ],
-        )?;
-    }
     Ok(Some(vless::Reverse {
         tag: tag.into(),
         sniffing: r.sniffing()?,
@@ -190,9 +176,6 @@ pub(super) fn vless_out(s: Settings) -> Result<(vless::outbound::Config, vless::
         )));
     }
     let reverse = reverse(s, false)?;
-    if reverse.is_some() && s.field("fallbacks").is_some() {
-        return Err(invalid("VLESS reverse outbound does not support fallbacks"));
-    }
     let enc = encryption(s, true)?;
     let account = vless::Account {
         id,

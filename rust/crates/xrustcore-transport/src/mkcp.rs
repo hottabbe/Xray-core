@@ -78,12 +78,9 @@ impl MemoryStreamConfig {
 
 impl Settings {
     fn parse(config: &MemoryStreamConfig) -> Result<(Self, UdpChain), TransportError> {
-        use TransportError::{InvalidConfig, UnsupportedSetting};
+        use TransportError::InvalidConfig;
         raw::validate_security(config)?;
         config.finalmask.tcp_chain()?;
-        if config.quic_params.is_some() {
-            return Err(UnsupportedSetting("mKCP quicParams"));
-        }
         // Go calls kcp.NewConfig only if there is no selected TransportConfig.
         // Explicit zero capacities are valid (the minimum window is 8).
         let c: Config = match &config.transport_settings {

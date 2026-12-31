@@ -393,5 +393,5 @@ fn malformed_protobuf_or_tls_only_policy_never_changes_the_security_layer() {
     stream.tls.require_client_certificate = false;
     stream.protocol_name = "xhttp".into();
     stream.quic_params = Some(Default::default());
-    assert!(stream.validate_xhttp_settings().is_err());
+    stream.validate_xhttp_settings().unwrap();
 }

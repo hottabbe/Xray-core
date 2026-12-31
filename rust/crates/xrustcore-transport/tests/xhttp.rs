@@ -937,12 +937,15 @@ async fn malformed_and_unsupported_settings_fail_before_opening_sockets() {
             Err(TransportError::TypedMessage(_))
         ));
     }
-    let mut quic = memory(Config::default());
-    quic.quic_params = Some(Default::default());
-    assert!(matches!(
-        quic.validate_xhttp_settings(),
-        Err(TransportError::UnsupportedSetting(s)) if s.contains("XHTTP quicParams")
-    ));
+    for method in ["HEAD", "CONNECT", "GET"] {
+        let mut tcp = memory(Config {
+            mode: "stream-up".into(),
+            uplink_http_method: method.into(),
+            ..Default::default()
+        });
+        tcp.quic_params = Some(Default::default());
+        assert_eq!(tcp.validate_xhttp_settings().is_ok(), method != "GET");
+    }
     let (mut server, client) = pair(Config::default(), "h3");
     server.security_settings = client.security_settings.clone();
     assert!(matches!(
