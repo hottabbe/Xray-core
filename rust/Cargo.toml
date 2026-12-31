@@ -25,6 +25,7 @@ members = [
     "crates/xrustcore-tun",
     "crates/xrustcore-route12d",
     "crates/xrustcore-bench",
+    "crates/xrustcore-libxray",
 ]
 
 [workspace.package]
@@ -42,6 +43,7 @@ xrustcore-config = { path = "crates/xrustcore-config" }
 xrustcore-core = { path = "crates/xrustcore-core" }
 xrustcore-dns = { path = "crates/xrustcore-dns" }
 xrustcore-geodata = { path = "crates/xrustcore-geodata" }
+xrustcore-libxray = { path = "crates/xrustcore-libxray" }
 xrustcore-mux = { path = "crates/xrustcore-mux" }
 xrustcore-net = { path = "crates/xrustcore-net" }
 xrustcore-proto = { path = "crates/xrustcore-proto" }
@@ -72,6 +74,7 @@ crc32fast = "1"
 crypto-primes = "0.7"
 data-encoding = "2"
 hkdf = { version = "0.13", default-features = false }
+hmac = "0.13"
 bytes = "1"
 clap = "4"
 fastrand = "2"
