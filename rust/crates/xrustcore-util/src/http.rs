@@ -107,16 +107,9 @@ impl HttpClient {
         builder
             .timer(TokioTimer::new())
             .pool_timer(TokioTimer::new())
+            .pool_idle_timeout((!connector.is_unix()).then_some(Duration::from_secs(90)))
+            .pool_max_idle_per_host(2)
             .http1_title_case_headers(true);
-        if connector.is_unix() {
-            builder
-                .pool_idle_timeout(None)
-                .pool_max_idle_per_host(usize::MAX);
-        } else {
-            builder
-                .pool_idle_timeout(Duration::from_secs(90))
-                .pool_max_idle_per_host(2);
-        }
         let client = builder.build(connector.clone());
         let single_use = builder.pool_max_idle_per_host(0).build(connector);
         Self {
@@ -225,9 +218,9 @@ impl HttpClient {
                     headers.remove(name);
                 }
             }
-            if !headers.contains_key(header::REFERER)
-                && !(url.scheme() == "https" && next.scheme() == "http")
-            {
+            let downgrade = url.scheme() == "https" && next.scheme() == "http";
+            let referer = headers.get(header::REFERER);
+            if !downgrade && referer.is_none_or(HeaderValue::is_empty) {
                 headers.insert(
                     header::REFERER,
                     HeaderValue::from_str(without_credentials(&url).as_str())
@@ -336,6 +329,7 @@ impl HttpClient {
         {
             headers.remove(header::USER_AGENT);
         } else {
+            // The pooled client selects the protocol after headers are built.
             headers
                 .entry(header::USER_AGENT)
                 .or_insert(HeaderValue::from_static("Go-http-client/1.1"));

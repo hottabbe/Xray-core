@@ -897,7 +897,10 @@ pub(crate) fn script_input(context: &RouteContext<'_>) -> ScriptInput {
     let non_empty = |ips: Vec<IpAddr>| (!ips.is_empty()).then_some(ips);
     let source_ips = non_empty(context.source_ips().collect());
     let local_ips = non_empty(context.local_ips().collect());
-    let target_ips = non_empty(context.target_ips().collect());
+    let target_ips = context
+        .resolved_target_ips
+        .map(<[IpAddr]>::to_vec)
+        .or_else(|| non_empty(context.target_ips().collect()));
     let network = match context.network() {
         Some(xrustcore_net::Network::Tcp) => 2,
         Some(xrustcore_net::Network::Udp) => 3,

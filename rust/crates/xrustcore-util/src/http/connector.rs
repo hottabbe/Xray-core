@@ -51,6 +51,8 @@ impl Connector {
         tcp.set_connect_timeout(Some(Duration::from_secs(30)));
         tcp.set_happy_eyeballs_timeout(Some(Duration::from_millis(300)));
         tcp.set_keepalive(Some(Duration::from_secs(30)));
+        tcp.set_keepalive_interval(Some(Duration::from_secs(15)));
+        tcp.set_keepalive_retries(Some(9));
         tcp.set_nodelay(true);
         Self {
             tcp,
