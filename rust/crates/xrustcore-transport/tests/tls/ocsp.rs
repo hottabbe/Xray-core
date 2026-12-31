@@ -536,6 +536,99 @@ async fn ocsp_stapling_respects_one_time_loading_and_disabled_stapling() {
 }
 
 #[tokio::test]
+#[ignore = "requires XRUSTCORE_GO_XRAY=/path/to/xray"]
+async fn go_ocsp_request_matches_on_the_wire() {
+    use rustls_pki_types::{PrivatePkcs8KeyDer, pem::PemObject};
+    use std::process::Stdio;
+    use tokio::process::Command;
+
+    let fake = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = fake.local_addr().unwrap();
+    let (identity, root, ca) = ocsp_identity(
+        &format!("http://u:p%40ss@{addr}/ocsp"),
+        Some(&format!("http://{addr}/issuer")),
+        false,
+    );
+    const RESPONSE: &[u8] = &[0x30, 3, 10, 1, 3];
+    let requests = spawn_http(
+        fake,
+        Arc::new(move |r| match r.path.as_str() {
+            "/issuer" => (200, ca.clone()),
+            "/ocsp" => (307, vec![]),
+            "/redirected" => (200, RESPONSE.to_vec()),
+            _ => (404, vec![]),
+        }),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("cert");
+    let key = dir.path().join("key");
+    fs::write(&cert, &identity.certificate).unwrap();
+    let der = PrivatePkcs8KeyDer::from(identity.key);
+    let pem = format!(
+        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+        data_encoding::BASE64.encode(der.secret_pkcs8_der())
+    );
+    assert!(PrivatePkcs8KeyDer::from_pem_slice(pem.as_bytes()).is_ok());
+    fs::write(&key, pem).unwrap();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let config = serde_json::json!({
+        "inbounds":[{"listen":"127.0.0.1","port":port,"protocol":"socks",
+            "streamSettings":{"security":"tls","tlsSettings":{"certificates":[{
+                "certificateFile":cert, "keyFile":key, "ocspStapling":60
+            }]}}
+        }],
+        "outbounds":[{"protocol":"blackhole"}]
+    });
+    let mut go = Command::new(std::env::var_os("XRUSTCORE_GO_XRAY").unwrap())
+        .args(["run", "-c", "stdin:"])
+        .stdin(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    go.stdin
+        .take()
+        .unwrap()
+        .write_all(config.to_string().as_bytes())
+        .await
+        .unwrap();
+    timeout(LIMIT, async {
+        while requests.lock().unwrap().len() < 3 {
+            assert!(go.try_wait().unwrap().is_none());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    go.kill().await.unwrap();
+    let mut listener = listen(&server(Certificate {
+        certificate_path: cert.to_string_lossy().into_owned(),
+        key_path: key.to_string_lossy().into_owned(),
+        ocsp_stapling: 60,
+        ..Default::default()
+    }))
+    .await;
+    wait_for_staple(&mut *listener, &root, RESPONSE).await;
+    let recorded = requests.lock().unwrap();
+    assert_eq!(recorded.len(), 6);
+    for (go, rust) in recorded[..3].iter().zip(&recorded[3..]) {
+        assert_eq!(go.method, rust.method);
+        assert_eq!(go.path, rust.path);
+        assert_eq!(go.body, rust.body);
+        for header in [
+            "Authorization: Basic dTpwQHNz",
+            "Content-Type: application/ocsp-request",
+        ] {
+            assert_eq!(go.headers.contains(header), rust.headers.contains(header));
+        }
+    }
+}
+
+#[tokio::test]
 async fn ocsp_fetch_failure_keeps_listener_running_without_staple() {
     let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let closed_addr = closed.local_addr().unwrap();

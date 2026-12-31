@@ -280,7 +280,8 @@ async fn go_client_hrr_mtls() {
 
     timeout(Duration::from_secs(120), async {
         let provider = ring_provider();
-        let certs = mtls_material(&provider);
+        let mut certs = mtls_material(&provider);
+        certs.server.ocsp = Some(vec![0x30, 3, 10, 1, 3]);
         let material = material(1);
         let keys = with_unknown_version(&material);
         let mut roots = RootCertStore::empty();

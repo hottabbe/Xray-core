@@ -44,6 +44,9 @@ func main() {
 	if !conn.ConnectionState().ECHAccepted {
 		panic("ECH not accepted")
 	}
+	if hex.EncodeToString(conn.ConnectionState().OCSPResponse) != "30030a0103" {
+		panic("missing or incorrect leaf OCSP staple")
+	}
 	must(fmt.Fprint(conn, "ping"))
 	var pong [4]byte
 	must(io.ReadFull(conn, pong[:]))
