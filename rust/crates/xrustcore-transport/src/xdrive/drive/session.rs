@@ -3,7 +3,7 @@
 //! of the last mutation of that particular slot.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     io,
     sync::{
         Arc, Mutex,
@@ -23,15 +23,20 @@ use tokio::{
 
 use super::{
     Binding, DriveStorage, Result, Ring, Table, TransportError, invalid_data,
+    media::{CHUNK, MAX_FRAME as MAX_MEDIA},
+    service::{RESCUE, Rescue},
     slots::{BLOCK, Body, Credit, Frame, INLINE},
 };
 use crate::xdrive::{Params, stream::Command};
 
 const STALL: Duration = Duration::from_secs(60);
 const MAX_UPLOAD: usize = 6 * (1 << 20) / 5 - 5 * 8;
-const MAX_MEDIA: usize = 4 << 20;
 const MAX_HELD: usize = 4;
-const RESCUE: Duration = Duration::from_secs(5);
+
+enum ReadChunk {
+    Data(Bytes),
+    Done(Result<bool>),
+}
 
 struct Lane {
     prefix: String,
@@ -413,20 +418,19 @@ impl Session {
         self.local_credit.lock().unwrap().seq + 1
     }
 
-    async fn rescue_when(&self, seq: i64, eligible: impl Fn() -> bool) {
-        let mut due = Instant::now() + RESCUE;
-        loop {
-            sleep_until(due).await;
-            if self.head() == seq && eligible() && !self.store.api.cooling().await {
-                return;
-            }
-            due += RESCUE;
-        }
+    fn rescue(&self, eligible: impl Fn() -> bool + Sync) -> impl Fn() -> bool + Sync {
+        move || eligible() && !self.store.api.cooling()
     }
 
-    pub(super) async fn rescue_media(&self, seq: i64) {
-        self.rescue_when(seq, || self.verified.load(Relaxed) > seq)
-            .await;
+    pub(super) fn media_eligible(&self, seq: i64) -> impl Fn() -> bool + Sync {
+        self.rescue(move || self.head() == seq && self.verified.load(Relaxed) > seq)
+    }
+
+    pub(super) fn watchdog<'a>(&'a self, eligible: &'a (dyn Fn() -> bool + Sync)) -> Rescue<'a> {
+        Rescue {
+            eligible,
+            changed: &self.progress,
+        }
     }
 
     async fn hole_timeout(&self, seq: i64, hint: &AtomicI64, gap: &mut Option<Instant>) {
@@ -473,10 +477,9 @@ impl Session {
             }
         }
         *self.active.lock().unwrap() = Instant::now();
-        if matches!(frame.body, Body::Inline(_)) {
-            self.verified.fetch_max(frame.seq, Relaxed);
-        }
-        if self.frontier.fetch_max(frame.seq, Relaxed) < frame.seq {
+        let verified = matches!(frame.body, Body::Inline(_))
+            && self.verified.fetch_max(frame.seq, Relaxed) < frame.seq;
+        if self.frontier.fetch_max(frame.seq, Relaxed) < frame.seq || verified {
             self.progress.notify_waiters();
         }
     }
@@ -503,7 +506,7 @@ impl Session {
                 && frontier < head
                 && now >= idle_probe
                 && lane.depth() > 1
-                && !self.store.api.cooling().await
+                && !self.store.api.cooling()
             {
                 idle_probe = now + STALL / 12;
                 let target = seq + probe_offset % (lane.depth() - 1);
@@ -514,7 +517,7 @@ impl Session {
                 && frontier < 0
                 && now >= initial_probe
                 && lane.depth() > 1
-                && !self.store.api.cooling().await
+                && !self.store.api.cooling()
             {
                 initial_probe = now + initial_interval;
                 let target = seq + probe_offset % (lane.depth() - 1).min(4);
@@ -534,15 +537,23 @@ impl Session {
                     if rescued || target != seq {
                         return self.store.read_slot(&binding, seq == head).await;
                     }
-                    tokio::select! {
-                        biased;
-                        result = self.store.read_slot(&binding, seq == head) => result,
-                        () = self.rescue_when(seq, || hint.load(Relaxed) == seq) => {
+                    let eligible = self.rescue(|| self.head() == seq && hint.load(Relaxed) == seq);
+                    match self
+                        .store
+                        .lookup_slot(
+                            &binding,
+                            seq == head,
+                            Some(self.watchdog(&eligible)),
+                            super::service::ATTEMPTS,
+                        )
+                        .await
+                    {
+                        Err(TransportError::TimedOut(d)) if d == RESCUE => {
                             rescued = true;
                             // Keep the retry on the other metadata lane.
-                            timeout(RESCUE, self.store.read_slot(&binding, seq != head))
-                                .await.unwrap_or(Err(TransportError::TimedOut(RESCUE)))
+                            self.store.lookup_slot(&binding, seq != head, None, 1).await
                         }
+                        result => result,
                     }
                 };
                 let result = tokio::select! {
@@ -622,24 +633,48 @@ impl Session {
         }
     }
 
-    async fn fetch(&self, seq: i64, p: Params, wake: &Notify) -> Result<Bytes> {
+    async fn fetch(
+        &self,
+        seq: i64,
+        p: Params,
+        wake: &Notify,
+        chunks: &mpsc::Sender<ReadChunk>,
+        drained: &Notify,
+    ) -> Result<usize> {
+        let emit = |data| async move {
+            // Prefetch may fill a frame, but an active head should follow
+            // consumer demand. Don't run the network watchdog while parked.
+            while self.head() == seq && chunks.capacity() < chunks.max_capacity() {
+                drained.notified().await;
+            }
+            chunks
+                .send(ReadChunk::Data(data))
+                .await
+                .map_err(|_| TransportError::Cancelled)
+        };
         let frame = self.next(seq, p, wake).await?;
         match frame.body {
-            Body::End => Ok(Bytes::new()),
+            Body::End => Ok(0),
             Body::Error => Err(io::Error::new(
                 io::ErrorKind::ConnectionReset,
                 "Drive peer write failed",
             )
             .into()),
-            Body::Inline(data) => Ok(data.into()),
+            Body::Inline(data) => {
+                let size = data.len();
+                emit(data.into()).await?;
+                Ok(size)
+            }
             Body::Stream(n) => {
                 let slot = self.incoming.slot(seq, self.parent.as_deref());
-                let data = self
-                    .store
-                    .frame_media(slot.id, &frame, n, Some(self))
+                let eligible = self.media_eligible(seq);
+                self.store
+                    .stream_media(slot.id, seq, n, Some(self.watchdog(&eligible)), emit)
                     .await?;
-                self.verified.fetch_max(seq, Relaxed);
-                Ok(data)
+                if self.verified.fetch_max(seq, Relaxed) < seq {
+                    self.progress.notify_waiters();
+                }
+                Ok(n)
             }
         }
     }
@@ -649,54 +684,84 @@ impl Session {
         // frames together so a stalled head cannot grow the reorder buffer.
         let depth = self.incoming.table.slots.len();
         let width = depth.min(self.store.media_connections.clamp(2, 8)) as i64;
+        let rate = Mutex::new(DeliveryRate::default());
         let mut downloads = FuturesUnordered::new();
-        let mut ready = BTreeMap::new();
-        let mut head = 0i64;
+        let mut ordered = VecDeque::new();
         let mut next = 0i64;
-        let mut rate = DeliveryRate::default();
         if !self.first.is_empty() {
-            ready.insert(0, Ok(self.first.clone()));
             self.frontier.store(0, Relaxed);
             self.demand.store(0, Relaxed);
-            rate.observe(self.first.len());
+            rate.lock().unwrap().observe(self.first.len());
+            let _ = tx.send(self.first.clone()).await;
+            self.advance_read(&rate)?;
             next = 1;
         }
         loop {
-            while next - head < width {
+            while ordered.len() < width as usize {
                 let seq = next;
-                downloads.push(async move { (seq, self.fetch(seq, p, wake).await) });
+                // A successor must have space to finish even while the head
+                // stalls. The window bounds the aggregate byte cost.
+                let (send, receive) = mpsc::channel(MAX_MEDIA / CHUNK + 3);
+                let drained = Arc::new(Notify::new());
+                ordered.push_back((receive, drained.clone()));
+                let rate = &rate;
+                downloads.push(async move {
+                    let result = self.fetch(seq, p, wake, &send, &drained).await.map(|size| {
+                        if size != 0 {
+                            rate.lock().unwrap().observe(size);
+                            if self.local_credit.lock().unwrap().confirm(seq, depth) {
+                                self.ack.notify_one();
+                            }
+                        }
+                        size == 0
+                    });
+                    let _ = send.send(ReadChunk::Done(result)).await;
+                });
                 next = next
                     .checked_add(1)
                     .ok_or_else(|| invalid_data("Drive sequence overflow"))?;
             }
-            if let Some(data) = ready.remove(&head) {
-                let data = data?;
-                let end = data.is_empty();
-                // After local drop keep verifying and issuing credit until END.
-                let _ = tx.send(data).await;
-                if end {
-                    return Ok(());
-                }
-                let mut credit = self.local_credit.lock().unwrap();
-                credit
-                    .advance()
-                    .ok_or_else(|| invalid_data("Drive sequence overflow"))?;
-                credit.rate = rate.observe(0);
-                head += 1;
-                self.ack.notify_one();
-                self.progress.notify_waiters();
-            } else if let Some((seq, data)) = downloads.next().await {
-                if let Ok(data) = &data
-                    && !data.is_empty()
-                {
-                    rate.observe(data.len());
-                    if self.local_credit.lock().unwrap().confirm(seq, depth) {
-                        self.ack.notify_one();
+            let (mut chunks, drained) = ordered.pop_front().unwrap();
+            let deliver = async {
+                while let Some(chunk) = chunks.recv().await {
+                    match chunk {
+                        ReadChunk::Data(bytes) => {
+                            drained.notify_one();
+                            // During graceful drop keep issuing credit until END.
+                            let _ = tx.send(bytes).await;
+                        }
+                        ReadChunk::Done(result) => return result,
                     }
                 }
-                ready.insert(seq, data);
+                Err(TransportError::Cancelled)
+            };
+            let end = tokio::select! {
+                result = deliver => result?,
+                // Keep downloading successors while the current head is
+                // being forwarded. A completed producer closes its queue.
+                _ = async {
+                    while downloads.next().await.is_some() {}
+                    std::future::pending::<()>().await;
+                } => unreachable!(),
+            };
+            if end {
+                let _ = tx.send(Bytes::new()).await;
+                return Ok(());
             }
+            self.advance_read(&rate)?;
         }
+    }
+
+    fn advance_read(&self, rate: &Mutex<DeliveryRate>) -> Result<()> {
+        let current_rate = rate.lock().unwrap().observe(0);
+        let mut credit = self.local_credit.lock().unwrap();
+        credit
+            .advance()
+            .ok_or_else(|| invalid_data("Drive sequence overflow"))?;
+        credit.rate = current_rate;
+        self.ack.notify_one();
+        self.progress.notify_waiters();
+        Ok(())
     }
 
     async fn watermarks(&self) -> Result<()> {
@@ -790,7 +855,7 @@ impl<'a> Writer<'a> {
 
     async fn refresh_rate(&mut self) {
         let rate = self.session.peer_credit.lock().unwrap().rate;
-        if self.rate != rate && !self.session.store.api.cooling().await {
+        if self.rate != rate && !self.session.store.api.cooling() {
             self.rate = rate;
         }
     }
@@ -1225,5 +1290,78 @@ mod tests {
         .unwrap();
         assert_eq!(result, data);
         assert_eq!(GETS.load(Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn session_delivers_before_eof_and_owner_cancellation_stops_get() {
+        use futures_util::stream;
+        use http_body_util::{BodyExt, StreamBody};
+        use tokio::io::AsyncReadExt;
+        use xrustcore_session::CancellationToken;
+
+        struct OnDrop(Arc<Notify>);
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+
+        timeout(Duration::from_secs(8), async {
+            let cfg = config();
+            let p = Params::new(&cfg);
+            let (store, state) = setup_with_delay(cfg, |_| Duration::ZERO).await;
+            let session = store.announce("test", "sessions/test", 2).await.unwrap();
+            let binding = session.incoming.slot(0, None);
+            let data = vec![b'X'; BLOCK];
+            let frame = Frame {
+                seq: 0,
+                body: Body::Stream(data.len()),
+                ack: Credit::default(),
+                request_watermark: false,
+            };
+            store
+                .write(
+                    &binding,
+                    true,
+                    json!({"description":frame.encode().unwrap()}),
+                    Some((&data, Some(0))),
+                )
+                .await
+                .unwrap();
+
+            let stopped = Arc::new(Notify::new());
+            let mut prefix = vec![0; 8];
+            prefix.extend_from_slice(&data[..4096]);
+            let source = stream::unfold(
+                (Some(Bytes::from(prefix)), OnDrop(stopped.clone())),
+                async |(first, guard)| {
+                    if let Some(first) = first {
+                        Some((Ok(hyper::body::Frame::data(first)), (None, guard)))
+                    } else {
+                        std::future::pending().await
+                    }
+                },
+            );
+            state.lock().unwrap().media_override = Some(
+                http::Response::builder()
+                    .header(http::header::CONTENT_LENGTH, data.len() + 8)
+                    .body(StreamBody::new(source).boxed_unsync())
+                    .unwrap(),
+            );
+
+            let cancel = CancellationToken::new();
+            let mut stream = crate::xdrive::stream::slots(session, p, cancel.clone(), None);
+            let mut received = [0; 4096];
+            stream.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, data[..4096]);
+            cancel.cancel();
+            stopped.notified().await;
+            assert_eq!(
+                stream.read_u8().await.unwrap_err().kind(),
+                io::ErrorKind::ConnectionAborted
+            );
+        })
+        .await
+        .unwrap();
     }
 }

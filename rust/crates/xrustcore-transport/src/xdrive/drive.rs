@@ -2,6 +2,7 @@
 //! ring of generated file IDs; subsequent operations address those IDs only.
 
 mod api;
+mod media;
 mod session;
 #[cfg(test)]
 mod tests;
@@ -16,10 +17,7 @@ use bytes::Bytes;
 use data_encoding::BASE64;
 use http::{
     Method, Request, StatusCode,
-    header::{
-        ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, DATE, ETAG,
-        RANGE,
-    },
+    header::{CONTENT_TYPE, DATE},
 };
 use serde::{
     Deserialize, Deserializer,
@@ -33,7 +31,7 @@ use xrustcore_proto::xray::transport::internet::xdrive::Config;
 use super::{
     InvalidConfig, MAX_ENTRIES, Result, invalid_data, random_id, safe_name,
     service::{self, LIST, MAX_HEADER, MAX_PAGES, META, query},
-    slots::{self, Frame, Ring, Table},
+    slots::{self, Ring, Table},
 };
 use crate::{MemoryStreamConfig, TransportError};
 pub(super) use session::Session;
@@ -422,16 +420,26 @@ impl DriveStorage {
     }
 
     async fn read_slot(&self, binding: &Binding<'_>, priority: bool) -> Result<File> {
+        self.lookup_slot(binding, priority, None, service::ATTEMPTS)
+            .await
+    }
+
+    async fn lookup_slot<'a>(
+        &'a self,
+        binding: &Binding<'_>,
+        priority: bool,
+        rescue: Option<service::Rescue<'a>>,
+        attempts: u32,
+    ) -> Result<File> {
         let fields = "id,name,parents,trashed,mimeType,description,properties";
         let req = get(format!(
             "{FILES}/{}?fields={fields}&supportsAllDrives=true",
             binding.id
         ))?;
-        let response = if priority {
-            self.api.priority(req, MAX_HEADER).await?
-        } else {
-            self.api.request(req, MAX_HEADER).await?
-        };
+        let response = self
+            .api
+            .buffered(req, MAX_HEADER, priority, rescue, attempts)
+            .await?;
         let f: File = decode(response.body())?;
         if !f.regular()
             || f.id != binding.id
@@ -452,165 +460,6 @@ impl DriveStorage {
             return Err(invalid_data("invalid Drive media status"));
         }
         Ok(r.into_body())
-    }
-
-    // The slot's description has already been checked. A partial download
-    // resumes at the first incomplete tagged block, never midway through it.
-    async fn frame_media(
-        &self,
-        id: &str,
-        frame: &Frame,
-        size: usize,
-        session: Option<&Session>,
-    ) -> Result<Bytes> {
-        if !(1..=4 << 20).contains(&size) {
-            return Err(invalid_data("oversized Drive frame"));
-        }
-        const BLOCK_WIRE: usize = slots::BLOCK + 8;
-        let total = size + size.div_ceil(slots::BLOCK) * 8;
-        let mut data = Vec::with_capacity(size);
-        let tag = frame.seq.to_be_bytes();
-        let bad = || invalid_data("stale or invalid Drive media");
-        let mut stale = false;
-        let mut alternate = false;
-        let mut previous_start = None;
-        let mut etag = None;
-        for attempt in 0..service::ATTEMPTS {
-            if attempt != 0 {
-                sleep(Duration::from_millis(200)).await;
-            }
-            let start = data.len();
-            let offset = start / slots::BLOCK * BLOCK_WIRE;
-            let mut req = get(format!("{FILES}/{id}?alt=media&supportsAllDrives=true"))?;
-            req.headers_mut()
-                .insert(ACCEPT_ENCODING, http::HeaderValue::from_static("identity"));
-            if offset != 0 {
-                let range = format!("bytes={offset}-{}", total - 1);
-                req.headers_mut()
-                    .insert(RANGE, range.parse().map_err(|_| bad())?);
-            }
-            let response = if std::mem::take(&mut alternate) {
-                self.api.media_rescue(req, total, total - offset).await
-            } else if let Some(session) = session.filter(|_| attempt == 0) {
-                tokio::select! {
-                    biased;
-                    result = self.api.execute(req, total, Some(total - offset)) => result,
-                    () = session.rescue_media(frame.seq) => {
-                        alternate = true;
-                        continue;
-                    }
-                }
-            } else {
-                self.api.execute(req, total, Some(total - offset)).await
-            };
-            let r = match response {
-                Err(TransportError::HttpStatus(404 | 416)) if !stale => {
-                    stale = true;
-                    continue;
-                }
-                r => r?,
-            };
-            let headers = r.headers();
-            let only = |key| {
-                let mut values = headers.get_all(key).iter();
-                let value = values.next();
-                if values.next().is_some() {
-                    return Err(bad());
-                }
-                Ok(value)
-            };
-            if only(CONTENT_ENCODING)?
-                .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
-            {
-                return Err(bad());
-            }
-            let range = only(CONTENT_RANGE)?;
-            let from = match r.status() {
-                StatusCode::OK if range.is_none() => Some(0),
-                StatusCode::PARTIAL_CONTENT if offset != 0 => range
-                    .filter(|v| **v == format!("bytes {offset}-{}/{total}", total - 1))
-                    .map(|_| offset),
-                _ => return Err(bad()),
-            };
-            let length = only(CONTENT_LENGTH)?
-                .map(|value| {
-                    let value = value.to_str().map_err(|_| bad())?;
-                    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-                        return Err(bad());
-                    }
-                    value.parse::<usize>().map_err(|_| bad())
-                })
-                .transpose()?;
-            let Some(from) = from.filter(|&from| length.is_none_or(|n| n == total - from)) else {
-                // A shorter generation can be temporarily visible under the same ID.
-                if !stale {
-                    stale = true;
-                    continue;
-                }
-                return Err(bad());
-            };
-            let response_tag = only(ETAG)?;
-            if let Some(value) = response_tag {
-                let tag = value.as_bytes();
-                let opaque = tag.strip_prefix(b"W/").unwrap_or(tag);
-                if opaque
-                    .strip_prefix(b"\"")
-                    .and_then(|value| value.strip_suffix(b"\""))
-                    .is_none_or(|value| {
-                        !value
-                            .iter()
-                            .all(|&b| b == 0x21 || (0x23..=0x7e).contains(&b) || b >= 0x80)
-                    })
-                    || etag.as_ref().is_some_and(|saved| saved != value)
-                {
-                    return Err(bad());
-                }
-            }
-            if r.body().len() > total - from {
-                return Err(bad());
-            }
-            let mut older = false;
-            for (i, block) in r.body().chunks(BLOCK_WIRE).enumerate() {
-                let at = (from / BLOCK_WIRE + i) * slots::BLOCK;
-                let expected = (size - at).min(slots::BLOCK);
-                let Some((actual, payload)) = block.split_first_chunk::<8>() else {
-                    break;
-                };
-                if *actual != tag {
-                    older = i == 0 && (0..frame.seq).contains(&i64::from_be_bytes(*actual));
-                    if older {
-                        break;
-                    }
-                    return Err(bad());
-                }
-                if payload.len() < expected {
-                    break;
-                }
-                if at == data.len() {
-                    data.extend_from_slice(payload);
-                }
-            }
-            if data.len() == size {
-                return Ok(data.into());
-            }
-            if data.len() > start && etag.is_none() {
-                etag = response_tag.cloned();
-            }
-            if older {
-                if stale {
-                    break;
-                }
-                stale = true;
-            } else if attempt != 0
-                && data.len() == start
-                && previous_start.is_none_or(|previous| start <= previous)
-            {
-                break;
-            }
-            stale &= data.len() == start;
-            previous_start = Some(start);
-        }
-        Err(bad())
     }
 
     async fn confirmed(
@@ -692,7 +541,7 @@ impl DriveStorage {
         if create && matches!(result, Err(TransportError::HttpStatus(500 | 502..=504))) {
             // A generated ID fences a single retry of a failed create.
             sleep(service::backoff(0)).await;
-            result = self.api.attempt(req, 4096, None, 1).await;
+            result = self.api.attempt(req, 4096, 1).await;
         }
         let error = match result {
             Ok(r) if decode::<File>(r.body()).is_ok_and(|f| f.id == binding.id) => return Ok(()),

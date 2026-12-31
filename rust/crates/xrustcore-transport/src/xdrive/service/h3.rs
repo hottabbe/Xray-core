@@ -1,11 +1,11 @@
 use std::{io, sync::Arc, time::Duration};
 
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Buf, Bytes};
 use h3::{client, error::Code};
 use http::{Method, Request, Response, StatusCode, Version, header::CONTENT_LENGTH};
 use tokio::time::timeout;
 
-use super::{Driver, MAX_ERROR, Result, TIMEOUT, invalid_data};
+use super::{Driver, Rescue, Result, TIMEOUT, invalid_data, wait};
 use crate::{MemoryStreamConfig, TransportError, quic};
 
 pub(in crate::xdrive) fn setup(
@@ -39,6 +39,52 @@ pub(super) struct Channel {
     _driver: Arc<Driver>,
 }
 
+pub(super) struct Body {
+    stream: client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    remaining: Result<Option<usize>>,
+    sent: bool,
+    end_of_data: bool,
+    eof: bool,
+}
+
+impl Drop for Body {
+    fn drop(&mut self) {
+        if !self.sent {
+            self.stream.stop_stream(Code::H3_REQUEST_CANCELLED);
+        }
+        if !self.eof {
+            self.stream.stop_sending(Code::H3_REQUEST_CANCELLED);
+        }
+    }
+}
+
+impl Body {
+    pub(super) async fn chunk(&mut self) -> Result<Option<Bytes>> {
+        if self.remaining.is_err() {
+            return std::mem::replace(&mut self.remaining, Ok(None)).map(|_| None);
+        }
+        let remaining = self.remaining.as_mut().unwrap();
+        if !self.end_of_data {
+            if let Some(mut chunk) = self.stream.recv_data().await? {
+                let len = chunk.remaining();
+                if let Some(n) = remaining {
+                    *n = n
+                        .checked_sub(len)
+                        .ok_or_else(|| invalid_data("oversized XDrive HTTP response"))?;
+                }
+                return Ok(Some(chunk.copy_to_bytes(len)));
+            }
+            self.end_of_data = true;
+        }
+        self.stream.recv_trailers().await?;
+        self.eof = true;
+        if remaining.is_some_and(|n| n != 0) {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+        }
+        Ok(None)
+    }
+}
+
 impl Channel {
     pub(super) async fn open(conn: quinn::Connection) -> Result<Self> {
         let (mut driver, sender) = client::builder()
@@ -63,52 +109,48 @@ impl Channel {
     pub(super) async fn exchange(
         &mut self,
         req: Request<Bytes>,
-        limit: usize,
-    ) -> Result<(Response<Bytes>, Option<io::Error>)> {
+        rescue: Option<Rescue<'_>>,
+    ) -> Result<Response<Body>> {
         let (mut parts, mut data) = req.into_parts();
         let head = parts.method == Method::HEAD;
         parts.version = Version::HTTP_3;
         if !data.is_empty() {
             parts.headers.insert(CONTENT_LENGTH, data.len().into());
         }
-        let mut stream = timeout(
-            TIMEOUT,
+        let stream = wait(
+            rescue,
             self.sender.send_request(Request::from_parts(parts, ())),
         )
-        .await
-        .map_err(|_| TransportError::TimedOut(TIMEOUT))??;
-        let upload = async {
-            while !data.is_empty() {
-                let chunk = data.split_to(data.len().min(16 << 10));
-                timeout(TIMEOUT, stream.send_data(chunk))
-                    .await
-                    .map_err(|_| TransportError::TimedOut(TIMEOUT))??;
-            }
-            timeout(TIMEOUT, stream.finish())
+        .await??;
+        let mut body = Body {
+            stream,
+            remaining: Ok(None),
+            sent: false,
+            end_of_data: false,
+            eof: false,
+        };
+        while !data.is_empty() {
+            let chunk = data.split_to(data.len().min(16 << 10));
+            timeout(TIMEOUT, body.stream.send_data(chunk))
                 .await
                 .map_err(|_| TransportError::TimedOut(TIMEOUT))??;
-            Ok::<_, TransportError>(())
-        };
-        if let Err(err) = upload.await {
-            stream.stop_stream(Code::H3_REQUEST_CANCELLED);
-            stream.stop_sending(Code::H3_REQUEST_CANCELLED);
-            return Err(err);
         }
-        let (parts, _) = timeout(TIMEOUT, stream.recv_response())
-            .await
-            .map_err(|_| TransportError::TimedOut(TIMEOUT))??
-            .into_parts();
-        let limit = if parts.status.is_success() {
-            limit
-        } else {
-            MAX_ERROR
+        wait(rescue, body.stream.finish()).await??;
+        body.sent = true;
+        let parts = loop {
+            let (parts, ()) = wait(rescue, body.stream.recv_response())
+                .await??
+                .into_parts();
+            if !parts.status.is_informational() {
+                break parts;
+            }
         };
-        let expected = if head
+        body.remaining = if head
             || matches!(
                 parts.status,
                 StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
             ) {
-            Some(0)
+            Ok(Some(0))
         } else {
             let mut lengths = parts.headers.get_all(CONTENT_LENGTH).iter();
             lengths
@@ -121,40 +163,8 @@ impl Channel {
                         .filter(|_| lengths.next().is_none())
                         .ok_or_else(|| invalid_data("invalid XDrive HTTP/3 content length"))
                 })
-                .transpose()?
+                .transpose()
         };
-        if expected.is_some_and(|n| n > limit) {
-            stream.stop_sending(Code::H3_REQUEST_CANCELLED);
-            return Err(invalid_data("oversized XDrive HTTP response"));
-        }
-        let mut bytes = BytesMut::new();
-        let error = loop {
-            let chunk = match timeout(TIMEOUT, stream.recv_data()).await {
-                Ok(Ok(Some(chunk))) => chunk,
-                Ok(Ok(None)) => {
-                    break expected
-                        .filter(|&n| n != bytes.len())
-                        .map(|_| io::Error::from(io::ErrorKind::UnexpectedEof));
-                }
-                Ok(Err(err)) => break Some(io::Error::other(err)),
-                Err(_) => {
-                    break Some(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "XDrive HTTP/3 body stalled",
-                    ));
-                }
-            };
-            if chunk.remaining() > limit - bytes.len()
-                || expected.is_some_and(|n| chunk.remaining() > n - bytes.len())
-            {
-                stream.stop_sending(Code::H3_REQUEST_CANCELLED);
-                return Err(invalid_data("oversized XDrive HTTP response"));
-            }
-            bytes.put(chunk);
-        };
-        if error.is_some() {
-            stream.stop_sending(Code::H3_REQUEST_CANCELLED);
-        }
-        Ok((Response::from_parts(parts, bytes.freeze()), error))
+        Ok(Response::from_parts(parts, body))
     }
 }

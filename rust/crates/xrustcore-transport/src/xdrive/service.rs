@@ -2,12 +2,15 @@
 //! the HTTP authority or the TLS verification name.
 
 mod h3;
+#[cfg(test)]
+mod tests;
 mod xmux;
 
 pub(super) use xmux::Pool;
 
 use std::{
     collections::HashMap,
+    future::Future,
     io,
     sync::{Arc, Mutex as SyncMutex, Weak},
     time::{Duration, SystemTime},
@@ -19,11 +22,14 @@ use http::{
     header::{DATE, HOST, RETRY_AFTER},
 };
 use http_body_util::{BodyExt, Full};
-use hyper::client::conn::{http1, http2};
+use hyper::{
+    body::Body as _,
+    client::conn::{http1, http2},
+};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use tokio::{
-    sync::{Mutex, Semaphore},
+    sync::{Mutex, Notify, Semaphore},
     task::JoinHandle,
     time::{Instant, timeout},
 };
@@ -35,6 +41,44 @@ use super::{InvalidConfig, Result, invalid_data};
 use crate::{DialContext, MemoryStreamConfig, SecurityType, TransportError, raw, tls};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const RESCUE: Duration = Duration::from_secs(5);
+#[derive(Clone, Copy)]
+pub(super) struct Rescue<'a> {
+    pub(super) eligible: &'a (dyn Fn() -> bool + Sync),
+    pub(super) changed: &'a Notify,
+}
+
+// Each wait begins after the last progress event (headers or nonempty data),
+// or when the consumer is ready to read again after applying backpressure.
+async fn wait<T>(rescue: Option<Rescue<'_>>, operation: impl Future<Output = T>) -> Result<T> {
+    let operation = timeout(TIMEOUT, operation);
+    let Some(rescue) = rescue else {
+        return operation
+            .await
+            .map_err(|_| TransportError::TimedOut(TIMEOUT));
+    };
+    let idle = async {
+        tokio::time::sleep(RESCUE).await;
+        loop {
+            let changed = rescue.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if (rescue.eligible)() {
+                return TransportError::TimedOut(RESCUE);
+            }
+            tokio::select! {
+                () = changed => (),
+                // A shared cooldown can expire without a session event.
+                () = tokio::time::sleep(RESCUE) => (),
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        result = operation => result.map_err(|_| TransportError::TimedOut(TIMEOUT)),
+        error = idle => Err(error),
+    }
+}
 const MAX_ERROR: usize = 64 << 10;
 pub(super) const META: usize = 1 << 20;
 pub(super) const LIST: usize = 32 << 20;
@@ -156,15 +200,15 @@ impl Drop for Driver {
 
 #[derive(Default)]
 struct Origin {
-    multiplexed: Option<Connection>,
-    idle: Vec<Connection>,
+    multiplexed: Mutex<Option<Connection>>,
+    idle: SyncMutex<Vec<Connection>>,
 }
 
 #[derive(Default)]
-struct Sockets(Mutex<HashMap<String, Arc<Mutex<Origin>>>>);
+struct Sockets(Mutex<HashMap<String, Arc<Origin>>>);
 
 impl Sockets {
-    async fn origin(&self, uri: &Uri) -> Result<Arc<Mutex<Origin>>> {
+    async fn origin(&self, uri: &Uri) -> Result<Arc<Origin>> {
         let key = format!(
             "{}://{}",
             uri.scheme_str().unwrap_or_default(),
@@ -202,7 +246,7 @@ struct Shared {
     identity: Arc<MemoryStreamConfig>,
     config: Arc<MemoryStreamConfig>,
     front: Option<Destination>,
-    permits: Semaphore,
+    permits: Arc<Semaphore>,
     role: Role,
     manager: SyncMutex<xmux::Manager>,
     keep_alive: i64,
@@ -236,7 +280,7 @@ impl Client {
             identity,
             config,
             front,
-            permits: Semaphore::new(concurrency),
+            permits: Arc::new(Semaphore::new(concurrency)),
             role,
             manager: SyncMutex::new(pool.manager(role == Role::DriveMedia)),
             keep_alive: pool.keep_alive(),
@@ -388,30 +432,128 @@ impl Connection {
     }
 }
 
+enum Incoming {
+    Hyper(hyper::body::Incoming),
+    H3(h3::Body),
+}
+
+pub(super) struct Body {
+    active: Option<Download>,
+    remaining: usize,
+}
+
+// Drop the stream before the connection and release the XMUX lease and
+// semaphore even if the body is never read.
+struct Download {
+    incoming: Incoming,
+    conn: Connection,
+    origin: Arc<Origin>,
+    lease: xmux::RequestLease,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    measure: bool,
+    received: usize,
+    elapsed: Duration,
+}
+
+impl Download {
+    fn finish(mut self) {
+        drop(self.incoming);
+        if self.measure {
+            self.lease.delivered(self.received, self.elapsed);
+        }
+        if matches!(self.conn.sender, Sender::H1(_)) {
+            let mut idle = self.origin.idle.lock().unwrap();
+            if idle.len() < 4 {
+                self.conn.last_used = Instant::now();
+                idle.push(self.conn);
+            }
+        }
+    }
+}
+
+impl Incoming {
+    async fn chunk(&mut self) -> Result<Option<Bytes>> {
+        loop {
+            let data = match self {
+                Self::Hyper(body) => match body.frame().await {
+                    Some(frame) => frame.map_err(io::Error::other)?.into_data().ok(),
+                    None => return Ok(None),
+                },
+                Self::H3(body) => match body.chunk().await? {
+                    Some(data) => Some(data),
+                    None => return Ok(None),
+                },
+            };
+            if let Some(data) = data.filter(|data| !data.is_empty()) {
+                return Ok(Some(data));
+            }
+        }
+    }
+}
+
+impl Body {
+    pub(super) async fn chunk(&mut self, rescue: Option<Rescue<'_>>) -> Result<Option<Bytes>> {
+        let Some(active) = &mut self.active else {
+            return Ok(None);
+        };
+        let start = Instant::now();
+        let result = wait(rescue, active.incoming.chunk()).await.and_then(|r| r);
+        active.elapsed += start.elapsed();
+        match result {
+            Ok(Some(data)) if data.len() <= self.remaining => {
+                self.remaining -= data.len();
+                active.received += data.len();
+                Ok(Some(data))
+            }
+            Ok(None) => {
+                self.active.take().unwrap().finish();
+                Ok(None)
+            }
+            Err(error) => {
+                self.active = None;
+                Err(error)
+            }
+            Ok(Some(_)) => {
+                self.active = None;
+                Err(invalid_data("oversized XDrive HTTP response"))
+            }
+        }
+    }
+
+    pub(super) async fn collect(self) -> Result<Bytes> {
+        self.collect_with(None).await
+    }
+
+    pub(super) async fn collect_with(mut self, rescue: Option<Rescue<'_>>) -> Result<Bytes> {
+        let mut bytes = Vec::new();
+        while let Some(data) = self.chunk(rescue).await? {
+            bytes.extend_from_slice(&data);
+        }
+        Ok(bytes.into())
+    }
+}
+
 impl Client {
     pub(super) async fn request(
         &self,
         req: Request<Bytes>,
         limit: usize,
     ) -> Result<Response<Bytes>> {
-        let (response, interrupted) = self.download(req, limit).await?;
-        if let Some(error) = interrupted {
-            return Err(error.into());
-        }
-        Ok(response)
+        let (parts, body) = self.download(req, limit, None).await?.into_parts();
+        Ok(Response::from_parts(parts, body.collect().await?))
     }
 
-    // Only Drive tagged media can resume at a verified block boundary. All
-    // other callers use request(), which discards an interrupted body.
     pub(super) async fn download(
         &self,
         req: Request<Bytes>,
         limit: usize,
-    ) -> Result<(Response<Bytes>, Option<io::Error>)> {
-        let _permit = self
+        rescue: Option<Rescue<'_>>,
+    ) -> Result<Response<Body>> {
+        let permit = self
             .shared
             .permits
-            .acquire()
+            .clone()
+            .acquire_owned()
             .await
             .map_err(|_| TransportError::Cancelled)?;
         let media = self.shared.role == Role::DriveMedia;
@@ -424,113 +566,100 @@ impl Client {
             .acquire(&self.pinned, media, work);
         let origin = lease.sockets().origin(req.uri()).await?;
         let started = Instant::now();
-        let mut conn = timeout(TIMEOUT, async {
-            let mut origin = origin.lock().await;
-            if let Some(conn) = &mut origin.multiplexed
+        let mut conn = wait(rescue, async {
+            let mut multiplexed = origin.multiplexed.lock().await;
+            if let Some(conn) = &mut *multiplexed
                 && conn.last_used.elapsed() < Duration::from_secs(300)
                 && let Some(request) = conn.multiplex()
             {
                 conn.last_used = Instant::now();
                 return Ok(request);
             }
-            origin.multiplexed = None;
-            origin.idle.retain(|c| {
-                c.last_used.elapsed() < Duration::from_secs(300)
-                    && c.driver.as_ref().is_some_and(|d| !d.0.is_finished())
-            });
-            if let Some(conn) = origin.idle.pop() {
-                return Ok(conn);
+            *multiplexed = None;
+            {
+                let mut idle = origin.idle.lock().unwrap();
+                idle.retain(|c| {
+                    c.last_used.elapsed() < Duration::from_secs(300)
+                        && c.driver.as_ref().is_some_and(|d| !d.0.is_finished())
+                });
+                if let Some(conn) = idle.pop() {
+                    return Ok(conn);
+                }
             }
             let conn = self.shared.connect(req.uri()).await?;
-            origin.multiplexed = conn.multiplex();
+            *multiplexed = conn.multiplex();
             Ok::<_, TransportError>(conn)
         })
-        .await
-        .map_err(|_| TransportError::TimedOut(TIMEOUT))??;
+        .await??;
         let measure = media && req.method() == http::Method::GET;
-        let result = if let Sender::H3(channel) = &mut conn.sender {
-            channel.exchange(req, limit).await?
+        let response = if let Sender::H3(channel) = &mut conn.sender {
+            channel.exchange(req, rescue).await?.map(Incoming::H3)
         } else {
-            Self::exchange(&mut conn.sender, req, limit).await?
+            wait(rescue, Self::exchange(&mut conn.sender, req))
+                .await??
+                .map(Incoming::Hyper)
         };
-        if measure && result.0.status().is_success() && result.1.is_none() {
-            lease.delivered(result.0.body().len(), started.elapsed());
-        }
-        if matches!(conn.sender, Sender::H1(_)) && result.1.is_none() {
-            let mut origin = origin.lock().await;
-            if origin.idle.len() < 4 {
-                conn.last_used = Instant::now();
-                origin.idle.push(conn);
+        let success = response.status().is_success();
+        Ok(response.map(|incoming| {
+            // Metadata polling often gets an empty 404. Return these HTTP/1
+            // sockets even when a caller handles the status without reading.
+            let finished = matches!(conn.sender, Sender::H1(_))
+                && matches!(&incoming, Incoming::Hyper(body) if body.is_end_stream());
+            let download = Download {
+                incoming,
+                conn,
+                origin,
+                lease,
+                _permit: permit,
+                measure: measure && success,
+                received: 0,
+                elapsed: started.elapsed(),
+            };
+            let active = if finished {
+                download.finish();
+                None
+            } else {
+                Some(download)
+            };
+            Body {
+                remaining: if success { limit } else { MAX_ERROR },
+                active,
             }
-        }
-        Ok(result)
+        }))
     }
 
     async fn exchange(
         sender: &mut Sender,
         req: Request<Bytes>,
-        limit: usize,
-    ) -> Result<(Response<Bytes>, Option<io::Error>)> {
+    ) -> Result<Response<hyper::body::Incoming>> {
         let mut req = req.map(Full::new);
-        let response = timeout(TIMEOUT, async {
-            let response = match sender {
-                Sender::H1(sender) => {
-                    let authority = req
-                        .uri()
-                        .authority()
-                        .ok_or(InvalidConfig("missing XDrive authority"))?;
-                    let host = authority
-                        .as_str()
-                        .parse()
-                        .map_err(|_| InvalidConfig("invalid XDrive Host"))?;
-                    req.headers_mut().insert(HOST, host);
-                    *req.uri_mut() = req
-                        .uri()
-                        .path_and_query()
-                        .map_or("/", |p| p.as_str())
-                        .parse()
-                        .map_err(|_| InvalidConfig("invalid XDrive path"))?;
-                    sender.ready().await.map_err(io::Error::other)?;
-                    sender.send_request(req).await
-                }
-                Sender::H2(sender) => {
-                    *req.version_mut() = Version::HTTP_2;
-                    sender.ready().await.map_err(io::Error::other)?;
-                    sender.send_request(req).await
-                }
-                Sender::H3(_) => unreachable!("HTTP/3 handled before hyper"),
-            };
-            response.map_err(|err| TransportError::from(io::Error::other(err)))
-        })
-        .await
-        .map_err(|_| TransportError::TimedOut(TIMEOUT))??;
-        let status = response.status();
-        let limit = if status.is_success() {
-            limit
-        } else {
-            MAX_ERROR
-        };
-        let (parts, mut body) = response.into_parts();
-        let mut bytes = Vec::new();
-        loop {
-            let frame = match timeout(TIMEOUT, body.frame()).await {
-                Ok(None) => break,
-                Ok(Some(Ok(frame))) => frame,
-                result => {
-                    let error = match result {
-                        Ok(Some(Err(e))) => io::Error::other(e),
-                        _ => io::Error::new(io::ErrorKind::TimedOut, "XDrive HTTP body stalled"),
-                    };
-                    return Ok((Response::from_parts(parts, bytes.into()), Some(error)));
-                }
-            };
-            if let Ok(data) = frame.into_data() {
-                if data.len() > limit - bytes.len() {
-                    return Err(invalid_data("oversized XDrive HTTP response"));
-                }
-                bytes.extend_from_slice(&data);
+        let response = match sender {
+            Sender::H1(sender) => {
+                let authority = req
+                    .uri()
+                    .authority()
+                    .ok_or(InvalidConfig("missing XDrive authority"))?;
+                let host = authority
+                    .as_str()
+                    .parse()
+                    .map_err(|_| InvalidConfig("invalid XDrive Host"))?;
+                req.headers_mut().insert(HOST, host);
+                *req.uri_mut() = req
+                    .uri()
+                    .path_and_query()
+                    .map_or("/", |p| p.as_str())
+                    .parse()
+                    .map_err(|_| InvalidConfig("invalid XDrive path"))?;
+                sender.ready().await.map_err(io::Error::other)?;
+                sender.send_request(req).await
             }
-        }
-        Ok((Response::from_parts(parts, bytes.into()), None))
+            Sender::H2(sender) => {
+                *req.version_mut() = Version::HTTP_2;
+                sender.ready().await.map_err(io::Error::other)?;
+                sender.send_request(req).await
+            }
+            Sender::H3(_) => unreachable!("HTTP/3 handled before hyper"),
+        };
+        response.map_err(|err| TransportError::from(io::Error::other(err)))
     }
 }

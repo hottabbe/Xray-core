@@ -1,6 +1,6 @@
 use std::{convert::Infallible, io, sync::Mutex};
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use http::{Request, Response};
 use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
 use hyper::{body::Incoming, service::service_fn};
@@ -10,6 +10,7 @@ use hyper_util::{
 };
 use percent_encoding::percent_decode_str;
 use serde_json::json;
+use tokio::task::JoinSet;
 use xrustcore_config::{ConfigValue, build_config};
 use xrustcore_proto::xray::{app::proxyman::SenderConfig, transport::internet::tls};
 
@@ -128,6 +129,100 @@ pub(in crate::xdrive) async fn mock_with_delay<T: Default + Send + 'static>(
         }
     });
     (Arc::new(client), state)
+}
+
+pub(in crate::xdrive) async fn mock_h3<T: Default + Send + 'static>(
+    config: Config,
+    handle: fn(&mut T, Request<Bytes>) -> Reply,
+) -> (Arc<MemoryStreamConfig>, Arc<Mutex<T>>, quinn::Endpoint) {
+    let names = ["www.googleapis.com", "oauth2.googleapis.com"];
+    let pair = rcgen::generate_simple_self_signed(names.map(str::to_owned).to_vec()).unwrap();
+    let server = crate::tls::h3_server(
+        tls::Config {
+            next_protocol: vec!["h3".into()],
+            certificate: vec![tls::Certificate {
+                certificate: pair.cert.pem().into_bytes(),
+                key: pair.signing_key.serialize_pem().into_bytes(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(server).unwrap();
+    let endpoint = quinn::Endpoint::server(
+        quinn::ServerConfig::with_crypto(Arc::new(crypto)),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let addr = endpoint.local_addr().unwrap();
+    let mut client = memory(config);
+    client.address = Some(addr.ip().into());
+    client.port = xrustcore_net::Port::new(addr.port());
+    client.security_type = SecurityType::Tls;
+    client.security_settings = Some(TypedMessage::pack(&tls::Config {
+        disable_system_root: true,
+        next_protocol: vec!["h3".into()],
+        certificate: vec![tls::Certificate {
+            certificate: pair.cert.der().to_vec(),
+            usage: tls::certificate::Usage::AuthorityVerify.into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }));
+    let state = Arc::new(Mutex::new(T::default()));
+    let shared = state.clone();
+    let server = endpoint.clone();
+    tokio::spawn(async move {
+        while let Some(incoming) = server.accept().await {
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                let conn = incoming.await.unwrap();
+                let mut server =
+                    ::h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(conn))
+                        .await
+                        .unwrap();
+                let mut requests = JoinSet::new();
+                loop {
+                    tokio::select! {
+                        result = server.accept() => match result {
+                            Ok(Some(resolver)) => {
+                                let shared = shared.clone();
+                                requests.spawn(async move {
+                                    let (req, mut stream) = resolver.resolve_request().await?;
+                                    let mut body = BytesMut::new();
+                                    while let Some(chunk) = stream.recv_data().await? {
+                                        body.put(chunk);
+                                    }
+                                    let (parts, _) = req.into_parts();
+                                    let response = handle(&mut shared.lock().unwrap(),
+                                        Request::from_parts(parts, body.freeze()));
+                                    let (parts, mut body) = response.into_parts();
+                                    stream.send_response(Response::from_parts(parts, ())).await?;
+                                    while let Some(frame) = body.frame().await {
+                                        let Ok(frame) = frame else {
+                                            stream.stop_stream(::h3::error::Code::H3_INTERNAL_ERROR);
+                                            return Ok(());
+                                        };
+                                        if let Ok(data) = frame.into_data() {
+                                            stream.send_data(data).await?;
+                                        }
+                                    }
+                                    stream.finish().await
+                                });
+                            }
+                            _ => break,
+                        },
+                        Some(result) = requests.join_next(), if !requests.is_empty() => {
+                            let _ = result.unwrap();
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (Arc::new(client), state, endpoint)
 }
 
 #[test]

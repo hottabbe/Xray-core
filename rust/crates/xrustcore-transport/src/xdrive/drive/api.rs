@@ -1,7 +1,11 @@
 //! Drive v3 request policy. Authentication and cooldown are shared by all
 //! sessions of a listener. Only buffered reads may replay after an I/O error.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    sync::{Arc, Mutex as SyncMutex},
+    time::Duration,
+};
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
@@ -54,11 +58,14 @@ pub(super) struct Api {
     media: service::Client,
     form: Bytes,
     cache: Arc<Mutex<Cache>>,
-    clock: Arc<Mutex<Clock>>,
+    clock: Arc<SyncMutex<Clock>>,
 }
 
 #[derive(Clone, Copy)]
 struct Priority;
+
+#[derive(Clone, Copy)]
+struct Media;
 
 fn quota(data: &[u8]) -> bool {
     let Ok(payload) = serde_json::from_slice::<Value>(data) else {
@@ -79,10 +86,10 @@ fn quota(data: &[u8]) -> bool {
 }
 
 impl Api {
-    pub(super) async fn cooling(&self) -> bool {
+    pub(super) fn cooling(&self) -> bool {
         self.clock
             .lock()
-            .await
+            .unwrap()
             .cooldown
             .is_some_and(|(until, _)| until > Instant::now())
     }
@@ -139,8 +146,8 @@ impl Api {
         }
     }
 
-    async fn cooldown(&self, status: StatusCode, headers: &HeaderMap) {
-        let mut clock = self.clock.lock().await;
+    fn cooldown(&self, status: StatusCode, headers: &HeaderMap) {
+        let mut clock = self.clock.lock().unwrap();
         let now = Instant::now();
         let mut until = clock.cooldown.map_or(now, |(until, _)| until);
         if until <= now {
@@ -169,31 +176,33 @@ impl Api {
     async fn pace(&self, method: &Method) -> Result<()> {
         let deadline = Instant::now() + MAX_INLINE_COOLDOWN;
         loop {
-            let mut clock = self.clock.lock().await;
-            let now = Instant::now();
-            let mut ready = match clock.cooldown {
-                Some((until, status)) if until > deadline && until > now => {
-                    return Err(TransportError::HttpStatus(status.as_u16()));
-                }
-                Some((until, _)) => until,
-                None => now,
-            };
-            if *method == Method::GET || *method == Method::DELETE {
-                ready = ready.max(clock.next.unwrap_or(now));
-            }
-            if *method == Method::DELETE {
-                ready = ready.max(clock.delete.unwrap_or(now));
-            }
-            if ready <= now {
+            let ready = {
+                let mut clock = self.clock.lock().unwrap();
+                let now = Instant::now();
+                let mut ready = match clock.cooldown {
+                    Some((until, status)) if until > deadline && until > now => {
+                        return Err(TransportError::HttpStatus(status.as_u16()));
+                    }
+                    Some((until, _)) => until,
+                    None => now,
+                };
                 if *method == Method::GET || *method == Method::DELETE {
-                    clock.next = Some(now + SPACING);
+                    ready = ready.max(clock.next.unwrap_or(now));
                 }
                 if *method == Method::DELETE {
-                    clock.delete = Some(now + Duration::from_millis(200));
+                    ready = ready.max(clock.delete.unwrap_or(now));
                 }
-                return Ok(());
-            }
-            drop(clock);
+                if ready <= now {
+                    if *method == Method::GET || *method == Method::DELETE {
+                        clock.next = Some(now + SPACING);
+                    }
+                    if *method == Method::DELETE {
+                        clock.delete = Some(now + Duration::from_millis(200));
+                    }
+                    return Ok(());
+                }
+                ready
+            };
             sleep_until(ready).await;
         }
     }
@@ -216,9 +225,24 @@ impl Api {
                 .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .body(self.form.clone())
                 .map_err(|_| invalid_data("invalid OAuth request"))?;
-            let result = timeout(REFRESH_TIMEOUT, self.client.request(request, META))
-                .await
-                .unwrap_or(Err(TransportError::TimedOut(REFRESH_TIMEOUT)));
+            let result = timeout(REFRESH_TIMEOUT, async {
+                let (parts, body) = self
+                    .client
+                    .download(request, META, None)
+                    .await?
+                    .into_parts();
+                let data = if service::retryable(parts.status)
+                    || parts.status == StatusCode::REQUEST_TIMEOUT
+                {
+                    self.cooldown(parts.status, &parts.headers);
+                    Bytes::new()
+                } else {
+                    body.collect().await?
+                };
+                Ok(Response::from_parts(parts, data))
+            })
+            .await
+            .unwrap_or(Err(TransportError::TimedOut(REFRESH_TIMEOUT)));
             let error = match result {
                 Err(e) if service::transient(&e) => e,
                 Err(e) => return Err(e),
@@ -250,7 +274,6 @@ impl Api {
                     if service::retryable(r.status())
                         || r.status() == StatusCode::REQUEST_TIMEOUT =>
                 {
-                    self.cooldown(r.status(), r.headers()).await;
                     TransportError::HttpStatus(r.status().as_u16())
                 }
                 Ok(r) => {
@@ -282,32 +305,19 @@ impl Api {
         &self,
         mut req: Request<Bytes>,
         limit: usize,
-        range_length: Option<usize>,
-    ) -> Result<Response<Bytes>> {
+        rescue: Option<service::Rescue<'_>>,
+    ) -> Result<Response<service::Body>> {
         for _ in 0..10 {
             let client = if req.extensions().get::<Priority>().is_some() {
                 &self.priority
-            } else if range_length.is_some() || req.uri().path().starts_with("/upload/") {
+            } else if req.extensions().get::<Media>().is_some()
+                || req.uri().path().starts_with("/upload/")
+            {
                 &self.media
             } else {
                 &self.client
             };
-            let (r, interrupted) = client.download(req.clone(), limit).await?;
-            if let Some(e) = interrupted {
-                let expected = match r.status() {
-                    StatusCode::OK if range_length.is_some() => limit,
-                    StatusCode::PARTIAL_CONTENT => range_length.unwrap_or_default(),
-                    _ => 0,
-                };
-                // These statuses are sufficient on their own, even when the
-                // server cuts the error body short. In particular don't turn
-                // a 429 with Retry-After into a fast connection-reset retry.
-                let status_only = service::retryable(r.status())
-                    || matches!(r.status().as_u16(), 401 | 404 | 416);
-                if !status_only && (r.body().is_empty() || r.body().len() >= expected) {
-                    return Err(e.into());
-                }
-            }
+            let r = client.download(req.clone(), limit, rescue).await?;
             if req.method() != Method::GET
                 || !matches!(r.status().as_u16(), 301 | 302 | 303 | 307 | 308)
             {
@@ -333,7 +343,7 @@ impl Api {
         req: Request<Bytes>,
         limit: usize,
     ) -> Result<Response<Bytes>> {
-        self.execute(req, limit, None).await
+        self.attempt(req, limit, ATTEMPTS).await
     }
 
     pub(super) async fn priority(
@@ -345,44 +355,60 @@ impl Api {
         self.request(req, limit).await
     }
 
-    pub(super) async fn execute(
-        &self,
-        req: Request<Bytes>,
-        limit: usize,
-        range_length: Option<usize>,
-    ) -> Result<Response<Bytes>> {
-        self.attempt(req, limit, range_length, ATTEMPTS).await
-    }
-
-    pub(super) async fn media_rescue(
-        &self,
+    pub(super) fn media<'a>(
+        &'a self,
         mut req: Request<Bytes>,
         limit: usize,
-        range_length: usize,
-    ) -> Result<Response<Bytes>> {
-        req.extensions_mut().insert(Priority);
-        self.attempt(req, limit, Some(range_length), 1).await
+        rescue: Option<service::Rescue<'a>>,
+        alternate: bool,
+    ) -> BoxFuture<'a, Result<Response<service::Body>>> {
+        req.extensions_mut().insert(Media);
+        if alternate {
+            req.extensions_mut().insert(Priority);
+        }
+        let attempts = if alternate { 1 } else { ATTEMPTS };
+        Box::pin(self.execute_attempts(req, limit, rescue, attempts, |body| {
+            std::future::ready(Ok(body))
+        }))
     }
 
     pub(super) fn attempt(
         &self,
         req: Request<Bytes>,
         limit: usize,
-        range_length: Option<usize>,
         attempts: u32,
     ) -> BoxFuture<'_, Result<Response<Bytes>>> {
-        // A Drive dial can hold a mutation, its exact probe and W1 together.
-        // Keep HTTP/TLS state out of all the enclosing futures.
-        Box::pin(self.execute_attempts(req, limit, range_length, attempts))
+        self.buffered(req, limit, false, None, attempts)
     }
 
-    async fn execute_attempts(
+    pub(super) fn buffered<'a>(
+        &'a self,
+        mut req: Request<Bytes>,
+        limit: usize,
+        priority: bool,
+        rescue: Option<service::Rescue<'a>>,
+        attempts: u32,
+    ) -> BoxFuture<'a, Result<Response<Bytes>>> {
+        if priority {
+            req.extensions_mut().insert(Priority);
+        }
+        // A Drive dial can hold a mutation, its exact probe and W1 together.
+        // Keep HTTP/TLS state out of all the enclosing futures.
+        Box::pin(
+            self.execute_attempts(req, limit, rescue, attempts, move |body| {
+                body.collect_with(rescue)
+            }),
+        )
+    }
+
+    async fn execute_attempts<T, F: Future<Output = Result<T>>>(
         &self,
         mut req: Request<Bytes>,
         limit: usize,
-        range_length: Option<usize>,
+        rescue: Option<service::Rescue<'_>>,
         attempts: u32,
-    ) -> Result<Response<Bytes>> {
+        success: impl Fn(service::Body) -> F,
+    ) -> Result<Response<T>> {
         let read = req.method() == Method::GET;
         let mut unauthorized = false;
         for attempt in 0..attempts {
@@ -395,20 +421,35 @@ impl Api {
             }
             req.headers_mut()
                 .insert(AUTHORIZATION, token.authorization.clone());
-            let error = match Box::pin(self.exchange(req.clone(), limit, range_length)).await {
+            let response = async {
+                let (parts, body) = self
+                    .exchange(req.clone(), limit, rescue)
+                    .await?
+                    .into_parts();
+                if parts.status.is_success() {
+                    let body = success(body).await?;
+                    return Ok(Ok(Response::from_parts(parts, body)));
+                }
+                // 429/5xx with Retry-After update the clock as soon as the
+                // headers arrive, even if the body never starts.
+                let mut limited = parts.status == StatusCode::TOO_MANY_REQUESTS;
+                if limited
+                    || service::retryable(parts.status) && parts.headers.contains_key(RETRY_AFTER)
+                {
+                    self.cooldown(parts.status, &parts.headers);
+                } else if parts.status == StatusCode::FORBIDDEN && quota(&body.collect().await?) {
+                    self.cooldown(parts.status, &parts.headers);
+                    limited = true;
+                }
+                Ok(Err((parts.status, limited)))
+            };
+            let error = match Box::pin(response).await {
+                Err(e @ TransportError::TimedOut(d)) if d == service::RESCUE => return Err(e),
                 Err(e) if read && service::transient(&e) => e,
                 Err(e) => return Err(e),
-                Ok(r) if r.status().is_success() => return Ok(r),
-                Ok(r) => {
-                    let status = r.status();
+                Ok(Ok(r)) => return Ok(r),
+                Ok(Err((status, limited))) => {
                     let error = TransportError::HttpStatus(status.as_u16());
-                    let limited = status == StatusCode::TOO_MANY_REQUESTS
-                        || status == StatusCode::FORBIDDEN && quota(r.body());
-                    if limited
-                        || service::retryable(status) && r.headers().contains_key(RETRY_AFTER)
-                    {
-                        self.cooldown(status, r.headers()).await;
-                    }
                     if status == StatusCode::UNAUTHORIZED {
                         let mut cache = self.cache.lock().await;
                         if matches!(&*cache, Cache::Valid(t) if Arc::ptr_eq(t, &token)) {

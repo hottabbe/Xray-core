@@ -3,7 +3,10 @@ use std::{
     sync::Mutex,
 };
 
-use http::{Version, header::AUTHORIZATION};
+use http::{
+    Version,
+    header::{ACCEPT_ENCODING, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, ETAG, RANGE},
+};
 use http_body_util::{BodyExt, StreamBody};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -11,10 +14,10 @@ use super::*;
 use crate::{
     TransportRegistry,
     xdrive::{
-        slots::{Body, Credit},
+        slots::{Body, Credit, Frame},
         tests::{
             LIMIT, bind,
-            cloud::{Reply, mock, mock_with_delay, param, reply},
+            cloud::{Reply, mock, mock_h3, mock_with_delay, param, reply},
             dial, echo, memory,
         },
     },
@@ -30,11 +33,13 @@ pub(super) struct Drive {
     pub(super) patches: usize,
     refresh_faults: VecDeque<Reply>,
     faults: VecDeque<Reply>,
+    pub(super) media_override: Option<Reply>,
     lists: Vec<String>,
     ttl: Option<u64>,
     partial: bool,
     pub(super) lost_patch: bool,
     ranges: usize,
+    media_ranges: Vec<Option<String>>,
     deletes: Vec<String>,
     pages: usize,
     app: bool,
@@ -106,7 +111,7 @@ fn parts(r: &Request<Bytes>) -> (Value, Option<Bytes>) {
 }
 
 pub(super) fn handle(s: &mut Drive, r: Request<Bytes>) -> Reply {
-    assert_eq!(r.version(), Version::HTTP_2);
+    assert!(matches!(r.version(), Version::HTTP_2 | Version::HTTP_3));
     let path = r.uri().path();
     if r.uri().host() == Some("media.test") {
         assert_eq!(r.method(), Method::GET);
@@ -142,6 +147,16 @@ pub(super) fn handle(s: &mut Drive, r: Request<Bytes>) -> Reply {
             .starts_with("Bearer fresh-")
     );
     s.calls += 1;
+    if param(&r, "alt").as_deref() == Some("media") {
+        s.media_ranges.push(
+            r.headers()
+                .get(RANGE)
+                .map(|v| v.to_str().unwrap().to_owned()),
+        );
+        if let Some(response) = s.media_override.take() {
+            return response;
+        }
+    }
     if let Some(res) = s.faults.pop_front() {
         return res;
     }
@@ -484,7 +499,8 @@ async fn drive_retry_after_uses_server_clock_and_redirect_strips_bearer() {
 #[tokio::test]
 async fn long_quota_cooldown_does_not_hold_callers_or_send_more_requests() {
     let (store, state) = setup(config()).await;
-    let mut limited = interrupted_reply(503, Bytes::from_static(b"incomplete"), 100);
+    let stalled = StreamBody::new(futures_util::stream::pending()).boxed_unsync();
+    let mut limited = http::Response::builder().status(503).body(stalled).unwrap();
     limited
         .headers_mut()
         .insert("retry-after", "99999999999999999999999".parse().unwrap());
@@ -800,6 +816,134 @@ async fn resumed_media_rejects_changed_etag_and_mismatched_range_or_size() {
             );
         }
     }
+}
+
+async fn progress_and_mid_block_resume(h3: bool) {
+    use futures_util::stream;
+    use hyper::body::Frame as HttpFrame;
+
+    timeout(Duration::from_secs(22), async {
+        let cfg = config();
+        let (store, state, endpoint) = if h3 {
+            let (memory, state, endpoint) = mock_h3(cfg.clone(), handle).await;
+            let store = Settings::parse(cfg)
+                .unwrap()
+                .open(memory, None)
+                .await
+                .unwrap();
+            (Arc::new(store), state, Some(endpoint))
+        } else {
+            let (store, state) = setup(cfg).await;
+            (store, state, None)
+        };
+        let data = Bytes::from_iter((0..slots::BLOCK * 2 + 57).map(|i| (i % 251) as u8));
+        let mut wire = Vec::new();
+        for block in data.chunks(slots::BLOCK) {
+            wire.extend_from_slice(&0i64.to_be_bytes());
+            wire.extend_from_slice(block);
+        }
+        let wire = Bytes::from(wire);
+        let total = wire.len();
+        let offset = slots::BLOCK + 8;
+        let prefix = offset + 8 + 2 * super::media::CHUNK;
+        let eligible = || !store.api.cooling();
+        let changed = tokio::sync::Notify::new();
+        let rescue = service::Rescue {
+            eligible: &eligible,
+            changed: &changed,
+        };
+        for stall in [false, true] {
+            let body = if stall {
+                let first = wire.slice(..prefix);
+                StreamBody::new(stream::unfold(Some(first), async |next| {
+                    if let Some(first) = next {
+                        Some((Ok(HttpFrame::data(first)), None))
+                    } else {
+                        sleep(Duration::from_secs(8)).await;
+                        None
+                    }
+                }))
+                .boxed_unsync()
+            } else {
+                let wire = wire.clone();
+                StreamBody::new(stream::unfold((wire, 0), async |(wire, at)| {
+                    if at == wire.len() {
+                        return None;
+                    }
+                    if at != 0 {
+                        sleep(Duration::from_millis(1500)).await;
+                    }
+                    let end = (at + (128 << 10)).min(wire.len());
+                    Some((Ok(HttpFrame::data(wire.slice(at..end))), (wire, end)))
+                }))
+                .boxed_unsync()
+            };
+            let first = http::Response::builder()
+                .header(CONTENT_LENGTH, total)
+                .header(ETAG, "\"stable\"")
+                .body(body)
+                .unwrap();
+            state.lock().unwrap().faults.push_back(first);
+            if stall {
+                // Exercise both an honored Range (H2) and a full 200 replay (H3).
+                let mut resume = if h3 {
+                    reply(200, wire.clone())
+                } else {
+                    let mut r = reply(206, wire.slice(offset..));
+                    r.headers_mut().insert(
+                        CONTENT_RANGE,
+                        format!("bytes {offset}-{}/{total}", total - 1)
+                            .parse()
+                            .unwrap(),
+                    );
+                    r
+                };
+                resume
+                    .headers_mut()
+                    .insert(ETAG, "\"stable\"".parse().unwrap());
+                state.lock().unwrap().faults.push_back(resume);
+            }
+            let mut received = Vec::new();
+            let start = Instant::now();
+            store
+                .stream_media("frame", 0, data.len(), Some(rescue), |chunk| {
+                    if received.is_empty() {
+                        assert_eq!(chunk.len(), 4096);
+                        assert!(
+                            start.elapsed() < service::RESCUE,
+                            "first chunk was buffered"
+                        );
+                    }
+                    received.extend_from_slice(&chunk);
+                    std::future::ready(Ok(()))
+                })
+                .await
+                .unwrap();
+            assert_eq!(received, data);
+            assert!(start.elapsed() > service::RESCUE);
+            assert!(start.elapsed() < Duration::from_secs(8));
+        }
+        assert_eq!(
+            state.lock().unwrap().media_ranges,
+            [None, None, Some(format!("bytes={offset}-{}", total - 1)),]
+        );
+        if let Some(endpoint) = endpoint {
+            endpoint.close(0u32.into(), b"done");
+            endpoint.wait_idle().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn h2_progress_and_mid_block_resume() {
+    progress_and_mid_block_resume(false).await;
+}
+
+#[tokio::test]
+async fn h3_progress_and_mid_block_resume() {
+    progress_and_mid_block_resume(true).await;
 }
 
 #[tokio::test]
