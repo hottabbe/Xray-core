@@ -1,5 +1,8 @@
 use xrustcore_proto::xray::transport::internet::splithttp;
 
+#[path = "xhttp/download.rs"]
+mod download;
+
 use super::{
     AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ConfigValue, Destination, ID,
     JoinSet, LIMIT, NAME, ReceiverConfig, Runtime, SocketAddr, Socks5ReplyCode, StreamConfig,
@@ -282,7 +285,11 @@ fn xhttp_validates_json_and_typed_settings_before_start() {
             json!({"network": "xhttp"}),
             "XHTTP downloadSettings",
         ),
-        ("/xhttpSettings/h2Params", json!({"a": 1}), "XHTTP h2Params"),
+        (
+            "/xhttpSettings/h2Params",
+            json!({"MaxReadFrameSize": 128}),
+            "XHTTP h2Params",
+        ),
         (
             "/xhttpSettings/xmux",
             json!({"maxConnections": 2, "maxConcurrency": 2}),

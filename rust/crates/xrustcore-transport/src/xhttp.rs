@@ -2,20 +2,24 @@
 //! with an upload stream / sequence of independently acknowledged packets.
 
 mod client;
+mod download;
+mod h2_params;
 mod http3;
 mod server;
 mod session;
 mod stream;
 mod wire;
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use xrustcore_proto::TypedMessage;
 use xrustcore_proto::xray::transport::internet::{
+    StreamConfig, reality,
     splithttp::{Config, RangeConfig, XmuxConfig},
     tls,
 };
+use xrustcore_utls::ClientHelloSpec;
 
 use crate::{
     MemoryStreamConfig, SecurityType, TransportError, TransportSettings,
@@ -23,10 +27,14 @@ use crate::{
     quic, raw, unified_protocol_name,
 };
 use TransportError::{InvalidConfig, UnsupportedSetting};
+use download::Download;
 
 #[derive(Default)]
 pub(crate) struct Xhttp {
     clients: Endpoints<client::Pool>,
+    // Keep an independent, stable TLS profile for each nested StreamConfig.
+    // The outer profile is a weak key, just as it is for the main xmux pool.
+    downloads: Endpoints<Option<Arc<Download>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -177,10 +185,13 @@ impl Xmux {
 }
 
 struct Settings {
+    download: Option<Box<StreamConfig>>,
+    h2: h2_params::Params,
     h3: bool,
     tcp_tls: Option<TypedMessage>,
     mode: Mode,
     host: String,
+    server_name: String,
     path: String,
     query: String,
     headers: HeaderMap,
@@ -210,7 +221,10 @@ struct Settings {
 impl MemoryStreamConfig {
     /// Validate the selected SplitHTTP payload without dialing or binding.
     pub fn validate_xhttp_settings(&self) -> Result<(), TransportError> {
-        let settings = Settings::parse(self)?;
+        let mut settings = Settings::parse(self)?;
+        if let Some(stream) = settings.download.take() {
+            Download::validate(self, *stream)?;
+        }
         if settings.h3 {
             settings.quic(self)?;
         }
@@ -219,6 +233,21 @@ impl MemoryStreamConfig {
 }
 
 impl Settings {
+    // Both clients must be valid before a split dial sends the GET, even
+    // when the first packet (and thus the upload socket) comes much later.
+    fn validate_client(&self, memory: &MemoryStreamConfig) -> Result<(), TransportError> {
+        if self.h3 {
+            self.quic(memory)?;
+        } else {
+            if memory.security_type == SecurityType::Reality {
+                memory.validate_reality_settings(false)?;
+            }
+            raw::validate_base(memory)?;
+            memory.finalmask.tcp_chain()?;
+        }
+        Ok(())
+    }
+
     fn quic(&self, memory: &MemoryStreamConfig) -> Result<quic::Setup, TransportError> {
         quic::Setup::parse(
             memory,
@@ -242,7 +271,7 @@ impl Settings {
         raw::validate_tcp_security(memory)?;
         let mut h3 = false;
         let mut tcp_tls = None;
-        if memory.security_type == SecurityType::Tls {
+        let (server_name, fingerprint) = if memory.security_type == SecurityType::Tls {
             let mut tls: tls::Config = memory
                 .security_settings
                 .as_ref()
@@ -265,17 +294,21 @@ impl Settings {
                 }
                 tcp_tls = Some(TypedMessage::pack(&tls));
             }
-        }
+            (tls.server_name, tls.fingerprint)
+        } else if memory.security_type == SecurityType::Reality {
+            let reality: reality::Config = memory
+                .security_settings
+                .as_ref()
+                .ok_or(InvalidConfig("missing XHTTP REALITY settings"))?
+                .unpack()?;
+            (reality.server_name, reality.fingerprint)
+        } else {
+            Default::default()
+        };
         if !h3 && memory.quic_params.is_some() {
             return Err(UnsupportedSetting(
                 "XHTTP quicParams require TLS with ALPN [\"h3\"]",
             ));
-        }
-        if c.download_settings.is_some() {
-            return Err(UnsupportedSetting("XHTTP downloadSettings"));
-        }
-        if !h3 && !matches!(c.h2_params.as_slice(), b"" | b"{}" | b"null") {
-            return Err(UnsupportedSetting("XHTTP h2Params"));
         }
         let mode = match c.mode.as_str() {
             "" | "auto" => Mode::Auto,
@@ -283,6 +316,16 @@ impl Settings {
             "stream-up" => Mode::Stream,
             "packet-up" => Mode::Packet,
             _ => return Err(InvalidConfig("invalid XHTTP mode")),
+        };
+        if mode == Mode::One && c.download_settings.is_some() {
+            return Err(InvalidConfig(
+                "XHTTP downloadSettings cannot be used in stream-one mode",
+            ));
+        }
+        let h2 = if h3 {
+            h2_params::Params::default()
+        } else {
+            h2_params::Params::parse(&c.h2_params)?
         };
         let method = if c.uplink_http_method.is_empty() {
             Method::POST
@@ -318,6 +361,19 @@ impl Settings {
                 > 1024 * 1024
         {
             return Err(InvalidConfig("invalid XHTTP host, path or headers"));
+        }
+        // createHTTPClient/withUserAgent selects the fetch profile per leg,
+        // except for QUIC. An explicit User-Agent always wins.
+        if !h3 {
+            match ClientHelloSpec::from_fingerprint(&fingerprint) {
+                Ok(ClientHelloSpec::Firefox148) => {
+                    headers::insert(&mut c.headers, "User-Agent", "firefox")
+                }
+                Ok(ClientHelloSpec::Safari26_3) => {
+                    headers::insert(&mut c.headers, "User-Agent", "safari")
+                }
+                _ => {}
+            }
         }
         headers::defaults(&mut c.headers, headers::Profile::Fetch);
         let mut headers = HeaderMap::new();
@@ -369,7 +425,12 @@ impl Settings {
             _ => return Err(InvalidConfig("invalid XHTTP xPaddingMethod")),
         };
         let padding = Range::parse(c.x_padding_bytes, Range(100, 1000))?;
-        let post = Range::parse(c.sc_max_each_post_bytes, Range(1_000_000, 1_000_000))?;
+        // GetNormalizedScMaxEachPostBytes also uses the default when only
+        // "from" is set in a raw protobuf.
+        let post = Range::parse(
+            c.sc_max_each_post_bytes.filter(|r| r.to != 0 || r.from < 0),
+            Range(1_000_000, 1_000_000),
+        )?;
         let buffered = match c.sc_max_buffered_posts {
             0 => 30,
             n @ 1..=4096 => n as usize,
@@ -408,10 +469,13 @@ impl Settings {
             }
         }
         Ok(Self {
+            download: c.download_settings.map(Box::new),
+            h2,
             h3,
             tcp_tls,
             mode,
             host: c.host,
+            server_name,
             path,
             query: query.to_owned(),
             headers,
@@ -452,6 +516,39 @@ mod tests {
             ..Default::default()
         })
         .unwrap()
+    }
+
+    #[test]
+    fn client_fetch_headers_follow_the_tcp_profile_or_explicit_user_agent() {
+        for (fingerprint, alpn, explicit, expected) in [
+            ("firefox", "h2", None, "Firefox/"),
+            ("safari", "http/1.1", None, "Safari/"),
+            ("firefox", "h3", None, "Chrome/"),
+            ("safari", "h2", Some("edge-client"), "edge-client"),
+        ] {
+            let mut cfg = Config::default();
+            if let Some(ua) = explicit {
+                cfg.headers.insert("user-agent".into(), ua.into());
+            }
+            let settings = Settings::parse(&MemoryStreamConfig {
+                protocol_name: "xhttp".into(),
+                transport_settings: Some(TransportSettings::Typed(TypedMessage::pack(&cfg))),
+                security_type: SecurityType::Tls,
+                security_settings: Some(TypedMessage::pack(&tls::Config {
+                    fingerprint: fingerprint.into(),
+                    next_protocol: vec![alpn.into()],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })
+            .unwrap();
+            assert!(
+                settings.headers["user-agent"]
+                    .to_str()
+                    .unwrap()
+                    .contains(expected)
+            );
+        }
     }
 
     #[test]

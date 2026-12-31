@@ -12,7 +12,7 @@ use xrustcore_core::async_trait;
 use xrustcore_session::CancellationToken;
 
 use super::{
-    Data, Padding, Settings, Xhttp,
+    Data, Download, Padding, Settings, Xhttp,
     session::{Binding, Packet, Sessions, Upload},
     stream::{Incoming, Outgoing, Source, Stream},
     wire::Route,
@@ -41,6 +41,11 @@ pub(super) struct Server {
 impl StreamListener for Xhttp {
     async fn listen(&self, mut ctx: ListenContext) -> Result<Box<dyn Listener>, TransportError> {
         let mut settings = Settings::parse(&ctx.stream_config)?;
+        if let Some(stream) = settings.download.take() {
+            // downloadSettings never creates a second listener or a global
+            // session table. All requests must converge on this handler.
+            Download::validate(&ctx.stream_config, *stream)?;
+        }
         if let Some(tls) = settings.tcp_tls.take() {
             Arc::make_mut(&mut ctx.stream_config).security_settings = Some(tls);
         }
@@ -96,9 +101,16 @@ impl raw::Acceptor for Server {
             .header_read_timeout(HEADER_TIMEOUT)
             .max_buf_size(self.settings.max_headers.max(8192))
             .max_headers(256);
+        let params = &self.settings.h2;
         builder
             .http2()
-            .max_concurrent_streams(128)
+            .timer(TokioTimer::new())
+            .max_concurrent_streams(params.streams.unwrap_or(128).min(128))
+            .initial_stream_window_size(params.stream_window)
+            .initial_connection_window_size(params.connection_window)
+            .max_frame_size(params.frame)
+            .keep_alive_interval(params.send_ping)
+            .keep_alive_timeout(params.ping_timeout.unwrap_or(Duration::from_secs(15)))
             .max_header_list_size(self.settings.max_headers as u32);
         if let Some(tls) = metadata.tls_info() {
             builder = match tls.alpn {

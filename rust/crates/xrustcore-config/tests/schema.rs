@@ -482,6 +482,86 @@ fn removed_and_invalid_settings_fail_build_after_dump() {
 }
 
 #[test]
+fn xhttp_download_is_a_complete_typed_stream_even_inside_extra() {
+    let download = json!({
+        "method": "splithttp", "network": "tcp", "address": "down.test", "port": 8443,
+        "security": "tls", "tlsSettings": {"serverName": "sni.test", "alpn": ["h3"]},
+        "splithttpSettings": {"path": "/receive", "mode": "stream-one",
+            "sessionIDPlacement": "cookie", "xmux": {"maxConnections": 1}},
+        "sockopt": {"domainStrategy":"ForceIPv4"},
+        "finalmask": {"quicParams":{"congestion":"reno"}}
+    });
+    let config = build(json!({"outbounds":[{"protocol":"freedom","streamSettings":{
+        "network":"xhttp","xhttpSettings":{
+            "host":"up.test", "mode":"stream-up", "path":"/send",
+            "extra":{"downloadSettings":download,"scMaxEachPostBytes":0}
+        }
+    }}]}));
+    let config = Config::decode(config.encode_to_vec().as_slice()).unwrap();
+    let stream = sender(&config, 0).stream_settings.unwrap();
+    let up: splithttp::Config = unpack(&stream.transport_settings[0].settings);
+    assert_eq!(up.host, "up.test");
+    assert_eq!(up.path, "/send");
+    assert_eq!(up.mode, "stream-up");
+    assert_eq!(up.sc_max_each_post_bytes.unwrap().to, 0);
+    assert_eq!(up.xmux.unwrap().max_connections.unwrap().from, 3);
+    let down = up.download_settings.unwrap();
+    assert_eq!(down.protocol_name, "xhttp");
+    assert_eq!(
+        down.address.unwrap().address,
+        Some(Address::Domain("down.test".into()))
+    );
+    assert_eq!(down.port, 8443);
+    assert_eq!(
+        down.socket_settings.unwrap().domain_strategy(),
+        DomainStrategy::ForceIp4
+    );
+    assert_eq!(down.quic_params.unwrap().congestion, "reno");
+    let secure = down.security_settings[0].unpack::<tls::Config>().unwrap();
+    assert_eq!(secure.server_name, "sni.test");
+    assert_eq!(secure.next_protocol, ["h3"]);
+    let http: splithttp::Config = unpack(&down.transport_settings[0].settings);
+    assert_eq!(http.mode, "stream-one");
+    assert_eq!(http.path, "/receive");
+    assert!(http.host.is_empty());
+    assert_eq!(http.session_id_key, "x_session");
+    assert_eq!(http.xmux.unwrap().max_connections.unwrap().to, 1);
+}
+
+#[test]
+fn xhttp_download_build_checks_modes_types_and_ranges() {
+    for (mode, nested, expected) in [
+        ("stream-one", json!({}), "stream-one"),
+        ("auto", json!({"port":65536}), "downloadSettings"),
+        (
+            "stream-up",
+            json!({"xhttpSettings":{"mode":"stream-down"}}),
+            "unsupported mode",
+        ),
+        (
+            "packet-up",
+            json!({"xhttpSettings":{"scMaxEachPostBytes":"0-1"}}),
+            "scMaxEachPostBytes",
+        ),
+        (
+            "auto",
+            json!({"network":"xhttp","security":"tls","tlsSettings":{
+                "minVersion":"1.2","maxVersion":"1.2","alpn":["h3"]
+            }}),
+            "TLS 1.3",
+        ),
+    ] {
+        let value = ConfigValue::Json(json!({"outbounds":[{"protocol":"freedom",
+            "streamSettings":{"network":"xhttp","xhttpSettings":{
+                "mode":mode, "downloadSettings":nested
+            }}
+        }]}));
+        let error = build_config(&value).unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
 fn nested_download_streams_have_their_own_defaults_and_depth_limit() {
     let download = json!({"network":"ws","wsSettings":{"path":"/download"}});
     let mut stream = json!({"network":"splithttp","xhttpSettings":{

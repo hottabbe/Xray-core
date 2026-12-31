@@ -976,11 +976,7 @@ impl VlessOutbound {
                     .resolve_endpoint(&ctx.destination, strategy)
                     .await?;
                 let cancel = ctx.cancel.clone().drop_guard();
-                let stream = dispatcher
-                    .transports
-                    .dial(ctx)
-                    .await
-                    .map_err(io::Error::other)?;
+                let stream = dispatcher.open_transport(ctx).await?;
                 cancel.disarm();
                 Ok(stream)
             })
@@ -1340,9 +1336,27 @@ impl Dispatcher {
         }
     }
 
-    async fn dial_transport(&self, mut ctx: DialContext) -> Result<BoxStream, ProxyError> {
+    async fn open_transport(self: &Arc<Self>, ctx: DialContext) -> io::Result<BoxStream> {
+        if ctx.stream_config.protocol_name == "xhttp" {
+            let dispatcher = self.clone();
+            return self
+                .transports
+                .dial_with_xhttp_dns(ctx, move |dest, strategy| {
+                    let dispatcher = dispatcher.clone();
+                    async move { dispatcher.resolve_endpoint(&dest, strategy).await }
+                })
+                .await
+                .map_err(io::Error::other);
+        }
+        self.transports.dial(ctx).await.map_err(io::Error::other)
+    }
+
+    async fn dial_transport(
+        self: &Arc<Self>,
+        mut ctx: DialContext,
+    ) -> Result<BoxStream, ProxyError> {
         ctx.timeout = self.dial_timeout;
-        Ok(self.transports.dial(ctx).await.map_err(io::Error::other)?)
+        Ok(self.open_transport(ctx).await?)
     }
 
     pub(crate) fn close_reverse_portals(&self) {
@@ -1484,12 +1498,15 @@ impl RoutedConnector {
             .await?;
         let mut ctx = DialContext::new(destination, stream, self.cancel.clone());
         ctx.resolved_addr = resolved;
-        if ctx
-            .stream_config
-            .finalmask
-            .tcp
-            .iter()
-            .any(|mask| mask.r#type == proxyprotocol::Config::full_name())
+        // XHTTP can have a PROXY mask only on its nested download endpoint.
+        // The transport removes the source from unmasked pool keys.
+        if ctx.stream_config.protocol_name == "xhttp"
+            || ctx
+                .stream_config
+                .finalmask
+                .tcp
+                .iter()
+                .any(|mask| mask.r#type == proxyprotocol::Config::full_name())
         {
             ctx.proxy_source = self.inbound.source.as_ref().and_then(|source| {
                 let ip = match source.address {

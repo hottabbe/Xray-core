@@ -186,9 +186,12 @@ impl Xhttp {
                     "Can not use \"downloadSettings\" in \"stream-one\" mode.",
                 ));
             }
+            // This is a complete StreamConfig, not an overlay on the upload
+            // or an object containing another "streamSettings". Keep Build
+            // permissive like infra/conf; the dialer validates the endpoint.
             Some(
-                decode::<Box<Stream>>(&raw)?
-                    .build(platform, depth + 1)
+                decode::<Box<Stream>>(&raw)
+                    .and_then(|stream| stream.build(platform, depth + 1))
                     .context("Failed to build \"downloadSettings\".")?,
             )
         } else {

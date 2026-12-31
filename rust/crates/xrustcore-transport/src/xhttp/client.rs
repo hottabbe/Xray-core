@@ -13,15 +13,15 @@ use http::{HeaderValue, Request, Response, StatusCode, Version, header};
 use hyper::client::conn::{http1, http2};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::{
-    sync::{Mutex, mpsc},
+    sync::{Mutex, Notify, mpsc, watch},
     task::JoinHandle,
     time::{Instant, sleep, sleep_until},
 };
 use xrustcore_core::async_trait;
-use xrustcore_proto::xray::transport::internet::{reality, tls};
+use xrustcore_session::CancellationToken;
 
 use super::{
-    Data, InvalidConfig, Mode, Settings, TransportError, Xhttp, Xmux, http3,
+    Data, InvalidConfig, Mode, Settings, TransportError, Xhttp, Xmux, download, http3,
     stream::{Incoming, Outgoing, Source, Stream, Write},
     wire::RequestKind,
 };
@@ -75,15 +75,26 @@ impl Budget {
 
 #[derive(Clone)]
 enum Multiplexed {
-    H2(http2::SendRequest<Outgoing>),
+    H2 {
+        sender: http2::SendRequest<Outgoing>,
+        first_response: Arc<Notify>,
+        streams: watch::Receiver<Option<usize>>,
+    },
     H3(http3::Channel),
 }
 
 impl Multiplexed {
     fn is_closed(&self) -> bool {
         match self {
-            Self::H2(sender) => sender.is_closed(),
+            Self::H2 { sender, .. } => sender.is_closed(),
             Self::H3(channel) => channel.is_closed(),
+        }
+    }
+
+    fn streams(&self) -> usize {
+        match self {
+            Self::H2 { streams, .. } => streams.borrow().unwrap_or(1),
+            Self::H3(_) => usize::MAX,
         }
     }
 }
@@ -96,10 +107,24 @@ struct Shared {
     idle: bool,
 }
 
+const MAX_CACHED: usize = 32;
+const IDLE: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Checkout {
+    Single,
+    GetWithUpload,
+    Packet,
+}
+
 #[derive(Default)]
 pub(super) struct Pool {
     channels: Vec<Shared>,
+    // HTTP/1 packet sockets are exclusive while checked out. Streaming
+    // requests always send Connection: close and never enter this list.
+    uploads: Vec<(Client, Instant)>,
     limits: Option<(usize, usize)>,
+    paired: bool,
     sweeper: Option<JoinHandle<()>>,
 }
 
@@ -112,17 +137,52 @@ impl Drop for Pool {
 }
 
 impl Pool {
+    async fn acquire(
+        slot: &Arc<Mutex<Self>>,
+        ctx: &DialContext,
+        settings: &Settings,
+        usage: Checkout,
+    ) -> Result<(Client, Arc<Metadata>), TransportError> {
+        let packet = usage == Checkout::Packet;
+        if ctx.stream_config.security_type == SecurityType::None {
+            return Client::connect(ctx, settings, packet).await;
+        }
+        let mut pool = slot.lock().await;
+        // A pool belongs to one profile. Reserve room for the POST even
+        // before the application has written the first packet. An independent
+        // downloadSettings profile only needs one HTTP stream per lease.
+        pool.paired |= usage == Checkout::GetWithUpload;
+        let result = pool.checkout(ctx, settings, packet).await?;
+        pool.sweep(slot);
+        Ok(result)
+    }
+
+    fn take_upload(&mut self) -> Option<Client> {
+        while let Some((mut client, until)) = self.uploads.pop() {
+            if let Sender::H1 { sender, uses, .. } = &mut client.sender
+                && until > Instant::now()
+                && *uses > 0
+                && !sender.is_closed()
+                && client.budget.take()
+            {
+                *uses -= 1;
+                return Some(client);
+            }
+        }
+        None
+    }
+
     // Drop idle pool handles after a full 300 s without logical streams.
     // The timer is per endpoint, never sends traffic and does not own the
     // endpoint or interrupt streams when an entry becomes unreusable.
     fn sweep(&mut self, slot: &Arc<Mutex<Self>>) {
-        if self.sweeper.is_some() || self.channels.is_empty() {
+        if self.sweeper.is_some() || (self.channels.is_empty() && self.uploads.is_empty()) {
             return;
         }
         let weak = Arc::downgrade(slot);
         self.sweeper = Some(tokio::spawn(async move {
             loop {
-                sleep(Duration::from_secs(300)).await;
+                sleep(IDLE).await;
                 let Some(slot) = weak.upgrade() else { return };
                 let mut pool = slot.lock().await;
                 pool.channels.retain_mut(|c| {
@@ -134,7 +194,11 @@ impl Pool {
                     c.idle = idle;
                     !expired
                 });
-                if pool.channels.is_empty() {
+                pool.uploads.retain(|(client, until)| {
+                    *until > Instant::now() && client.budget.available()
+                        && matches!(&client.sender, Sender::H1 { sender, .. } if !sender.is_closed())
+                });
+                if pool.channels.is_empty() && pool.uploads.is_empty() {
                     pool.sweeper = None;
                     return;
                 }
@@ -146,6 +210,7 @@ impl Pool {
         &mut self,
         ctx: &DialContext,
         settings: &Settings,
+        packet: bool,
     ) -> Result<(Client, Arc<Metadata>), TransportError> {
         let xmux = &settings.xmux;
         let (connections, concurrency) = *self.limits.get_or_insert_with(|| {
@@ -156,13 +221,17 @@ impl Pool {
         });
         self.channels
             .retain(|c| !c.sender.is_closed() && c.uses > 0 && c.budget.available());
-        const MAX_CACHED: usize = 32;
         if self.channels.len() >= connections.min(MAX_CACHED) {
-            // Each logical stream holds one metadata reference for its lifetime.
+            // xmux counts logical streams, HTTP/2 counts requests. With a
+            // limit of one, the POST will check out another connection.
+            let requests = if self.paired { 2 } else { 1 };
             let candidates: Vec<_> = self
                 .channels
                 .iter_mut()
-                .filter(|c| Arc::strong_count(&c.metadata) - 1 < concurrency)
+                .filter(|c| {
+                    let active = Arc::strong_count(&c.metadata) - 1;
+                    active < concurrency && active < (c.sender.streams() / requests).max(1)
+                })
                 .collect();
             if let Some(channel) = fastrand::choice(candidates)
                 && channel.budget.take()
@@ -176,7 +245,7 @@ impl Pool {
                 return Ok((client, channel.metadata.clone()));
             }
         }
-        let (client, metadata) = Client::connect(ctx, settings).await?;
+        let (client, metadata) = Client::connect(ctx, settings, packet).await?;
         if let Sender::Shared(sender) = &client.sender
             && self.channels.len() < MAX_CACHED
         {
@@ -193,7 +262,11 @@ impl Pool {
 }
 
 enum Sender {
-    H1(http1::SendRequest<Outgoing>),
+    H1 {
+        sender: http1::SendRequest<Outgoing>,
+        uses: usize,
+        _packet_driver: Option<tokio_util::sync::DropGuard>,
+    },
     Shared(Multiplexed),
 }
 
@@ -206,6 +279,7 @@ impl Client {
     async fn connect(
         ctx: &DialContext,
         cfg: &Settings,
+        packet: bool,
     ) -> Result<(Self, Arc<Metadata>), TransportError> {
         let mut sockopt = ctx.stream_config.sockopt.clone();
         if let Some(opts) = &mut sockopt {
@@ -234,34 +308,90 @@ impl Client {
         let sender = match (alpn, ctx.stream_config.security_type) {
             (Some(b"h2"), _) | (None, SecurityType::Reality) => {
                 let mut builder = http2::Builder::new(TokioExecutor::new());
+                let params = &cfg.h2;
+                let ping = params.send_ping.or(cfg.xmux.keep_alive);
                 builder
                     .timer(TokioTimer::new())
-                    .initial_stream_window_size(256 * 1024)
-                    .initial_connection_window_size(2 * 1024 * 1024)
+                    .initial_stream_window_size(params.stream_window.unwrap_or(256 * 1024))
+                    .initial_connection_window_size(
+                        params.connection_window.unwrap_or(2 * 1024 * 1024),
+                    )
+                    .max_frame_size(params.frame)
+                    .header_table_size(params.decoder_table)
                     .max_header_list_size(128 * 1024)
-                    .keep_alive_interval(cfg.xmux.keep_alive)
-                    .keep_alive_while_idle(cfg.xmux.keep_alive.is_some());
-                let (sender, driver) = builder.handshake(TokioIo::new(socket)).await?;
-                tokio::spawn(driver);
-                Sender::Shared(Multiplexed::H2(sender))
+                    .keep_alive_interval(ping)
+                    .keep_alive_timeout(params.ping_timeout.unwrap_or(Duration::from_secs(15)))
+                    .keep_alive_while_idle(ping.is_some());
+                let (sender, mut driver) = builder.handshake(TokioIo::new(socket)).await?;
+                // Only the driver exposes the peer's SETTINGS. Sample them
+                // after the first response headers, before assigning the POST.
+                let first_response = Arc::new(Notify::new());
+                let signal = first_response.clone();
+                let (publish, streams) = watch::channel(None);
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = &mut driver => return,
+                        () = signal.notified() => {}
+                    }
+                    publish.send_replace(Some(driver.current_max_send_streams()));
+                    let _ = driver.await;
+                });
+                Sender::Shared(Multiplexed::H2 {
+                    sender,
+                    first_response,
+                    streams,
+                })
             }
             (Some(b"http/1.1") | None, _) => {
                 let (sender, driver) = http1::Builder::new()
                     .max_buf_size(128 * 1024)
                     .handshake(TokioIo::new(socket))
                     .await?;
-                let cancel = ctx.cancel.clone();
+                // A pooled POST may outlive its first session. Dropping the
+                // last owner (including on a request timeout) stops the driver.
+                let cancel = if packet {
+                    CancellationToken::new()
+                } else {
+                    ctx.cancel.clone()
+                };
+                let guard = packet.then(|| cancel.clone().drop_guard());
                 tokio::spawn(async move {
                     tokio::select! {
                         () = cancel.cancelled() => (),
                         _ = driver => (),
                     }
                 });
-                Sender::H1(sender)
+                Sender::H1 {
+                    sender,
+                    uses: unlimited_if_zero(cfg.xmux.uses.pick()) - 1,
+                    _packet_driver: guard,
+                }
             }
             _ => return Err(TransportError::UnsupportedSetting("XHTTP ALPN")),
         };
         Ok((Self { sender, budget }, metadata))
+    }
+
+    fn prepare_h1(req: &mut Request<Outgoing>, packet: bool) -> Result<(), TransportError> {
+        let host = req
+            .uri()
+            .authority()
+            .ok_or(InvalidConfig("missing XHTTP host"))?;
+        let host = HeaderValue::from_str(host.as_str())
+            .map_err(|_| InvalidConfig("invalid XHTTP host"))?;
+        req.headers_mut().insert(header::HOST, host);
+        if !packet {
+            req.headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        }
+        *req.uri_mut() = req
+            .uri()
+            .path_and_query()
+            .ok_or(InvalidConfig("missing XHTTP path"))?
+            .as_str()
+            .parse()
+            .map_err(|_| InvalidConfig("invalid XHTTP path"))?;
+        Ok(())
     }
 
     async fn start(
@@ -270,34 +400,30 @@ impl Client {
         packet: bool,
     ) -> Result<Reply, TransportError> {
         match &mut self.sender {
-            Sender::H1(sender) => {
-                let host = req
-                    .uri()
-                    .authority()
-                    .ok_or(InvalidConfig("missing XHTTP host"))?;
-                let host = HeaderValue::from_str(host.as_str())
-                    .map_err(|_| InvalidConfig("invalid XHTTP host"))?;
-                req.headers_mut().insert(header::HOST, host);
-                // Go disables HTTP/1 reuse for streamed requests, but pools
-                // the independent packet-up POST socket.
-                if !packet {
-                    req.headers_mut()
-                        .insert(header::CONNECTION, HeaderValue::from_static("close"));
-                }
-                *req.uri_mut() = req
-                    .uri()
-                    .path_and_query()
-                    .ok_or(InvalidConfig("missing XHTTP path"))?
-                    .as_str()
-                    .parse()
-                    .map_err(|_| InvalidConfig("invalid XHTTP path"))?;
+            Sender::H1 { sender, .. } => {
+                Self::prepare_h1(&mut req, packet)?;
                 sender.ready().await?;
                 Ok(hyper_reply(sender.send_request(req)))
             }
-            Sender::Shared(Multiplexed::H2(sender)) => {
+            Sender::Shared(Multiplexed::H2 {
+                sender,
+                first_response,
+                streams,
+            }) => {
                 *req.version_mut() = Version::HTTP_2;
                 sender.ready().await?;
-                Ok(hyper_reply(sender.send_request(req)))
+                let reply = hyper_reply(sender.send_request(req));
+                if streams.borrow().is_some() {
+                    return Ok(reply);
+                }
+                let signal = first_response.clone();
+                let mut limit = streams.clone();
+                Ok(Box::pin(async move {
+                    let response = reply.await?;
+                    signal.notify_one();
+                    let _ = limit.wait_for(Option::is_some).await;
+                    Ok(response)
+                }))
             }
             Sender::Shared(Multiplexed::H3(channel)) => channel.start(req).await,
         }
@@ -323,38 +449,85 @@ async fn discard(reply: Reply) -> Result<(), TransportError> {
 struct Uplink {
     ctx: DialContext,
     cfg: Settings,
+    pool: Arc<Mutex<Pool>>,
+    // A shared GET/POST pair counts as one running session. An independent
+    // upload checks out and holds its own lease, including across rotation.
+    lease: Option<Arc<Metadata>>,
     client: Option<Client>,
     origin: String,
     id: String,
 }
 
 impl Uplink {
-    async fn start(
-        &mut self,
-        req: Request<Outgoing>,
-        packet: bool,
-    ) -> Result<Reply, TransportError> {
-        if let Some(client) = &mut self.client {
-            let ready = match &mut client.sender {
-                Sender::H1(sender) => sender.ready().await.is_ok(),
-                Sender::Shared(sender) => !sender.is_closed(),
+    async fn acquire(&mut self, packet: bool) -> Result<&mut Client, TransportError> {
+        let reuse = if let Some(client) = &mut self.client {
+            client.budget.take()
+                && match &client.sender {
+                    Sender::H1 { sender, .. } => !sender.is_closed(),
+                    Sender::Shared(sender) => !sender.is_closed(),
+                }
+        } else {
+            false
+        };
+        if !reuse {
+            self.client = None;
+            self.lease = None;
+            if packet && let Some(client) = self.pool.lock().await.take_upload() {
+                return Ok(self.client.insert(client));
+            }
+            let usage = if packet {
+                Checkout::Packet
+            } else {
+                Checkout::Single
             };
-            if ready && client.budget.take() {
-                return client.start(req, packet).await;
+            let (client, lease) = Pool::acquire(&self.pool, &self.ctx, &self.cfg, usage).await?;
+            self.lease = Some(lease);
+            return Ok(self.client.insert(client));
+        }
+        self.client.as_mut().ok_or(TransportError::Cancelled)
+    }
+
+    async fn release(self) {
+        if let Some(client) = self.client
+            && matches!(&client.sender, Sender::H1 { sender, uses, .. } if !sender.is_closed() && *uses > 0)
+            && client.budget.available()
+        {
+            let mut pool = self.pool.lock().await;
+            if pool.uploads.len() < MAX_CACHED {
+                pool.uploads.push((client, Instant::now() + IDLE));
+                pool.sweep(&self.pool);
             }
         }
-        let client = self
-            .client
-            .insert(Client::connect(&self.ctx, &self.cfg).await?.0);
-        client.start(req, packet).await
     }
 
     async fn post(&mut self, seq: u64, bytes: Bytes) -> Result<(), TransportError> {
-        let req = self
+        let mut req = self
             .cfg
-            .request(&self.origin, RequestKind::Packet(&self.id, seq, bytes))?;
-        let reply = self.start(req.map(Outgoing::Fixed), true).await?;
-        discard(reply).await
+            .request(&self.origin, RequestKind::Packet(&self.id, seq, bytes))?
+            .map(Outgoing::Fixed);
+        let client = self.acquire(true).await?;
+        let Sender::H1 { sender, .. } = &mut client.sender else {
+            return discard(client.start(req, true).await?).await;
+        };
+        if sender.ready().await.is_ok() {
+            let uri = req.uri().clone();
+            Client::prepare_h1(&mut req, true)?;
+            let mut error = match sender.try_send_request(req).await {
+                Ok(response) => return discard(hyper_reply(async move { Ok(response) })).await,
+                Err(error) => error,
+            };
+            // Hyper returns the request only if it was never serialized.
+            let Some(unsent) = error.take_message() else {
+                return Err(error.into_error().into());
+            };
+            req = unsent;
+            *req.uri_mut() = uri;
+            req.headers_mut().remove(header::HOST);
+        }
+        // One retry on a new socket, never after an ambiguous ACK.
+        let (client, lease) = Client::connect(&self.ctx, &self.cfg, true).await?;
+        self.lease = Some(lease);
+        discard(self.client.insert(client).start(req, true).await?).await
     }
 
     async fn packets(mut self, mut rx: mpsc::Receiver<Write>) {
@@ -362,8 +535,8 @@ impl Uplink {
         let mut last = None;
         for seq in 0..u64::MAX {
             let write = tokio::select! {
-                () = cancel.cancelled() => return,
-                item = rx.recv() => match item { Some(write) => write, None => return },
+                () = cancel.cancelled() => break,
+                item = rx.recv() => match item { Some(write) => write, None => break },
             };
             if let Some(last) = last
                 && self.cfg.interval.0 > 0
@@ -383,20 +556,15 @@ impl Uplink {
                 return;
             }
         }
+        self.release().await;
     }
 }
 
 fn origin(ctx: &DialContext, settings: &Settings) -> Result<String, TransportError> {
     let mut host = settings.host.clone();
     let scheme = if ctx.stream_config.security_type != SecurityType::None {
-        if host.is_empty()
-            && let Some(message) = &ctx.stream_config.security_settings
-        {
-            host = if ctx.stream_config.security_type == SecurityType::Reality {
-                message.unpack::<reality::Config>()?.server_name
-            } else {
-                message.unpack::<tls::Config>()?.server_name
-            };
+        if host.is_empty() {
+            host.clone_from(&settings.server_name);
         }
         "https"
     } else {
@@ -435,15 +603,32 @@ impl Xhttp {
             return Err(TransportError::UnsupportedDialerProxy(tag.to_owned()));
         }
         let mut cfg = Settings::parse(&ctx.stream_config)?;
-        if cfg.h3 {
-            ctx.destination = quic::udp(&ctx.destination)?;
-        } else {
+        if cfg.download.is_some() {
+            cfg.validate_client(&ctx.stream_config)?;
+        } else if !cfg.h3 {
             raw::validate_base(&ctx.stream_config)?;
         }
-        let origin = origin(&ctx, &cfg)?;
-        // Go only selects stream-one automatically with REALITY.
+        if cfg.h3 {
+            ctx.destination = quic::udp(&ctx.destination)?;
+        }
+        let upload_origin = origin(&ctx, &cfg)?;
+        let download = match cfg.download.take() {
+            Some(stream) => {
+                let profile = self.download(&ctx, *stream).await?;
+                let down = profile.context(&ctx).await?;
+                Some((profile, down))
+            }
+            None => None,
+        };
+        download::restrict_proxy_source(&mut ctx);
+        // Only the upload security and the presence of downloadSettings
+        // participate in Go's automatic mode selection.
         if cfg.mode == Mode::Auto && ctx.stream_config.security_type == SecurityType::Reality {
-            cfg.mode = Mode::One;
+            cfg.mode = if download.is_some() {
+                Mode::Stream
+            } else {
+                Mode::One
+            };
         }
         let id = if cfg.mode == Mode::One {
             String::new()
@@ -452,37 +637,53 @@ impl Xhttp {
         };
         let cancel = ctx.cancel.clone();
         let (tx, rx) = mpsc::channel(1);
+        let down_origin;
+        let (get_ctx, get_cfg, get_origin) = if let Some((profile, down)) = &download {
+            down_origin = origin(down, &profile.settings)?;
+            (down, &profile.settings, &down_origin)
+        } else {
+            (&ctx, &cfg, &upload_origin)
+        };
         let (request, rx) = if cfg.mode == Mode::One {
             let body = Outgoing::channel(rx, None, cancel.clone());
             (
-                cfg.request(&origin, RequestKind::Stream(""))?.map(|_| body),
+                cfg.request(&upload_origin, RequestKind::Stream(""))?
+                    .map(|_| body),
                 None,
             )
         } else {
             (
-                cfg.request(&origin, RequestKind::Download(&id))?
+                get_cfg
+                    .request(get_origin, RequestKind::Download(&id))?
                     .map(Outgoing::Fixed),
                 Some(rx),
             )
         };
-        let (mut client, metadata) = if ctx.stream_config.security_type != SecurityType::None {
-            let slot = self.clients.slot(&ctx).await;
-            let mut pool = slot.lock().await;
-            let client = pool.checkout(&ctx, &cfg).await?;
-            pool.sweep(&slot);
-            client
+        let slot = self.clients.slot(get_ctx).await;
+        let usage = if download.is_none() && rx.is_some() {
+            Checkout::GetWithUpload
         } else {
-            Client::connect(&ctx, &cfg).await?
+            Checkout::Single
         };
+        let (mut client, metadata) = Pool::acquire(&slot, get_ctx, get_cfg, usage).await?;
         let body = response(client.start(request, false).await?).await?;
         let mut max_write = 64 * 1024;
         if let Some(rx) = rx {
-            let client = matches!(client.sender, Sender::Shared(_)).then_some(client);
+            let pool = if download.is_some() {
+                self.clients.slot(&ctx).await
+            } else {
+                slot
+            };
+            let client = (download.is_none()
+                && matches!(&client.sender, Sender::Shared(c) if c.streams() > 1))
+            .then_some(client);
             let mut uplink = Uplink {
                 ctx,
                 cfg,
+                pool,
+                lease: None,
                 client,
-                origin,
+                origin: upload_origin,
                 id,
             };
             if uplink.cfg.mode == Mode::Stream {
@@ -491,11 +692,12 @@ impl Xhttp {
                     .cfg
                     .request(&uplink.origin, RequestKind::Stream(&uplink.id))?
                     .map(|_| outgoing);
-                let reply = uplink.start(req, false).await?;
+                let reply = uplink.acquire(false).await?.start(req, false).await?;
                 // An upload-only response can be delayed until the first
                 // application write, or consist solely of periodic padding.
                 let end = cancel.clone();
                 tokio::spawn(async move {
+                    let _lease = uplink.lease;
                     tokio::select! {
                         () = end.cancelled() => (),
                         result = discard(reply) => if result.is_err() { end.cancel() },

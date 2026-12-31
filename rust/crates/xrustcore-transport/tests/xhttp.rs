@@ -20,6 +20,8 @@ use xrustcore_transport::{
     StreamConfig, TransportError, TransportRegistry, TransportSettings,
 };
 
+#[path = "xhttp/download.rs"]
+mod download;
 #[path = "xhttp/http3.rs"]
 mod http3;
 #[path = "common/quic.rs"]

@@ -1,0 +1,182 @@
+//! The GET is a second HTTP client, not a second XHTTP dial. Cache the
+//! profile separately from the sockets: TLS policy stays stable across
+//! rotations, while DNS results and PROXY sources are per-connection keys.
+
+use std::{io, net::IpAddr, sync::Arc};
+
+use futures_util::future::BoxFuture;
+use xrustcore_net::Destination;
+use xrustcore_proto::{
+    Name,
+    xray::transport::internet::{DomainStrategy, finalmask::proxyprotocol},
+};
+
+use super::{InvalidConfig, Settings, UnsupportedSetting, Xhttp};
+use crate::{
+    BoxStream, DialContext, MemoryStreamConfig, StreamConfig, TransportError, TransportRegistry,
+    http_common::take_xff, quic, unified_protocol_name,
+};
+
+type Lookup = Box<
+    dyn Fn(Destination, DomainStrategy) -> BoxFuture<'static, io::Result<Option<IpAddr>>>
+        + Send
+        + Sync,
+>;
+
+tokio::task_local! {
+    // The registry hands all transports a single-endpoint DialContext. Scope
+    // the runtime resolver to this dial only; neither pools nor background
+    // drivers retain the dispatcher. Direct transport users use system DNS.
+    static DOWNLOAD_DNS: Lookup;
+}
+
+impl TransportRegistry {
+    /// Resolve a separate XHTTP endpoint with its own socket domain strategy.
+    /// The main destination keeps its existing resolved_addr override.
+    pub async fn dial_with_xhttp_dns<F, Fut>(
+        &self,
+        ctx: DialContext,
+        resolve: F,
+    ) -> Result<BoxStream, TransportError>
+    where
+        F: Fn(Destination, DomainStrategy) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = io::Result<Option<IpAddr>>> + Send + 'static,
+    {
+        let lookup: Lookup = Box::new(move |d, s| Box::pin(resolve(d, s)));
+        DOWNLOAD_DNS.scope(lookup, self.dial(ctx)).await
+    }
+}
+
+pub(super) fn restrict_proxy_source(ctx: &mut DialContext) {
+    if !ctx
+        .stream_config
+        .finalmask
+        .tcp
+        .iter()
+        .any(|mask| mask.r#type == proxyprotocol::Config::full_name())
+    {
+        ctx.proxy_source = None;
+    }
+}
+
+pub(super) struct Download {
+    memory: Arc<MemoryStreamConfig>,
+    destination: Destination,
+    pub(super) settings: Settings,
+}
+
+// Go dereferences Destination and type-asserts ProtocolSettings in Dial,
+// not Build. Turn both failure cases into preflight errors.
+fn endpoint(stream: StreamConfig) -> Result<(MemoryStreamConfig, Destination), TransportError> {
+    if unified_protocol_name(&stream.protocol_name) != "xhttp" {
+        return Err(InvalidConfig(
+            "XHTTP downloadSettings requires network xhttp",
+        ));
+    }
+    let memory = MemoryStreamConfig::try_from(stream)?;
+    let destination = memory
+        .destination()?
+        .filter(|d| d.port.get() != 0)
+        .ok_or(InvalidConfig(
+            "XHTTP downloadSettings requires address and port",
+        ))?;
+    Ok((memory, destination))
+}
+
+impl Download {
+    pub(super) fn validate(
+        parent: &MemoryStreamConfig,
+        stream: StreamConfig,
+    ) -> Result<(), TransportError> {
+        let (memory, destination) = endpoint(stream)?;
+        Self::new(parent, memory, destination)?;
+        Ok(())
+    }
+
+    fn new(
+        parent: &MemoryStreamConfig,
+        mut memory: MemoryStreamConfig,
+        destination: Destination,
+    ) -> Result<Self, TransportError> {
+        if parent.sockopt.as_ref().is_some_and(|s| s.penetrate) {
+            memory.sockopt.clone_from(&parent.sockopt);
+        }
+        if let Some(opts) = &mut memory.sockopt {
+            take_xff(opts);
+            if !opts.dialer_proxy.is_empty() {
+                return Err(TransportError::UnsupportedDialerProxy(
+                    opts.dialer_proxy.clone(),
+                ));
+            }
+            if opts.happy_eyeballs.is_some() || opts.address_port_strategy != 0 || opts.v6only {
+                return Err(UnsupportedSetting("XHTTP downloadSettings sockopt"));
+            }
+            DomainStrategy::try_from(opts.domain_strategy)
+                .map_err(|_| InvalidConfig("XHTTP downloadSettings domainStrategy"))?;
+        }
+        let mut settings = Settings::parse(&memory)?;
+        // getHTTPClient opens a GET, not a recursive SplitHTTP dial. In
+        // particular the nested mode does not select the upload protocol.
+        settings.download = None;
+        settings.validate_client(&memory)?;
+        Ok(Self {
+            memory: Arc::new(memory),
+            destination,
+            settings,
+        })
+    }
+
+    pub(super) async fn context(
+        &self,
+        parent: &DialContext,
+    ) -> Result<DialContext, TransportError> {
+        // Never copy the uplink's resolved IP or TLS trust policy. Keep the
+        // logical address for the Host/SNI fallback on this leg.
+        let mut ctx = DialContext::new(
+            self.destination.clone(),
+            self.memory.clone(),
+            parent.cancel.clone(),
+        );
+        ctx.timeout = parent.timeout;
+        ctx.proxy_source = parent.proxy_source;
+        restrict_proxy_source(&mut ctx);
+        if let Some(opts) = &self.memory.sockopt
+            && opts.domain_strategy() != DomainStrategy::AsIs
+            && let Ok(result) = DOWNLOAD_DNS
+                .try_with(|lookup| lookup(self.destination.clone(), opts.domain_strategy()))
+        {
+            ctx.resolved_addr = result.await?;
+        }
+        if self.settings.h3 {
+            ctx.destination = quic::udp(&ctx.destination)?;
+        }
+        Ok(ctx)
+    }
+}
+
+impl Xhttp {
+    pub(super) async fn download(
+        &self,
+        parent: &DialContext,
+        stream: StreamConfig,
+    ) -> Result<Arc<Download>, TransportError> {
+        let (memory, destination) = endpoint(stream)?;
+        let key = DialContext::new(
+            destination,
+            parent.stream_config.clone(),
+            parent.cancel.clone(),
+        );
+        let slot = self.downloads.slot(&key).await;
+        let mut cached = slot.lock().await;
+        if let Some(profile) = &*cached {
+            return Ok(profile.clone());
+        }
+        let profile = Arc::new(Download::new(
+            &parent.stream_config,
+            memory,
+            key.destination,
+        )?);
+        *cached = Some(profile.clone());
+        Ok(profile)
+    }
+}

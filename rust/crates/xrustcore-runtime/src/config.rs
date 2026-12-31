@@ -1009,12 +1009,18 @@ pub(crate) fn parse_outbound(
     let mut stream = None;
     if let Some(sender) = &outbound.sender_settings {
         let mut sender = sender.unpack::<SenderConfig>()?;
-        if let Some(socket) = sender
-            .stream_settings
-            .as_mut()
-            .and_then(|stream| stream.socket_settings.as_mut())
+        if let Some(stream) = &mut sender.stream_settings
+            && let Some(socket) = &mut stream.socket_settings
         {
-            socket_strategy = Some(std::mem::take(&mut socket.domain_strategy));
+            // A penetrating XHTTP sockopt is also used for the independently
+            // resolved downloadSettings endpoint.
+            socket_strategy = Some(
+                if socket.penetrate && unified_protocol_name(&stream.protocol_name) == "xhttp" {
+                    socket.domain_strategy
+                } else {
+                    std::mem::take(&mut socket.domain_strategy)
+                },
+            );
         }
         stream = sender.stream_settings;
         if sender.via.is_some() || !sender.via_cidr.is_empty() || sender.target_strategy != 0 {
