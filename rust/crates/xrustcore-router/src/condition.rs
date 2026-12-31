@@ -34,6 +34,9 @@ pub struct Conditions {
     pub local_ip: Vec<String>,
     pub local_port: Vec<String>,
     pub process: Vec<String>,
+    pub local_os: Vec<String>,
+    /// `Some(empty)` matches everything like Go's empty `MemoryPortList`.
+    pub user_level: Option<Vec<String>>,
 }
 
 #[derive(Debug, Error)]
@@ -79,6 +82,8 @@ pub(crate) enum Condition {
     LocalIp(Ips),
     LocalPort(Ports),
     Process(ProcessMatcher),
+    LocalOs(bool),
+    UserLevel(Option<Ports>),
 }
 
 impl Conditions {
@@ -154,6 +159,21 @@ impl Conditions {
         if !self.process.is_empty() {
             compiled.push(Condition::Process(ProcessMatcher::compile(self.process)));
         }
+        if !self.local_os.is_empty() {
+            compiled.push(Condition::LocalOs(
+                self.local_os
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(goos())),
+            ));
+        }
+        if let Some(values) = self.user_level {
+            let ports = if values.is_empty() {
+                None
+            } else {
+                Some(Ports::compile("userLevel", &values)?)
+            };
+            compiled.push(Condition::UserLevel(ports));
+        }
         if compiled.is_empty() {
             return Err(ConditionError::Empty);
         }
@@ -208,7 +228,23 @@ impl Condition {
                 .is_some_and(|ip| ips.matches(ip)),
             Self::LocalPort(ports) => ports.matches(endpoint_port(local)),
             Self::Process(matcher) => matcher.matches(context),
+            Self::LocalOs(matched) => *matched,
+            Self::UserLevel(ports) => match ports {
+                None => true,
+                Some(ports) => {
+                    ports.is_empty()
+                        || ports.matches(Port::new(0))
+                        || ports.matches(Port::new(context.user_level))
+                }
+            },
         }
+    }
+}
+
+fn goos() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
     }
 }
 
@@ -507,6 +543,10 @@ fn geo_reference<'a>(rule: &'a str, prefix: &str) -> Option<(Option<&'a str>, &'
 pub(crate) struct Ports(Vec<RangeInclusive<u16>>);
 
 impl Ports {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     fn compile(field: &'static str, values: &[String]) -> Result<Self, ConditionError> {
         let ranges = tokens(values)
             .map(|value| {

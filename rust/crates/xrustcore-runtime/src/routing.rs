@@ -393,12 +393,8 @@ fn least_load_settings(config: router::StrategyLeastLoadConfig) -> LeastLoadConf
 }
 
 fn parse_rule(rule: router::RoutingRule, geo: &mut GeoAssets<'_>) -> SettingsResult<RuleConfig> {
-    if !rule.attributes.is_empty()
-        || rule.webhook.is_some()
-        || !rule.local_os.is_empty()
-        || rule.user_level_list.is_some()
-    {
-        return Err("unsupported rule condition or webhook".into());
+    if rule.webhook.is_some() {
+        return Err("unsupported routing webhook".into());
     }
     let (outbound_tag, balancer_tag) = match rule
         .target_tag
@@ -416,6 +412,15 @@ fn parse_rule(rule: router::RoutingRule, geo: &mut GeoAssets<'_>) -> SettingsRes
             _ => Err(format!("unsupported routing network {network}")),
         })
         .collect::<Result<_, _>>()?;
+    let user_level = rule
+        .user_level_list
+        .map(|list| ports(Some(list)))
+        .transpose()?;
+    let attrs = rule
+        .attributes
+        .into_iter()
+        .map(|(key, value)| (key, vec![value]))
+        .collect();
     Ok(RuleConfig {
         conditions: Conditions {
             inbound_tag: rule.inbound_tag,
@@ -435,7 +440,9 @@ fn parse_rule(rule: router::RoutingRule, geo: &mut GeoAssets<'_>) -> SettingsRes
             source_port: ports(rule.source_port_list)?,
             local_ip: ip_rules(rule.local_ip, geo)?,
             local_port: ports(rule.local_port_list)?,
-            ..Conditions::default()
+            attrs,
+            local_os: rule.local_os,
+            user_level,
         },
         outbound_tag,
         balancer_tag,

@@ -664,6 +664,56 @@ fn process_rule_matches_finder_result_with_effective_endpoints() {
 }
 
 #[test]
+fn user_level_and_local_os_conditions_match_go_semantics() {
+    let target: Destination = "tcp:example.test:443".parse().unwrap();
+    let context = |level| {
+        RouteContext::default()
+            .with_target(&target)
+            .with_user_level(level)
+    };
+
+    let ranged = router(Conditions {
+        user_level: Some(strings(&["1-3"])),
+        ..Conditions::default()
+    });
+    for (level, expected) in [(0, false), (1, true), (3, true), (4, false)] {
+        assert_eq!(
+            ranged.match_route(&context(level)).outbound_tag,
+            if expected { "chosen" } else { "default" },
+            "level {level}"
+        );
+    }
+
+    // Go UserLevelMatcher treats an explicit zero (or an empty list) as match-all.
+    let zero = router(Conditions {
+        user_level: Some(strings(&["0", "5"])),
+        ..Conditions::default()
+    });
+    assert_eq!(zero.match_route(&context(9)).outbound_tag, "chosen");
+    let empty = router(Conditions {
+        user_level: Some(Vec::new()),
+        ..Conditions::default()
+    });
+    assert_eq!(empty.match_route(&context(9)).outbound_tag, "chosen");
+
+    let current = if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        std::env::consts::OS
+    };
+    let local = router(Conditions {
+        local_os: strings(&["not-this-os", &current.to_uppercase()]),
+        ..Conditions::default()
+    });
+    assert_eq!(local.match_route(&context(0)).outbound_tag, "chosen");
+    let wrong = router(Conditions {
+        local_os: strings(&["not-this-os"]),
+        ..Conditions::default()
+    });
+    assert_eq!(wrong.match_route(&context(0)).outbound_tag, "default");
+}
+
+#[test]
 fn process_rule_needs_non_empty_condition_or_other_fields() {
     assert!(matches!(
         Router::new(

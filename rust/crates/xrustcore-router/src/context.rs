@@ -15,6 +15,8 @@ pub struct RouteContext<'a> {
     pub target: Option<&'a Destination>,
     /// Target IPs supplied by the caller, replacing the IP from the dial target.
     pub resolved_target_ips: Option<&'a [IpAddr]>,
+    /// Authenticated user level (Go `Context.UserLevel`, truncated to u16).
+    pub user_level: u16,
 }
 
 impl<'a> RouteContext<'a> {
@@ -40,6 +42,11 @@ impl<'a> RouteContext<'a> {
 
     pub fn with_resolved_target_ips(mut self, ips: &'a [IpAddr]) -> Self {
         self.resolved_target_ips = Some(ips);
+        self
+    }
+
+    pub fn with_user_level(mut self, level: u16) -> Self {
+        self.user_level = level;
         self
     }
 

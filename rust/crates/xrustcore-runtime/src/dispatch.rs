@@ -1347,7 +1347,12 @@ impl Dispatcher {
         })
     }
 
-    async fn select(&self, context: RouteContext<'_>, user_level: u32) -> Option<Arc<Outbound>> {
+    async fn select(
+        &self,
+        mut context: RouteContext<'_>,
+        user_level: u32,
+    ) -> Option<Arc<Outbound>> {
+        context.user_level = (user_level & 0xffff) as u16;
         let table = self.routing.snapshot();
         let mut group = None;
         let outbound = if let Some(router) = &table.compiled {

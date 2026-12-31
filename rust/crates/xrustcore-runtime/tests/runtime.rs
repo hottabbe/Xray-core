@@ -515,6 +515,27 @@ fn runtime_lists_tun_tags_and_validates_logs_without_starting() {
     assert!(error.to_string().contains("could not open log"), "{error}");
 }
 
+#[test]
+fn routing_attributes_local_os_and_user_level_are_accepted() {
+    let value = json!({
+        "outbounds":[{"tag":"direct","protocol":"freedom"}],
+        "routing":{"rules":[
+            {"attrs":{"X-Test":"^v"},"outboundTag":"direct"},
+            {"localOS":["Linux"],"outboundTag":"direct"},
+            {"userLevel":"1-3","outboundTag":"direct"}
+        ]}
+    });
+    Runtime::from_config_value(&ConfigValue::Json(value)).unwrap();
+
+    let invalid = json!({
+        "outbounds":[{"tag":"direct","protocol":"freedom"}],
+        "routing":{"rules":[
+            {"userLevel":"70000","outboundTag":"direct"}
+        ]}
+    });
+    assert!(Runtime::from_config_value(&ConfigValue::Json(invalid)).is_err());
+}
+
 #[tokio::test]
 async fn dial_tcp_outbound_uses_named_outbound_and_reports_errors() {
     timeout(LIMIT, async {
