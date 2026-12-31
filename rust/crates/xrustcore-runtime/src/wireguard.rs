@@ -16,6 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use futures_util::StreamExt;
 use tokio::{
     io::copy_bidirectional,
     sync::{Mutex, mpsc, oneshot, watch},
@@ -242,88 +243,69 @@ impl Client {
         let logger = &connector.logger;
         let source_ip = connector.source_ip(&self.stream)?;
         let cancel = dispatcher.cancel.child_token();
-        let mut sockets = HashMap::new();
         let mut endpoints = HashMap::new();
         let chain = self
             .stream
             .finalmask
             .udp_chain()
             .map_err(io::Error::other)?;
-        let roaming = source_ip.is_none()
-            && chain.is_empty()
-            && self
-                .stream
-                .sockopt
-                .as_ref()
-                .is_none_or(|opt| opt == &Default::default())
-            && xrustcore_net::outbound_interface().is_none();
+        let (_, first) = prepared
+            .peers
+            .first()
+            .ok_or(ProxyError::Unsupported("missing WireGuard peer"))?;
+        let mut ctx = DialContext::new(first.clone(), self.stream.clone(), cancel.clone());
+        ctx.source_ip = source_ip;
+        ctx.timeout = self.handshake;
+        connector.attach_proxy(&mut ctx);
+        let routes = chain.routes_packets(&ctx);
         let mut refresh = Vec::new();
-        if roaming {
-            // Listen on unconnected UDP sockets. The core accepts a new source
-            // only after peer authentication, never on a socket address alone.
-            sockets.insert(
-                Carrier::Family(true),
-                Socket::Plain(endpoints::socket(true)?),
-            );
-            if let Ok(socket) = endpoints::socket(false) {
-                sockets.insert(Carrier::Family(false), Socket::Plain(socket));
+        for (key, destination) in &prepared.peers {
+            let mut query = ctx.clone();
+            query.destination = destination.clone();
+            if !endpoints.contains_key(destination) {
+                let addrs = tokio::select! {
+                    () = cancel.cancelled() => return Err(io::Error::from(io::ErrorKind::Interrupted).into()),
+                    result = timeout(self.handshake, endpoints::resolve(dispatcher, &query, self.strategy)) =>
+                        result.map_err(|_| ProxyError::Timeout("WireGuard endpoint DNS"))??,
+                };
+                endpoints.insert(destination.clone(), addrs);
+            }
+            if routes && matches!(destination.address, Address::Domain(_)) {
+                refresh.push((*key, query));
             }
         }
+        // As in wireguard-go Bind.Open, one PacketConn serves all peers.
+        // Only the device may promote a received source to a send endpoint.
+        let socket = tokio::select! {
+            () = cancel.cancelled() => return Err(io::Error::from(io::ErrorKind::Interrupted).into()),
+            result = timeout(self.handshake, chain.dial_packet(&ctx, &endpoints[first])) =>
+                result.map_err(|_| ProxyError::Timeout("WireGuard endpoint dial"))?.map_err(io::Error::other)?,
+        };
         for (key, destination) in &prepared.peers {
-            if roaming {
-                let addrs = if let Some(addrs) = endpoints.get(destination) {
-                    Vec::clone(addrs)
-                } else {
-                    let mut addrs = tokio::select! {
-                        () = cancel.cancelled() => return Err(io::Error::from(io::ErrorKind::Interrupted).into()),
-                        result = timeout(self.handshake, endpoints::resolve(dispatcher, destination, self.strategy)) =>
-                            result.map_err(|_| ProxyError::Timeout("WireGuard endpoint DNS"))??,
-                    };
-                    addrs.retain(|addr| sockets.contains_key(&Carrier::Family(addr.is_ipv4())));
-                    endpoints.insert(destination.clone(), addrs.clone());
-                    addrs
-                };
-                prepared
-                    .device
-                    .set_endpoint_candidates(*key, addrs)
-                    .map_err(io::Error::other)?;
-                if matches!(destination.address, Address::Domain(_)) {
-                    refresh.push((*key, destination.clone()));
-                }
-                continue;
+            let mut addrs = endpoints[destination].clone();
+            if !routes {
+                addrs.truncate(1);
             }
-            let remote = if let Some(remote) = endpoints.get(destination) {
-                remote[0]
-            } else {
-                let socket = tokio::select! {
-                    () = cancel.cancelled() => return Err(io::Error::from(io::ErrorKind::Interrupted).into()),
-                    result = timeout(self.handshake, self.dial_peer(connector, destination.clone(), &cancel, source_ip)) =>
-                        result.map_err(|_| ProxyError::Timeout("WireGuard endpoint dial"))??,
-                };
-                let remote = socket.peer_addr()?;
-                sockets
-                    .entry(Carrier::Fixed(remote))
-                    .or_insert(Socket::Masked(Box::new(socket)));
-                endpoints.insert(destination.clone(), vec![remote]);
-                remote
-            };
+            endpoints::prepare(&socket, &mut addrs)?;
             prepared
                 .device
-                .set_endpoint(*key, remote)
+                .set_endpoint_candidates(*key, addrs)
                 .map_err(io::Error::other)?;
         }
+        // Keep the prepared device available for retry until both the
+        // PacketConn and the stack/kernel TUN have opened successfully.
+        let config = Arc::new(prepared.stack.clone());
+        let (dialer, tun) =
+            Prepared::open(config.clone(), prepared.no_kernel_tun).map_err(io::Error::other)?;
         let ClientState::Prepared(prepared) = std::mem::replace(&mut *state, ClientState::Closed)
         else {
             unreachable!("client state locked during startup");
         };
         let dns = prepared.dns.clone().into();
-        let config = Arc::new(prepared.stack.clone());
-        let (dialer, tun) =
-            Prepared::open(config.clone(), prepared.no_kernel_tun).map_err(io::Error::other)?;
         let device = prepared.device;
         let (commands, receive) = mpsc::channel(QUEUE);
         let (updates, candidates) = mpsc::channel(QUEUE);
-        let mut transport = Sockets::new(sockets, traffic.clone());
+        let mut transport = Sockets::new(socket, traffic.clone(), self.handshake);
         let task = tokio::spawn({
             let (dialer, cancel, logger) = (dialer.clone(), cancel.clone(), logger.clone());
             let dispatcher = Arc::downgrade(dispatcher);
@@ -358,36 +340,6 @@ impl Client {
             task,
         });
         Ok(())
-    }
-
-    async fn dial_peer(
-        &self,
-        connector: &RoutedConnector,
-        destination: Destination,
-        cancel: &CancellationToken,
-        source_ip: Option<IpAddr>,
-    ) -> Result<PacketIo, ProxyError> {
-        let strategy = if self.strategy == DomainStrategy::AsIs {
-            DomainStrategy::UseIp
-        } else {
-            self.strategy
-        };
-        let mut ctx = DialContext::new(destination, self.stream.clone(), cancel.clone());
-        ctx.source_ip = source_ip;
-        ctx.timeout = self.handshake;
-        connector.attach_proxy(&mut ctx);
-        connector
-            .dispatcher
-            .resolve_socket_endpoint(&mut ctx, strategy)
-            .await?;
-        Ok(self
-            .stream
-            .finalmask
-            .udp_chain()
-            .map_err(io::Error::other)?
-            .dial(&ctx, ctx.destination.clone())
-            .await
-            .map_err(io::Error::other)?)
     }
 
     pub(crate) async fn shutdown(&self) {
@@ -480,55 +432,20 @@ impl UdpSession for ClientUdp {
 }
 
 struct Sockets {
+    socket: Arc<PacketIo>,
     receive: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
-    send: HashMap<Carrier, mpsc::Sender<Datagram>>,
+    send: mpsc::Sender<Datagram>,
     tasks: JoinSet<()>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Carrier {
-    Listener,
-    Fixed(SocketAddr),
-    Family(bool),
-}
-
-enum Socket {
-    Masked(Box<PacketIo>),
-    Plain(tokio::net::UdpSocket),
-}
-
-impl Socket {
-    async fn recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        match self {
-            Self::Masked(socket) => socket.recv_from(buffer).await,
-            Self::Plain(socket) => socket.recv_from(buffer).await,
-        }
-    }
-
-    async fn send_to(&self, packet: &[u8], dst: SocketAddr) -> io::Result<usize> {
-        match self {
-            Self::Masked(socket) => socket.send_to(packet, dst).await,
-            Self::Plain(socket) => {
-                if !dst.ip().is_loopback() && xrustcore_net::outbound_interface().is_some() {
-                    return Err(io::Error::other(
-                        "outbound interface changed after WireGuard bind",
-                    ));
-                }
-                socket.send_to(packet, dst).await
-            }
-        }
-    }
-}
-
 impl Sockets {
-    fn new(sockets: impl IntoIterator<Item = (Carrier, Socket)>, traffic: Traffic) -> Self {
+    fn new(socket: PacketIo, traffic: Traffic, handshake: Duration) -> Self {
+        let socket = Arc::new(socket);
         let (rx, receive) = mpsc::channel(QUEUE);
-        let mut send = HashMap::new();
+        let (send, outgoing) = mpsc::channel::<Datagram>(QUEUE);
         let mut tasks = JoinSet::new();
-        for (remote, socket) in sockets {
-            let (tx, mut outgoing) = mpsc::channel::<Datagram>(QUEUE);
-            send.insert(remote, tx);
-            let (rx, traffic) = (rx.clone(), traffic.clone());
+        {
+            let socket = socket.clone();
             tasks.spawn(async move {
                 let reader = async {
                     let mut buf = vec![0; PACKET_SIZE];
@@ -536,13 +453,7 @@ impl Sockets {
                         match socket.recv_from(&mut buf).await {
                             Ok((n, src)) => {
                                 traffic.read(n);
-                                // Connected FinalMask carriers may change the physical endpoint
-                                // underneath their stable logical peer (e.g. UDP hop).
-                                let source = match remote {
-                                    Carrier::Fixed(peer) => peer,
-                                    _ => src,
-                                };
-                                if rx.send((source, buf[..n].to_vec())).await.is_err() {
+                                if rx.send((src, buf[..n].to_vec())).await.is_err() {
                                     break;
                                 }
                             }
@@ -558,17 +469,31 @@ impl Sockets {
                         }
                     }
                 };
-                let writer = async {
-                    while let Some(packet) = outgoing.recv().await {
-                        if let Ok(n) = socket.send_to(&packet.bytes, packet.dst).await {
-                            traffic.written(n);
+                // Standalone custom UDP waits for a reply on first write.
+                // Let other DNS candidates proceed while a silent one waits.
+                let standalone = socket.requires_handshake();
+                let writer = tokio_stream::wrappers::ReceiverStream::new(outgoing)
+                    .for_each_concurrent(if standalone { 16 } else { 1 }, |packet| {
+                        let (socket, traffic) = (&socket, &traffic);
+                        async move {
+                            let send = socket.send_to(&packet.bytes, packet.dst);
+                            let result = if standalone {
+                                timeout(handshake, send)
+                                    .await
+                                    .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+                            } else {
+                                send.await
+                            };
+                            if let Ok(n) = result {
+                                traffic.written(n);
+                            }
                         }
-                    }
-                };
+                    });
                 tokio::select! { () = reader => {}, () = writer => {} }
             });
         }
         Self {
+            socket,
             receive,
             send,
             tasks,
@@ -576,14 +501,7 @@ impl Sockets {
     }
 
     fn send(&self, packet: Datagram) {
-        if let Some(tx) = self
-            .send
-            .get(&Carrier::Fixed(packet.dst))
-            .or_else(|| self.send.get(&Carrier::Family(packet.dst.is_ipv4())))
-            .or_else(|| self.send.get(&Carrier::Listener))
-        {
-            let _ = tx.try_send(packet);
-        }
+        let _ = self.send.try_send(packet);
     }
 
     fn send_with_fallback(&self, device: &WireGuardDevice, packet: Datagram) {
@@ -641,8 +559,9 @@ async fn drive(
                 let _ = command.reply.send(result);
             }
             Some((key, mut addrs)) = candidates.recv() => {
-                addrs.retain(|addr| sockets.send.contains_key(&Carrier::Family(addr.is_ipv4())));
-                let _ = device.set_endpoint_candidates(key, addrs);
+                if endpoints::prepare(&sockets.socket, &mut addrs).is_ok() {
+                    let _ = device.set_endpoint_candidates(key, addrs);
+                }
             }
             Some(result) = sockets.tasks.join_next() => {
                 result?;

@@ -1,10 +1,5 @@
-use std::{
-    net::{Ipv4Addr, Ipv6Addr},
-    sync::Weak,
-};
+use std::sync::Weak;
 
-use socket2::{Domain, Socket, Type};
-use tokio::net::UdpSocket;
 use xrustcore_dns::DomainStrategy as Query;
 
 use super::*;
@@ -12,26 +7,28 @@ use crate::dns::is_upstream_query;
 
 pub(super) type Candidates = (PublicKey, Vec<SocketAddr>);
 
-pub(super) fn socket(family: bool) -> io::Result<UdpSocket> {
-    let bind = if family {
-        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
-    } else {
-        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
-    };
-    let socket = Socket::new(Domain::for_address(bind), Type::DGRAM, None)?;
-    if !family {
-        socket.set_only_v6(true)?;
-    }
-    socket.set_nonblocking(true)?;
-    socket.bind(&bind.into())?;
-    UdpSocket::from_std(socket.into())
+pub(super) fn prepare(socket: &PacketIo, addrs: &mut Vec<SocketAddr>) -> io::Result<()> {
+    let mut error = io::ErrorKind::AddrNotAvailable.into();
+    addrs.retain(|&addr| match socket.prepare_peer(addr) {
+        Ok(()) => true,
+        Err(e) => {
+            error = e;
+            false
+        }
+    });
+    if addrs.is_empty() { Err(error) } else { Ok(()) }
 }
 
 pub(super) async fn resolve(
     dispatcher: &Dispatcher,
-    destination: &Destination,
+    query: &DialContext,
     strategy: DomainStrategy,
 ) -> io::Result<Vec<SocketAddr>> {
+    let mut ctx = query.clone();
+    ctx.prepare_socket_endpoint()
+        .await
+        .map_err(io::Error::other)?;
+    let destination = ctx.socket_endpoint();
     let port = destination.port.get();
     let name = match &destination.address {
         Address::Ipv4(ip) => return Ok(vec![SocketAddr::from((*ip, port))]),
@@ -97,7 +94,7 @@ pub(super) async fn resolve(
 
 pub(super) async fn refresh(
     dispatcher: Weak<Dispatcher>,
-    domains: &[(PublicKey, Destination)],
+    domains: &[(PublicKey, DialContext)],
     strategy: DomainStrategy,
     budget: Duration,
     updates: mpsc::Sender<Candidates>,

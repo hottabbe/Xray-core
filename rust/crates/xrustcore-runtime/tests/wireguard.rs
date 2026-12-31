@@ -28,6 +28,7 @@ use xrustcore_proxy::{
     vless::{VlessClientConfig, connect_vless},
 };
 use xrustcore_runtime::Runtime;
+use xrustcore_transport::{FinalMask, finalmask::PacketIo};
 use xrustcore_wireguard::SecretKey;
 
 const LIMIT: Duration = Duration::from_secs(15);
@@ -378,6 +379,15 @@ async fn runtime_tcp_udp_ipv6_multiple_peers_vless_finalmask_and_stats() {
 
 #[tokio::test]
 async fn multiple_outbound_endpoints_use_lpm_with_tunnel_dns_and_sniffed_user_routes() {
+    multiple_outbound_endpoints(false).await;
+}
+
+#[tokio::test]
+async fn masked_outbound_shares_one_bind_across_ipv4_and_ipv6_peers() {
+    multiple_outbound_endpoints(true).await;
+}
+
+async fn multiple_outbound_endpoints(masked: bool) {
     timeout(LIMIT, async {
         let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -386,6 +396,17 @@ async fn multiple_outbound_endpoints_use_lpm_with_tunnel_dns_and_sniffed_user_ro
         let mut dns_out = freedom(dns.local_addr().unwrap().port());
         dns_out["tag"] = json!("dns");
         let mut server_a = server(1, 0, json!([peer(2)]));
+        let mut server_b = server(4, 0, json!([peer(2)]));
+        let stream = json!({"finalmask":{"udp":[
+            {"type":"header-custom","settings":{"client":[{"type":"str","packet":"query"}],
+                                               "server":[{"type":"str","packet":"reply"}]}},
+            {"type":"salamander","settings":{"password":"loopback-salamander"}}
+        ]}});
+        if masked {
+            server_a["streamSettings"] = stream.clone();
+            server_b["streamSettings"] = stream.clone();
+            server_b["listen"] = json!("::1");
+        }
         server_a["sniffing"] = json!({"enabled":true,"destOverride":["http"],"routeOnly":true});
         let mut first_config = config(
             json!([server_a]),
@@ -397,10 +418,13 @@ async fn multiple_outbound_endpoints_use_lpm_with_tunnel_dns_and_sniffed_user_ro
         ]});
         let server_a = start(first_config).await;
         let server_b = start(config(
-            json!([server(4, 0, json!([peer(2)]))]),
+            json!([server_b]),
             json!([freedom(second.local_addr().unwrap().port())]),
         )).await;
         let mut outbound = client(2, 1, server_a.local_addrs()[0].addr);
+        if masked {
+            outbound["streamSettings"] = stream;
+        }
         outbound["settings"]["remoteDNS"] = json!(["192.0.2.53", "2001:db8::53"]);
         let other = client(2, 4, server_b.local_addrs()[0].addr);
         let mut narrow = other["settings"]["peers"][0].clone();
@@ -523,6 +547,27 @@ async fn inbound_roams_to_authenticated_new_udp_source() {
 
 #[tokio::test]
 async fn outbound_falls_back_to_dns_address_and_roams_with_reserved_bytes() {
+    outbound_roaming(false).await;
+}
+
+#[tokio::test]
+async fn masked_source_bound_outbound_roams_after_dns_fallback_and_rejects_forgery() {
+    outbound_roaming(true).await;
+}
+
+fn relay_socket(socket: UdpSocket, masked: bool) -> PacketIo {
+    let mut masks = FinalMask::default();
+    if masked {
+        masks.udp.push(TypedMessage::pack(
+            &xrustcore_proto::xray::transport::internet::finalmask::salamander::Config {
+                password: "loopback-salamander".into(),
+            },
+        ));
+    }
+    masks.udp_chain().unwrap().wrap_server(socket).unwrap()
+}
+
+async fn outbound_roaming(masked: bool) {
     timeout(LIMIT, async {
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let remote = start(config(
@@ -534,13 +579,20 @@ async fn outbound_falls_back_to_dns_address_and_roams_with_reserved_bytes() {
         let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = first.local_addr().unwrap();
         let blackhole = UdpSocket::bind(("127.0.0.2", addr.port())).await.unwrap();
-        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let second = UdpSocket::bind(if masked { "127.0.0.4:0" } else { "127.0.0.1:0" })
+            .await
+            .unwrap();
+        let first = relay_socket(first, masked);
+        let second = relay_socket(second, masked);
+        let blackhole = relay_socket(blackhole, masked);
         let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let (switch, mut change) =
             tokio::sync::mpsc::channel::<(bool, tokio::sync::oneshot::Sender<()>)>(1);
         let (seen, mut sources) = tokio::sync::mpsc::unbounded_channel();
         let relay = tokio::spawn(async move {
             let (mut client, mut roam) = (None, false);
+            let mut last = Vec::new();
+            let mut noisy = [false; 2];
             let (mut a, mut b, mut reply) = ([0; 65536], [0; 65536], [0; 65536]);
             loop {
                 let (packet, source, new_socket) = tokio::select! {
@@ -550,6 +602,9 @@ async fn outbound_falls_back_to_dns_address_and_roams_with_reserved_bytes() {
                         if let Some(client) = client {
                             let socket = if roam { &second } else { &first };
                             socket.send_to(&reply[..len], client).await.unwrap();
+                            if reply[0] == 4 {
+                                last = reply[..len].to_vec();
+                            }
                         }
                         continue;
                     }
@@ -557,13 +612,25 @@ async fn outbound_falls_back_to_dns_address_and_roams_with_reserved_bytes() {
                         if authenticated {
                             roam = true;
                         } else {
-                            // Same public message type, no valid session tag.
-                            second.send_to(&[4; 32], client.unwrap()).await.unwrap();
+                            // Replay a valid transport from a new address, then
+                            // forge a fresh counter with a known receiver index.
+                            assert!(last.len() >= 32);
+                            second.send_to(&last, client.unwrap()).await.unwrap();
+                            last[12] ^= 1;
+                            second.send_to(&last, client.unwrap()).await.unwrap();
                         }
                         applied.send(()).unwrap();
                         continue;
                     }
                 };
+                if masked {
+                    assert_eq!(source.ip().to_string(), "127.0.0.3");
+                    if packet == b"noise" {
+                        noisy[usize::from(new_socket)] = true;
+                        continue;
+                    }
+                    assert!(noisy[usize::from(new_socket)]);
+                }
                 assert_eq!(&packet[1..4], &[1, 2, 3]);
                 if packet[0] == 4 && packet.len() > 32 {
                     let _ = seen.send(new_socket);
@@ -577,10 +644,26 @@ async fn outbound_falls_back_to_dns_address_and_roams_with_reserved_bytes() {
             json!([client(2, 1, format!("remote.wg.test:{}", addr.port()))]),
         );
         settings["dns"] = json!({"hosts":{"remote.wg.test":["127.0.0.2","127.0.0.1"]}});
+        if masked {
+            let outbound = &mut settings["outbounds"][0];
+            outbound["sendThrough"] = json!("127.0.0.3");
+            outbound["streamSettings"] = json!({
+                "sockopt":{"domainStrategy":"ForceIPv4"},
+                "finalmask":{"udp":[
+                    {"type":"noise","settings":{"noise":[{"type":"str","packet":"noise"}]}},
+                    {"type":"salamander","settings":{"password":"loopback-salamander"}}
+                ]}
+            });
+        }
         let local = start(settings).await;
         let proxy = local.local_addrs()[0].addr;
         let traffic = async {
             let mut initial = [0; 148];
+            if masked {
+                let (n, src) = blackhole.recv_from(&mut initial).await.unwrap();
+                assert_eq!(&initial[..n], b"noise");
+                assert_eq!(src.ip().to_string(), "127.0.0.3");
+            }
             assert_eq!(blackhole.recv_from(&mut initial).await.unwrap().0, 148);
             assert_eq!(&initial[..4], &[1, 1, 2, 3]);
         };
@@ -887,17 +970,31 @@ async fn go_wireguard_live_users() {
 #[tokio::test]
 #[ignore = "requires /dev/net/tun and CAP_NET_ADMIN in an isolated Linux network namespace"]
 async fn kernel_tun_ipv4_ipv6_and_cleanup() {
+    native_tun(false).await;
+    native_tun(true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn native_tun(masked: bool) {
     timeout(LIMIT, async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let udp_origin = UdpSocket::bind(("127.0.0.1", port)).await.unwrap();
-        let remote = start(config(
-            json!([server(1, 0, json!([peer(2)]))]),
-            json!([freedom(port)]),
-        ))
-        .await;
+        let mut inbound = server(1, 0, json!([peer(2)]));
+        let stream = json!({"finalmask":{"udp":[
+            {"type":"salamander","settings":{"password":"loopback-salamander"}}
+        ]}});
+        if masked {
+            inbound["streamSettings"] = stream.clone();
+        }
+        let remote = start(config(json!([inbound]), json!([freedom(port)]))).await;
         let mut native = client(2, 1, remote.local_addrs()[0].addr);
         native["settings"]["noKernelTun"] = json!(false);
+        if masked {
+            native["sendThrough"] = json!("127.0.0.2");
+            native["streamSettings"] = stream;
+            native["streamSettings"]["sockopt"] = json!({"interface":"lo"});
+        }
         let wg_interfaces = || {
             std::fs::read_to_string("/proc/net/dev")
                 .unwrap()
@@ -908,11 +1005,13 @@ async fn kernel_tun_ipv4_ipv6_and_cleanup() {
         };
         let before = wg_interfaces();
         let runtime = start(config(json!([socks(0)]), json!([native]))).await;
-        assert_eq!(wg_interfaces().difference(&before).count(), 1);
+        // The shared device inherits the first flow's gateway and opens lazily.
+        assert_eq!(wg_interfaces(), before);
         let proxy = runtime.local_addrs()[0].addr;
         let traffic = async {
             for v6 in [false, true] {
                 exchange(via_socks(proxy, target(v6, 80)).await, &[0xA5; 8192]).await;
+                assert_eq!(wg_interfaces().difference(&before).count(), 1);
                 via_udp(proxy, target(v6, 53), &[0xD5; 5120]).await;
             }
         };
@@ -1010,7 +1109,7 @@ async fn go_runtime(config: Value, readiness: SocketAddr) -> Go {
     go
 }
 
-async fn go_interop(go_server: bool) {
+async fn go_interop(go_server: bool, masked: bool) {
     timeout(LIMIT, async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1025,14 +1124,23 @@ async fn go_interop(go_server: bool) {
             .unwrap()
             .local_addr()
             .unwrap();
-        let server_config = config(
+        let mut server_config = config(
             json!([
                 server(1, udp.port(), json!([peer(2)])),
                 socks(readiness.port())
             ]),
             json!([freedom(port)]),
         );
-        let client_config = config(json!([socks(readiness.port())]), json!([client(2, 1, udp)]));
+        let mut client_config =
+            config(json!([socks(readiness.port())]), json!([client(2, 1, udp)]));
+        if masked {
+            let stream = json!({"finalmask":{"udp":[
+                {"type":"salamander","settings":{"password":"loopback-salamander"}}
+            ]}});
+            server_config["inbounds"][0]["streamSettings"] = stream.clone();
+            client_config["outbounds"][0]["streamSettings"] = stream;
+            client_config["outbounds"][0]["sendThrough"] = json!("127.0.0.1");
+        }
         let (_go, rust, proxy) = if go_server {
             let go = go_runtime(server_config, readiness).await;
             let mut client_config = client_config;
@@ -1087,11 +1195,17 @@ async fn go_interop(go_server: bool) {
 #[tokio::test]
 #[ignore = "requires XRUSTCORE_GO_XRAY=/path/to/xray"]
 async fn rust_client_go_server() {
-    go_interop(true).await;
+    go_interop(true, false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires XRUSTCORE_GO_XRAY=/path/to/xray"]
+async fn masked_rust_client_go_server() {
+    go_interop(true, true).await;
 }
 
 #[tokio::test]
 #[ignore = "requires XRUSTCORE_GO_XRAY=/path/to/xray"]
 async fn go_client_rust_server() {
-    go_interop(false).await;
+    go_interop(false, false).await;
 }

@@ -127,10 +127,7 @@ impl Server {
             .unwrap_or_else(|e| e.into_inner())
             .take()
             .ok_or("WireGuard inbound already started")?;
-        let mut sockets = Sockets::new(
-            [(Carrier::Listener, Socket::Masked(Box::new(socket)))],
-            inbound.traffic.clone(),
-        );
+        let mut sockets = Sockets::new(socket, inbound.traffic.clone(), DEFAULT_HANDSHAKE);
         let flows = InboundFlows {
             inbound,
             dispatcher,
