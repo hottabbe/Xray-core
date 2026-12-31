@@ -352,25 +352,22 @@ async fn socks4_ipv4_and_socks4a_domain_with_and_without_udp_enabled() {
 }
 
 #[tokio::test]
-async fn udp_routes_to_socks_and_http_do_not_open_proxy_connections() {
+async fn udp_route_to_http_outbound_does_not_open_proxy_connection() {
     bounded(async {
         let mock = listener().await;
-        let mut socks = inbound("socks-udp", "dokodemo-door");
         let mut http = inbound("http-udp", "dokodemo-door");
-        for inbound in [&mut socks, &mut http] {
-            inbound["settings"] = json!({"network":"udp","address":"127.0.0.1","port":8080});
-        }
+        http["settings"] = json!({"network":"udp","address":"127.0.0.1","port":8080});
         let addr = mock.local_addr().unwrap();
         let local = start_config(json!({
-            "inbounds":[socks,http],
-            "outbounds":[outbound("socks","socks",addr),outbound("http","http",addr)],
-            "routing":{"rules":[{"inboundTag":["http-udp"],"outboundTag":"http"}]}
+            "inbounds":[http],
+            "outbounds":[outbound("http","http",addr)]
         }))
         .await;
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        for bound in local.local_addrs() {
-            client.send_to(b"datagram", bound.addr).await.unwrap();
-        }
+        client
+            .send_to(b"datagram", local.local_addrs()[0].addr)
+            .await
+            .unwrap();
         assert!(
             timeout(Duration::from_millis(200), mock.accept())
                 .await

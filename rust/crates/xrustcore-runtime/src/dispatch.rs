@@ -44,7 +44,7 @@ use xrustcore_proxy::{
         Shadowsocks2022ClientConfig, Shadowsocks2022Error, Shadowsocks2022UdpClient,
         connect_shadowsocks_2022_with_config,
     },
-    socks::{Socks5ClientConfig, connect_socks5},
+    socks::{Socks5ClientConfig, connect_socks5, connect_socks5_udp},
     trojan::{TrojanClientConfig, connect_trojan, connect_trojan_udp},
     udp::{UdpConnector, UdpSession},
     vless::{
@@ -120,6 +120,7 @@ pub(crate) struct ProxyOutbound {
     pub(crate) server: Destination,
     pub(crate) strategy: DomainStrategy,
     pub(crate) stream: Arc<MemoryStreamConfig>,
+    pub(crate) policy: PolicyTimeouts,
 }
 
 impl ProxyOutbound {
@@ -2153,6 +2154,7 @@ impl RoutedConnector {
                 OutboundHandler::Vless(vless) => Some(vless.policy),
                 OutboundHandler::Vmess(vmess) => Some(vmess.policy),
                 OutboundHandler::Trojan(trojan) => Some(trojan.policy),
+                OutboundHandler::Proxy(proxy) => Some(proxy.policy),
                 _ => None,
             };
             let mut session = match &outbound.handler {
@@ -2398,12 +2400,53 @@ impl RoutedConnector {
                         }
                     }
                 }
-                OutboundHandler::Proxy(proxy) => {
-                    Err(ProxyError::Unsupported(match &proxy.client {
-                        ProxyClient::Socks(_) => "SOCKS5 outbound UDP ASSOCIATE",
-                        ProxyClient::Http(_) => "HTTP outbound UDP",
-                    }))
-                }
+                OutboundHandler::Proxy(proxy) => match &proxy.client {
+                    ProxyClient::Socks(client) => {
+                        let result = async {
+                            let stream = self
+                                .connect_stream(
+                                    proxy.stream.clone(),
+                                    proxy.server.clone(),
+                                    proxy.strategy,
+                                )
+                                .await?;
+                            let proxy_addr = match stream.peer_addr() {
+                                Ok(Some(StreamAddr::Ip(addr))) => addr,
+                                _ => proxy_server_socket_addr(&proxy.server).await?,
+                            };
+                            connect_socks5_udp(stream, client, proxy_addr).await
+                        }
+                        .await;
+                        match result {
+                            Ok(client) => {
+                                self.log_from(
+                                    &inbound,
+                                    &original,
+                                    outbound,
+                                    AccessStatus::Accepted,
+                                    None,
+                                );
+                                Ok(Some(Box::new(SocksUdpSession {
+                                    client,
+                                    target,
+                                    traffic: outbound.traffic.clone(),
+                                })
+                                    as Box<dyn UdpSession>))
+                            }
+                            Err(error) => {
+                                self.log_from(
+                                    &inbound,
+                                    &original,
+                                    outbound,
+                                    AccessStatus::Rejected,
+                                    Some(&error.to_string()),
+                                );
+                                Err(error)
+                            }
+                        }
+                    }
+                    ProxyClient::Http(_) => Err(ProxyError::Unsupported("HTTP outbound UDP")),
+                },
                 OutboundHandler::Vmess(vmess) => {
                     let session = vmess
                         .connect_udp(self, target, global_id, outbound.traffic.clone())
@@ -2536,6 +2579,70 @@ impl UdpSession for ReversePortalUdp {
         buffer[..count].copy_from_slice(&payload[..count]);
         self.traffic.read(count);
         Ok((count, source))
+    }
+}
+
+async fn proxy_server_socket_addr(server: &Destination) -> Result<SocketAddr, ProxyError> {
+    let port = server.port.get();
+    match &server.address {
+        Address::Ipv4(ip) => Ok(SocketAddr::new((*ip).into(), port)),
+        Address::Ipv6(ip) => Ok(SocketAddr::new((*ip).into(), port)),
+        Address::Domain(host) => {
+            let addresses = xrustcore_net::system_lookup(host, port).await?;
+            addresses.into_iter().next().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "SOCKS5 proxy server did not resolve",
+                )
+                .into()
+            })
+        }
+        Address::Unix(_) => Err(ProxyError::Unsupported("SOCKS5 UDP over Unix proxy")),
+    }
+}
+
+struct SocksUdpSession {
+    client: xrustcore_proxy::socks::Socks5UdpClient<BoxStream>,
+    target: Destination,
+    traffic: Traffic,
+}
+
+#[async_trait]
+impl UdpSession for SocksUdpSession {
+    async fn send(&self, payload: &[u8]) -> Result<(), ProxyError> {
+        self.client.send_to(&self.target, payload).await?;
+        self.traffic.written(payload.len());
+        Ok(())
+    }
+
+    async fn send_to(&self, target: &Destination, payload: &[u8]) -> Result<(), ProxyError> {
+        self.client.send_to(target, payload).await?;
+        self.traffic.written(payload.len());
+        Ok(())
+    }
+
+    fn supports_target_change(&self) -> bool {
+        true
+    }
+
+    async fn recv(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr), ProxyError> {
+        let (size, source) = self.recv_from(buffer).await?;
+        let ip = match source.address {
+            Address::Ipv4(ip) => ip.into(),
+            Address::Ipv6(ip) => ip.into(),
+            _ => {
+                return Err(ProxyError::Unsupported(
+                    "SOCKS5 UDP source is not an IP address",
+                ));
+            }
+        };
+        Ok((size, SocketAddr::new(ip, source.port.get())))
+    }
+
+    async fn recv_from(&self, buffer: &mut [u8]) -> Result<(usize, Destination), ProxyError> {
+        let (size, source) = self.client.recv_from_buf(buffer).await?;
+        self.traffic.read(size);
+        Ok((size, source))
     }
 }
 

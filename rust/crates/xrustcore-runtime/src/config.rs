@@ -22,7 +22,7 @@ use xrustcore_proto::{
         common::{
             log::Severity,
             net::{IpOrDomain, Network as ProtoNetwork, PortRange, ip_or_domain},
-            protocol::{ServerEndpoint, User},
+            protocol::User,
         },
         core::{Config, InboundHandlerConfig, OutboundHandlerConfig, app::observatory},
         proxy::{
@@ -1257,24 +1257,32 @@ fn parse_proxy_outbound(
     mut stream: MemoryStreamConfig,
     policy: Option<&app::policy::Config>,
 ) -> SettingsResult<OutboundHandler> {
-    let handshake_timeout = |server: Option<&ServerEndpoint>| {
-        let level = server
+    let (client, server, timeouts) = if settings.r#type == socks::ClientConfig::full_name() {
+        let config = settings.unpack::<socks::ClientConfig>()?;
+        let level = config
+            .server
+            .as_ref()
             .and_then(|server| server.user.as_ref())
             .map_or(0, |user| user.level);
-        handshake(policy, level)
-    };
-    let (client, server) = if settings.r#type == socks::ClientConfig::full_name() {
-        let config = settings.unpack::<socks::ClientConfig>()?;
         let mut client = Socks5ClientConfig::try_from(&config)?;
-        if let Some(timeout) = handshake_timeout(config.server.as_ref()) {
+        if let Some(timeout) = handshake(policy, level) {
             client.timeout = timeout;
         }
         let server = client.server.take();
-        (ProxyClient::Socks(client), server)
+        (
+            ProxyClient::Socks(client),
+            server,
+            policy_timeouts(policy, level),
+        )
     } else {
         let config = settings.unpack::<http::ClientConfig>()?;
+        let level = config
+            .server
+            .as_ref()
+            .and_then(|server| server.user.as_ref())
+            .map_or(0, |user| user.level);
         let mut client = HttpProxyClientConfig::try_from(&config)?;
-        if let Some(timeout) = handshake_timeout(config.server.as_ref()) {
+        if let Some(timeout) = handshake(policy, level) {
             client.timeout = timeout;
         }
         // The default TLS list also offers h2. For a direct HTTP proxy, offer
@@ -1290,7 +1298,11 @@ fn parse_proxy_outbound(
             }
         }
         let server = client.server.take();
-        (ProxyClient::Http(client), server)
+        (
+            ProxyClient::Http(client),
+            server,
+            policy_timeouts(policy, level),
+        )
     };
     let server = server.ok_or("missing proxy server endpoint")?;
     if matches!(server.address, Address::Ipv4(ip) if ip.is_unspecified())
@@ -1303,6 +1315,7 @@ fn parse_proxy_outbound(
         server,
         strategy: DomainStrategy::try_from(socket_strategy.unwrap_or_default())?,
         stream: Arc::new(stream),
+        policy: timeouts,
     })))
 }
 

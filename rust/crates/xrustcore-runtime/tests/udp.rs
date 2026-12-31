@@ -768,6 +768,42 @@ async fn vless_udp443_policy_and_standalone_fallback_preserve_selected_outbound(
 }
 
 #[tokio::test]
+async fn socks5_outbound_udp_associate_reuses_session_and_changes_targets() {
+    timeout(LIMIT, async {
+        let upstream = runtime(socks_config(true));
+        upstream.start().await.unwrap();
+        let upstream_addr = upstream.local_addrs()[0].addr;
+
+        let mut local_config = socks_config(true);
+        local_config["outbounds"] = json!([{
+            "tag": "socks-out",
+            "protocol": "socks",
+            "settings": {"address": "127.0.0.1", "port": upstream_addr.port()}
+        }]);
+        let local = runtime(local_config);
+        local.start().await.unwrap();
+        let (mut control, reply) = associate(local.local_addrs()[0].addr, "udp:0.0.0.0:0").await;
+        let relay = relay_addr(reply);
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let echo_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target_a = destination(echo_a.local_addr().unwrap());
+        let target_b = destination(echo_b.local_addr().unwrap());
+        echo_round_trip(&client, relay, &target_a, &echo_a, b"first target").await;
+        echo_round_trip(&client, relay, &target_b, &echo_b, b"second target").await;
+        echo_round_trip(&client, relay, &target_a, &echo_a, b"first again").await;
+
+        control.shutdown().await.unwrap();
+        local.shutdown().await.unwrap();
+        upstream.shutdown().await.unwrap();
+        UdpSocket::bind(upstream_addr).await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn finalmask_mkcp_vless_udp_with_noise_salamander_and_remote_hop() {
     timeout(LIMIT, async {
         let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
