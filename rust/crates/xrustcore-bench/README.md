@@ -1,0 +1,54 @@
+# xrustcore-bench — M10 benchmarks, fuzz/property and stress
+
+Dev-only crate. It contains no production code.
+
+## Binaries
+
+- `xrustcore-bench` — release microbenchmarks with warmup, repeated samples,
+  median/mean ns/op, MB/s, RSS from `/proc/self/status`, JSON + table output.
+  - `--filter SUBSTR`, `--samples N`, `--target-ms N`, `--scale F`,
+    `--json PATH`, `--text PATH`.
+  - Designed to mirror `tools/bench` Go benchmarks where APIs overlap
+    (buffers, config, VLESS, VMess/AEAD, matcher).
+- `xrustcore-bench-runtime` — minimal `run -config <json>` runtime process
+  waiting for SIGTERM/SIGINT. Used by `scripts/bench-runtime.sh` with the
+  existing Go `tools/bench/cmd/loadgen` so Go and Rust e2e numbers use the same
+  client, pinning and payloads.
+
+## Tests
+
+```sh
+cd rust
+CARGO_TARGET_DIR=/root/tmp/m10-bench-target CARGO_INCREMENTAL=0 \
+  cargo test --release --locked -p xrustcore-bench --test fuzz_property -- --nocapture
+CARGO_TARGET_DIR=/root/tmp/m10-bench-target CARGO_INCREMENTAL=0 cargo test \
+  -p xrustcore-bench --test stress -- --nocapture
+```
+
+`tests/fuzz_property.rs` exercises 19 deterministic fuzz targets plus one round-trip property test (VLESS, VMess,
+Trojan, SOCKS/HTTP, Shadowsocks legacy/SS2022, mux/XUDP, Hysteria, DNS wire,
+geodata protobuf, config formats + Build, protobuf/TypedMessage, uTLS/Route12/
+Chimera front door, FinalMask/XDNS, TUN packet parsers, WireGuard wire/device,
+Vision padding/TLS filter, util/base64/UUID/ECH, VLESS Encryption config).
+Own xorshift PRNG + fixed seeds + bounded mutations; no external fuzz crates.
+Override iterations with `XRUSTCORE_FUZZ_ITERS=N` (defaults 1000–2500 per
+target).
+
+`tests/stress.rs` runs loopback TCP (SOCKS5→freedom), a two-runtime
+SOCKS→VLESS→freedom chain, UDP dokodemo-door echo, repeated shutdown/rebind,
+and checks RSS/fd bounds after all tasks stop.
+
+Because Chimera's H2/HPACK parser is private, an independent deterministic
+fuzz test lives in `xrustcore-transport/src/chimera/h2/fuzz_tests.rs` and runs
+with `cargo test -p xrustcore-transport --lib fuzz_tests`.
+
+## Scripts
+
+- `scripts/bench-rust.sh` builds/release-runs `xrustcore-bench`, optionally
+  reruns the Go microbenchmarks (`RUN_GO=1`), then writes
+  `testdata/bench/{go-baseline-m10.txt,rust-bench.json,rust-bench.txt,rust-vs-go.json,rust-vs-go.txt}`.
+- `scripts/bench-runtime.sh` builds/release-runs `xrustcore-bench-runtime` and
+  the Go loadgen and writes `testdata/bench/rust-e2e.{json,txt}` plus summary.
+
+All temporary artifacts live under `TMPDIR` (default `/root/tmp`); nothing
+network-facing is needed except normal Cargo dependency cache.

@@ -1,0 +1,67 @@
+goos: linux
+goarch: amd64
+pkg: github.com/hottabbe/xray-bench
+cpu: AMD Ryzen 9 9950X 16-Core Processor            
+BenchmarkBufferWriteRead/8192B       	10727380	       118.6 ns/op	69057.54 MB/s	       0 B/op	       0 allocs/op
+BenchmarkBufferWriteRead/65536B      	  875234	      1395 ns/op	46969.35 MB/s	       0 B/op	       0 allocs/op
+BenchmarkMultiBufferCopy/8192B       	23661823	        53.97 ns/op	151784.64 MB/s	       0 B/op	       0 allocs/op
+BenchmarkMultiBufferCopy/65536B      	 1569738	       803.4 ns/op	81569.60 MB/s	       0 B/op	       0 allocs/op
+BenchmarkMultiBufferLifecycle/8192B  	 7186976	       146.5 ns/op	55909.10 MB/s	      56 B/op	       2 allocs/op
+BenchmarkMultiBufferLifecycle/65536B 	  689820	      1507 ns/op	43493.16 MB/s	     448 B/op	       9 allocs/op
+BenchmarkBufCopy/8192B               	 3305532	       368.4 ns/op	22239.69 MB/s	     216 B/op	       8 allocs/op
+BenchmarkBufCopy/65536B              	  819867	      1379 ns/op	47509.02 MB/s	     608 B/op	      22 allocs/op
+BenchmarkConfigLoadJSON              	   10000	    133875 ns/op	   21115 B/op	    1771 allocs/op
+BenchmarkConfigDecodeJSON            	   17236	     66503 ns/op	    8641 B/op	    1554 allocs/op
+BenchmarkVMessRequestHeaderRoundTrip 	   15921	     71104 ns/op	   32156 B/op	     266 allocs/op
+BenchmarkVMessAEADChunkWrite/AES128GCM/8192B         	  503769	      2476 ns/op	3308.89 MB/s	     248 B/op	       5 allocs/op
+BenchmarkVMessAEADChunkWrite/ChaCha20Poly1305/8192B  	  282558	      4109 ns/op	1993.45 MB/s	     248 B/op	       5 allocs/op
+BenchmarkVMessAEADChunkWrite/AES128GCM/65536B        	   67707	     16876 ns/op	3883.30 MB/s	    1024 B/op	      19 allocs/op
+BenchmarkVMessAEADChunkWrite/ChaCha20Poly1305/65536B 	   43510	     28300 ns/op	2315.76 MB/s	    1024 B/op	      19 allocs/op
+BenchmarkVMessAuthHelpers/Authenticate64B            	27463322	        43.02 ns/op	       0 B/op	       0 allocs/op
+BenchmarkVMessAuthHelpers/GenerateChacha20Poly1305Key         	 6016939	       211.2 ns/op	      32 B/op	       1 allocs/op
+BenchmarkVMessAuthHelpers/ShakeSizeParserRoundTrip            	41731693	        29.18 ns/op	       0 B/op	       0 allocs/op
+BenchmarkStrMatcherMatch/Linear/Match/DomainHit               	 4203094	       292.2 ns/op	      32 B/op	       2 allocs/op
+BenchmarkStrMatcherMatch/Linear/MatchAny/DomainHit            	38807101	        33.02 ns/op	       0 B/op	       0 allocs/op
+BenchmarkStrMatcherMatch/Linear/Match/FullHit                 	 6533874	       190.8 ns/op	       8 B/op	       1 allocs/op
+BenchmarkStrMatcherMatch/Linear/MatchAny/FullHit              	100000000	        10.03 ns/op	       0 B/op	       0 allocs/op
+BenchmarkStrMatcherMatch/Linear/Match/SubstrHit               	 6640276	       193.8 ns/op	      16 B/op	       2 allocs/op
+BenchmarkStrMatcherMatch/Linear/MatchAny/SubstrHit            	25323163	        49.23 ns/op	       0 B/op	       0 allocs/op
+BenchmarkStrMatcherMatch/Linear/Match/Miss                    	 7102020	       163.1 ns/op	       0 B/op	       0 allocs/op
+BenchmarkStrMatcherMatch/Linear/MatchAny/Miss                 	19181089	        64.40 ns/op	       0 B/op	       0 allocs/op
+BenchmarkStrMatcherMatch/MPH/Match/DomainHit                  	 9026418	       124.4 ns/op	      16 B/op	       1 allocs/op
+BenchmarkStrMatcherMatch/MPH/MatchAny/DomainHit               	64582221	        17.78 ns/op	       0 B/op	       0 allocs/op
+BenchmarkStrMatcherMatch/MPH/Match/FullHit                    	14252256	        84.48 ns/op	       4 B/op	       1 allocs/op
+BenchmarkStrMatcherMatch/MPH/MatchAny/FullHit                 	54533097	        21.82 ns/op	       0 B/op	       0 allocs/op
+BenchmarkStrMatcherMatch/MPH/Match/SubstrHit                  	14689120	        71.53 ns/op	       8 B/op	       1 allocs/op
+BenchmarkStrMatcherMatch/MPH/MatchAny/SubstrHit               	38520288	        27.79 ns/op	       0 B/op	       0 allocs/op
+BenchmarkStrMatcherMatch/MPH/Match/Miss                       	19043666	        63.97 ns/op	       0 B/op	       0 allocs/op
+BenchmarkStrMatcherMatch/MPH/MatchAny/Miss                    	22067214	        51.48 ns/op	       0 B/op	       0 allocs/op
+BenchmarkNetPipeRawCopy/8192B                                 	 1711628	       629.4 ns/op	13016.09 MB/s	       0 B/op	       0 allocs/op
+BenchmarkNetPipeRawCopy/65536B                                	  219916	      4978 ns/op	13166.09 MB/s	       0 B/op	       0 allocs/op
+BenchmarkNetPipeBufCopy/8192B                                 	 1000000	      1047 ns/op	7822.31 MB/s	     112 B/op	       4 allocs/op
+BenchmarkNetPipeBufCopy/65536B                                	  136486	      8227 ns/op	7965.67 MB/s	     896 B/op	      25 allocs/op
+BenchmarkVLESSRequestHeader/TCPDomain/Encode                  	 9258126	       120.7 ns/op	        38.00 hdr-bytes	      68 B/op	       4 allocs/op
+BenchmarkVLESSRequestHeader/TCPDomain/Decode                  	 3899780	       311.6 ns/op	 121.95 MB/s	     272 B/op	       7 allocs/op
+BenchmarkVLESSRequestHeader/TCPIPv4/Encode                    	11512966	       105.8 ns/op	        26.00 hdr-bytes	      56 B/op	       4 allocs/op
+BenchmarkVLESSRequestHeader/TCPIPv4/Decode                    	 3917812	       270.6 ns/op	  96.08 MB/s	     244 B/op	       6 allocs/op
+BenchmarkVLESSRequestHeader/UDPDomain/Encode                  	10228292	       106.7 ns/op	        38.00 hdr-bytes	      68 B/op	       4 allocs/op
+BenchmarkVLESSRequestHeader/UDPDomain/Decode                  	 4114465	       320.4 ns/op	 118.62 MB/s	     272 B/op	       7 allocs/op
+BenchmarkVLESSRequestHeader/TCPDomainVision/Encode            	 6088027	       192.7 ns/op	        56.00 hdr-bytes	      92 B/op	       5 allocs/op
+BenchmarkVLESSRequestHeader/TCPDomainVision/Decode            	 2792809	       440.4 ns/op	 127.16 MB/s	     288 B/op	       8 allocs/op
+BenchmarkVLESSResponseHeader/Encode                           	57456178	        18.63 ns/op	       0 B/op	       0 allocs/op
+BenchmarkVLESSResponseHeader/Decode                           	10341704	        99.80 ns/op	     128 B/op	       2 allocs/op
+BenchmarkVLESSAddons/Empty/Encode                             	83099241	        13.22 ns/op	       0 B/op	       0 allocs/op
+BenchmarkVLESSAddons/Empty/Decode                             	13834641	        83.63 ns/op	     128 B/op	       2 allocs/op
+BenchmarkVLESSAddons/Vision/Encode                            	14291098	        90.14 ns/op	      24 B/op	       1 allocs/op
+BenchmarkVLESSAddons/Vision/Decode                            	 6324958	       197.5 ns/op	     144 B/op	       3 allocs/op
+BenchmarkVLESSUUID/ParseString                                	19253688	        55.67 ns/op	      48 B/op	       1 allocs/op
+BenchmarkVLESSUUID/String                                     	 4105260	       275.7 ns/op	     224 B/op	      13 allocs/op
+BenchmarkVLESSUDPFraming/LengthPacketWriter/1200B             	13152876	       102.5 ns/op	11704.32 MB/s	      56 B/op	       2 allocs/op
+BenchmarkVLESSUDPFraming/MultiLengthPacketWriter/1200B        	 6600782	       176.6 ns/op	6796.73 MB/s	     120 B/op	       4 allocs/op
+BenchmarkVLESSUDPFraming/LengthPacketReader/1200B             	 9011917	       124.6 ns/op	9627.85 MB/s	     106 B/op	       4 allocs/op
+BenchmarkVLESSUDPFraming/LengthPacketWriter/8190B             	 6528890	       180.5 ns/op	45367.44 MB/s	      56 B/op	       2 allocs/op
+BenchmarkVLESSUDPFraming/MultiLengthPacketWriter/8190B        	 4591330	       259.2 ns/op	31594.63 MB/s	     120 B/op	       4 allocs/op
+BenchmarkVLESSUDPFraming/LengthPacketReader/8190B             	 7208072	       174.7 ns/op	46880.62 MB/s	     106 B/op	       4 allocs/op
+PASS
+ok  	github.com/hottabbe/xray-bench	81.898s
+?   	github.com/hottabbe/xray-bench/cmd/loadgen	[no test files]

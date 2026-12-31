@@ -23,6 +23,7 @@ members = [
     "crates/xrustcore-wireguard",
     "crates/xrustcore-tun",
     "crates/xrustcore-route12d",
+    "crates/xrustcore-bench",
 ]
 
 [workspace.package]

@@ -2899,6 +2899,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "xrustcore-bench"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tokio",
+ "xrustcore-buf",
+ "xrustcore-config",
+ "xrustcore-dns",
+ "xrustcore-geodata",
+ "xrustcore-mux",
+ "xrustcore-net",
+ "xrustcore-proto",
+ "xrustcore-proxy",
+ "xrustcore-route12d",
+ "xrustcore-router",
+ "xrustcore-runtime",
+ "xrustcore-tls",
+ "xrustcore-transport",
+ "xrustcore-tun",
+ "xrustcore-util",
+ "xrustcore-utls",
+ "xrustcore-wireguard",
+]
+
+[[package]]
 name = "xrustcore-buf"
 version = "0.1.0"
 dependencies = [

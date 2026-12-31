@@ -1,0 +1,1783 @@
+{
+  "schema": "xrustcore-m10-rust-bench-v1",
+  "environment": {
+    "hostname": "hurt-coffee.ptr.network",
+    "kernel": "7.0.0-48-generic",
+    "cpu_model": "AMD Ryzen 9 9950X 16-Core Processor",
+    "online_cpus": "0-5",
+    "affinity_cpus": 1,
+    "loadavg_start": "1.14 2.05 3.77 1/673 3085116",
+    "unix_time": 1798689784,
+    "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+    "profile": "release"
+  },
+  "methodology": {
+    "warmup": "one calibration call + max(iterations/10, 1) warmup calls",
+    "samples": 5,
+    "target_ms_per_sample": 25,
+    "iteration_scale": 1.0,
+    "statistic": "median of per-sample ns/op; throughput median MB/s (1e6 B/s)",
+    "rss_source": "/proc/self/status VmRSS/VmHWM",
+    "timer": "std::time::Instant"
+  },
+  "process": {
+    "rss_before_kb": 3564,
+    "rss_after_kb": 7748,
+    "peak_rss_kb": 7748,
+    "elapsed_sec": 1.375847444
+  },
+  "benchmarks": [
+    {
+      "name": "BufferWriteRead/8192B",
+      "category": "buf",
+      "bytes_per_op": 8192,
+      "iterations": 7151,
+      "samples": [
+        105.4705635575444,
+        105.39057474479094,
+        106.57320654453923,
+        98.99230876800448,
+        108.83876380925744
+      ],
+      "ns_per_op": {
+        "min": 98.99230876800448,
+        "median": 105.4705635575444,
+        "mean": 105.05308348482731,
+        "max": 108.83876380925744
+      },
+      "mb_per_sec": 77670.96072763915,
+      "rss_before_kb": 3664,
+      "rss_after_kb": 3668,
+      "peak_rss_kb": 3668,
+      "note": "Pool get + extend + copy; out buffer preallocated"
+    },
+    {
+      "name": "BufferWriteRead/65536B",
+      "category": "buf",
+      "bytes_per_op": 65536,
+      "iterations": 1220,
+      "samples": [
+        1267.2377049180327,
+        1354.4163934426228,
+        1252.2344262295082,
+        1194.2647540983608,
+        1210.5
+      ],
+      "ns_per_op": {
+        "min": 1194.2647540983608,
+        "median": 1252.2344262295082,
+        "mean": 1255.730655737705,
+        "max": 1354.4163934426228
+      },
+      "mb_per_sec": 52335.2485982434,
+      "rss_before_kb": 3852,
+      "rss_after_kb": 3856,
+      "peak_rss_kb": 3856,
+      "note": "Pool get + extend + copy; out buffer preallocated"
+    },
+    {
+      "name": "MultiBufferCopy/8192B",
+      "category": "buf",
+      "bytes_per_op": 8192,
+      "iterations": 88967,
+      "samples": [
+        48.607730956422046,
+        49.70377780525364,
+        49.100070812773275,
+        50.645553969449345,
+        51.21886767003496
+      ],
+      "ns_per_op": {
+        "min": 48.607730956422046,
+        "median": 49.70377780525364,
+        "mean": 49.85520024278666,
+        "max": 51.21886767003496
+      },
+      "mb_per_sec": 164816.4457860206,
+      "rss_before_kb": 3788,
+      "rss_after_kb": 3788,
+      "peak_rss_kb": 3788,
+      "note": "contiguous copy out of a persistent MultiBuf"
+    },
+    {
+      "name": "MultiBufferLifecycle/8192B",
+      "category": "buf",
+      "bytes_per_op": 8192,
+      "iterations": 9174,
+      "samples": [
+        80.77131022454763,
+        75.66568563331153,
+        80.83671244822324,
+        80.11587093961195,
+        80.99945498146937
+      ],
+      "ns_per_op": {
+        "min": 75.66568563331153,
+        "median": 80.77131022454763,
+        "mean": 79.67780684543274,
+        "max": 80.99945498146937
+      },
+      "mb_per_sec": 101422.15072685953,
+      "rss_before_kb": 3788,
+      "rss_after_kb": 3788,
+      "peak_rss_kb": 3788,
+      "note": "build MultiBuf from pooled 8 KiB chunks + release"
+    },
+    {
+      "name": "BufCopy/8192B",
+      "category": "buf",
+      "bytes_per_op": 8192,
+      "iterations": 15893,
+      "samples": [
+        73.54652991883219,
+        72.96979802428743,
+        71.79399735732713,
+        73.52444472409236,
+        73.59384634744856
+      ],
+      "ns_per_op": {
+        "min": 71.79399735732713,
+        "median": 73.52444472409236,
+        "mean": 73.08572327439754,
+        "max": 73.59384634744856
+      },
+      "mb_per_sec": 111418.72653022104,
+      "rss_before_kb": 3788,
+      "rss_after_kb": 3788,
+      "peak_rss_kb": 3788,
+      "note": "xrustcore_buf::copy with always-ready reader/writer"
+    },
+    {
+      "name": "MultiBufferCopy/65536B",
+      "category": "buf",
+      "bytes_per_op": 65536,
+      "iterations": 1015,
+      "samples": [
+        904.1536945812808,
+        877.3832512315271,
+        886.5054187192118,
+        817.3211822660098,
+        795.8817733990148
+      ],
+      "ns_per_op": {
+        "min": 795.8817733990148,
+        "median": 877.3832512315271,
+        "mean": 856.2490640394087,
+        "max": 904.1536945812808
+      },
+      "mb_per_sec": 74694.83821125065,
+      "rss_before_kb": 3836,
+      "rss_after_kb": 3840,
+      "peak_rss_kb": 3840,
+      "note": "contiguous copy out of a persistent MultiBuf"
+    },
+    {
+      "name": "MultiBufferLifecycle/65536B",
+      "category": "buf",
+      "bytes_per_op": 65536,
+      "iterations": 579,
+      "samples": [
+        1053.853195164076,
+        1154.0742659758205,
+        1038.782383419689,
+        1122.9464594127808,
+        1091.174438687392
+      ],
+      "ns_per_op": {
+        "min": 1038.782383419689,
+        "median": 1091.174438687392,
+        "mean": 1092.1661485319516,
+        "max": 1154.0742659758205
+      },
+      "mb_per_sec": 60060.05793064151,
+      "rss_before_kb": 3904,
+      "rss_after_kb": 3908,
+      "peak_rss_kb": 3908,
+      "note": "build MultiBuf from pooled 8 KiB chunks + release"
+    },
+    {
+      "name": "BufCopy/65536B",
+      "category": "buf",
+      "bytes_per_op": 65536,
+      "iterations": 8259,
+      "samples": [
+        488.780360818501,
+        514.6149654921903,
+        545.6780481898535,
+        499.0526698147476,
+        499.6614602252089
+      ],
+      "ns_per_op": {
+        "min": 488.780360818501,
+        "median": 499.6614602252089,
+        "mean": 509.5575009081002,
+        "max": 545.6780481898535
+      },
+      "mb_per_sec": 131160.8062996522,
+      "rss_before_kb": 3976,
+      "rss_after_kb": 3980,
+      "peak_rss_kb": 3980,
+      "note": "xrustcore_buf::copy with always-ready reader/writer"
+    },
+    {
+      "name": "ConfigLoadJSON",
+      "category": "config",
+      "bytes_per_op": null,
+      "iterations": 61,
+      "samples": [
+        36688.91803278688,
+        41467.360655737706,
+        28920.93442622951,
+        35808.42622950819,
+        36273.39344262295
+      ],
+      "ns_per_op": {
+        "min": 28920.93442622951,
+        "median": 36273.39344262295,
+        "mean": 35831.806557377044,
+        "max": 41467.360655737706
+      },
+      "mb_per_sec": null,
+      "rss_before_kb": 5876,
+      "rss_after_kb": 5876,
+      "peak_rss_kb": 5876,
+      "note": "load_bytes JSON + build_config (same representative config as Go)"
+    },
+    {
+      "name": "ConfigDecodeJSON",
+      "category": "config",
+      "bytes_per_op": null,
+      "iterations": 972,
+      "samples": [
+        8384.253086419752,
+        9149.634773662552,
+        7441.215020576132,
+        8994.437242798354,
+        8341.775720164609
+      ],
+      "ns_per_op": {
+        "min": 7441.215020576132,
+        "median": 8384.253086419752,
+        "mean": 8462.26316872428,
+        "max": 9149.634773662552
+      },
+      "mb_per_sec": null,
+      "rss_before_kb": 5876,
+      "rss_after_kb": 5876,
+      "peak_rss_kb": 5876,
+      "note": "load_bytes JSON parse only (no Build)"
+    },
+    {
+      "name": "ConfigLoadYAML",
+      "category": "config",
+      "bytes_per_op": null,
+      "iterations": 107,
+      "samples": [
+        44488.57943925234,
+        51323.411214953274,
+        57609.57009345794,
+        60841.20560747664,
+        49968.92523364486
+      ],
+      "ns_per_op": {
+        "min": 44488.57943925234,
+        "median": 51323.411214953274,
+        "mean": 52846.33831775701,
+        "max": 60841.20560747664
+      },
+      "mb_per_sec": null,
+      "rss_before_kb": 6068,
+      "rss_after_kb": 6068,
+      "peak_rss_kb": 6068,
+      "note": "load_bytes YAML + build_config (testdata local-proxies.yaml)"
+    },
+    {
+      "name": "ConfigLoadTOML",
+      "category": "config",
+      "bytes_per_op": null,
+      "iterations": 204,
+      "samples": [
+        23973.54411764706,
+        31577.852941176472,
+        28365.37745098039,
+        41837.52450980392,
+        28236.36274509804
+      ],
+      "ns_per_op": {
+        "min": 23973.54411764706,
+        "median": 28365.37745098039,
+        "mean": 30798.132352941175,
+        "max": 41837.52450980392
+      },
+      "mb_per_sec": null,
+      "rss_before_kb": 6196,
+      "rss_after_kb": 6196,
+      "peak_rss_kb": 6196,
+      "note": "load_bytes TOML + build_config (testdata dns-loopback.toml)"
+    },
+    {
+      "name": "VLESS/RequestHeader/TCPDomain/Encode",
+      "category": "proxy",
+      "bytes_per_op": null,
+      "iterations": 103734,
+      "samples": [
+        25.785171689127964,
+        33.20260473904409,
+        29.021805772456474,
+        27.089507779512985,
+        27.434303121445236
+      ],
+      "ns_per_op": {
+        "min": 25.785171689127964,
+        "median": 27.434303121445236,
+        "mean": 28.50667862031735,
+        "max": 33.20260473904409
+      },
+      "mb_per_sec": null,
+      "rss_before_kb": 6324,
+      "rss_after_kb": 6324,
+      "peak_rss_kb": 6324,
+      "note": "header addons flow only emitted for xtls-rprx-vision"
+    },
+    {
+      "name": "VLESS/RequestHeader/TCPDomain/Decode",
+      "category": "proxy",
+      "bytes_per_op": 38,
+      "iterations": 13130,
+      "samples": [
+        53.56854531607007,
+        51.46785986290937,
+        51.682330540746385,
+        53.64105102817974,
+        52.63076923076923
+      ],
+      "ns_per_op": {
+        "min": 51.46785986290937,
+        "median": 52.63076923076923,
+        "mean": 52.598111195734965,
+        "max": 53.64105102817974
+      },
+      "mb_per_sec": 722.0111078631979,
+      "rss_before_kb": 6324,
+      "rss_after_kb": 6324,
+      "peak_rss_kb": 6324,
+      "note": "decode request header (includes UUID validation/address parse)"
+    },
+    {
+      "name": "VLESS/RequestHeader/TCPIPv4/Encode",
+      "category": "proxy",
+      "bytes_per_op": null,
+      "iterations": 67385,
+      "samples": [
+        13.847517993618759,
+        14.819588929286933,
+        15.937330266379758,
+        14.05314239073978,
+        13.814201973733027
+      ],
+      "ns_per_op": {
+        "min": 13.814201973733027,
+        "median": 14.05314239073978,
+        "mean": 14.494356310751652,
+        "max": 15.937330266379758
+      },
+      "mb_per_sec": null,
+      "rss_before_kb": 6324,
+      "rss_after_kb": 6324,
+      "peak_rss_kb": 6324,
+      "note": "header addons flow only emitted for xtls-rprx-vision"
+    },
+    {
+      "name": "VLESS/RequestHeader/TCPIPv4/Decode",
+      "category": "proxy",
+      "bytes_per_op": 26,
+      "iterations": 34199,
+      "samples": [
+        36.50820199421036,
+        34.22725810696219,
+        33.386180882481945,
+        34.89432439545016,
+        34.8116904003041
+      ],
+      "ns_per_op": {
+        "min": 33.386180882481945,
+        "median": 34.8116904003041,
+        "mean": 34.76553115588175,
+        "max": 36.50820199421036
+      },
+      "mb_per_sec": 746.8755381029379,
+      "rss_before_kb": 6324,
+      "rss_after_kb": 6324,
+      "peak_rss_kb": 6324,
+      "note": "decode request header (includes UUID validation/address parse)"
+    },
+    {
+      "name": "VLESS/RequestHeader/UDPDomain/Encode",
+      "category": "proxy",
+      "bytes_per_op": null,
+      "iterations": 35612,
+      "samples": [
+        34.06904975850837,
+        30.689458609457485,
+        33.05346512411547,
+        27.7180725598113,
+        27.306750533528025
+      ],
+      "ns_per_op": {
+        "min": 27.306750533528025,
+        "median": 30.689458609457485,
+        "mean": 30.56735931708413,
+        "max": 34.06904975850837
+      },
+      "mb_per_sec": null,
+      "rss_before_kb": 6324,
+      "rss_after_kb": 6324,
+      "peak_rss_kb": 6324,
+      "note": "header addons flow only emitted for xtls-rprx-vision"
+    },
+    {
+      "name": "VLESS/RequestHeader/UDPDomain/Decode",
+      "category": "proxy",
+      "bytes_per_op": 38,
+      "iterations": 15792,
+      "samples": [
+        50.446365248226954,
+        55.04274316109422,
+        61.99088145896657,
+        62.85245694022291,
+        64.79185663627152
+      ],
+      "ns_per_op": {
+        "min": 50.446365248226954,
+        "median": 61.99088145896657,
+        "mean": 59.02486068895644,
+        "max": 64.79185663627152
+      },
+      "mb_per_sec": 612.9933807305712,
+      "rss_before_kb": 6324,
+      "rss_after_kb": 6324,
+      "peak_rss_kb": 6324,
+      "note": "decode request header (includes UUID validation/address parse)"
+    },
+    {
+      "name": "VLESS/RequestHeader/TCPDomainVision/Encode",
+      "category": "proxy",
+      "bytes_per_op": null,
+      "iterations": 56689,
+      "samples": [
+        54.310465875213886,
+        42.779269346786855,
+        40.820882358129445,
+        41.316992714635994,
+        41.52253523611282
+      ],
+      "ns_per_op": {
+        "min": 40.820882358129445,
+        "median": 41.52253523611282,
+        "mean": 44.1500291061758,
+        "max": 54.310465875213886
+      },
+      "mb_per_sec": null,
+      "rss_before_kb": 6324,
+      "rss_after_kb": 6324,
+      "peak_rss_kb": 6324,
+      "note": "header addons flow only emitted for xtls-rprx-vision"
+    },
+    {
+      "name": "VLESS/RequestHeader/TCPDomainVision/Decode",
+      "category": "proxy",
+      "bytes_per_op": 56,
+      "iterations": 6192,
+      "samples": [
+        62.39696382428941,
+        66.45332687338501,
+        67.66505167958657,
+        67.19783591731266,
+        71.10675064599484
+      ],
+      "ns_per_op": {
+        "min": 62.39696382428941,
+        "median": 67.19783591731266,
+        "mean": 66.9639857881137,
+        "max": 71.10675064599484
+      },
+      "mb_per_sec": 833.3601705404373,
+      "rss_before_kb": 6324,
+      "rss_after_kb": 6324,
+      "peak_rss_kb": 6324,
+      "note": "decode request header (includes UUID validation/address parse)"
+    },
+    {
+      "name": "VLESS/ResponseHeader/Encode",
+      "category": "proxy",
+      "bytes_per_op": null,
+      "iterations": 83056,
+      "samples": [
+        9.04020179156232,
+        9.02996773261414,
+        9.434899345020227,
+        9.448167501444809,
+        9.176519456752072
+      ],
+      "ns_per_op": {
+        "min": 9.02996773261414,
+        "median": 9.176519456752072,
+        "mean": 9.225951165478712,
+        "max": 9.448167501444809
+      },
+      "mb_per_sec": null,
+      "rss_before_kb": 6324,
+      "rss_after_kb": 6324,
+      "peak_rss_kb": 6324,
+      "note": ""
+    },
+    {
+      "name": "VLESS/ResponseHeader/Decode",
+      "category": "proxy",
+      "bytes_per_op": null,
+      "iterations": 23105,
+      "samples": [
+        7.61475871023588,
+        7.642068816273534,
+        7.075308374810647,
+        7.9989612637957155,
+        7.749621294092188
+      ],
+      "ns_per_op": {
+        "min": 7.075308374810647,
+        "median": 7.642068816273534,
+        "mean": 7.616143691841593,
+        "max": 7.9989612637957155
+      },
+      "mb_per_sec": null,
+      "rss_before_kb": 6324,
+      "rss_after_kb": 6324,
+      "peak_rss_kb": 6324,
+      "note": ""
+    },
+    {
+      "name": "VLESS/UUID/ParseString",
+      "category": "proxy",
+      "bytes_per_op": null,
+      "iterations": 39001,
+      "samples": [
+        34.60816389323351,
+        47.24273736570857,
+        47.40096407784416,
+        54.99625650624343,
+        50.534704238352866
+      ],
+      "ns_per_op": {
+        "min": 34.60816389323351,
+        "median": 47.40096407784416,
+        "mean": 46.95656521627651,
+        "max": 54.99625650624343
+      },
+      "mb_per_sec": null,
+      "rss_before_kb": 6324,
+      "rss_after_kb": 6324,
+      "peak_rss_kb": 6324,
+      "note": "canonical UUID parse"
+    },
+    {
+      "name": "VLESS/UUID/String",
+      "category": "proxy",
+      "bytes_per_op": null,
+      "iterations": 991,
+      "samples": [
+        361.5539858728557,
+        351.0898082744702,
+        339.0403632694248,
+        330.31483350151365,
+        335.4510595358224
+      ],
+      "ns_per_op": {
+        "min": 330.31483350151365,
+        "median": 339.0403632694248,
+        "mean": 343.4900100908174,
+        "max": 361.5539858728557
+      },
+      "mb_per_sec": null,
+      "rss_before_kb": 6388,
+      "rss_after_kb": 6388,
+      "peak_rss_kb": 6388,
+      "note": ""
+    },
+    {
+      "name": "VLESS/UDPFraming/Encode/1200B",
+      "category": "proxy",
+      "bytes_per_op": 1200,
+      "iterations": 31565,
+      "samples": [
+        46.95422144780611,
+        43.125772216062096,
+        28.74595279581815,
+        28.588848408046886,
+        27.26684619040076
+      ],
+      "ns_per_op": {
+        "min": 27.26684619040076,
+        "median": 28.74595279581815,
+        "mean": 34.9363282116268,
+        "max": 46.95422144780611
+      },
+      "mb_per_sec": 41745.00697623671,
+      "rss_before_kb": 6388,
+      "rss_after_kb": 6388,
+      "peak_rss_kb": 6388,
+      "note": "2-byte length prefix + payload (Go LengthPacketWriter)"
+    },
+    {
+      "name": "VLESS/UDPFraming/Decode/1200B",
+      "category": "proxy",
+      "bytes_per_op": 1200,
+      "iterations": 86206,
+      "samples": [
+        1.4507574878778742,
+        1.4495974758137484,
+        1.4490290699023267,
+        1.44970187689952,
+        1.6894647704336125
+      ],
+      "ns_per_op": {
+        "min": 1.4490290699023267,
+        "median": 1.44970187689952,
+        "mean": 1.4977101361854164,
+        "max": 1.6894647704336125
+      },
+      "mb_per_sec": 827756.3953814023,
+      "rss_before_kb": 6388,
+      "rss_after_kb": 6388,
+      "peak_rss_kb": 6388,
+      "note": "decode length-prefixed datagram"
+    },
+    {
+      "name": "VLESS/UDPFraming/Encode/8190B",
+      "category": "proxy",
+      "bytes_per_op": 8190,
+      "iterations": 33692,
+      "samples": [
+        56.37335272468242,
+        66.87406505995489,
+        64.1136768372314,
+        60.53730855989552,
+        58.8878368752226
+      ],
+      "ns_per_op": {
+        "min": 56.37335272468242,
+        "median": 60.53730855989552,
+        "mean": 61.35724801139736,
+        "max": 66.87406505995489
+      },
+      "mb_per_sec": 135288.4724284831,
+      "rss_before_kb": 6388,
+      "rss_after_kb": 6388,
+      "peak_rss_kb": 6388,
+      "note": "2-byte length prefix + payload (Go LengthPacketWriter)"
+    },
+    {
+      "name": "VLESS/UDPFraming/Decode/8190B",
+      "category": "proxy",
+      "bytes_per_op": 8190,
+      "iterations": 103734,
+      "samples": [
+        1.409798137544103,
+        1.409210095050803,
+        1.5157518267877457,
+        1.4086413326392504,
+        1.6197582277748859
+      ],
+      "ns_per_op": {
+        "min": 1.4086413326392504,
+        "median": 1.409798137544103,
+        "mean": 1.4726319239593575,
+        "max": 1.6197582277748859
+      },
+      "mb_per_sec": 5809342.331993108,
+      "rss_before_kb": 6388,
+      "rss_after_kb": 6388,
+      "peak_rss_kb": 6388,
+      "note": "decode length-prefixed datagram"
+    },
+    {
+      "name": "VMess/RequestHeaderRoundTrip",
+      "category": "proxy",
+      "bytes_per_op": null,
+      "iterations": 688,
+      "samples": [
+        16152.95784883721,
+        16873.781976744187,
+        15740.703488372093,
+        16149.578488372093,
+        16142.399709302326
+      ],
+      "ns_per_op": {
+        "min": 15740.703488372093,
+        "median": 16149.578488372093,
+        "mean": 16211.884302325581,
+        "max": 16873.781976744187
+      },
+      "mb_per_sec": null,
+      "rss_before_kb": 6644,
+      "rss_after_kb": 6652,
+      "peak_rss_kb": 6652,
+      "note": "AEAD encode + decode with fixed keys/AuthID (Go benchmark uses fresh session data)"
+    },
+    {
+      "name": "VMess/AEADChunkWrite/AES128GCM/8192B",
+      "category": "proxy",
+      "bytes_per_op": 8192,
+      "iterations": 4172,
+      "samples": [
+        2271.9820230105465,
+        2324.2368168744006,
+        2279.3736816874402,
+        2213.0297219558965,
+        2274.2248322147652
+      ],
+      "ns_per_op": {
+        "min": 2213.0297219558965,
+        "median": 2274.2248322147652,
+        "mean": 2272.5694151486096,
+        "max": 2324.2368168744006
+      },
+      "mb_per_sec": 3602.106477758481,
+      "rss_before_kb": 6652,
+      "rss_after_kb": 6652,
+      "peak_rss_kb": 6652,
+      "note": "write_chunk over the whole buffer split at writer.max_payload_len(); writer reset every 30000 chunks (16-bit nonce)"
+    },
+    {
+      "name": "VMess/AEADChunkWrite/AES128GCM/65536B",
+      "category": "proxy",
+      "bytes_per_op": 65536,
+      "iterations": 641,
+      "samples": [
+        18018.566302652107,
+        18936.08112324493,
+        19856.12012480499,
+        17637.477379095162,
+        17728.115444617786
+      ],
+      "ns_per_op": {
+        "min": 17637.477379095162,
+        "median": 18018.566302652107,
+        "mean": 18435.272074882996,
+        "max": 19856.12012480499
+      },
+      "mb_per_sec": 3637.1373226489127,
+      "rss_before_kb": 6656,
+      "rss_after_kb": 6656,
+      "peak_rss_kb": 6656,
+      "note": "write_chunk over the whole buffer split at writer.max_payload_len(); writer reset every 30000 chunks (16-bit nonce)"
+    },
+    {
+      "name": "VMess/AEADChunkWrite/ChaCha20Poly1305/8192B",
+      "category": "proxy",
+      "bytes_per_op": 8192,
+      "iterations": 804,
+      "samples": [
+        8086.422885572139,
+        7889.412935323383,
+        7967.380597014925,
+        7744.4664179104475,
+        7804.838308457712
+      ],
+      "ns_per_op": {
+        "min": 7744.4664179104475,
+        "median": 7889.412935323383,
+        "mean": 7898.5042288557215,
+        "max": 8086.422885572139
+      },
+      "mb_per_sec": 1038.3535590236174,
+      "rss_before_kb": 6656,
+      "rss_after_kb": 6656,
+      "peak_rss_kb": 6656,
+      "note": "write_chunk over the whole buffer split at writer.max_payload_len(); writer reset every 30000 chunks (16-bit nonce)"
+    },
+    {
+      "name": "VMess/AEADChunkWrite/ChaCha20Poly1305/65536B",
+      "category": "proxy",
+      "bytes_per_op": 65536,
+      "iterations": 366,
+      "samples": [
+        58895.256830601094,
+        60138.15846994535,
+        58296.81420765027,
+        56716.379781420765,
+        56077.833333333336
+      ],
+      "ns_per_op": {
+        "min": 56077.833333333336,
+        "median": 58296.81420765027,
+        "mean": 58024.88852459016,
+        "max": 60138.15846994535
+      },
+      "mb_per_sec": 1124.1780685744527,
+      "rss_before_kb": 6656,
+      "rss_after_kb": 6656,
+      "peak_rss_kb": 6656,
+      "note": "write_chunk over the whole buffer split at writer.max_payload_len(); writer reset every 30000 chunks (16-bit nonce)"
+    },
+    {
+      "name": "VMess/AuthHelpers/Authenticate64B",
+      "category": "proxy",
+      "bytes_per_op": null,
+      "iterations": 34246,
+      "samples": [
+        28.414092156748232,
+        29.087251065817902,
+        28.521462360567654,
+        30.362465689423583,
+        31.02073234830345
+      ],
+      "ns_per_op": {
+        "min": 28.414092156748232,
+        "median": 29.087251065817902,
+        "mean": 29.48120072417216,
+        "max": 31.02073234830345
+      },
+      "mb_per_sec": null,
+      "rss_before_kb": 6656,
+      "rss_after_kb": 6656,
+      "peak_rss_kb": 6656,
+      "note": "FNV-1a 32-bit over 64 bytes"
+    },
+    {
+      "name": "VMess/AuthHelpers/GenerateChacha20Poly1305Key",
+      "category": "proxy",
+      "bytes_per_op": null,
+      "iterations": 14509,
+      "samples": [
+        170.1664484113309,
+        176.31545937004617,
+        175.78034323523332,
+        173.69019229443794,
+        176.84092632159349
+      ],
+      "ns_per_op": {
+        "min": 170.1664484113309,
+        "median": 175.78034323523332,
+        "mean": 174.55867392652834,
+        "max": 176.84092632159349
+      },
+      "mb_per_sec": null,
+      "rss_before_kb": 6656,
+      "rss_after_kb": 6720,
+      "peak_rss_kb": 6720,
+      "note": ""
+    },
+    {
+      "name": "VMess/AuthHelpers/ShakeSizeParserRoundTrip",
+      "category": "proxy",
+      "bytes_per_op": null,
+      "iterations": 20627,
+      "samples": [
+        25.86939448295923,
+        22.175498133514324,
+        20.828234837833907,
+        21.99830319484171,
+        20.337130944878073
+      ],
+      "ns_per_op": {
+        "min": 20.337130944878073,
+        "median": 21.99830319484171,
+        "mean": 22.241712318805448,
+        "max": 25.86939448295923
+      },
+      "mb_per_sec": null,
+      "rss_before_kb": 6784,
+      "rss_after_kb": 6784,
+      "peak_rss_kb": 6784,
+      "note": ""
+    },
+    {
+      "name": "Trojan/RequestHeader/Decode",
+      "category": "proxy",
+      "bytes_per_op": 80,
+      "iterations": 13491,
+      "samples": [
+        51.365725298347044,
+        64.60299458898525,
+        62.584611963531245,
+        60.44577866725965,
+        53.61211177822252
+      ],
+      "ns_per_op": {
+        "min": 51.365725298347044,
+        "median": 60.44577866725965,
+        "mean": 58.522244459269146,
+        "max": 64.60299458898525
+      },
+      "mb_per_sec": 1323.5001974311874,
+      "rss_before_kb": 6784,
+      "rss_after_kb": 6784,
+      "peak_rss_kb": 6784,
+      "note": "56-byte hex SHA-224 hash + SOCKS address"
+    },
+    {
+      "name": "Trojan/UDPPacket/Decode",
+      "category": "proxy",
+      "bytes_per_op": 1223,
+      "iterations": 40257,
+      "samples": [
+        39.51546314926597,
+        36.685048562982836,
+        38.77829942618675,
+        37.43267009464193,
+        36.475494944978514
+      ],
+      "ns_per_op": {
+        "min": 36.475494944978514,
+        "median": 37.43267009464193,
+        "mean": 37.777395235611195,
+        "max": 39.51546314926597
+      },
+      "mb_per_sec": 32671.994728344504,
+      "rss_before_kb": 6784,
+      "rss_after_kb": 6784,
+      "peak_rss_kb": 6784,
+      "note": ""
+    },
+    {
+      "name": "SOCKS5/RequestDecode",
+      "category": "proxy",
+      "bytes_per_op": 22,
+      "iterations": 65616,
+      "samples": [
+        37.699250182882224,
+        37.120260302365274,
+        37.257040965618145,
+        42.69809192879785,
+        33.81260668129725
+      ],
+      "ns_per_op": {
+        "min": 33.81260668129725,
+        "median": 37.257040965618145,
+        "mean": 37.717450012192145,
+        "max": 42.69809192879785
+      },
+      "mb_per_sec": 590.4924124356045,
+      "rss_before_kb": 6784,
+      "rss_after_kb": 6784,
+      "peak_rss_kb": 6784,
+      "note": ""
+    },
+    {
+      "name": "HTTP/RequestDecode",
+      "category": "proxy",
+      "bytes_per_op": 97,
+      "iterations": 2326,
+      "samples": [
+        265.9742046431642,
+        294.52278589853825,
+        253.13929492691315,
+        265.2201203783319,
+        244.30008598452278
+      ],
+      "ns_per_op": {
+        "min": 244.30008598452278,
+        "median": 265.2201203783319,
+        "mean": 264.63129836629406,
+        "max": 294.52278589853825
+      },
+      "mb_per_sec": 365.73394153366337,
+      "rss_before_kb": 6784,
+      "rss_after_kb": 6784,
+      "peak_rss_kb": 6784,
+      "note": ""
+    },
+    {
+      "name": "SS/LegacyChunkSeal/AES128/8192B",
+      "category": "proxy",
+      "bytes_per_op": 8192,
+      "iterations": 2505,
+      "samples": [
+        2488.352095808383,
+        2421.47624750499,
+        2587.179640718563,
+        2477.473852295409,
+        2583.551696606786
+      ],
+      "ns_per_op": {
+        "min": 2421.47624750499,
+        "median": 2488.352095808383,
+        "mean": 2511.606706586826,
+        "max": 2587.179640718563
+      },
+      "mb_per_sec": 3292.138606027412,
+      "rss_before_kb": 6784,
+      "rss_after_kb": 6784,
+      "peak_rss_kb": 6784,
+      "note": "one legacy AEAD chunk (allocs into Vec)"
+    },
+    {
+      "name": "SS2022/StreamChunkSeal/AES128/8192B",
+      "category": "proxy",
+      "bytes_per_op": 8192,
+      "iterations": 5001,
+      "samples": [
+        2507.2723455308937,
+        2624.5882823435313,
+        2510.167366526695,
+        2458.9294141171767,
+        2772.9622075584884
+      ],
+      "ns_per_op": {
+        "min": 2458.9294141171767,
+        "median": 2510.167366526695,
+        "mean": 2574.7839232153574,
+        "max": 2772.9622075584884
+      },
+      "mb_per_sec": 3263.52740826809,
+      "rss_before_kb": 6784,
+      "rss_after_kb": 6784,
+      "peak_rss_kb": 6784,
+      "note": "one SIP022 chunk (length AEAD + payload AEAD)"
+    },
+    {
+      "name": "SS2022/UDPPacketDecode/AES128",
+      "category": "proxy",
+      "bytes_per_op": 1262,
+      "iterations": 8756,
+      "samples": [
+        977.6441297396071,
+        1050.7925993604385,
+        998.2525125628141,
+        964.70534490635,
+        880.0050251256281
+      ],
+      "ns_per_op": {
+        "min": 880.0050251256281,
+        "median": 977.6441297396071,
+        "mean": 974.2799223389677,
+        "max": 1050.7925993604385
+      },
+      "mb_per_sec": 1290.8582597802026,
+      "rss_before_kb": 6784,
+      "rss_after_kb": 6784,
+      "peak_rss_kb": 6784,
+      "note": "timestamp validated against fixed `now`"
+    },
+    {
+      "name": "Mux/FrameEncode",
+      "category": "mux",
+      "bytes_per_op": 1052,
+      "iterations": 47080,
+      "samples": [
+        55.41985981308411,
+        50.197939677145285,
+        48.550594732370435,
+        52.024384027187764,
+        55.723959218351744
+      ],
+      "ns_per_op": {
+        "min": 48.550594732370435,
+        "median": 52.024384027187764,
+        "mean": 52.383347493627866,
+        "max": 55.723959218351744
+      },
+      "mb_per_sec": 20221.286992081026,
+      "rss_before_kb": 6848,
+      "rss_after_kb": 6848,
+      "peak_rss_kb": 6848,
+      "note": ""
+    },
+    {
+      "name": "Mux/FrameDecode",
+      "category": "mux",
+      "bytes_per_op": 1052,
+      "iterations": 7050,
+      "samples": [
+        63.03262411347518,
+        59.53262411347518,
+        63.004397163120565,
+        63.9222695035461,
+        59.78553191489362
+      ],
+      "ns_per_op": {
+        "min": 59.53262411347518,
+        "median": 63.004397163120565,
+        "mean": 61.85548936170213,
+        "max": 63.9222695035461
+      },
+      "mb_per_sec": 16697.247293333123,
+      "rss_before_kb": 6848,
+      "rss_after_kb": 6848,
+      "peak_rss_kb": 6848,
+      "note": ""
+    },
+    {
+      "name": "XUDP/NewEncode/1200B",
+      "category": "mux",
+      "bytes_per_op": 1200,
+      "iterations": 65616,
+      "samples": [
+        72.32382345769325,
+        86.1310503535723,
+        72.98619239209948,
+        70.40061875152402,
+        68.91675810777859
+      ],
+      "ns_per_op": {
+        "min": 68.91675810777859,
+        "median": 72.32382345769325,
+        "mean": 74.15168861253353,
+        "max": 86.1310503535723
+      },
+      "mb_per_sec": 16592.04315576534,
+      "rss_before_kb": 6848,
+      "rss_after_kb": 6848,
+      "peak_rss_kb": 6848,
+      "note": ""
+    },
+    {
+      "name": "XUDP/PacketDecode/1200B",
+      "category": "mux",
+      "bytes_per_op": 1236,
+      "iterations": 9861,
+      "samples": [
+        59.991583003752154,
+        65.2462224926478,
+        58.31507960653078,
+        57.72487577324815,
+        61.383429672447015
+      ],
+      "ns_per_op": {
+        "min": 57.72487577324815,
+        "median": 59.991583003752154,
+        "mean": 60.53223810972518,
+        "max": 65.2462224926478
+      },
+      "mb_per_sec": 20602.890240830864,
+      "rss_before_kb": 6848,
+      "rss_after_kb": 6848,
+      "peak_rss_kb": 6848,
+      "note": ""
+    },
+    {
+      "name": "DNS/MessageParse",
+      "category": "dns",
+      "bytes_per_op": 107,
+      "iterations": 3600,
+      "samples": [
+        341.9836111111111,
+        379.3536111111111,
+        330.2841666666667,
+        329.81111111111113,
+        335.07055555555553
+      ],
+      "ns_per_op": {
+        "min": 329.81111111111113,
+        "median": 335.07055555555553,
+        "mean": 343.30061111111115,
+        "max": 379.3536111111111
+      },
+      "mb_per_sec": 319.33572862763566,
+      "rss_before_kb": 6848,
+      "rss_after_kb": 6848,
+      "peak_rss_kb": 6848,
+      "note": "A + AAAA response (name pointers, bounded counts)"
+    },
+    {
+      "name": "DNS/MessageSerialize",
+      "category": "dns",
+      "bytes_per_op": 107,
+      "iterations": 14509,
+      "samples": [
+        145.16486318836584,
+        147.6590392170377,
+        147.17216899855262,
+        140.95471776138947,
+        142.7067337514646
+      ],
+      "ns_per_op": {
+        "min": 140.95471776138947,
+        "median": 145.16486318836584,
+        "mean": 144.73150458336207,
+        "max": 147.6590392170377
+      },
+      "mb_per_sec": 737.0929689862819,
+      "rss_before_kb": 6848,
+      "rss_after_kb": 6848,
+      "peak_rss_kb": 6848,
+      "note": ""
+    },
+    {
+      "name": "StrMatcher/GeoSite/Contains/DomainHit",
+      "category": "router",
+      "bytes_per_op": 20,
+      "iterations": 10399,
+      "samples": [
+        71.71776132320416,
+        75.97624771612655,
+        63.62890662563708,
+        61.77334359072988,
+        60.70401000096163
+      ],
+      "ns_per_op": {
+        "min": 60.70401000096163,
+        "median": 63.62890662563708,
+        "mean": 66.76005385133185,
+        "max": 75.97624771612655
+      },
+      "mb_per_sec": 314.3225471037984,
+      "rss_before_kb": 6940,
+      "rss_after_kb": 6940,
+      "peak_rss_kb": 6940,
+      "note": "HashSet/domain/substring matcher (Go baseline has Linear and MPH)"
+    },
+    {
+      "name": "StrMatcher/GeoSite/Contains/FullHit",
+      "category": "router",
+      "bytes_per_op": 15,
+      "iterations": 65616,
+      "samples": [
+        33.288892952938305,
+        32.1203517434772,
+        34.394034991465496,
+        36.114651914167275,
+        32.56332297000731
+      ],
+      "ns_per_op": {
+        "min": 32.1203517434772,
+        "median": 33.288892952938305,
+        "mean": 33.696250914411124,
+        "max": 36.114651914167275
+      },
+      "mb_per_sec": 450.6007460568315,
+      "rss_before_kb": 6940,
+      "rss_after_kb": 6940,
+      "peak_rss_kb": 6940,
+      "note": "HashSet/domain/substring matcher (Go baseline has Linear and MPH)"
+    },
+    {
+      "name": "StrMatcher/GeoSite/Contains/SubstrHit",
+      "category": "router",
+      "bytes_per_op": 12,
+      "iterations": 10620,
+      "samples": [
+        139.16694915254237,
+        123.54632768361581,
+        112.00499058380414,
+        112.09463276836158,
+        106.50225988700565
+      ],
+      "ns_per_op": {
+        "min": 106.50225988700565,
+        "median": 112.09463276836158,
+        "mean": 118.6630320150659,
+        "max": 139.16694915254237
+      },
+      "mb_per_sec": 107.05240477300505,
+      "rss_before_kb": 6940,
+      "rss_after_kb": 6940,
+      "peak_rss_kb": 6940,
+      "note": "HashSet/domain/substring matcher (Go baseline has Linear and MPH)"
+    },
+    {
+      "name": "StrMatcher/GeoSite/Contains/Miss",
+      "category": "router",
+      "bytes_per_op": 18,
+      "iterations": 22706,
+      "samples": [
+        84.00449220470361,
+        85.41249009072492,
+        87.46247687835815,
+        88.50286267946798,
+        89.19963886197482
+      ],
+      "ns_per_op": {
+        "min": 84.00449220470361,
+        "median": 87.46247687835815,
+        "mean": 86.9163921430459,
+        "max": 89.19963886197482
+      },
+      "mb_per_sec": 205.80254118613863,
+      "rss_before_kb": 6940,
+      "rss_after_kb": 6940,
+      "peak_rss_kb": 6940,
+      "note": "HashSet/domain/substring matcher (Go baseline has Linear and MPH)"
+    },
+    {
+      "name": "StrMatcher/GeoIP/Contains/Hit",
+      "category": "router",
+      "bytes_per_op": null,
+      "iterations": 125000,
+      "samples": [
+        2.060808,
+        1.690032,
+        1.66592,
+        1.60428,
+        1.726824
+      ],
+      "ns_per_op": {
+        "min": 1.60428,
+        "median": 1.690032,
+        "mean": 1.7495728,
+        "max": 2.060808
+      },
+      "mb_per_sec": null,
+      "rss_before_kb": 6940,
+      "rss_after_kb": 6940,
+      "peak_rss_kb": 6940,
+      "note": ""
+    },
+    {
+      "name": "StrMatcher/GeoIP/Contains/Miss",
+      "category": "router",
+      "bytes_per_op": null,
+      "iterations": 146198,
+      "samples": [
+        1.6664044651773622,
+        1.5060534343835073,
+        1.561006306515821,
+        1.5488857576711035,
+        1.7448802309197116
+      ],
+      "ns_per_op": {
+        "min": 1.5060534343835073,
+        "median": 1.561006306515821,
+        "mean": 1.605446038933501,
+        "max": 1.7448802309197116
+      },
+      "mb_per_sec": null,
+      "rss_before_kb": 6940,
+      "rss_after_kb": 6940,
+      "peak_rss_kb": 6940,
+      "note": ""
+    },
+    {
+      "name": "Router/MatchDomain",
+      "category": "router",
+      "bytes_per_op": null,
+      "iterations": 20627,
+      "samples": [
+        35.511707955592186,
+        41.863819266010566,
+        36.99263101759829,
+        38.338003587530906,
+        34.46114316187521
+      ],
+      "ns_per_op": {
+        "min": 34.46114316187521,
+        "median": 36.99263101759829,
+        "mean": 37.43346099772143,
+        "max": 41.863819266010566
+      },
+      "mb_per_sec": null,
+      "rss_before_kb": 7004,
+      "rss_after_kb": 7004,
+      "peak_rss_kb": 7004,
+      "note": "one compiled full-domain rule"
+    },
+    {
+      "name": "WireGuard/MessageParse/Initiation",
+      "category": "wireguard",
+      "bytes_per_op": 148,
+      "iterations": 1449,
+      "samples": [
+        1.8461007591442373,
+        1.7908902691511388,
+        1.7839889579020014,
+        2.890269151138716,
+        1.9641131815044859
+      ],
+      "ns_per_op": {
+        "min": 1.7839889579020014,
+        "median": 1.8461007591442373,
+        "mean": 2.0550724637681155,
+        "max": 2.890269151138716
+      },
+      "mb_per_sec": 80168.97196261682,
+      "rss_before_kb": 7132,
+      "rss_after_kb": 7132,
+      "peak_rss_kb": 7132,
+      "note": "allocation-free framing parser"
+    },
+    {
+      "name": "TUN/IPv4Parse",
+      "category": "tun",
+      "bytes_per_op": 44,
+      "iterations": 308641,
+      "samples": [
+        2.267061083913025,
+        2.128550646220042,
+        2.736963008803108,
+        3.1559319727450337,
+        2.2787154007406665
+      ],
+      "ns_per_op": {
+        "min": 2.128550646220042,
+        "median": 2.2787154007406665,
+        "mean": 2.5134444224843753,
+        "max": 3.1559319727450337
+      },
+      "mb_per_sec": 19309.124775168668,
+      "rss_before_kb": 7132,
+      "rss_after_kb": 7132,
+      "peak_rss_kb": 7132,
+      "note": "IPv4 header + payload validation"
+    },
+    {
+      "name": "TUN/TCPParse",
+      "category": "tun",
+      "bytes_per_op": 24,
+      "iterations": 17445,
+      "samples": [
+        8.080481513327602,
+        8.320550300945829,
+        8.149383777586701,
+        9.094181713958154,
+        10.572312983662941
+      ],
+      "ns_per_op": {
+        "min": 8.080481513327602,
+        "median": 8.320550300945829,
+        "mean": 8.843382057896246,
+        "max": 10.572312983662941
+      },
+      "mb_per_sec": 2884.424603174603,
+      "rss_before_kb": 7132,
+      "rss_after_kb": 7132,
+      "peak_rss_kb": 7132,
+      "note": "TCP header + options parsing"
+    },
+    {
+      "name": "TUN/UDPParse",
+      "category": "tun",
+      "bytes_per_op": 520,
+      "iterations": 510204,
+      "samples": [
+        1.5969553355128536,
+        1.3235352917656467,
+        1.2704565232730438,
+        2.025644644103143,
+        1.4062433849989415
+      ],
+      "ns_per_op": {
+        "min": 1.2704565232730438,
+        "median": 1.4062433849989415,
+        "mean": 1.5245670359307257,
+        "max": 2.025644644103143
+      },
+      "mb_per_sec": 369779.5172209051,
+      "rss_before_kb": 7132,
+      "rss_after_kb": 7132,
+      "peak_rss_kb": 7132,
+      "note": ""
+    },
+    {
+      "name": "TUN/ICMPParse",
+      "category": "tun",
+      "bytes_per_op": 64,
+      "iterations": 312500,
+      "samples": [
+        1.3855008,
+        1.5223328,
+        1.5224608,
+        1.7086336,
+        1.9593408
+      ],
+      "ns_per_op": {
+        "min": 1.3855008,
+        "median": 1.5224608,
+        "mean": 1.6196537599999998,
+        "max": 1.9593408
+      },
+      "mb_per_sec": 42037.20713203256,
+      "rss_before_kb": 7132,
+      "rss_after_kb": 7132,
+      "peak_rss_kb": 7132,
+      "note": ""
+    },
+    {
+      "name": "UTLS/ParseClientHello/Chrome155",
+      "category": "tls",
+      "bytes_per_op": 1918,
+      "iterations": 14417,
+      "samples": [
+        207.94652146771173,
+        226.49053201082057,
+        206.68377609766247,
+        203.81785392245266,
+        227.4989248803496
+      ],
+      "ns_per_op": {
+        "min": 203.81785392245266,
+        "median": 207.94652146771173,
+        "mean": 214.48752167579943,
+        "max": 227.4989248803496
+      },
+      "mb_per_sec": 9223.525291322614,
+      "rss_before_kb": 7132,
+      "rss_after_kb": 7132,
+      "peak_rss_kb": 7132,
+      "note": "parse frozen Go golden ClientHello record"
+    },
+    {
+      "name": "UTLS/BuildClientHello/Chrome155",
+      "category": "tls",
+      "bytes_per_op": 1913,
+      "iterations": 985,
+      "samples": [
+        21615.065989847717,
+        22442.327918781724,
+        21515.8538071066,
+        21890.4730964467,
+        21376.05076142132
+      ],
+      "ns_per_op": {
+        "min": 21376.05076142132,
+        "median": 21615.065989847717,
+        "mean": 21767.95431472081,
+        "max": 22442.327918781724
+      },
+      "mb_per_sec": 88.50308395535357,
+      "rss_before_kb": 7148,
+      "rss_after_kb": 7148,
+      "peak_rss_kb": 7148,
+      "note": "build ClientHello from pre-generated keys/seeds"
+    },
+    {
+      "name": "Chimera/Route12VerifyClientHello",
+      "category": "chimera",
+      "bytes_per_op": 190,
+      "iterations": 23518,
+      "samples": [
+        974.5890807041415,
+        983.1508631686368,
+        993.7886725061655,
+        985.5518326388299,
+        984.0254698528787
+      ],
+      "ns_per_op": {
+        "min": 974.5890807041415,
+        "median": 984.0254698528787,
+        "mean": 984.2211837741304,
+        "max": 993.7886725061655
+      },
+      "mb_per_sec": 193.08443309745513,
+      "rss_before_kb": 7276,
+      "rss_after_kb": 7276,
+      "peak_rss_kb": 7276,
+      "note": "HMAC-SHA256 bucket check (no replay journal)"
+    },
+    {
+      "name": "Chimera/Route12Mac",
+      "category": "chimera",
+      "bytes_per_op": 190,
+      "iterations": 22893,
+      "samples": [
+        279.2587690560433,
+        283.16201458961257,
+        282.2180579216354,
+        287.2101078932425,
+        287.3999912637051
+      ],
+      "ns_per_op": {
+        "min": 279.2587690560433,
+        "median": 283.16201458961257,
+        "mean": 283.84978814484776,
+        "max": 287.3999912637051
+      },
+      "mb_per_sec": 670.9939547342445,
+      "rss_before_kb": 7276,
+      "rss_after_kb": 7276,
+      "peak_rss_kb": 7276,
+      "note": "Hray route12d SID-MAC over ClientHello"
+    },
+    {
+      "name": "Route12D/ParseClientHello",
+      "category": "chimera",
+      "bytes_per_op": 190,
+      "iterations": 16414,
+      "samples": [
+        143.10655537955404,
+        137.3323382478372,
+        126.116790544657,
+        128.1967832338248,
+        155.34830023150968
+      ],
+      "ns_per_op": {
+        "min": 126.116790544657,
+        "median": 137.3323382478372,
+        "mean": 138.02015352747657,
+        "max": 155.34830023150968
+      },
+      "mb_per_sec": 1383.505170188801,
+      "rss_before_kb": 7276,
+      "rss_after_kb": 7276,
+      "peak_rss_kb": 7276,
+      "note": "TLS ClientHello parser used by route12d"
+    },
+    {
+      "name": "Chimera/ValidHttpHost",
+      "category": "chimera",
+      "bytes_per_op": null,
+      "iterations": 2874,
+      "samples": [
+        289.57724425887267,
+        252.8455114822547,
+        181.8848295059151,
+        207.7435629784273,
+        181.30236604036187
+      ],
+      "ns_per_op": {
+        "min": 181.30236604036187,
+        "median": 207.7435629784273,
+        "mean": 222.67070285316632,
+        "max": 289.57724425887267
+      },
+      "mb_per_sec": null,
+      "rss_before_kb": 7276,
+      "rss_after_kb": 7276,
+      "peak_rss_kb": 7276,
+      "note": ""
+    },
+    {
+      "name": "FinalMask/SudokuEncode/1200B",
+      "category": "finalmask",
+      "bytes_per_op": 1200,
+      "iterations": 1330,
+      "samples": [
+        13488.44060150376,
+        13340.463909774437,
+        13807.14887218045,
+        14152.583458646617,
+        14208.372932330827
+      ],
+      "ns_per_op": {
+        "min": 13340.463909774437,
+        "median": 13807.14887218045,
+        "mean": 13799.401954887217,
+        "max": 14208.372932330827
+      },
+      "mb_per_sec": 86.91149860908928,
+      "rss_before_kb": 7684,
+      "rss_after_kb": 7684,
+      "peak_rss_kb": 7684,
+      "note": "appearance transform + random framing chance (min=max=0)"
+    },
+    {
+      "name": "FinalMask/SudokuDecode/1200B",
+      "category": "finalmask",
+      "bytes_per_op": 4800,
+      "iterations": 286,
+      "samples": [
+        28274.041958041955,
+        26569.38811188811,
+        26023.50699300699,
+        26506.61188811189,
+        27209.674825174825
+      ],
+      "ns_per_op": {
+        "min": 26023.50699300699,
+        "median": 26569.38811188811,
+        "mean": 26916.644755244757,
+        "max": 28274.041958041955
+      },
+      "mb_per_sec": 180.659034366407,
+      "rss_before_kb": 7684,
+      "rss_after_kb": 7684,
+      "peak_rss_kb": 7684,
+      "note": ""
+    },
+    {
+      "name": "FinalMask/XdnsEncode",
+      "category": "finalmask",
+      "bytes_per_op": 64,
+      "iterations": 31172,
+      "samples": [
+        58.423745669190296,
+        57.6346721416656,
+        55.836134992942384,
+        57.399749775439496,
+        55.57997561914539
+      ],
+      "ns_per_op": {
+        "min": 55.57997561914539,
+        "median": 57.399749775439496,
+        "mean": 56.974855639676626,
+        "max": 58.423745669190296
+      },
+      "mb_per_sec": 1114.9874389763395,
+      "rss_before_kb": 7748,
+      "rss_after_kb": 7748,
+      "peak_rss_kb": 7748,
+      "note": "XNST/base32 DNS name encoding"
+    },
+    {
+      "name": "FinalMask/XdnsDecode",
+      "category": "finalmask",
+      "bytes_per_op": 64,
+      "iterations": 3534,
+      "samples": [
+        339.3041878890775,
+        382.87464629315224,
+        366.151103565365,
+        407.7260894170911,
+        464.63186191284666
+      ],
+      "ns_per_op": {
+        "min": 339.3041878890775,
+        "median": 382.87464629315224,
+        "mean": 392.1375778155065,
+        "max": 464.63186191284666
+      },
+      "mb_per_sec": 167.1565370536384,
+      "rss_before_kb": 7748,
+      "rss_after_kb": 7748,
+      "peak_rss_kb": 7748,
+      "note": ""
+    },
+    {
+      "name": "Util/Base64Decode/1KiB",
+      "category": "util",
+      "bytes_per_op": 1024,
+      "iterations": 8944,
+      "samples": [
+        880.9759615384615,
+        825.9894901610018,
+        837.1541815742397,
+        742.4154740608229,
+        831.1591010733453
+      ],
+      "ns_per_op": {
+        "min": 742.4154740608229,
+        "median": 831.1591010733453,
+        "mean": 823.5388416815742,
+        "max": 880.9759615384615
+      },
+      "mb_per_sec": 1232.0144226028724,
+      "rss_before_kb": 7748,
+      "rss_after_kb": 7748,
+      "peak_rss_kb": 7748,
+      "note": ""
+    },
+    {
+      "name": "Util/Base64URLDecode/32B",
+      "category": "util",
+      "bytes_per_op": 32,
+      "iterations": 16202,
+      "samples": [
+        50.345883224293296,
+        48.52363905690655,
+        55.13695840019751,
+        50.518392791013454,
+        52.94741389951858
+      ],
+      "ns_per_op": {
+        "min": 48.52363905690655,
+        "median": 50.518392791013454,
+        "mean": 51.494457474385875,
+        "max": 55.13695840019751
+      },
+      "mb_per_sec": 633.4326614937831,
+      "rss_before_kb": 7748,
+      "rss_after_kb": 7748,
+      "peak_rss_kb": 7748,
+      "note": ""
+    }
+  ]
+}

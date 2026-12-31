@@ -3,6 +3,8 @@
 //! preface, outbound HPACK/HEADERS, RFC 9218 negotiation and receive credit.
 mod body;
 mod flow;
+#[cfg(test)]
+mod fuzz_tests;
 mod hpack;
 #[cfg(test)]
 pub(super) mod tests;

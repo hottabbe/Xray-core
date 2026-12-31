@@ -1,0 +1,9 @@
+wrote /root/xrust-wt/m10-bench-fuzz/testdata/bench/rust-e2e.json
+binary: 52862152 -> 37592672 bytes
+startup: median=5.88 ms (min=5.136, mean=6.042, max=7.105, n=5)
+stop: median=5.161 ms (min=4.572, mean=5.839, max=7.7, n=5)
+idle RSS: median=14.777 MiB (min=14.703, mean=14.844, max=15.027, n=5)
+throughput SOCKS->freedom: median=431.3454 MB/s (min=390.248, mean=450.9295, max=537.4808, n=5)
+request p50: median=86.843 us (min=77.785, mean=86.0468, max=92.483, n=5)
+request p99: median=594.201 us (min=318.876, mean=629.4108, max=1041.888, n=5)
+connect p50: median=1588.911 us (min=1575.324, mean=1604.6736, max=1673.639, n=5)

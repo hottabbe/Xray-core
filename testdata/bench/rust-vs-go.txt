@@ -1,0 +1,39 @@
+scenario	go_ns/op	rust_ns/op	speedup(go/rust)	go_MB/s	rust_MB/s	go_B/op	go_allocs/op
+BufferWriteRead/8192B	118.60	105.47	1.12	69057.5	77671.0	0	0.0
+BufferWriteRead/65536B	1395.00	1252.23	1.11	46969.3	52335.2	0	0.0
+MultiBufferCopy/8192B	53.97	49.70	1.09	151784.6	164816.4	0	0.0
+MultiBufferCopy/65536B	803.40	877.38	0.92	81569.6	74694.8	0	0.0
+MultiBufferLifecycle/8192B	146.50	80.77	1.81	55909.1	101422.2	56	2.0
+MultiBufferLifecycle/65536B	1507.00	1091.17	1.38	43493.2	60060.1	448	9.0
+BufCopy/8192B	368.40	73.52	5.01	22239.7	111418.7	216	8.0
+BufCopy/65536B	1379.00	499.66	2.76	47509.0	131160.8	608	22.0
+ConfigLoadJSON	133875.00	36273.39	3.69	-	-	21115	1771.0
+ConfigDecodeJSON	66503.00	8384.25	7.93	-	-	8641	1554.0
+VMess/RequestHeaderRoundTrip	71104.00	16149.58	4.40	-	-	32156	266.0
+VMess/AEADChunkWrite/AES128GCM/8192B	2476.00	2274.22	1.09	3308.9	3602.1	248	5.0
+VMess/AEADChunkWrite/AES128GCM/65536B	16876.00	18018.57	0.94	3883.3	3637.1	1024	19.0
+VMess/AEADChunkWrite/ChaCha20Poly1305/8192B	4109.00	7889.41	0.52	1993.5	1038.4	248	5.0
+VMess/AEADChunkWrite/ChaCha20Poly1305/65536B	28300.00	58296.81	0.48	2315.8	1124.2	1024	19.0
+VMess/AuthHelpers/Authenticate64B	43.02	29.09	1.48	-	-	0	0.0
+VMess/AuthHelpers/GenerateChacha20Poly1305Key	211.20	175.78	1.20	-	-	32	1.0
+VMess/AuthHelpers/ShakeSizeParserRoundTrip	29.18	22.00	1.33	-	-	0	0.0
+VLESS/RequestHeader/TCPDomain/Encode	120.70	27.43	4.40	-	-	68	4.0
+VLESS/RequestHeader/TCPDomain/Decode	311.60	52.63	5.92	122.0	722.0	272	7.0
+VLESS/RequestHeader/TCPIPv4/Encode	105.80	14.05	7.53	-	-	56	4.0
+VLESS/RequestHeader/TCPIPv4/Decode	270.60	34.81	7.77	96.1	746.9	244	6.0
+VLESS/RequestHeader/UDPDomain/Encode	106.70	30.69	3.48	-	-	68	4.0
+VLESS/RequestHeader/UDPDomain/Decode	320.40	61.99	5.17	118.6	613.0	272	7.0
+VLESS/RequestHeader/TCPDomainVision/Encode	192.70	41.52	4.64	-	-	92	5.0
+VLESS/RequestHeader/TCPDomainVision/Decode	440.40	67.20	6.55	127.2	833.4	288	8.0
+VLESS/ResponseHeader/Encode	18.63	9.18	2.03	-	-	0	0.0
+VLESS/ResponseHeader/Decode	99.80	7.64	13.06	-	-	128	2.0
+VLESS/UUID/ParseString	55.67	47.40	1.17	-	-	48	1.0
+VLESS/UUID/String	275.70	339.04	0.81	-	-	224	13.0
+VLESS/UDPFraming/Encode/1200B	102.50	28.75	3.57	11704.3	41745.0	56	2.0
+VLESS/UDPFraming/Encode/8190B	180.50	60.54	2.98	45367.4	135288.5	56	2.0
+VLESS/UDPFraming/Decode/1200B	124.60	1.45	85.95	9627.9	827756.4	106	4.0
+VLESS/UDPFraming/Decode/8190B	174.70	1.41	123.92	46880.6	5809342.3	106	4.0
+StrMatcher MatchAny DomainHit (Go MPH)	17.78	63.63	0.28	-	314.3	0	0.0
+StrMatcher MatchAny FullHit (Go MPH)	21.82	33.29	0.66	-	450.6	0	0.0
+StrMatcher MatchAny SubstrHit (Go MPH)	27.79	112.09	0.25	-	107.1	0	0.0
+StrMatcher MatchAny Miss (Go MPH)	51.48	87.46	0.59	-	205.8	0	0.0
