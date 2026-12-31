@@ -447,7 +447,7 @@ async fn tproxy_tcp_redirect_follows_original_destination_with_mark_bypass() {
 }
 
 #[tokio::test]
-async fn runtime_reports_unsupported_or_invalid_socket_options_before_bind() {
+async fn runtime_applies_valid_and_rejects_invalid_socket_options() {
     timeout(LIMIT, async {
         let base = json!({
             "log": {"loglevel": "none"},
@@ -460,16 +460,28 @@ async fn runtime_reports_unsupported_or_invalid_socket_options_before_bind() {
             }],
             "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]
         });
+        let mut valid = base.clone();
+        valid["inbounds"][0]["streamSettings"]["sockopt"] = json!({
+            "tcpWindowClamp": 65535,
+            "tcpFastOpen": true,
+            "customSockopt": [{
+                "system": "linux", "network": "tcp4", "level": "6",
+                "opt": "1", "value": "1", "type": "int"
+            }]
+        });
+        let started = runtime(valid);
+        started.start().await.unwrap();
+        assert_eq!(started.local_addrs().len(), 1);
+        started.shutdown().await.unwrap();
+
         for (option, message) in [
-            (json!({"tcpWindowClamp": 65535}), "tcpWindowClamp"),
             (
                 json!({"customSockopt": [{
-                    "system": "linux", "network": "tcp", "level": "6",
+                    "system": "linux", "network": "tcp", "level": "bad",
                     "opt": "1", "value": "1", "type": "int"
                 }]}),
                 "customSockopt",
             ),
-            (json!({"tcpFastOpen": true}), "tcpFastOpen"),
             (
                 json!({"tcpKeepAliveIdle": -1, "tcpKeepAliveInterval": 30}),
                 "invalid TcpKeepAliveIdle or TcpKeepAliveInterval value",

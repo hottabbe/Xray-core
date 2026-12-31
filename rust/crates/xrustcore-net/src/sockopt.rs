@@ -45,6 +45,55 @@ pub struct CustomSockopt {
     pub kind: String,
 }
 
+enum CustomValue<'a> {
+    Int(i32),
+    Str(&'a str),
+}
+
+impl CustomSockopt {
+    fn parse(&self) -> Result<(i32, i32, CustomValue<'_>), SocketError> {
+        let invalid = |reason| SocketError::InvalidOption {
+            option: "customSockopt",
+            reason,
+        };
+        let number = |field, text: &str| {
+            // Go's Atoi uses a signed machine-sized int; setsockopt takes
+            // C ints. Reject parse errors rather than silently using zero.
+            text.parse::<isize>()
+                .map(|value| value as i32)
+                .map_err(|error| invalid(format!("invalid {field} {text:?}: {error}")))
+        };
+        if self.opt.is_empty() {
+            return Err(invalid("No opt!".into()));
+        }
+        let opt = number("opt", &self.opt)?;
+        let level = if self.level.is_empty() {
+            6 // IPPROTO_TCP
+        } else {
+            number("level", &self.level)?
+        };
+        let value = match self.kind.as_str() {
+            "int" => CustomValue::Int(number("value", &self.value)?),
+            "str" if cfg!(windows) => {
+                return Err(SocketError::UnsupportedOption {
+                    option: "customSockopt",
+                });
+            }
+            "str" => CustomValue::Str(&self.value),
+            kind => return Err(invalid(format!("unknown CustomSockopt type: {kind}"))),
+        };
+        Ok((level, opt, value))
+    }
+}
+
+const SUPPORTS_FASTOPEN: bool = cfg!(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+));
+
 /// Resolved socket options from an inbound listener or outbound dialer.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SocketOptions {
@@ -58,14 +107,13 @@ pub struct SocketOptions {
     pub tcp_keepalive_idle: i32,
     pub tcp_keepalive_interval: i32,
     pub tcp_congestion: Option<String>,
-    /// A positive TCP_WINDOW_CLAMP requires a safe setter, which the locked
-    /// socket2, nix, and rustix versions do not provide.
+    /// A positive `TCP_WINDOW_CLAMP` on Linux/Android (bytes).
     pub tcp_window_clamp: i32,
     pub tcp_user_timeout: i32,
     pub tcp_max_seg: i32,
     pub tcp_mptcp: bool,
-    /// Arbitrary level/option pairs have no safe setter. Entries for other
-    /// systems or socket families are ignored.
+    /// Socket options applied in order. Entries for other systems or socket
+    /// families are ignored.
     pub custom_sockopt: Vec<CustomSockopt>,
 }
 
@@ -80,50 +128,39 @@ impl SocketOptions {
         }
     }
 
-    fn applicable_custom(&self, network: &str) -> Option<&CustomSockopt> {
-        // Go only interprets custom options in these system socket callbacks.
-        if !cfg!(any(
+    fn applicable_custom<'a>(
+        &'a self,
+        network: &'a str,
+    ) -> impl Iterator<Item = &'a CustomSockopt> {
+        // Go only interprets custom options in these IP socket callbacks.
+        let supported = cfg!(any(
             target_os = "linux",
             target_os = "android",
             target_os = "macos",
-            target_os = "windows"
-        )) || network == "unix"
-        {
-            return None;
-        }
+            windows
+        )) && network != "unix";
         let current = if cfg!(target_os = "macos") {
             "darwin"
         } else {
             std::env::consts::OS
         };
-        self.custom_sockopt.iter().find(|custom| {
-            (custom.system.is_empty() || custom.system == current)
+        self.custom_sockopt.iter().filter(move |custom| {
+            supported
+                && (custom.system.is_empty() || custom.system == current)
                 && network.starts_with(&custom.network)
         })
     }
 
     /// Whether any family-independent custom option applies on this target.
     pub fn has_applicable_custom_sockopt(&self, network: Network) -> bool {
-        self.applicable_custom(network.as_str()).is_some()
+        self.applicable_custom(network.as_str()).next().is_some()
     }
 
     fn validate_custom(&self, network: &str) -> Result<(), SocketError> {
-        let Some(custom) = self.applicable_custom(network) else {
-            return Ok(());
-        };
-        let reason = match (custom.opt.as_str(), custom.kind.as_str()) {
-            ("", _) => "No opt!".into(),
-            (_, "int" | "str") => {
-                return Err(SocketError::UnsupportedOption {
-                    option: "customSockopt",
-                });
-            }
-            (_, kind) => format!("unknown CustomSockopt type: {kind}"),
-        };
-        Err(SocketError::InvalidOption {
-            option: "customSockopt",
-            reason,
-        })
+        for custom in self.applicable_custom(network) {
+            custom.parse()?;
+        }
+        Ok(())
     }
 
     pub(crate) fn validate_custom_family(
@@ -131,13 +168,7 @@ impl SocketOptions {
         network: Network,
         is_ipv6: bool,
     ) -> Result<(), SocketError> {
-        self.validate_custom(match (network, is_ipv6) {
-            (Network::Tcp, false) => "tcp4",
-            (Network::Tcp, true) => "tcp6",
-            (Network::Udp, false) => "udp4",
-            (Network::Udp, true) => "udp6",
-            (Network::Unix, _) => "unix",
-        })
+        self.validate_custom(socket_network(network, is_ipv6))
     }
 
     /// Validates options that cannot be applied on this target/role before
@@ -149,12 +180,6 @@ impl SocketOptions {
         outbound: bool,
     ) -> Result<(), SocketError> {
         let tcp = network == Network::Tcp;
-        if tcp && self.tcp_window_clamp > 0 && cfg!(any(target_os = "linux", target_os = "android"))
-        {
-            return Err(SocketError::UnsupportedOption {
-                option: "tcpWindowClamp",
-            });
-        }
         self.validate_custom(network.as_str())?;
 
         if tcp {
@@ -209,18 +234,9 @@ impl SocketOptions {
                 option: "interface",
             });
         }
-        if tcp && listener && self.tfo_value() > 0 {
-            // TCP_FASTOPEN (accept queue) is not exposed by socket2/nix/rustix
-            // without an unsafe libc call. A negative value leaves the fresh
-            // listener's queue at the kernel default (normally disabled).
-            return Err(SocketError::UnsupportedOption {
-                option: "tcpFastOpen",
-            });
-        }
         if tcp
-            && outbound
-            && self.tfo_value() >= 0
-            && !cfg!(any(target_os = "linux", target_os = "android"))
+            && !SUPPORTS_FASTOPEN
+            && (listener && self.tfo_value() > 0 || outbound && self.tfo_value() >= 0)
         {
             return Err(SocketError::UnsupportedOption {
                 option: "tcpFastOpen",
@@ -272,39 +288,51 @@ impl SocketOptions {
         is_ipv6: bool,
         explicit_keepalive: Option<TcpKeepAliveConfig>,
     ) -> io::Result<()> {
-        if self.mark != 0 {
-            // Go logs and continues when a non-bind socket option fails.
-            let _ = set_mark(socket, self.mark);
-        }
+        // The default and explicit override are XRustCore listener policies.
         if network == Network::Tcp {
             if let Some(keepalive) = explicit_keepalive {
                 keepalive.apply(socket)?;
-            } else if self.tcp_keepalive_idle != 0 || self.tcp_keepalive_interval != 0 {
-                let _ = apply_sockopt_keepalive(
+            } else if self.tcp_keepalive_idle == 0 && self.tcp_keepalive_interval == 0 {
+                TcpKeepAliveConfig::default().apply(socket)?;
+            }
+        }
+        if let Err(error) =
+            self.apply_inbound_options(socket, network, is_ipv6, explicit_keepalive.is_none())
+        {
+            tracing::info!(%error, "failed to apply incoming socket options");
+        }
+        Ok(())
+    }
+
+    fn apply_inbound_options(
+        &self,
+        socket: &SockRef<'_>,
+        network: Network,
+        is_ipv6: bool,
+        use_configured_keepalive: bool,
+    ) -> io::Result<()> {
+        if self.mark != 0 {
+            set_mark(socket, self.mark)?;
+        }
+        if network == Network::Tcp {
+            set_fastopen(socket, self.tfo_value(), true)?;
+            if use_configured_keepalive
+                && (self.tcp_keepalive_idle != 0 || self.tcp_keepalive_interval != 0)
+            {
+                apply_sockopt_keepalive(
                     socket,
                     self.tcp_keepalive_idle,
                     self.tcp_keepalive_interval,
-                );
-            } else {
-                // Preserve the existing XRustCore default (enabled 120s/60s)
-                // for listeners without explicit keepalive options.
-                TcpKeepAliveConfig::default().apply(socket)?;
+                )?;
             }
-            if let Some(congestion) = self.tcp_congestion.as_deref().filter(|s| !s.is_empty()) {
-                let _ = set_congestion(socket, congestion);
-            }
-            if self.tcp_user_timeout > 0 {
-                let _ = set_user_timeout(socket, self.tcp_user_timeout);
-            }
-            if self.tcp_max_seg > 0 {
-                let _ = set_max_seg(socket, self.tcp_max_seg);
-            }
+            self.apply_tcp_options(socket)?;
         }
+        self.apply_custom(socket, network, is_ipv6)?;
         if self.tproxy.is_enabled() {
-            let _ = set_transparent(socket, is_ipv6);
+            set_transparent(socket, is_ipv6)?;
         }
         if self.receive_original_destination && network == Network::Udp {
-            let _ = set_receive_original_destination(socket);
+            set_receive_original_destination(socket)?;
         }
         Ok(())
     }
@@ -315,37 +343,110 @@ impl SocketOptions {
         network: Network,
         is_ipv6: bool,
     ) -> io::Result<()> {
+        match self.apply_outbound_options(socket, network, is_ipv6) {
+            Ok(()) => Ok(()),
+            Err(OutboundOptionError::Bind(error)) => Err(error),
+            Err(OutboundOptionError::Set(error)) => {
+                tracing::info!(%error, "failed to apply outgoing socket options");
+                Ok(())
+            }
+        }
+    }
+
+    fn apply_outbound_options(
+        &self,
+        socket: &SockRef<'_>,
+        network: Network,
+        is_ipv6: bool,
+    ) -> Result<(), OutboundOptionError> {
         if self.mark != 0 {
-            // Go logs and continues; only BindError fails a dial.
-            let _ = set_mark(socket, self.mark);
+            set_mark(socket, self.mark)?;
+        }
+        let tcp = network == Network::Tcp;
+        if cfg!(target_os = "macos") && tcp {
+            set_fastopen(socket, self.tfo_value(), false)?;
         }
         if let Some(interface) = self.interface.as_deref().filter(|name| !name.is_empty()) {
             bind_interface(socket, interface, is_ipv6).map_err(|error| {
-                io::Error::new(
+                OutboundOptionError::Bind(io::Error::new(
                     error.kind(),
                     format!("failed to bind to interface {interface:?}: {error}"),
-                )
+                ))
             })?;
         }
-        if network == Network::Tcp {
-            let tfo = self.tfo_value();
-            if tfo >= 0 {
-                let _ = set_fastopen_connect(socket, tfo > 0);
+        if tcp {
+            if !cfg!(target_os = "macos") {
+                set_fastopen(socket, self.tfo_value(), false)?;
             }
-            if let Some(congestion) = self.tcp_congestion.as_deref().filter(|s| !s.is_empty()) {
-                let _ = set_congestion(socket, congestion);
-            }
-            if self.tcp_user_timeout > 0 {
-                let _ = set_user_timeout(socket, self.tcp_user_timeout);
-            }
-            if self.tcp_max_seg > 0 {
-                let _ = set_max_seg(socket, self.tcp_max_seg);
-            }
+            self.apply_tcp_options(socket)?;
         }
+        self.apply_custom(socket, network, is_ipv6)?;
         if self.tproxy.is_enabled() {
-            let _ = set_transparent(socket, is_ipv6);
+            set_transparent(socket, is_ipv6)?;
         }
         Ok(())
+    }
+
+    fn apply_tcp_options(&self, socket: &SockRef<'_>) -> io::Result<()> {
+        if let Some(congestion) = self.tcp_congestion.as_deref().filter(|s| !s.is_empty()) {
+            set_congestion(socket, congestion)?;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if self.tcp_window_clamp > 0 {
+            set_tcp_int(socket, nix::libc::TCP_WINDOW_CLAMP, self.tcp_window_clamp).map_err(
+                |error| io::Error::other(format!("failed to set TCP_WINDOW_CLAMP: {error}")),
+            )?;
+        }
+        if self.tcp_user_timeout > 0 {
+            set_user_timeout(socket, self.tcp_user_timeout)?;
+        }
+        if self.tcp_max_seg > 0 {
+            set_max_seg(socket, self.tcp_max_seg)?;
+        }
+        Ok(())
+    }
+
+    fn apply_custom(
+        &self,
+        socket: &SockRef<'_>,
+        network: Network,
+        is_ipv6: bool,
+    ) -> io::Result<()> {
+        for custom in self.applicable_custom(socket_network(network, is_ipv6)) {
+            let (level, opt, value) = custom.parse().map_err(io::Error::other)?;
+            let result = match value {
+                CustomValue::Int(value) => set_raw_option(socket, level, opt, &value.to_ne_bytes()),
+                // Go's SetsockoptString passes the exact bytes, without a NUL terminator.
+                CustomValue::Str(value) => set_raw_option(socket, level, opt, value.as_bytes()),
+            };
+            result.map_err(|error| {
+                io::Error::other(format!(
+                    "failed to set customSockopt level {level} opt {opt}: {error}"
+                ))
+            })?;
+        }
+        Ok(())
+    }
+}
+
+enum OutboundOptionError {
+    Bind(io::Error),
+    Set(io::Error),
+}
+
+impl From<io::Error> for OutboundOptionError {
+    fn from(error: io::Error) -> Self {
+        Self::Set(error)
+    }
+}
+
+fn socket_network(network: Network, is_ipv6: bool) -> &'static str {
+    match (network, is_ipv6) {
+        (Network::Tcp, false) => "tcp4",
+        (Network::Tcp, true) => "tcp6",
+        (Network::Udp, false) => "udp4",
+        (Network::Udp, true) => "udp6",
+        (Network::Unix, _) => "unix",
     }
 }
 
@@ -428,7 +529,7 @@ pub(crate) fn bind_interface(
 #[cfg(windows)]
 pub(crate) use windows::bind_interface;
 #[cfg(windows)]
-use windows::set_max_seg;
+use windows::{set_max_seg, set_raw_option};
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows {
@@ -440,14 +541,25 @@ mod windows {
     };
 
     fn set(socket: &SockRef<'_>, level: i32, option: i32, value: u32) -> io::Result<()> {
-        // SAFETY: the borrowed socket and four-byte option live through setsockopt.
+        set_raw_option(socket, level, option, &value.to_ne_bytes())
+    }
+
+    pub(super) fn set_raw_option(
+        socket: &SockRef<'_>,
+        level: i32,
+        option: i32,
+        value: &[u8],
+    ) -> io::Result<()> {
+        let len = i32::try_from(value.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+        // SAFETY: the socket is borrowed and Winsock reads at most len bytes
+        // from the live option buffer during this synchronous call.
         if unsafe {
             setsockopt(
                 socket.as_raw_socket() as SOCKET,
                 level,
                 option,
-                (&raw const value).cast(),
-                4,
+                value.as_ptr(),
+                len,
             )
         } == SOCKET_ERROR
         {
@@ -518,22 +630,120 @@ fn bind_interface(_socket: &SockRef<'_>, interface: &str, _is_ipv6: bool) -> io:
     ))
 }
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "freebsd"
+))]
+#[allow(unsafe_code)]
+fn set_raw_option(socket: &SockRef<'_>, level: i32, option: i32, value: &[u8]) -> io::Result<()> {
+    use nix::libc;
+    use std::{os::fd::AsRawFd, ptr};
+
+    let len = libc::socklen_t::try_from(value.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let data = if value.is_empty() {
+        ptr::null()
+    } else {
+        value.as_ptr().cast()
+    };
+    // SAFETY: the descriptor stays borrowed during the call, and data points
+    // to len initialized bytes (or is null when len is zero). The kernel copies the buffer.
+    if unsafe { libc::setsockopt(socket.as_raw_fd(), level, option, data, len) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+)))]
+fn set_raw_option(
+    _socket: &SockRef<'_>,
+    _level: i32,
+    _option: i32,
+    _value: &[u8],
+) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
+fn set_tcp_int(socket: &SockRef<'_>, option: i32, value: i32) -> io::Result<()> {
+    #[cfg(unix)]
+    use nix::libc::IPPROTO_TCP;
+    #[cfg(windows)]
+    use windows_sys::Win32::Networking::WinSock::IPPROTO_TCP;
+
+    set_raw_option(socket, IPPROTO_TCP, option, &value.to_ne_bytes())
+}
+
+fn set_fastopen(socket: &SockRef<'_>, tfo: i32, listener: bool) -> io::Result<()> {
+    if tfo < 0 {
+        return Ok(());
+    }
+    set_fastopen_value(socket, tfo, listener)
+        .map_err(|error| io::Error::other(format!("failed to set TCP_FASTOPEN: {error}")))
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn set_fastopen_connect(socket: &SockRef<'_>, enabled: bool) -> io::Result<()> {
+fn set_fastopen_value(socket: &SockRef<'_>, tfo: i32, listener: bool) -> io::Result<()> {
+    if listener {
+        return set_tcp_int(socket, nix::libc::TCP_FASTOPEN, tfo);
+    }
     nix::sys::socket::setsockopt(
         &**socket,
         nix::sys::socket::sockopt::TcpFastOpenConnect,
-        &enabled,
+        &(tfo > 0),
     )
     .map_err(io::Error::from)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn set_fastopen_connect(_socket: &SockRef<'_>, _enabled: bool) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "TCP_FASTOPEN_CONNECT is not supported on this platform",
-    ))
+#[cfg(target_os = "macos")]
+fn set_fastopen_value(socket: &SockRef<'_>, tfo: i32, listener: bool) -> io::Result<()> {
+    const TCP_FASTOPEN_SERVER: i32 = 0x01;
+    const TCP_FASTOPEN_CLIENT: i32 = 0x02;
+    let value = match (tfo > 0, listener) {
+        (false, _) => 0,
+        (true, true) => TCP_FASTOPEN_SERVER,
+        (true, false) => TCP_FASTOPEN_CLIENT,
+    };
+    set_tcp_int(socket, nix::libc::TCP_FASTOPEN, value)
+}
+
+#[cfg(target_os = "freebsd")]
+fn set_fastopen_value(socket: &SockRef<'_>, tfo: i32, listener: bool) -> io::Result<()> {
+    let value = if listener { tfo } else { i32::from(tfo > 0) };
+    set_tcp_int(socket, nix::libc::TCP_FASTOPEN, value)
+}
+
+#[cfg(windows)]
+fn set_fastopen_value(socket: &SockRef<'_>, tfo: i32, _listener: bool) -> io::Result<()> {
+    use windows_sys::Win32::Networking::WinSock::TCP_FASTOPEN;
+
+    set_tcp_int(socket, TCP_FASTOPEN, i32::from(tfo > 0))
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+)))]
+fn set_fastopen_value(_socket: &SockRef<'_>, _tfo: i32, _listener: bool) -> io::Result<()> {
+    // Validation rejects unsupported enable requests. A negative inbound
+    // setting can leave the fresh listener at its platform default.
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]

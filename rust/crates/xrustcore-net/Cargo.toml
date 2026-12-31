@@ -12,6 +12,7 @@ serde = { workspace = true, features = ["derive"] }
 socket2 = { workspace = true, features = ["all"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
+tracing.workspace = true
 xrustcore-util.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd"))'.dependencies]
@@ -30,7 +31,7 @@ tokio = { workspace = true, features = ["io-util", "test-util"] }
 
 tempfile = "3"
 
-# Match the workspace, allowing just the Windows socket option wrapper.
+# Match the workspace, allowing only isolated socket option wrappers.
 [lints.rust]
 unsafe_code = "deny"
 unreachable_pub = "warn"

@@ -87,6 +87,7 @@ async fn h3_applies_udp_sockopt_on_both_carriers() {
             custom_sockopt: vec![CustomSockopt {
                 network: "tcp4".into(),
                 opt: "1".into(),
+                value: "invalid".into(),
                 r#type: "int".into(),
                 ..Default::default()
             }],

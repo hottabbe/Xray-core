@@ -63,6 +63,9 @@ impl ListenOptions {
         self.listen(bind, Network::Tcp, |address| async move {
             with_tcp_socket(address, self.socket.tcp_mptcp, |socket| async move {
                 self.configure(&socket, address)?;
+                // Windows SO_REUSEADDR may allow another listener to take over the port.
+                #[cfg(unix)]
+                socket.set_reuse_address(true)?;
                 #[cfg(unix)]
                 crate::controller::check_listener(socket.as_raw_fd(), Network::Tcp, address)?;
                 let reference = SockRef::from(&socket);
@@ -72,14 +75,11 @@ impl ListenOptions {
                     address.is_ipv6(),
                     keepalive,
                 )?;
-                // Windows SO_REUSEADDR may allow another listener to take over the port.
-                #[cfg(unix)]
-                socket.set_reuse_address(true)?;
                 #[cfg(all(unix, not(target_os = "solaris")))]
                 if self.socket.tproxy.is_enabled() || self.socket.receive_original_destination {
                     let _ = socket.set_reuse_port(true);
                 }
-                socket.bind(&address.into())?;
+                self.bind(&socket, address)?;
                 socket.listen(TCP_BACKLOG)?;
                 TcpListener::from_std(socket.into())
             })
@@ -109,7 +109,7 @@ impl ListenOptions {
             if self.socket.tproxy.is_enabled() || self.socket.receive_original_destination {
                 let _ = socket.set_reuse_port(true);
             }
-            socket.bind(&address.into())?;
+            self.bind(&socket, address)?;
             UdpSocket::from_std(socket.into())
         })
         .await
@@ -146,9 +146,23 @@ impl ListenOptions {
     }
 
     fn configure(&self, socket: &Socket, address: SocketAddr) -> io::Result<()> {
-        if address.is_ipv6() {
+        if address.is_ipv6()
+            && !(cfg!(any(target_os = "linux", target_os = "android")) && self.ipv6_only)
+        {
             socket.set_only_v6(self.ipv6_only)?;
         }
         socket.set_nonblocking(true)
+    }
+
+    fn bind(&self, socket: &Socket, address: SocketAddr) -> io::Result<()> {
+        // On Linux an explicitly requested v6only takes precedence over custom
+        // options. Honor it even if the best-effort option callback failed.
+        if cfg!(any(target_os = "linux", target_os = "android"))
+            && address.is_ipv6()
+            && self.ipv6_only
+        {
+            socket.set_only_v6(true)?;
+        }
+        socket.bind(&address.into())
     }
 }

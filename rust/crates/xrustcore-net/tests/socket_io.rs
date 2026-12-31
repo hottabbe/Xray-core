@@ -236,33 +236,33 @@ fn socket_options_validation_and_tfo_mapping() {
     assert_eq!(options.tfo_value(), 0);
     options.tcp_fast_open = 256;
     assert_eq!(options.tfo_value(), 256);
-    assert!(matches!(
-        options.validate(Network::Tcp, true, false),
-        Err(SocketError::UnsupportedOption {
-            option: "tcpFastOpen"
-        })
-    ));
-    assert_eq!(
-        options.validate(Network::Tcp, false, true).is_ok(),
-        cfg!(any(target_os = "linux", target_os = "android"))
-    );
+    for (listener, outbound) in [(true, false), (false, true)] {
+        let result = options.validate(Network::Tcp, listener, outbound);
+        if cfg!(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        )) {
+            assert!(result.is_ok());
+        } else {
+            assert!(matches!(
+                result,
+                Err(SocketError::UnsupportedOption {
+                    option: "tcpFastOpen"
+                })
+            ));
+        }
+    }
     assert!(options.validate(Network::Udp, true, false).is_ok());
 
     let clamp = SocketOptions {
         tcp_window_clamp: 65_535,
         ..Default::default()
     };
-    let validation = clamp.validate(Network::Tcp, false, true);
-    if cfg!(any(target_os = "linux", target_os = "android")) {
-        assert!(matches!(
-            validation,
-            Err(SocketError::UnsupportedOption {
-                option: "tcpWindowClamp"
-            })
-        ));
-    } else {
-        assert!(validation.is_ok());
-    }
+    assert!(clamp.validate(Network::Tcp, true, false).is_ok());
+    assert!(clamp.validate(Network::Tcp, false, true).is_ok());
     assert!(clamp.validate(Network::Udp, false, true).is_ok());
 
     let foreign_custom = SocketOptions {
@@ -285,12 +285,8 @@ fn socket_options_validation_and_tfo_mapping() {
     )) {
         let mut custom = foreign_custom;
         custom.custom_sockopt[0].system.clear();
-        assert!(matches!(
-            custom.validate(Network::Tcp, false, true),
-            Err(SocketError::UnsupportedOption {
-                option: "customSockopt"
-            })
-        ));
+        assert!(custom.has_applicable_custom_sockopt(Network::Tcp));
+        assert!(custom.validate(Network::Tcp, false, true).is_ok());
         custom.custom_sockopt[0].opt.clear();
         assert!(matches!(
             custom.validate(Network::Tcp, false, true),
@@ -299,6 +295,21 @@ fn socket_options_validation_and_tfo_mapping() {
                 ..
             })
         ));
+        assert!(!custom.has_applicable_custom_sockopt(Network::Unix));
+        assert!(custom.validate(Network::Unix, true, false).is_ok());
+        custom.custom_sockopt[0].opt = "1".into();
+        custom.custom_sockopt[0].kind = "str".into();
+        let result = custom.validate(Network::Tcp, false, true);
+        if cfg!(windows) {
+            assert!(matches!(
+                result,
+                Err(SocketError::UnsupportedOption {
+                    option: "customSockopt"
+                })
+            ));
+        } else {
+            assert!(result.is_ok());
+        }
     }
 
     let keepalive = SocketOptions {
@@ -329,6 +340,8 @@ fn socket_options_validation_and_tfo_mapping() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn custom_sockopt_selects_the_actual_network_and_system() -> TestResult {
+    use nix::libc::{IP_MULTICAST_TTL, IPPROTO_IP, SO_BROADCAST, SOL_SOCKET};
+    use socket2::SockRef;
     use xrustcore_net::{CustomSockopt, SocketOptions};
 
     let mut listen = ListenOptions {
@@ -338,7 +351,6 @@ async fn custom_sockopt_selects_the_actual_network_and_system() -> TestResult {
                 ("android", "tcp4", ""),
                 ("linux", "tcp6", ""),
                 ("linux", "tcp42", ""),
-                ("linux", "udp4", "1"),
             ]
             .into_iter()
             .map(|(system, network, opt)| CustomSockopt {
@@ -353,36 +365,195 @@ async fn custom_sockopt_selects_the_actual_network_and_system() -> TestResult {
         },
         ..Default::default()
     };
+    listen.socket.custom_sockopt.push(CustomSockopt {
+        system: "linux".into(),
+        network: "udp4".into(),
+        level: format!("+{SOL_SOCKET}"),
+        opt: SO_BROADCAST.to_string(),
+        value: "+1".into(),
+        kind: "int".into(),
+    });
+    listen.socket.custom_sockopt.push(CustomSockopt {
+        network: "udp".into(),
+        level: IPPROTO_IP.to_string(),
+        opt: IP_MULTICAST_TTL.to_string(),
+        // Linux reads the first byte for a three-byte option. A fourth NUL
+        // would make it read an out-of-range C int instead.
+        value: "A\0B".into(),
+        kind: "str".into(),
+        ..Default::default()
+    });
     let tcp = listen.listen_tcp(&"127.0.0.1:0".parse()?).await?;
-    let udp = "udp:127.0.0.1:0".parse()?;
-    assert!(matches!(
-        listen.listen_udp(&udp).await,
-        Err(SocketError::UnsupportedOption {
-            option: "customSockopt"
-        })
-    ));
-    let mut dial = DialOptions {
+    let udp = listen.listen_udp(&"udp:127.0.0.1:0".parse()?).await?;
+    assert!(SockRef::from(&udp).broadcast()?);
+    assert_eq!(udp.multicast_ttl_v4()?, u32::from(b'A'));
+    let dial = DialOptions {
         socket: listen.socket.clone(),
         ..Default::default()
     };
     let dest = tcp.local_addr()?.to_string().parse()?;
     let _client = dial.dial_tcp(&dest).await?;
-    listen.socket.custom_sockopt[2].network = "tcp4".into();
-    dial.socket = listen.socket.clone();
-    assert!(matches!(
-        dial.dial_tcp(&dest).await,
-        Err(SocketError::InvalidOption {
-            option: "customSockopt",
-            ..
+    let udp = dial.bind_udp_for_peer(udp.local_addr()?)?;
+    assert!(SockRef::from(&udp).broadcast()?);
+    assert_eq!(udp.multicast_ttl_v4()?, u32::from(b'A'));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn malformed_custom_sockopt_is_rejected_before_binding_or_connecting() -> TestResult {
+    use nix::libc::TCP_USER_TIMEOUT;
+    use xrustcore_net::{CustomSockopt, SocketOptions};
+
+    let first = CustomSockopt {
+        network: "tcp4".into(),
+        opt: TCP_USER_TIMEOUT.to_string(),
+        value: "5000".into(),
+        kind: "int".into(),
+        ..Default::default()
+    };
+    let bind = "127.0.0.1:0".parse()?;
+    let listener = listen_tcp(&bind).await?;
+    let dest = listener.local_addr()?.to_string().parse()?;
+    for (level, opt, value, kind, message) in [
+        ("", "", "1", "int", "No opt!"),
+        ("0x6", "1", "1", "int", "invalid level"),
+        ("6", " 1", "1", "int", "invalid opt"),
+        ("6", "1", "", "int", "invalid value"),
+        ("6", "1", "9223372036854775808", "int", "invalid value"),
+        ("6", "1", "1", "Int", "unknown CustomSockopt type"),
+    ] {
+        let socket = SocketOptions {
+            custom_sockopt: vec![
+                first.clone(),
+                CustomSockopt {
+                    network: "tcp4".into(),
+                    level: level.into(),
+                    opt: opt.into(),
+                    value: value.into(),
+                    kind: kind.into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let dial = DialOptions {
+            socket: socket.clone(),
+            ..Default::default()
+        };
+        let listen = ListenOptions {
+            socket,
+            ..Default::default()
+        };
+        for error in [
+            listen.listen_tcp(&bind).await.unwrap_err(),
+            dial.dial_tcp(&dest).await.unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, SocketError::InvalidOption { option: "customSockopt", reason }
+                if reason.contains(message))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn custom_sockopt_applies_in_order_and_stops_on_kernel_error() -> TestResult {
+    use nix::libc::{IPPROTO_TCP, SO_KEEPALIVE, SOL_SOCKET, TCP_CONGESTION, TCP_USER_TIMEOUT};
+    use socket2::SockRef;
+    use xrustcore_net::{CustomSockopt, SocketOptions};
+
+    let socket = SocketOptions {
+        tcp_keepalive_idle: -1,
+        tcp_user_timeout: 5000,
+        custom_sockopt: [
+            ("tcp", SOL_SOCKET, SO_KEEPALIVE, "int", "1"),
+            ("tcp", IPPROTO_TCP, TCP_USER_TIMEOUT, "int", "7000"),
+            ("tcp4", IPPROTO_TCP, TCP_USER_TIMEOUT, "int", "+8000"),
+            ("", IPPROTO_TCP, TCP_CONGESTION, "str", "reno"),
+            // This parses as a signed integer, but is not a TCP option.
+            ("tcp4", IPPROTO_TCP, -1, "int", "0"),
+            ("tcp4", IPPROTO_TCP, TCP_USER_TIMEOUT, "int", "9000"),
+        ]
+        .into_iter()
+        .map(|(network, level, opt, kind, value)| CustomSockopt {
+            network: network.into(),
+            level: level.to_string(),
+            opt: opt.to_string(),
+            value: value.into(),
+            kind: kind.into(),
+            ..Default::default()
         })
-    ));
-    assert!(matches!(
-        listen.listen_tcp(&"127.0.0.1:0".parse()?).await,
-        Err(SocketError::InvalidOption {
-            option: "customSockopt",
-            ..
-        })
-    ));
+        .collect(),
+        ..Default::default()
+    };
+    let listener = ListenOptions {
+        socket: socket.clone(),
+        ..Default::default()
+    }
+    .listen_tcp(&"127.0.0.1:0".parse()?)
+    .await?;
+    let client = DialOptions {
+        socket,
+        ..Default::default()
+    }
+    .dial_tcp(&listener.local_addr()?.to_string().parse()?)
+    .await?;
+    for socket in [SockRef::from(&listener), SockRef::from(&client)] {
+        assert!(socket.keepalive()?);
+        assert_eq!(socket.tcp_user_timeout()?, Some(Duration::from_secs(8)));
+        assert!(socket.tcp_congestion()?.starts_with(b"reno"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn get_tcp_int(socket: &impl std::os::fd::AsRawFd, option: i32) -> io::Result<i32> {
+    use nix::libc;
+
+    let mut value = 0i32;
+    let mut len = size_of::<i32>() as libc::socklen_t;
+    // SAFETY: the live socket is borrowed and both outputs are writable.
+    // getsockopt is given the actual size of the value buffer.
+    if unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            option,
+            (&raw mut value).cast(),
+            &mut len,
+        )
+    } == -1
+    {
+        return Err(io::Error::last_os_error());
+    }
+    assert_eq!(len as usize, size_of::<i32>());
+    Ok(value)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn listener_applies_fastopen_accept_queue() -> TestResult {
+    use nix::libc::{ENOPROTOOPT, TCP_FASTOPEN};
+    use xrustcore_net::SocketOptions;
+
+    let listener = ListenOptions {
+        socket: SocketOptions {
+            tcp_fast_open: 17,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+    .listen_tcp(&"127.0.0.1:0".parse()?)
+    .await?;
+    match get_tcp_int(&listener, TCP_FASTOPEN) {
+        Ok(accept_queue) => assert_eq!(accept_queue, 17),
+        Err(error) if error.raw_os_error() == Some(ENOPROTOOPT) => {}
+        Err(error) => return Err(error.into()),
+    }
     Ok(())
 }
 
@@ -398,6 +569,7 @@ async fn listener_applies_tcp_socket_options() -> TestResult {
             tcp_keepalive_idle: 30,
             tcp_keepalive_interval: 7,
             tcp_congestion: Some("cubic".into()),
+            tcp_window_clamp: 60000,
             tcp_user_timeout: 5000,
             tcp_max_seg: 1200,
             ..Default::default()
@@ -414,6 +586,7 @@ async fn listener_applies_tcp_socket_options() -> TestResult {
         Some(Duration::from_millis(5000))
     );
     assert_eq!(socket.tcp_mss()?, 1200);
+    assert_eq!(get_tcp_int(&listener, nix::libc::TCP_WINDOW_CLAMP)?, 60000);
     assert!(socket.tcp_congestion()?.starts_with(b"cubic"));
 
     let dest = listener.local_addr()?.to_string().parse()?;
@@ -476,10 +649,11 @@ async fn dial_applies_socket_options() -> TestResult {
     let options = DialOptions {
         connect_timeout: LIMIT,
         socket: SocketOptions {
-            mark: 7,
+            mark: if can_mark { 7 } else { 0 },
             interface: Some("lo".into()),
             tcp_fast_open: 256,
             tcp_congestion: Some("cubic".into()),
+            tcp_window_clamp: 60000,
             tcp_user_timeout: 4000,
             tcp_max_seg: 1200,
             ..Default::default()
@@ -497,6 +671,7 @@ async fn dial_applies_socket_options() -> TestResult {
         socket.tcp_user_timeout()?,
         Some(Duration::from_millis(4000))
     );
+    assert_eq!(get_tcp_int(&client, nix::libc::TCP_WINDOW_CLAMP)?, 60000);
     let negotiated_mss = socket.tcp_mss()?;
     assert!(
         (1000..=1200).contains(&negotiated_mss),
@@ -531,7 +706,7 @@ async fn dial_applies_socket_options() -> TestResult {
     let udp_client = DialOptions {
         connect_timeout: LIMIT,
         socket: SocketOptions {
-            mark: 7,
+            mark: if can_mark { 7 } else { 0 },
             interface: Some("lo".into()),
             tproxy: xrustcore_net::TproxyMode::Tproxy,
             ..Default::default()

@@ -479,8 +479,16 @@ async fn connect_with_keepalive(
         #[cfg(unix)]
         crate::controller::check_dialer(socket.as_raw_fd(), Network::Tcp, address)?;
         apply_outbound_interface(&socket, address.ip())?;
-        socket_options.apply_outbound(&SockRef::from(&socket), Network::Tcp, address.is_ipv6())?;
-        keepalive.apply(&SockRef::from(&socket))?;
+        let reference = SockRef::from(&socket);
+        // Go only reapplies keepalive after the control callback when its
+        // dialer policy enables it. A custom option can override the off default.
+        if keepalive == TcpKeepAliveConfig::Disabled {
+            keepalive.apply(&reference)?;
+        }
+        socket_options.apply_outbound(&reference, Network::Tcp, address.is_ipv6())?;
+        if keepalive != TcpKeepAliveConfig::Disabled {
+            keepalive.apply(&reference)?;
+        }
         if let Some(local) = local {
             socket.bind(&local.into())?;
         }

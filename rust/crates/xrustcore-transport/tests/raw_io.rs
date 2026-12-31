@@ -429,7 +429,7 @@ async fn registry_lookup_duplicate_and_unimplemented_protocols() {
 }
 
 #[tokio::test]
-async fn raw_rejects_security_and_unapplied_settings_before_opening_sockets() {
+async fn raw_validates_socket_options_and_rejects_unapplied_settings() {
     let registry = TransportRegistry::new();
     let endpoint: Destination = "127.0.0.1:0".parse().unwrap();
     for ty in [SecurityType::Tls, SecurityType::Reality] {
@@ -461,10 +461,10 @@ async fn raw_rejects_security_and_unapplied_settings_before_opening_sockets() {
             Err(TransportError::UnsupportedSetting(name)) if name == setting
         ));
     }
-    let custom = Arc::new(MemoryStreamConfig {
+    let custom = MemoryStreamConfig {
         sockopt: Some(SocketConfig {
             custom_sockopt: vec![xrustcore_proto::xray::transport::internet::CustomSockopt {
-                network: "tcp".into(),
+                network: "tcp4".into(),
                 opt: "1".into(),
                 value: "1".into(),
                 r#type: "int".into(),
@@ -473,21 +473,42 @@ async fn raw_rejects_security_and_unapplied_settings_before_opening_sockets() {
             ..Default::default()
         }),
         ..Default::default()
-    });
-    assert!(matches!(
+    };
+    assert!(
         registry
             .listen(ListenContext::new(
                 endpoint.clone(),
-                custom,
+                Arc::new(custom.clone()),
                 CancellationToken::new()
             ))
-            .await,
-        Err(TransportError::Socket(
-            xrustcore_net::SocketError::UnsupportedOption {
-                option: "customSockopt"
-            }
-        ))
-    ));
+            .await
+            .is_ok()
+    );
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        windows
+    ))]
+    {
+        let mut custom = custom;
+        custom.sockopt.as_mut().unwrap().custom_sockopt[0].value = "not a number".into();
+        assert!(matches!(
+            registry
+                .listen(ListenContext::new(
+                    endpoint.clone(),
+                    Arc::new(custom),
+                    CancellationToken::new()
+                ))
+                .await,
+            Err(TransportError::Socket(
+                xrustcore_net::SocketError::InvalidOption {
+                    option: "customSockopt",
+                    ..
+                }
+            ))
+        ));
+    }
     let noop = Arc::new(MemoryStreamConfig {
         transport_settings: Some(TransportSettings::Raw(raw::Config {
             header_settings: Some(TypedMessage::pack(&ConnectionConfig::default())),
