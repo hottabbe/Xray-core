@@ -110,6 +110,33 @@ async fn pair(listener: &mut dyn Listener, config: MemoryStreamConfig) -> (BoxSt
     tokio::try_join!(registry.dial(ctx), listener.accept()).unwrap()
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test]
+async fn upgraded_streams_keep_the_accepted_sockets_original_destination() {
+    use xrustcore_proto::xray::transport::internet::socket_config::TProxyMode;
+
+    timeout(LIMIT, async {
+        for protocol in BOTH {
+            let mut config = default_config(protocol);
+            config.sockopt = Some(SocketConfig {
+                tproxy: TProxyMode::TProxy.into(),
+                receive_original_dest_address: true,
+                ..Default::default()
+            });
+            let mut listener = listen(config).await;
+            let bound = addr(&*listener);
+            let (_client, server) = pair(&mut *listener, default_config(protocol)).await;
+            assert_eq!(
+                server.original_destination(),
+                Some(bound.to_string().parse().unwrap())
+            );
+            listener.close().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 // Read exactly the handshake so any data arriving in the same packet is still
 // visible to the wire assertions below.
 async fn head(peer: &mut TcpStream) -> String {

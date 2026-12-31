@@ -377,7 +377,7 @@ pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {
     }
 
     /// Original destination captured by a TPROXY/REDIRECT listener before
-    /// transport wrapping. `None` for ordinary or multiplexed streams.
+    /// transport wrapping. Logical HTTP streams inherit the carrier's value.
     fn original_destination(&self) -> Option<Destination> {
         None
     }

@@ -498,7 +498,7 @@ enum Server {
 }
 
 enum Handshake {
-    Stream(BoxStream, Option<Destination>),
+    Stream(BoxStream),
     Relay(Fallback<BoxStream>),
 }
 
@@ -530,11 +530,15 @@ async fn handshake(
         }
         None => stream,
     };
+    // Multiplexers consume the physical stream and enqueue logical streams
+    // themselves. Make the accepted socket's destination available before
+    // they snapshot connection metadata (Go XHTTP ConnContext).
+    let stream = wrap_original_destination(stream, original);
     let stream = match upgrade {
         Some(upgrade) => upgrade.accept(stream).await?,
         None => Some(stream),
     };
-    Ok(stream.map(|stream| Handshake::Stream(stream, original)))
+    Ok(stream.map(Handshake::Stream))
 }
 
 struct AcceptState {
@@ -638,9 +642,7 @@ impl Listener for RawListener {
                 }
                 Some(result) = state.handshakes.join_next(), if !state.handshakes.is_empty() => {
                     match result?? {
-                        Some(Handshake::Stream(stream, original)) => {
-                            return Ok(wrap_original_destination(stream, original));
-                        }
+                        Some(Handshake::Stream(stream)) => return Ok(stream),
                         Some(Handshake::Relay(relay)) if state.relays.len() < MAX_FALLBACKS => {
                             state.relays.spawn(relay.relay());
                         }

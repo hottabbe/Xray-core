@@ -363,6 +363,9 @@ impl AsyncStream for Stream {
     fn tls_info(&self) -> Option<TlsInfo<'_>> {
         self.state.metadata.get()?.tls_info()
     }
+    fn original_destination(&self) -> Option<xrustcore_net::Destination> {
+        self.state.metadata.get()?.original.clone()
+    }
 }
 
 impl AsyncRead for Stream {

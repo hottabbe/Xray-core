@@ -136,7 +136,17 @@ async fn h2c_large_bidi_and_half_close_on_both_custom_methods() {
 async fn concurrent_rpcs_share_one_connection_separate_dialers_do_not() {
     timeout(LIMIT, async {
         let registry = TransportRegistry::new();
-        let mut listener = listen(custom("🍉", false)).await;
+        let mut server = custom("🍉", false);
+        let original = cfg!(any(target_os = "linux", target_os = "android"));
+        if original {
+            use xrustcore_proto::xray::transport::internet::socket_config::TProxyMode;
+            server.sockopt = Some(SocketConfig {
+                tproxy: TProxyMode::TProxy.into(),
+                receive_original_dest_address: true,
+                ..Default::default()
+            });
+        }
+        let mut listener = listen(server).await;
         let addr = tcp(listener.local_addr());
         let ctx = dial(addr, custom("🍉", true));
         let (a, b) =
@@ -145,6 +155,12 @@ async fn concurrent_rpcs_share_one_connection_separate_dialers_do_not() {
         let b_peer = listener.accept().await.unwrap();
         let c = registry.dial(dial(addr, custom("🍉", true))).await.unwrap();
         let c_peer = listener.accept().await.unwrap();
+        for peer in [&a_peer, &b_peer, &c_peer] {
+            assert_eq!(
+                peer.original_destination(),
+                original.then(|| addr.to_string().parse().unwrap())
+            );
+        }
         let local = |s: &BoxStream| tcp(&s.local_addr().unwrap().unwrap());
         assert_eq!(local(&a), local(&b));
         assert_ne!(local(&a), local(&c));

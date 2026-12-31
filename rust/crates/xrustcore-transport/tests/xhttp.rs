@@ -187,6 +187,61 @@ async fn roundtrip(cfg: Config, alpn: &str, len: usize) {
     listener.close().await;
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test]
+async fn original_destination_follows_the_downlink_carrier() {
+    use xrustcore_proto::xray::transport::internet::{SocketConfig, socket_config::TProxyMode};
+
+    timeout(LIMIT, async {
+        let sockopt = SocketConfig {
+            tproxy: TProxyMode::TProxy.into(),
+            receive_original_dest_address: true,
+            ..Default::default()
+        };
+        // A packet-up session can start with a POST on a different physical
+        // connection. Only the GET which creates the stream supplies its target.
+        let mut ctx = bind(memory(config("packet-up")));
+        ctx.bind = "0.0.0.0:0".parse().unwrap();
+        Arc::make_mut(&mut ctx.stream_config).sockopt = Some(sockopt.clone());
+        let mut listener = TransportRegistry::new().listen(ctx).await.unwrap();
+        let port = tcp(listener.local_addr()).port();
+        let upload = SocketAddr::from(([127, 0, 0, 1], port));
+        let down = SocketAddr::from(([127, 0, 0, 2], port));
+        let (status, _) = h1(upload, "POST", "/tunnel/s/0?x_padding=12345", "data").await;
+        assert!(status.starts_with("http/1.1 200"));
+        let (status, _get) = h1(down, "GET", "/tunnel/s?x_padding=12345", "").await;
+        assert!(status.starts_with("http/1.1 200"));
+        let accepted = listener.accept().await.unwrap();
+        assert_eq!(
+            accepted.original_destination(),
+            Some(down.to_string().parse().unwrap())
+        );
+        drop(accepted);
+        listener.close().await;
+
+        for (mode, alpn) in [("stream-one", ""), ("packet-up", "h2")] {
+            let (mut server, client) = pair(config(mode), alpn);
+            server.sockopt = Some(sockopt.clone());
+            let mut listener = listen(server).await;
+            let addr = tcp(listener.local_addr());
+            let registry = TransportRegistry::new();
+            for _ in 0..2 {
+                let stream = registry.dial(dial(addr, client.clone())).await.unwrap();
+                let accepted = listener.accept().await.unwrap();
+                assert_eq!(stream.original_destination(), None);
+                assert_eq!(
+                    accepted.original_destination(),
+                    Some(addr.to_string().parse().unwrap())
+                );
+                echo(stream, accepted, 128, mode == "packet-up").await;
+            }
+            listener.close().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn stream_one_duplex_plain_tls_h1_and_h2() {
     for alpn in ["", "http/1.1", "h2"] {

@@ -190,6 +190,9 @@ impl AsyncStream for Socket {
     fn tls_info(&self) -> Option<TlsInfo<'_>> {
         self.stream.tls_info()
     }
+    fn original_destination(&self) -> Option<xrustcore_net::Destination> {
+        self.stream.original_destination()
+    }
 }
 
 fn header<'a>(fields: &[Header<'a>], name: &str) -> Option<&'a [u8]> {

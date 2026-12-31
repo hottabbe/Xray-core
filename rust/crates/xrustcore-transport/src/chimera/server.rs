@@ -156,11 +156,13 @@ impl raw::Acceptor for Endpoint {
             return Ok(None);
         };
         if let Some(tls) = &server.private_tls {
+            let original = socket.original_destination();
             let start = if let Some(gate) = &server.gate {
                 let start = gate.start(socket).await?;
                 if !server.cfg.tls13_tunnel {
                     let socket = gate.accept12(start, tls.clone()).await?;
-                    let meta = Metadata::from_socket(&*socket);
+                    let mut meta = Metadata::from_socket(&*socket);
+                    meta.original = original;
                     server.http(socket, meta, permit).await?;
                     return Ok(None);
                 }
@@ -179,7 +181,8 @@ impl raw::Acceptor for Endpoint {
             )
             .await?
             {
-                let meta = Metadata::from_socket(io.get_ref());
+                let mut meta = Metadata::from_socket(io.get_ref());
+                meta.original = original;
                 server.http(io, meta, permit).await?;
             }
         } else {

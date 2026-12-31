@@ -56,6 +56,7 @@ pub(crate) fn forwarded(headers: &HeaderMap, trusted: &[String]) -> Option<Strea
 pub(crate) struct Metadata {
     pub(crate) peer: Option<StreamAddr>,
     pub(crate) local: Option<StreamAddr>,
+    pub(crate) original: Option<Destination>,
     tls: Option<Negotiated>,
 }
 
@@ -72,6 +73,7 @@ impl Metadata {
         Self {
             peer: Some(StreamAddr::Ip(link.conn.remote_address())),
             local: Some(StreamAddr::Ip(link.local)),
+            original: None,
             tls: Some(Negotiated {
                 version: TlsVersion::Tls13,
                 alpn: Some(b"h3".to_vec()),
@@ -86,6 +88,7 @@ impl Metadata {
         Self {
             peer: socket.peer_addr().ok().flatten(),
             local: socket.local_addr().ok().flatten(),
+            original: socket.original_destination(),
             tls: socket.tls_info().map(|info| Negotiated {
                 version: info.version,
                 alpn: info.alpn.map(<[u8]>::to_vec),

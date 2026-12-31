@@ -62,6 +62,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for Connection<S> {
     fn tls_info(&self) -> Option<TlsInfo<'_>> {
         self.meta.tls_info()
     }
+    fn original_destination(&self) -> Option<xrustcore_net::Destination> {
+        self.meta.original.clone()
+    }
 }
 
 fn check(cancel: &mut Cancel, cx: &mut Context<'_>) -> io::Result<()> {
