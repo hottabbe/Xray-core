@@ -47,9 +47,16 @@ fn local(port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
 }
 
+/// Checks whether `fd` still refers to a socket.
+///
+/// Another test runtime may open an epoll/eventfd between closing the refused
+/// socket and this check and reuse the descriptor number, so a bare
+/// `read_link(...).is_ok()` check would be racy. The socket-specific link
+/// target distinguishes the leaked socket from runtime descriptors.
 #[cfg(target_os = "linux")]
 fn fd_is_open(fd: std::os::fd::RawFd) -> bool {
-    std::fs::read_link(format!("/proc/self/fd/{fd}")).is_ok()
+    std::fs::read_link(format!("/proc/self/fd/{fd}"))
+        .is_ok_and(|target| target.to_string_lossy().starts_with("socket:"))
 }
 
 #[cfg(not(target_os = "linux"))]
