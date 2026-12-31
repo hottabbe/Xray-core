@@ -1589,11 +1589,6 @@ fn parse_vless_outbound(
         })
         .transpose()?;
     let preconnect = if reverse.is_none() && account.testpre != 0 {
-        if account.testpre > crate::hray::MAX_TESTPRE {
-            return Err(
-                format!("VLESS testpre must be at most {}", crate::hray::MAX_TESTPRE).into(),
-            );
-        }
         Some(crate::hray::PreconnectPool::new(account.testpre))
     } else {
         None

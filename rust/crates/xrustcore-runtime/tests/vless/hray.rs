@@ -391,6 +391,24 @@ async fn testpre_starts_on_demand_and_refills_used_slots() {
 }
 
 #[tokio::test]
+async fn testpre_accepts_uint32_max() {
+    let remote = listener().await;
+    let mut tunnel = outbound(remote.local_addr().unwrap());
+    tunnel["settings"]["testpre"] = json!(u32::MAX);
+    let runtime = runtime(json!({
+        "inbounds": [inbound("socks", "socks")],
+        "outbounds": [tunnel],
+    }));
+    runtime.start().await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(100), remote.accept())
+            .await
+            .is_err()
+    );
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 #[ignore = "requires XRUSTCORE_GO_XRAY=/path/to/xray"]
 async fn testpre_rust_client_to_go_server() {
     timeout(Duration::from_secs(30), async {

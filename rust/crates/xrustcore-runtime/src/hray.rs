@@ -141,7 +141,7 @@ impl Drop for FlowLog {
 }
 
 pub(crate) const WARM_TAG: &str = "hray-telegram-warm";
-pub(crate) const MAX_TESTPRE: u32 = 128;
+const MAX_TESTPRE_SLOTS: u32 = 128;
 const PRECONNECT_TTL: Duration = Duration::from_secs(120);
 const PRECONNECT_DELAY: Duration = Duration::from_millis(200);
 
@@ -188,7 +188,16 @@ impl PreconnectPool {
             let mut worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
             if worker.is_none() && !self.state.cancel.is_cancelled() {
                 let state = self.state.clone();
-                let count = self.count;
+                let count = self.count.min(MAX_TESTPRE_SLOTS);
+                if count < self.count {
+                    let _ = logger.log(
+                        Level::Warning,
+                        format_args!(
+                            "VLESS testpre={} capped at {count} live preconnect slots",
+                            self.count
+                        ),
+                    );
+                }
                 *worker = Some(tokio::spawn(async move {
                     let mut slots: FuturesUnordered<_> = (0..count)
                         .map(|_| state.fill_slot(&logger, &dial))
@@ -498,6 +507,38 @@ mod tests {
 
     async fn ready_dial(endpoint: SocketAddr) -> Result<BoxStream, ProxyError> {
         Ok(Box::new(TcpStream::connect(endpoint).await?))
+    }
+
+    #[tokio::test]
+    async fn testpre_uint32_request_limits_actual_slots() {
+        let pool = Arc::new(PreconnectPool::new(u32::MAX));
+        let dials = Arc::new(AtomicUsize::new(0));
+        let checkout = {
+            let pool = pool.clone();
+            let dials = dials.clone();
+            tokio::spawn(async move {
+                pool.take(
+                    &CancellationToken::new(),
+                    Arc::new(RuntimeLogger::default()),
+                    move || {
+                        dials.fetch_add(1, Ordering::Relaxed);
+                        std::future::pending()
+                    },
+                )
+                .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while dials.load(Ordering::Relaxed) < MAX_TESTPRE_SLOTS as usize {
+                yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(dials.load(Ordering::Relaxed), MAX_TESTPRE_SLOTS as usize);
+        assert_eq!(pool.count, u32::MAX);
+        pool.shutdown().await;
+        assert!(checkout.await.unwrap().is_err());
     }
 
     #[tokio::test(start_paused = true)]
