@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -9,6 +9,40 @@ use xrustcore_config::{
     confdir_sources, config_sources, discover_sources, load_file, load_reader, load_source,
     load_sources, load_stdin, merge_config_values, merge_sources, validate_run_file_extension,
 };
+
+#[test]
+fn config_sources_reject_oversized_files_and_readers() {
+    use xrustcore_util::input::CONFIG_LIMIT;
+
+    let directory = TempDir::new("file-limit");
+    let path = directory.write("config.json", "{}");
+    let options = LoadOptions::default();
+    assert!(load_file(&path, FormatArg::Auto, &options).is_ok());
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(CONFIG_LIMIT as u64 + 1)
+        .unwrap();
+    let name = path.to_str().unwrap();
+    let source = ConfigSource {
+        name: name.into(),
+        format: ConfigFormat::Json,
+    };
+    let error_text = format!("input exceeds {CONFIG_LIMIT} bytes");
+    for result in [
+        load_file(&path, FormatArg::Auto, &options),
+        load_source(name, FormatArg::Auto, &options, &mut std::io::empty()),
+        load_sources(&[source], &options, &mut std::io::empty()),
+        load_reader(
+            &mut std::io::repeat(b' ').take(CONFIG_LIMIT as u64 + 1),
+            ConfigFormat::Json,
+            &options,
+        ),
+    ] {
+        assert!(result.unwrap_err().to_string().contains(&error_text));
+    }
+}
 
 struct TempDir {
     path: PathBuf,

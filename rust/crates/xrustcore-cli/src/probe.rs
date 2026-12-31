@@ -1,4 +1,4 @@
-use std::{ffi::OsString, fs::File, io, sync::Arc, time::Duration};
+use std::{ffi::OsString, io, sync::Arc, time::Duration};
 
 use serde_json::json;
 use xrustcore_config::{ConfigValue, build_config, parse_json};
@@ -9,7 +9,7 @@ use xrustcore_transport::{
     chimera::{ClientPlan, HttpClient},
 };
 
-use crate::{CliError, CliResult, file_error, read_error, read_limited, write_line};
+use crate::{CliError, CliResult, read_error, read_limited, write_line};
 
 const USAGE: &str = "Usage: xrustcore probe route12 <address> <port> <stream.json|->\n\
     Probe the Route12 outbound's streamSettings JSON (use - for stdin).\n\
@@ -59,9 +59,7 @@ pub(super) fn run(args: &[OsString]) -> CliResult {
     let input = if path == "-" {
         read_limited(io::stdin().lock(), 2 << 20)
     } else {
-        let file =
-            File::open(path).map_err(|error| CliError::Failure(file_error(&label, &error)))?;
-        read_limited(file, 2 << 20)
+        xrustcore_util::input::read_limited_file(path, 2 << 20)
     }
     .map_err(|error| CliError::Failure(read_error(&label, &error)))?;
     let settings = parse_json(&input, true).map_err(failure)?;

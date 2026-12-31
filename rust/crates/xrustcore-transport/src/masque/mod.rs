@@ -34,7 +34,7 @@ use crate::{
 };
 
 /// Metadata of the CONNECT-IP request that created a tunnel.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct MasqueRequest {
     pub method: String,
     pub protocol: String,
@@ -45,13 +45,68 @@ pub struct MasqueRequest {
     pub warp: bool,
 }
 
+impl std::fmt::Debug for MasqueRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MasqueRequest")
+            .field("method", &self.method)
+            .field("protocol", &self.protocol)
+            .field("path", &self.path)
+            .field("authority", &self.authority)
+            .field("headers", &RequestHeaders(&self.headers))
+            .field("warp", &self.warp)
+            .finish()
+    }
+}
+
+struct RequestHeaders<'a>(&'a HeaderMap);
+
+impl std::fmt::Debug for RequestHeaders<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_map();
+        for (name, value) in self.0 {
+            if xrustcore_util::is_sensitive_header(name.as_str()) {
+                debug.entry(name, &"<redacted>");
+            } else {
+                debug.entry(name, value);
+            }
+        }
+        debug.finish()
+    }
+}
+
 /// Rejection returned by a [`MasqueRequestFilter`] before the server sends a
 /// successful CONNECT-IP response.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct MasqueReject {
     pub status: u16,
     /// Additional response headers, such as `WWW-Authenticate`.
     pub headers: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for MasqueReject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MasqueReject")
+            .field("status", &self.status)
+            .field("headers", &RejectHeaders(&self.headers))
+            .finish()
+    }
+}
+
+struct RejectHeaders<'a>(&'a [(String, String)]);
+
+impl std::fmt::Debug for RejectHeaders<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map()
+            .entries(self.0.iter().map(|(name, value)| {
+                let value = if xrustcore_util::is_sensitive_header(name) {
+                    "<redacted>"
+                } else {
+                    value
+                };
+                (name, value)
+            }))
+            .finish()
+    }
 }
 
 impl MasqueReject {
@@ -218,4 +273,35 @@ pub async fn connect(ctx: &DialContext) -> Result<MasqueConn, TransportError> {
 /// Bind a MASQUE server listener. Equivalent to [`MasqueServer::listen`].
 pub async fn listen(ctx: &ListenContext) -> Result<MasqueServer, TransportError> {
     MasqueServer::listen(ctx).await
+}
+
+#[cfg(test)]
+mod diagnostics_tests {
+    use super::*;
+
+    #[test]
+    fn masque_headers_hide_credentials_and_keep_ordinary_values() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            "authorization",
+            http::HeaderValue::from_static("test-credential"),
+        );
+        headers.append("accept", http::HeaderValue::from_static("application/json"));
+        let request = MasqueRequest {
+            method: "CONNECT".into(),
+            protocol: "connect-ip".into(),
+            authority: "masque.test".into(),
+            path: "/".into(),
+            headers,
+            warp: false,
+        };
+        let reject = MasqueReject::new(401)
+            .with_header("Set-Cookie", "test-credential")
+            .with_header("Accept", "application/json");
+        for output in [format!("{request:?}"), format!("{reject:?}")] {
+            assert!(output.contains("<redacted>"));
+            assert!(output.contains("application/json"));
+            assert!(!output.contains("test-credential"));
+        }
+    }
 }

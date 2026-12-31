@@ -32,7 +32,7 @@ const AEAD_LENGTH_CIPHERTEXT_LEN: usize = 2 + 16;
 const AEAD_TAG_LEN: usize = 16;
 
 /// Decoded VMess request header fields.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct RequestHeader {
     /// Protocol version byte; must be [`VMESS_VERSION`].
     pub version: u8,
@@ -50,6 +50,21 @@ pub struct RequestHeader {
     pub command: RequestCommand,
     /// Target destination; ignored for Mux and replaced with `v1.mux.cool`.
     pub destination: Destination,
+}
+
+impl std::fmt::Debug for RequestHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestHeader")
+            .field("version", &self.version)
+            .field("body_iv", &"<redacted>")
+            .field("body_key", &"<redacted>")
+            .field("response_header", &self.response_header)
+            .field("option", &self.option)
+            .field("security", &self.security)
+            .field("command", &self.command)
+            .field("destination", &self.destination)
+            .finish()
+    }
 }
 
 /// Decoded VMess response header fields.

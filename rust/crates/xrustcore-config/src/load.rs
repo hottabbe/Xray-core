@@ -1,10 +1,10 @@
 //! Configuration loading entry points.
 
-use std::fs;
 use std::io::Read;
 use std::path::Path;
 
 use serde_json::{Map, Value};
+use xrustcore_util::input::{CONFIG_LIMIT, read_limited, read_limited_file};
 
 use crate::error::ConfigError;
 use crate::format::{ConfigFormat, FormatArg, STDIN_SOURCE};
@@ -67,7 +67,7 @@ pub fn load_file(
     let path = path.as_ref();
     let origin = path.display().to_string();
     let format = selection.resolve_path(path)?;
-    let bytes = fs::read(path).map_err(|error| ConfigError::Read {
+    let bytes = read_limited_file(path, CONFIG_LIMIT).map_err(|error| ConfigError::Read {
         path: origin.clone(),
         error,
     })?;
@@ -106,10 +106,7 @@ pub fn load_source(
         return Err(remote_source_error(source));
     }
     let format = selection.resolve(source)?;
-    let bytes = fs::read(source).map_err(|error| ConfigError::Read {
-        path: source.to_string(),
-        error,
-    })?;
+    let bytes = read_source_bytes(source, stdin)?;
     decode_bytes(&bytes, format, source, options)
 }
 
@@ -245,14 +242,10 @@ fn validate_root(value: Value, format: ConfigFormat, origin: &str) -> Result<Val
 }
 
 fn read_all<R: Read + ?Sized>(reader: &mut R, origin: &str) -> Result<Vec<u8>, ConfigError> {
-    let mut bytes = Vec::new();
-    reader
-        .read_to_end(&mut bytes)
-        .map_err(|error| ConfigError::Read {
-            path: origin.to_string(),
-            error,
-        })?;
-    Ok(bytes)
+    read_limited(reader, CONFIG_LIMIT).map_err(|error| ConfigError::Read {
+        path: origin.to_string(),
+        error,
+    })
 }
 
 fn is_remote_source(source: &str) -> bool {
@@ -276,7 +269,7 @@ fn read_source_bytes(source: &str, stdin: &mut dyn Read) -> Result<Vec<u8>, Conf
     if is_remote_source(source) {
         return Err(remote_source_error(source));
     }
-    fs::read(source).map_err(|error| ConfigError::Read {
+    read_limited_file(source, CONFIG_LIMIT).map_err(|error| ConfigError::Read {
         path: source.to_string(),
         error,
     })

@@ -436,12 +436,21 @@ pub enum SocksError {
 }
 
 /// Username/password credentials for RFC 1929 authentication.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct SocksAuth {
     /// Username (0..=255 bytes when serialized, like Go's reader).
     pub username: String,
     /// Password (0..=255 bytes when serialized, like Go's reader).
     pub password: String,
+}
+
+impl std::fmt::Debug for SocksAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SocksAuth")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Decoded SOCKS5 request.

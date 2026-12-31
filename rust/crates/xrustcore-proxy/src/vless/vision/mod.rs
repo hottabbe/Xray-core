@@ -424,7 +424,7 @@ impl Default for OutboundState {
 }
 
 /// Per-connection Vision state mirroring Go `proxy.TrafficState`.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct TrafficState {
     /// 16-byte user UUID expected prepended to the first padding block.
     pub user_uuid: [u8; UUID_LEN],
@@ -446,6 +446,23 @@ pub struct TrafficState {
     pub inbound: InboundState,
     /// Outbound endpoint state (downlink reader, uplink writer).
     pub outbound: OutboundState,
+}
+
+impl std::fmt::Debug for TrafficState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrafficState")
+            .field("user_uuid", &"<redacted>")
+            .field(
+                "number_of_packet_to_filter",
+                &self.number_of_packet_to_filter,
+            )
+            .field("enable_xtls", &self.enable_xtls)
+            .field("is_tls12_or_above", &self.is_tls12_or_above)
+            .field("is_tls", &self.is_tls)
+            .field("cipher", &self.cipher)
+            .field("remaining_server_hello", &self.remaining_server_hello)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TrafficState {

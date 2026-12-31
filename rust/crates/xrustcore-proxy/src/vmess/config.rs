@@ -36,7 +36,7 @@ use crate::{DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_RELAY_TIMEOUT, vless::policy::Pol
 ///
 /// VMess identifies users by a 16-byte UUID; `alterId` belongs to the removed
 /// legacy MD5 authentication and is intentionally absent.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct VmessUser {
     /// Raw 16-byte user UUID.
     pub id: [u8; 16],
@@ -44,6 +44,16 @@ pub struct VmessUser {
     pub email: Option<String>,
     /// User policy level.
     pub level: u32,
+}
+
+impl std::fmt::Debug for VmessUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VmessUser")
+            .field("id", &"<redacted>")
+            .field("email", &self.email)
+            .field("level", &self.level)
+            .finish()
+    }
 }
 
 impl VmessUser {
@@ -458,7 +468,7 @@ impl VmessClientConfig {
 }
 
 /// Errors returned when converting protobuf VMess configuration.
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 pub enum VmessConfigError {
     /// A user's `account` field was absent.
     #[error("VMess user is missing an account")]
@@ -485,11 +495,19 @@ pub enum VmessConfigError {
     #[error("invalid VMess server endpoint port {0}")]
     InvalidPort(u32),
     /// The account ID/UUID text was invalid.
-    #[error("invalid VMess user ID {0:?}")]
+    #[error("invalid VMess user ID: <redacted>")]
     InvalidId(String),
     /// The protobuf security enum value is not defined.
     #[error("unsupported VMess security type {0}")]
     UnsupportedSecurity(i32),
+}
+
+impl std::fmt::Debug for VmessConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("VmessConfigError")
+            .field(&format_args!("{self}"))
+            .finish()
+    }
 }
 
 impl TryFrom<&proto_inbound::Config> for VmessServerConfig {

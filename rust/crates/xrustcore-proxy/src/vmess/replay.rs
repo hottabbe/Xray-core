@@ -18,7 +18,7 @@ pub const SESSION_HISTORY_TTL_SECS: i64 = 180;
 pub const DEFAULT_REPLAY_CAPACITY: usize = 65_536;
 
 /// VMess session identifier protected by `SessionHistory`.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub struct VmessSessionId {
     /// Raw 16-byte user UUID.
     pub user: [u8; 16],
@@ -26,6 +26,12 @@ pub struct VmessSessionId {
     pub key: [u8; 16],
     /// Request body IV (`bodyIV`).
     pub nonce: [u8; 16],
+}
+
+impl std::fmt::Debug for VmessSessionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VmessSessionId(<redacted>)")
+    }
 }
 
 /// Time-bounded, capacity-bounded replay filter.

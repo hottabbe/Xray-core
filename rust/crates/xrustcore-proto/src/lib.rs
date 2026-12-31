@@ -16,6 +16,7 @@ mod generated {
 }
 pub use generated::xray;
 
+mod diagnostic;
 pub mod typed_message;
 pub use typed_message::TypedMessageError;
 pub use xray::common::serial::TypedMessage;

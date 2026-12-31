@@ -201,13 +201,25 @@ fn split_buffers_at(buffers: &[Vec<u8>], end: usize) -> (Vec<Vec<u8>>, Vec<Vec<u
 ///
 /// State and writer fields are updated only when the whole call succeeds, so a
 /// random-source error leaves both untouched.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct VisionWriter {
     testseed: TestSeed,
     write_once_user_uuid: Option<[u8; UUID_LEN]>,
     record_remaining: i32,
     record_type: u8,
     direct_active: bool,
+}
+
+impl std::fmt::Debug for VisionWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VisionWriter")
+            .field("testseed", &self.testseed)
+            .field("write_once_user_uuid", &"<redacted>")
+            .field("record_remaining", &self.record_remaining)
+            .field("record_type", &self.record_type)
+            .field("direct_active", &self.direct_active)
+            .finish()
+    }
 }
 
 impl VisionWriter {

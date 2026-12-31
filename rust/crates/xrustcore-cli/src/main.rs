@@ -13,11 +13,11 @@ use std::{
     env,
     ffi::OsString,
     fmt::Display,
-    io::{self, Read, Write},
+    io::{self, Write},
     process::ExitCode,
 };
 
-use xrustcore_util::Uuid;
+use xrustcore_util::{Uuid, input::read_limited};
 
 const USAGE: &str = "Usage: xrustcore <command> [arguments]
 
@@ -108,15 +108,6 @@ fn help(args: &[OsString]) -> CliResult {
 fn write_line(value: impl Display) -> CliResult {
     writeln!(io::stdout().lock(), "{value}")
         .map_err(|err| CliError::Failure(format!("failed to write output: {err}")))
-}
-
-fn read_limited(reader: impl Read, limit: usize) -> io::Result<Vec<u8>> {
-    let mut data = Vec::new();
-    reader.take(limit as u64 + 1).read_to_end(&mut data)?;
-    if data.len() > limit {
-        return Err(io::Error::other(format!("input exceeds {limit} bytes")));
-    }
-    Ok(data)
 }
 
 fn file_error(path: &str, error: &io::Error) -> String {

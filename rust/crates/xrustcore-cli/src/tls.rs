@@ -18,7 +18,7 @@ use x509_parser::{parse_x509_certificate, pem::Pem};
 use xrustcore_util::fill_random;
 use zeroize::Zeroizing;
 
-use super::{CliError, CliResult, Flag, file_error, read_error, read_limited, write_line};
+use super::{CliError, CliResult, Flag, file_error, read_error, write_line};
 
 const USAGE: &str = "Usage: xrustcore tls <cert|hash|ping|ech> [arguments]\n\
                      Generate certificates or calculate hashes. ping and ech are unsupported.";
@@ -240,7 +240,7 @@ fn hash(mut args: &[OsString]) -> CliResult {
         path = flag.string(&mut args)?;
     }
     // Unlike cert, executeHash reports file and parsing errors on stdout.
-    let bytes = match File::open(path).and_then(|f| read_limited(f, 64 * 1024 * 1024)) {
+    let bytes = match xrustcore_util::input::read_limited_file(path, 64 * 1024 * 1024) {
         Ok(bytes) => bytes,
         Err(e) => return write_line(read_error(path, &e)),
     };

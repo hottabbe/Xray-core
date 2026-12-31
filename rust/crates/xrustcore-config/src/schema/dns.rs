@@ -189,7 +189,9 @@ impl Dns {
             } else {
                 "/etc/hosts".into()
             };
-            let text = std::fs::read_to_string(path).context("failed to read system hosts")?;
+            let bytes = xrustcore_util::input::read_limited_file(path, 4 * 1024 * 1024)
+                .context("failed to read system hosts")?;
+            let text = String::from_utf8(bytes).context("invalid UTF-8 in system hosts")?;
             let mut hosts = BTreeMap::<String, Vec<Vec<u8>>>::new();
             for line in text.lines() {
                 let mut words = line

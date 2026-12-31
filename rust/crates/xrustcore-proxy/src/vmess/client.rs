@@ -44,7 +44,7 @@ const AEAD_LENGTH_CIPHERTEXT_LEN: usize = 2 + super::AEAD_TAG_LEN;
 /// Every field defaults to `None`, meaning "generate from OS randomness /
 /// system clock". Supplying all fields makes request header encoding
 /// reproducible and is also used by the loopback tests.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Default, Eq, PartialEq)]
 pub struct VmessHandshakeInputs {
     /// Unix timestamp in seconds placed into the AuthID.
     pub timestamp: Option<i64>,
@@ -60,6 +60,20 @@ pub struct VmessHandshakeInputs {
     pub response_header: Option<u8>,
     /// Plaintext request header padding (0..=15 bytes).
     pub header_padding: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for VmessHandshakeInputs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VmessHandshakeInputs")
+            .field("timestamp", &self.timestamp)
+            .field("auth_id_random", &self.auth_id_random)
+            .field("connection_nonce", &self.connection_nonce)
+            .field("body_key", &"<redacted>")
+            .field("body_iv", &"<redacted>")
+            .field("response_header", &self.response_header)
+            .field("header_padding", &self.header_padding)
+            .finish()
+    }
 }
 
 /// Performs the VMess TCP handshake using default random inputs.

@@ -297,7 +297,7 @@ impl Message {
 
 /// Checks the echoed question separately because a TC response may have an
 /// incomplete record section. Returns `None` for unrelated responses.
-pub(crate) fn matching_header(bytes: &[u8], query: &Message) -> Result<Option<Header>, DnsError> {
+pub fn matching_header(bytes: &[u8], query: &Message) -> Result<Option<Header>, DnsError> {
     if bytes.get(..2) != Some(query.header.id.to_be_bytes().as_slice()) {
         return Ok(None);
     }

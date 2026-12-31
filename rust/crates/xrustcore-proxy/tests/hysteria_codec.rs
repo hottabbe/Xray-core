@@ -251,10 +251,14 @@ fn udp_go_255_fragment_boundary_and_header_accounting() {
     let long = "x".repeat(64);
     msg.addr = &long;
     msg.packet_id = 0;
+    assert_eq!(msg.fragments(76).unwrap().next().unwrap().packet_id, 0);
     let parts: Vec<_> = msg.fragments(75).unwrap().collect();
     assert_eq!(parts.len(), 2);
     assert_ne!(parts[0].packet_id, 0);
     assert_eq!(parts[0].packet_id, parts[1].packet_id);
+    let mut wire = Vec::new();
+    parts[0].encode(&mut wire).unwrap();
+    assert_eq!(&wire[4..6], &parts[0].packet_id.to_be_bytes());
     assert_eq!(parts[1].data, b"b");
 }
 

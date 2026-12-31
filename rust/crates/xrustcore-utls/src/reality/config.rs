@@ -75,7 +75,8 @@ pub struct RealityServerConfig {
     pub private_key: Zeroizing<[u8; 32]>,
     pub min_client_ver: Option<[u8; 3]>,
     pub max_client_ver: Option<[u8; 3]>,
-    /// Milliseconds. Zero disables the time check.
+    /// Milliseconds. Zero disables timestamp freshness checking, as in Go
+    /// xtls/reality. Set a positive value to reject stale handshakes.
     pub max_time_diff: u64,
     pub short_ids: Vec<[u8; 8]>,
     pub mldsa65_seed: Option<Zeroizing<[u8; 32]>>,

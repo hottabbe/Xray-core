@@ -1,7 +1,7 @@
 //! Batch requests use the relevant section of each JSON document independently.
 //! In particular, do not apply `run`'s merge-by-tag semantics to user additions.
 
-use std::{fs::File, io};
+use std::io;
 
 use serde_json::{Value, json};
 use xrustcore_api::{ApiClient, handler::*, routing::*};
@@ -13,6 +13,7 @@ use xrustcore_proto::{
     Name, TypedMessage,
     xray::{app::router, common::protocol::User, core, proxy},
 };
+use xrustcore_util::input::{CONFIG_LIMIT, open_limited_file};
 
 use super::{Options, json, rpc_error};
 use crate::{CliError, CliResult, read_error, read_limited, write_line};
@@ -84,7 +85,6 @@ pub(super) fn load(opts: &Options<'_>) -> Result<Inputs, CliError> {
         _ => return Ok(inputs),
     };
     let remove = matches!(opts.command, "rmi" | "rmo");
-    const LIMIT: usize = 64 * 1024 * 1024;
     for arg in &opts.args {
         if arg.starts_with("http://") || arg.starts_with("https://") {
             return Err(CliError::Failure(
@@ -92,11 +92,11 @@ pub(super) fn load(opts: &Options<'_>) -> Result<Inputs, CliError> {
             ));
         }
         let bytes = if arg == STDIN_SOURCE {
-            read_limited(io::stdin().lock(), LIMIT)
+            read_limited(io::stdin().lock(), CONFIG_LIMIT)
         } else {
-            match File::open(arg) {
-                Ok(file) => read_limited(file, LIMIT),
-                Err(_) if remove => {
+            match open_limited_file(arg, CONFIG_LIMIT) {
+                Ok((file, _)) => read_limited(file, CONFIG_LIMIT),
+                Err(e) if remove && e.kind() == io::ErrorKind::NotFound => {
                     inputs.tags.push(arg.clone());
                     continue;
                 }

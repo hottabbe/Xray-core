@@ -11,6 +11,7 @@ prost.workspace = true
 regex.workspace = true
 thiserror.workspace = true
 xrustcore-proto.workspace = true
+xrustcore-util.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

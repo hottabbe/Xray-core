@@ -33,7 +33,7 @@ use super::{
 };
 
 /// Connection-level configuration for a [`VisionStream`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct VisionStreamConfig {
     /// Flow setting. Must be [`Flow::Vision`] or [`Flow::VisionUdp443`].
     pub flow: Flow,
@@ -43,6 +43,17 @@ pub struct VisionStreamConfig {
     pub uuid: [u8; 16],
     /// True for the VLESS client endpoint, false for the server endpoint.
     pub is_client: bool,
+}
+
+impl std::fmt::Debug for VisionStreamConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VisionStreamConfig")
+            .field("flow", &self.flow)
+            .field("testseed", &self.testseed)
+            .field("uuid", &"<redacted>")
+            .field("is_client", &self.is_client)
+            .finish()
+    }
 }
 
 impl VisionStreamConfig {

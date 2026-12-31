@@ -18,7 +18,7 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
-use xrustcore_dns::wire::{Message, RCode, RecordData, RecordType};
+use xrustcore_dns::wire::{Message, RCode, RecordData, RecordType, matching_header};
 use xrustcore_mux::CancellationToken;
 use xrustcore_transport::{
     AsyncStream, BoxStream, DialContext, StreamAddr,
@@ -33,6 +33,12 @@ use crate::{ProxyError, udp::UdpSession};
 const DNS_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 const DNS_ROUNDS: usize = 2;
 const MAX_TASKS_SHUTDOWN: Duration = Duration::from_secs(2);
+
+fn dns_query(host: &str, qtype: RecordType) -> Result<Message, MasqueError> {
+    let mut query = Message::query(host, qtype)?;
+    query.header.id = xrustcore_util::random_nonzero_u16()?;
+    Ok(query)
+}
 
 /// One established CONNECT-IP tunnel with its userspace stack.
 ///
@@ -277,8 +283,7 @@ impl MasqueClientTunnel {
         host: &str,
         qtype: RecordType,
     ) -> Result<Vec<IpAddr>, MasqueError> {
-        let mut query = Message::query(host, qtype)?;
-        query.header.id = fastrand::u16(1..=u16::MAX);
+        let query = dns_query(host, qtype)?;
         let bytes = query.to_bytes()?;
         let servers = self.remote_dns.clone();
         if servers.is_empty() {
@@ -348,28 +353,15 @@ impl MasqueClientTunnel {
         socket.send(query_bytes).await?;
         loop {
             let raw = socket.recv().await?;
-            if raw.len() < 4 {
+            let Ok(Some(header)) = matching_header(&raw, query) else {
                 continue;
-            }
-            if raw[2] & 0x02 != 0 {
+            };
+            if header.is_truncated() {
                 return Ok(None);
             }
             let Ok(message) = Message::parse(&raw) else {
                 continue;
             };
-            let asked = query.questions.first().map(|question| question.qtype);
-            if !message.header.is_response()
-                || message.header.id != query.header.id
-                || !message
-                    .questions
-                    .iter()
-                    .any(|question| Some(question.qtype) == asked)
-            {
-                continue;
-            }
-            if message.header.is_truncated() {
-                return Ok(None);
-            }
             return Ok(Some(message));
         }
     }
@@ -391,11 +383,10 @@ impl MasqueClientTunnel {
         let response_len = usize::from(u16::from_be_bytes(len_buf));
         let mut response = vec![0u8; response_len];
         stream.read_exact(&mut response).await?;
-        let message = Message::parse(&response)?;
-        if !message.header.is_response() || message.header.id != query.header.id {
+        if matching_header(&response, query)?.is_none() {
             return Err(MasqueError::Protocol("invalid DNS response".into()));
         }
-        Ok(message)
+        Ok(Message::parse(&response)?)
     }
 
     /// Close the tunnel, its stack and all background tasks. Concurrent
@@ -507,5 +498,34 @@ impl UdpSession for MasqueUdpSession {
         let size = data.len().min(buffer.len());
         buffer[..size].copy_from_slice(&data[..size]);
         Ok((size, self.target))
+    }
+}
+
+#[cfg(test)]
+mod dns_tests {
+    use super::*;
+    use xrustcore_dns::wire::Header;
+
+    #[test]
+    fn dns_transaction_id_is_nonzero_in_network_order_and_matches_truncated_replies() {
+        let query = dns_query("destination.test", RecordType::AAAA).unwrap();
+        assert_ne!(query.header.id, 0);
+        assert_eq!(
+            &query.to_bytes().unwrap()[..2],
+            &query.header.id.to_be_bytes()
+        );
+
+        let mut response = query.clone();
+        response.header.flags |= Header::RESPONSE | Header::TRUNCATED;
+        let matching = response.to_bytes().unwrap();
+        response.header.id ^= 1;
+        let mismatched = response.to_bytes().unwrap();
+        assert!(
+            matching_header(&matching, &query)
+                .unwrap()
+                .unwrap()
+                .is_truncated()
+        );
+        assert!(matching_header(&mismatched, &query).unwrap().is_none());
     }
 }

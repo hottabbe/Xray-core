@@ -1,12 +1,26 @@
 use super::HttpError;
 
 /// One HTTP header field preserving its original name casing and order.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Header {
     /// Field name as received or constructed.
     pub name: String,
     /// Field value with surrounding optional whitespace removed on decode.
     pub value: String,
+}
+
+impl std::fmt::Debug for Header {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let value = if xrustcore_util::is_sensitive_header(&self.name) {
+            "<redacted>"
+        } else {
+            &self.value
+        };
+        f.debug_struct("Header")
+            .field("name", &self.name)
+            .field("value", &value)
+            .finish()
+    }
 }
 
 /// Ordered HTTP header list with case-insensitive name lookup.

@@ -2,6 +2,14 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::{env, fs, io};
 
+include!("src/redacted_messages.rs");
+
+macro_rules! debug_paths {
+    ($($name:literal => $path:path { $($fields:tt)* })*) => {
+        &[$($name),*]
+    };
+}
+
 fn collect_protos(dir: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -37,6 +45,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     prost_build::Config::new()
         .include_file("xray.rs")
         .enable_type_names()
+        .skip_debug(redacted_messages!(debug_paths))
         .compile_fds(compiler.include_source_info(true).file_descriptor_set())?;
     Ok(())
 }

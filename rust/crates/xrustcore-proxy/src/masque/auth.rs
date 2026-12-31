@@ -10,11 +10,21 @@ use xrustcore_transport::masque::{MasqueReject, MasqueRequest, MasqueRequestFilt
 use super::MasqueError;
 
 /// One authenticated MASQUE server user.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct MasqueUser {
     pub email: String,
     pub password: String,
     pub level: u32,
+}
+
+impl std::fmt::Debug for MasqueUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MasqueUser")
+            .field("email", &self.email)
+            .field("password", &"<redacted>")
+            .field("level", &self.level)
+            .finish()
+    }
 }
 
 impl MasqueUser {

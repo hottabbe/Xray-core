@@ -3,8 +3,7 @@
 
 use std::{
     ffi::{OsStr, OsString},
-    fs::{self, File},
-    io,
+    fs, io,
 };
 
 use serde_json::Value;
@@ -130,11 +129,13 @@ fn protobuf(args: &[OsString], output: &str, debug: bool, types: bool) -> CliRes
 }
 
 fn json(source: &OsStr, types: bool) -> CliResult {
+    use xrustcore_util::input::read_limited_file;
+
     const LIMIT: usize = 64 * 1024 * 1024;
     let bytes = if source == STDIN_SOURCE {
         read_limited(io::stdin().lock(), LIMIT)
     } else {
-        File::open(source).and_then(|file| read_limited(file, LIMIT))
+        read_limited_file(source, LIMIT)
     }
     .map_err(|e| {
         let reason = read_error(&source.to_string_lossy(), &e);

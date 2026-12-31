@@ -1,4 +1,4 @@
-use std::{fs, io::Read, sync::Arc};
+use std::sync::Arc;
 
 use rustls::{
     RootCertStore,
@@ -9,6 +9,7 @@ use rustls::{
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 use xrustcore_proto::xray::transport::internet::tls::{Certificate, certificate::Usage};
+use xrustcore_util::input::{TLS_MATERIAL_LIMIT, read_limited_file};
 
 use crate::TransportError;
 
@@ -19,19 +20,10 @@ pub(super) fn invalid(error: impl std::fmt::Display) -> TransportError {
 // The schema builder normally supplies bytes even for relative file names.
 // Only path-only protobufs need to read from the filesystem here.
 fn material(mut bytes: Vec<u8>, path: &str) -> Result<Vec<u8>, TransportError> {
-    const LIMIT: usize = 4 * 1024 * 1024;
     if bytes.is_empty() && !path.is_empty() {
-        let metadata = fs::metadata(path).map_err(invalid)?;
-        if !metadata.is_file() || metadata.len() > LIMIT as u64 {
-            return Err(invalid("expected a regular file of at most 4 MiB"));
-        }
-        fs::File::open(path)
-            .map_err(invalid)?
-            .take(LIMIT as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(invalid)?;
+        bytes = read_limited_file(path, TLS_MATERIAL_LIMIT).map_err(invalid)?;
     }
-    if bytes.is_empty() || bytes.len() > LIMIT {
+    if bytes.is_empty() || bytes.len() > TLS_MATERIAL_LIMIT {
         return Err(invalid("missing, empty or oversized certificate/key"));
     }
     Ok(bytes)

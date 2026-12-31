@@ -13,7 +13,7 @@ fn uuid(s: Settings) -> Result<String> {
     let id = s.text("id")?;
     Uuid::parse_xray(id)
         .map(|id| id.to_string())
-        .map_err(|_| ConfigError::Schema(format!("common/uuid: invalid UUID: {id}")))
+        .map_err(|_| invalid("common/uuid: invalid UUID: <redacted>"))
 }
 
 fn multiplex(s: Settings) -> Result<Option<vless::Multiplex>> {
@@ -94,7 +94,7 @@ fn encryption(s: Settings, outbound: bool) -> Result<Encryption> {
     let parts: Vec<_> = raw.split('.').collect();
     let ["mlkem768x25519plus", mode, time, _, ..] = parts.as_slice() else {
         return Err(invalid(format!(
-            "VLESS {scope}: unsupported \"{key}\": {raw}"
+            "VLESS {scope}: unsupported \"{key}\": <redacted>"
         )));
     };
     let rest = &parts[3..];
@@ -104,7 +104,7 @@ fn encryption(s: Settings, outbound: bool) -> Result<Encryption> {
         "random" => 2,
         _ => {
             return Err(invalid(format!(
-                "VLESS {scope}: unsupported \"{key}\" mode: {mode}"
+                "VLESS {scope}: unsupported \"{key}\" mode"
             )));
         }
     };
@@ -113,9 +113,7 @@ fn encryption(s: Settings, outbound: bool) -> Result<Encryption> {
             "1rtt" => 0,
             "0rtt" => 1,
             _ => {
-                return Err(invalid(format!(
-                    "VLESS {scope}: unsupported \"{key}\" rtt: {time}"
-                )));
+                return Err(invalid(format!("VLESS {scope}: unsupported \"{key}\" rtt")));
             }
         };
     } else {

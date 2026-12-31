@@ -239,11 +239,13 @@ impl GeoData {
 }
 
 fn read(dataset: &'static str, path: &Path) -> Result<Vec<u8>, GeoDataError> {
-    std::fs::read(path).map_err(|source| GeoDataError::Read {
-        dataset,
-        path: path.to_owned(),
-        source,
-    })
+    xrustcore_util::input::read_limited_file(path, xrustcore_util::input::GEODATA_LIMIT).map_err(
+        |source| GeoDataError::Read {
+            dataset,
+            path: path.to_owned(),
+            source,
+        },
+    )
 }
 
 fn decode<T: Message + Default>(dataset: &'static str, bytes: &[u8]) -> Result<T, GeoDataError> {

@@ -6,6 +6,22 @@ use xrustcore_geodata::{
     GeoSiteDb, GeoSiteList, GeoSiteMatcher, MatcherError, domain::Type,
 };
 
+#[test]
+fn oversized_assets_are_rejected_before_protobuf_decoding() {
+    use xrustcore_util::input::GEODATA_LIMIT;
+
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), ip_asset().encode_to_vec()).unwrap();
+    assert!(GeoIpDb::from_file(file.path()).is_ok());
+    file.as_file().set_len(GEODATA_LIMIT as u64 + 1).unwrap();
+    let error = GeoIpDb::from_file(file.path()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("input exceeds {GEODATA_LIMIT} bytes"))
+    );
+}
+
 fn ip(address: &str) -> IpAddr {
     address.parse().unwrap()
 }

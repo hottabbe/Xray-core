@@ -51,13 +51,25 @@ pub struct Config {
 }
 
 /// One `routes` entry.
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub struct RouteConfig {
     pub sni: String,
     pub target: String,
     pub local: String,
     pub key: String,
     pub direct: String,
+}
+
+impl fmt::Debug for RouteConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RouteConfig")
+            .field("sni", &self.sni)
+            .field("target", &self.target)
+            .field("local", &self.local)
+            .field("key", &"<redacted>")
+            .field("direct", &self.direct)
+            .finish()
+    }
 }
 
 fn field<T: DeserializeOwned, E: de::Error>(name: &str, value: serde_json::Value) -> Result<T, E> {
@@ -281,7 +293,7 @@ pub fn normalize_sni(sni: &str) -> String {
 
 /// Load and validate a JSON config. Error text mirrors Go where practical.
 pub fn load_config(path: impl AsRef<Path>) -> Result<RuntimeConfig, ConfigError> {
-    let data = std::fs::read(path)?;
+    let data = xrustcore_util::input::read_limited_file(path, xrustcore_util::input::CONFIG_LIMIT)?;
     let mut de = serde_json::Deserializer::from_slice(&data);
     let c = Config::deserialize(&mut de)?;
     build_runtime_config(c)
@@ -657,6 +669,37 @@ mod tests {
             }],
             ..Config::default()
         }
+    }
+
+    #[test]
+    fn route_key_is_redacted_only_in_diagnostics() {
+        let config = base_config();
+        for output in [format!("{config:?}"), format!("{:?}", config.routes[0])] {
+            assert!(!output.contains(KEY));
+            assert!(output.contains("<redacted>"));
+            assert!(output.contains("site.test"));
+        }
+        let json = serde_json::to_string(&config).unwrap();
+        let decoded: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.routes[0].key, KEY);
+    }
+
+    #[test]
+    fn file_loader_rejects_an_oversized_config_before_parsing() {
+        use xrustcore_util::input::CONFIG_LIMIT;
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), serde_json::to_vec(&base_config()).unwrap()).unwrap();
+        load_config(file.path()).unwrap();
+        file.as_file().set_len(CONFIG_LIMIT as u64 + 1).unwrap();
+        let Err(error) = load_config(file.path()) else {
+            panic!("accepted oversized config");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("input exceeds {CONFIG_LIMIT} bytes"))
+        );
     }
 
     #[test]

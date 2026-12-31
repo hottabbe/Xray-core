@@ -78,6 +78,7 @@ impl<'a> UdpMessage<'a> {
 
     /// Fragment a whole message. The limit includes the repeated header.
     /// Assign a nonzero packet ID only if fragmentation is needed.
+    /// Returns `InvalidFragment` if the OS cannot supply the packet ID.
     pub fn fragments(
         mut self,
         max_payload: usize,
@@ -95,7 +96,8 @@ impl<'a> UdpMessage<'a> {
         self.frag_count = u8::try_from(self.data.len().div_ceil(chunk))
             .map_err(|_| HysteriaError::DatagramTooLarge)?;
         if self.frag_count > 1 && self.packet_id == 0 {
-            self.packet_id = fastrand::u16(1..=u16::MAX);
+            self.packet_id =
+                xrustcore_util::random_nonzero_u16().map_err(|_| HysteriaError::InvalidFragment)?;
         }
         Ok(self
             .data

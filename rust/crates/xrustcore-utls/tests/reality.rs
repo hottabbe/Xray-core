@@ -111,6 +111,17 @@ fn version_and_time_boundaries() {
 }
 
 #[test]
+fn zero_time_diff_matches_go_and_still_requires_the_short_id() {
+    let (_, mut server) = configs();
+    let hello = go_sealed();
+    let stale = NOW + Duration::from_secs(86_400);
+    assert_eq!(server.max_time_diff, 0);
+    assert!(server.open(&hello, stale).is_ok());
+    server.short_ids = vec![[0; 8]];
+    assert_eq!(server.open(&hello, stale).err(), Some(Error::ShortId));
+}
+
+#[test]
 fn rejects_unknown_names_ids_keys_and_tampering() {
     let (client, mut server) = configs();
     let h = go_sealed();

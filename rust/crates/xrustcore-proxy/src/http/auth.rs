@@ -3,12 +3,21 @@ use xrustcore_util::base64::STANDARD;
 use super::HttpError;
 
 /// HTTP Basic proxy credentials.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct BasicAuth {
     /// Username before the first colon.
     pub username: String,
     /// Password after the first colon (may itself contain colons).
     pub password: String,
+}
+
+impl std::fmt::Debug for BasicAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BasicAuth")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
+    }
 }
 
 impl BasicAuth {

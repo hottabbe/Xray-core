@@ -6,8 +6,14 @@ use std::str::FromStr;
 /// This is a small, local representation until `xrustcore-util` owns the shared
 /// UUID helpers. It accepts canonical (`8-4-4-4-12`) and compact (32 hex digits)
 /// text forms, the two forms used by Xray configuration UUIDs.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub struct Uuid([u8; 16]);
+
+impl fmt::Debug for Uuid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Uuid(<redacted>)")
+    }
+}
 
 /// Errors returned when parsing a UUID string.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]

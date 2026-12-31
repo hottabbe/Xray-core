@@ -216,7 +216,8 @@ impl Certificate {
         let read = |file: &str, lines: &Option<Vec<String>>| {
             if !file.is_empty() {
                 let path = platform.cert_path(&executable_dir(), Path::new(file));
-                return std::fs::read(&path).map_err(|error| {
+                use xrustcore_util::input::{TLS_MATERIAL_LIMIT, read_limited_file};
+                return read_limited_file(&path, TLS_MATERIAL_LIMIT).map_err(|error| {
                     let reason = match error.kind() {
                         ErrorKind::NotFound => "no such file or directory".into(),
                         ErrorKind::PermissionDenied => "permission denied".into(),

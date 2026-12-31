@@ -45,12 +45,18 @@ const NONCE_LEN: usize = 12;
 /// SHAKE128 masking/padding. `auth_len_key`/`auth_len_iv` are always the
 /// request body key/IV, matching Go's `AuthenticatedLength` implementation on
 /// both request and response bodies.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct VmessBodyKeys {
     payload_key: [u8; 16],
     payload_iv: [u8; 16],
     auth_len_key: [u8; 16],
     auth_len_iv: [u8; 16],
+}
+
+impl std::fmt::Debug for VmessBodyKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VmessBodyKeys(<redacted>)")
+    }
 }
 
 impl VmessBodyKeys {

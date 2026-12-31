@@ -181,13 +181,15 @@ enum State {
 impl State {
     fn client(ips: Vec<IpAddr>, dgram: bool, peer: SocketAddr) -> io::Result<Self> {
         let mut client = [0; 8];
+        let mut echo_id = [0; 2];
         fill_random(&mut client)?;
+        fill_random(&mut echo_id)?;
         Ok(Self::Client {
             ips,
             peer,
             client,
             echo: Echo {
-                id: fastrand::u16(..),
+                id: u16::from_ne_bytes(echo_id),
                 sequence: 1,
             },
             dgram,
