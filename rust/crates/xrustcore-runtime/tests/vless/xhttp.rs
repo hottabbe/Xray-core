@@ -355,7 +355,12 @@ fn xhttp_validates_json_and_typed_settings_before_start() {
         ),
         (
             "/xhttpSettings/h2Params",
-            json!({"MaxReadFrameSize": 128}),
+            json!({"MaxReadFrameSize": "128"}),
+            "XHTTP h2Params",
+        ),
+        (
+            "/xhttpSettings/h2Params",
+            json!(["not", "an", "object"]),
             "XHTTP h2Params",
         ),
         (
@@ -379,6 +384,24 @@ fn xhttp_validates_json_and_typed_settings_before_start() {
         .unwrap()
         .to_string();
         assert!(error.contains(expected), "{pointer}: {error}");
+    }
+
+    // Go's HTTP2Config normalization substitutes defaults for out-of-range
+    // integer fields such as MaxReadFrameSize instead of rejecting them.
+    for h2_params in [
+        json!({"MaxReadFrameSize": 128}),
+        json!({"MaxReadFrameSize": -1}),
+        json!({"MaxConcurrentStreams": 0, "MaxReceiveBufferPerConnection": -1}),
+    ] {
+        let mut candidate = incoming.clone();
+        candidate["streamSettings"]["xhttpSettings"]["h2Params"] = h2_params.clone();
+        assert!(
+            Runtime::from_config_value(&ConfigValue::Json(json!({
+                "inbounds": [candidate], "outbounds": [{"protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}]
+            })))
+            .is_ok(),
+            "out-of-range h2Params should normalize to defaults: {h2_params}"
+        );
     }
 
     let mut tunnel = outbound("127.0.0.1:12345".parse().unwrap());

@@ -711,7 +711,10 @@ async fn vmess_outbound_udp_paths_and_443_policy() {
         let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let echo_addr = origin.local_addr().unwrap();
         let mut config = server(json!({}));
-        config["outbounds"][0]["settings"] = json!({"redirect":echo_addr.to_string()});
+        config["outbounds"][0]["settings"] = json!({
+            "redirect": echo_addr.to_string(),
+            "firewall": [{"action": "allow"}]
+        });
         let remote = runtime(config);
         remote.start().await.unwrap();
         let remote_addr = remote.local_addrs()[0].addr;

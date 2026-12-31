@@ -265,6 +265,10 @@ mod tests {
             Params::parse(br#"{"writeByteTimeout":-0,"maxEncoderHeaderTableSize":-0}"#).unwrap(),
             Params::default()
         );
+        assert_eq!(
+            Params::parse(br#"{"MaxReadFrameSize":128}"#).unwrap().frame,
+            None
+        );
     }
 
     #[test]
