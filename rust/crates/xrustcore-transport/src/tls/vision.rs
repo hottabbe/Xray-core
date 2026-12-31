@@ -180,6 +180,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Secured<S> {
 }
 
 impl AsyncStream for Secured<BoxStream> {
+    fn tcp_socket(&self) -> Option<&tokio::net::TcpStream> {
+        self.0.get_ref().0.io.get_ref().tcp_socket()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn splice_socket(&self, direction: crate::SpliceDirection) -> Option<&tokio::net::TcpStream> {
+        let gate = self.0.get_ref().0;
+        if direction == crate::SpliceDirection::Write && gate.raw_write {
+            return gate.io.get_ref().splice_socket(direction);
+        }
+        None
+    }
+
     fn peer_addr(&self) -> io::Result<Option<StreamAddr>> {
         self.0.get_ref().0.io.get_ref().peer_addr()
     }

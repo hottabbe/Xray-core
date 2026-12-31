@@ -76,6 +76,10 @@ pub trait Connector: Send + Sync {
         false
     }
 
+    /// Called once when the Vision downlink starts copying through the kernel.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn vision_splice_started(&self) {}
+
     /// Dial with access to the decoded TCP uplink. Append any bytes read
     /// to `prefix`, after the handler's read-ahead. A connector may send
     /// the prefix itself and remove sent bytes; the caller replays what remains.

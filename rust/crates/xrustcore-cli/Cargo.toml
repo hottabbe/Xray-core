@@ -25,8 +25,10 @@ x509-parser.workspace = true
 xrustcore-api.workspace = true
 xrustcore-config.workspace = true
 xrustcore-core.workspace = true
+xrustcore-net.workspace = true
 xrustcore-proto.workspace = true
 xrustcore-runtime.workspace = true
+xrustcore-transport.workspace = true
 xrustcore-util.workspace = true
 zeroize.workspace = true
 

@@ -2,6 +2,7 @@
 
 mod convert;
 mod keys;
+mod probe;
 mod tls;
 
 use std::{
@@ -81,6 +82,7 @@ fn local_help_topics_and_usage_statuses() {
         ("tls", "cert"),
         ("tls", "hash"),
         ("api", "stats"),
+        ("probe", "route12"),
     ] {
         assert!(root.contains(group));
         assert!(cli.ok(&["help", group]).contains(sub));

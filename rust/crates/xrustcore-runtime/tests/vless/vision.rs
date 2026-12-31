@@ -228,8 +228,7 @@ async fn hray_flow_counts_vision_direct_and_large_tails_without_padding() {
         let tx = client_hello.len() + record.len() + up.len();
         assert!(
             log.lines()
-                .any(|line| line.contains("hray.flow")
-                    && line.ends_with(&format!("rx={rx} tx={tx}"))),
+                .any(|line| line.contains("hray.flow") && super::hray::flow_counts(line, rx, tx)),
             "{log}"
         );
     })

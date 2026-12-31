@@ -21,6 +21,7 @@ enum Outer {
     Ech,
     Reality,
     Encryption(&'static str),
+    Resumed,
     Nested,
 }
 
@@ -47,14 +48,16 @@ type Wire = (Vec<u8>, Vec<u8>);
 async fn tap(dest: SocketAddr) -> (SocketAddr, JoinHandle<Wire>) {
     let incoming = listener().await;
     let addr = incoming.local_addr().unwrap();
-    let task = tokio::spawn(async move {
-        let (a, _) = incoming.accept().await.unwrap();
-        let b = TcpStream::connect(dest).await.unwrap();
-        let (ar, aw) = a.into_split();
-        let (br, bw) = b.into_split();
-        tokio::join!(capture(ar, bw), capture(br, aw))
-    });
+    let task = tokio::spawn(async move { capture_connection(&incoming, dest).await });
     (addr, task)
+}
+
+async fn capture_connection(incoming: &TcpListener, dest: SocketAddr) -> Wire {
+    let (a, _) = incoming.accept().await.unwrap();
+    let b = TcpStream::connect(dest).await.unwrap();
+    let (ar, aw) = a.into_split();
+    let (br, bw) = b.into_split();
+    tokio::join!(capture(ar, bw), capture(br, aw))
 }
 
 /// Real rustls endpoints with a wire tap just before the target.
@@ -182,13 +185,16 @@ fn enable_ech(server: &mut Value, client: &mut Value) {
 }
 
 async fn scenario(peer: Peer, layer: Outer, version: &str) {
+    let logs = tempfile::tempdir().unwrap();
+    let inbound_log = logs.path().join("inbound.log");
+    let outbound_log = logs.path().join("outbound.log");
     let key = identity();
     let reserved = listener().await;
     let addr = reserved.local_addr().unwrap();
     let target = listener().await.local_addr().unwrap();
     let (mut server, mut client) = match layer {
         Outer::Reality => reality::pair("raw", target, true),
-        Outer::Encryption(_) => (json!({}), json!({})),
+        Outer::Encryption(_) | Outer::Resumed => (json!({}), json!({})),
         _ => (server_tls(&key, "1.3"), client_tls(&key, "1.3", "http/1.1")),
     };
     if layer == Outer::Ech {
@@ -203,17 +209,34 @@ async fn scenario(peer: Peer, layer: Outer, version: &str) {
     incoming["listen"] = json!("127.0.0.1");
     let mut outgoing = vision_outbound(addr, client, UDP443_FLOW);
     let mode = match layer {
-        Outer::Nested => Some("native"),
+        Outer::Nested | Outer::Resumed => Some("native"),
         Outer::Encryption(mode) => Some(mode),
         _ => None,
     };
     if let Some(mode) = mode {
         incoming["settings"]["decryption"] =
             json!(encryption::settings(mode, "600s", encryption::PRIVATE_KEY));
-        outgoing["settings"]["encryption"] =
-            json!(encryption::settings(mode, "1rtt", encryption::PUBLIC_KEY));
+        outgoing["settings"]["encryption"] = json!(encryption::settings(
+            mode,
+            if layer == Outer::Resumed {
+                "0rtt"
+            } else {
+                "1rtt"
+            },
+            encryption::PUBLIC_KEY
+        ));
+    }
+    if layer == Outer::Resumed {
+        // Go permits pre-dial for Encryption: only the transport is pooled;
+        // the Encryption handshake (and resume ticket) belongs to checkout.
+        outgoing["settings"]["testpre"] = json!(1);
     }
     let mut cfg = server_config(incoming);
+    cfg["log"] = json!({"error": inbound_log, "loglevel": "debug"});
+    cfg["stats"] = json!({});
+    cfg["policy"]["system"]["statsOutboundDownlink"] = json!(true);
+    cfg["policy"]["system"]["statsInboundDownlink"] = json!(true);
+    cfg["outbounds"][0]["tag"] = json!("direct");
     drop(reserved);
     let mut go = None;
     let mut remote = None;
@@ -234,23 +257,49 @@ async fn scenario(peer: Peer, layer: Outer, version: &str) {
         remote = Some(runtime);
         addr
     };
-    let (observed, tunnel) = tap(addr).await;
+    let tap = listener().await;
+    let observed = tap.local_addr().unwrap();
+    let connections = if layer == Outer::Resumed { 2 } else { 1 };
+    let tunnel = tokio::spawn(async move {
+        let mut wires = Vec::new();
+        for _ in 0..connections {
+            wires.push(capture_connection(&tap, addr).await);
+        }
+        // Keep the address open until shutdown: a testpre refill may dial
+        // once more after the last captured connection.
+        (wires, tap)
+    });
     outgoing["settings"]["port"] = json!(observed.port());
     let mut local = None;
     let socks = if peer == Peer::GoClient {
         let addr = listener().await.local_addr().unwrap();
         let cfg = json!({
+            "log": {"error": outbound_log, "loglevel": "debug"},
             "inbounds":[{"protocol":"socks", "listen":"127.0.0.1", "port":addr.port()}],
             "outbounds":[outgoing]
         });
         go = Some(go_xray(cfg, addr).await);
         addr
     } else {
-        let (runtime, addr) = start_socks(outgoing).await;
+        let (runtime, addr) = start(json!({
+            "log": {"error": outbound_log, "loglevel": "debug"},
+            "inbounds": [inbound("socks", "socks")],
+            "outbounds": [outgoing],
+        }))
+        .await;
         local = Some(runtime);
         addr
     };
-    let (up, down) = https(socks, version, LARGE, true).await;
+    let mut inner = Vec::new();
+    for _ in 0..connections {
+        inner.push(https(socks, version, LARGE, true).await);
+    }
+    if let Some(runtime) = &remote {
+        let down = inner.iter().map(|(_, down)| down.len() as i64).sum::<i64>();
+        let stats = runtime.stats().unwrap().snapshot();
+        assert_eq!(stats["outbound>>>direct>>>traffic>>>downlink"], down);
+        assert!(stats["inbound>>>vision>>>traffic>>>downlink"] >= down);
+    }
     if let Some(local) = local {
         local.shutdown().await.unwrap();
     }
@@ -258,11 +307,60 @@ async fn scenario(peer: Peer, layer: Outer, version: &str) {
         remote.shutdown().await.unwrap();
     }
     if let Some(mut go) = go {
+        if cfg!(target_os = "linux")
+            && peer == Peer::GoClient
+            && matches!(layer, Outer::Tls | Outer::Reality)
+        {
+            // Go's file logger drains its queue asynchronously.
+            timeout(Duration::from_secs(2), async {
+                loop {
+                    if std::fs::read_to_string(&outbound_log)
+                        .is_ok_and(|log| log.contains("hray.flow"))
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
         go.kill().await.unwrap();
     }
-    let (tx, rx) = tunnel.await.unwrap();
-    check_tail(&up, &tx, layer, version);
-    check_tail(&down, &rx, layer, version);
+    let (outer, _tap) = tunnel.await.unwrap();
+    for (index, ((up, down), (tx, rx))) in inner.into_iter().zip(outer).enumerate() {
+        check_tail(&up, &tx, layer, version);
+        check_tail(&down, &rx, layer, version);
+        if layer == Outer::Resumed {
+            // With a single X25519 relay, the 0-RTT flight is 16-byte IV,
+            // 32-byte relay, 18-byte sealed length and 32-byte sealed ticket.
+            // It is immediately followed by the native VLESS Encryption
+            // record header (the full 1-RTT exchange is much longer).
+            if index == 1 {
+                assert_eq!(&tx[98..101], [23, 3, 3], "{peer:?}");
+            }
+        }
+    }
+    if matches!(layer, Outer::Tls | Outer::Reality) {
+        let logs = std::fs::read_to_string(outbound_log).unwrap();
+        let flow = logs
+            .lines()
+            .find(|line| line.contains("hray.flow") && line.contains("mss="));
+        if cfg!(target_os = "linux") && peer == Peer::GoClient {
+            super::super::hray::assert_tcp_info(flow.expect(&logs));
+        } else if peer != Peer::GoClient {
+            let flow = flow.or_else(|| logs.lines().find(|line| line.contains("hray.flow")));
+            super::super::hray::assert_tcp_info(flow.expect(&logs));
+        }
+    }
+    if cfg!(any(target_os = "linux", target_os = "android")) && peer != Peer::GoServer {
+        let log = std::fs::read_to_string(inbound_log).unwrap();
+        assert_eq!(
+            log.contains("CopyRawConn splice"),
+            version == "1.3" && matches!(layer, Outer::Tls | Outer::Reality | Outer::Ech),
+            "{peer:?} {layer:?}: {log}",
+        );
+    }
 }
 
 async fn matrix(peer: Peer) {
@@ -367,4 +465,21 @@ async fn vision_direct_rust_client_go_server() {
 #[ignore = "requires XRUSTCORE_GO_XRAY=/path/to/xray"]
 async fn vision_direct_go_client_rust_server() {
     matrix(Peer::GoClient).await;
+}
+
+#[tokio::test]
+async fn vision_direct_resumes_vless_encryption() {
+    timeout(WAIT, scenario(Peer::Rust, Outer::Resumed, "1.3"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires XRUSTCORE_GO_XRAY=/path/to/xray"]
+async fn vision_direct_vless_0rtt_go_in_both_roles() {
+    for peer in [Peer::GoServer, Peer::GoClient] {
+        timeout(WAIT, scenario(peer, Outer::Resumed, "1.3"))
+            .await
+            .unwrap();
+    }
 }

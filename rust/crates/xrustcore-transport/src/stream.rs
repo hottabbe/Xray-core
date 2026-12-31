@@ -20,6 +20,11 @@ use crate::{
     tls::TlsInfo,
 };
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod splice;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use splice::{SpliceDirection, SplicePipe};
+
 /// Serve buffered input before reading the underlying stream. Writes go
 /// directly to the underlying stream.
 pub struct PrefixedStream<S> {
@@ -35,6 +40,10 @@ impl<S> PrefixedStream<S> {
             offset: 0,
             inner,
         }
+    }
+
+    pub fn get_mut(&mut self) -> &mut S {
+        &mut self.inner
     }
 }
 
@@ -197,6 +206,34 @@ pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {
     fn original_destination(&self) -> Option<Destination> {
         None
     }
+
+    /// Outer TCP socket for diagnostics. A secured stream can expose its
+    /// socket here without making it eligible for bypassing framing.
+    fn tcp_socket(&self) -> Option<&TcpStream> {
+        None
+    }
+
+    /// TCP socket eligible for splice in this direction. Layers must opt in
+    /// only once ordinary reads or writes are unframed and fully drained.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn splice_socket(&self, _direction: SpliceDirection) -> Option<&TcpStream> {
+        None
+    }
+
+    /// Transfer one chunk, keeping any wrapper's policy and counters active.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn poll_splice(
+        &mut self,
+        cx: &mut Context<'_>,
+        pipe: &SplicePipe,
+        direction: SpliceDirection,
+        limit: usize,
+    ) -> Poll<io::Result<usize>> {
+        match self.splice_socket(direction) {
+            Some(socket) => pipe.poll_transfer(cx, socket, direction, limit),
+            None => Poll::Ready(Err(io::ErrorKind::Unsupported.into())),
+        }
+    }
 }
 
 pub type BoxStream = Box<dyn AsyncStream>;
@@ -224,6 +261,26 @@ impl AsyncStream for BoxStream {
 
     fn original_destination(&self) -> Option<Destination> {
         (**self).original_destination()
+    }
+
+    fn tcp_socket(&self) -> Option<&TcpStream> {
+        (**self).tcp_socket()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn splice_socket(&self, direction: SpliceDirection) -> Option<&TcpStream> {
+        (**self).splice_socket(direction)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn poll_splice(
+        &mut self,
+        cx: &mut Context<'_>,
+        pipe: &SplicePipe,
+        direction: SpliceDirection,
+        limit: usize,
+    ) -> Poll<io::Result<usize>> {
+        (**self).poll_splice(cx, pipe, direction, limit)
     }
 }
 
@@ -258,6 +315,15 @@ impl AsyncStream for TcpStream {
 
     fn local_addr(&self) -> io::Result<Option<StreamAddr>> {
         self.local_addr().map(StreamAddr::Ip).map(Some)
+    }
+
+    fn tcp_socket(&self) -> Option<&TcpStream> {
+        Some(self)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn splice_socket(&self, _: SpliceDirection) -> Option<&TcpStream> {
+        Some(self)
     }
 }
 

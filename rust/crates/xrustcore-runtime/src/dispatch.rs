@@ -74,7 +74,7 @@ use crate::{
     dns::is_upstream_query,
     dns_outbound::DnsOutbound,
     fakedns::UnmappedFakeUdp,
-    hray::{FlowLog, WARM_TIMEOUT, WarmPool, retry_transport},
+    hray::{FlowLog, PreconnectPool, WARM_TIMEOUT, WarmPool, retry_transport},
     log::RuntimeLogger,
     mux_pool::Multiplex,
     reverse::{ReversePortal, ReverseWorker},
@@ -902,6 +902,7 @@ pub(crate) struct VlessOutbound {
     pub(crate) mux: Option<Multiplex<MuxBoxStream>>,
     pub(crate) reverse: Option<Box<ReverseWorker>>,
     pub(crate) warm: Option<WarmPool>,
+    pub(crate) preconnect: Option<PreconnectPool>,
 }
 
 impl VlessOutbound {
@@ -926,13 +927,80 @@ impl VlessOutbound {
     }
 
     async fn dial_transport(&self, connector: &RoutedConnector) -> Result<BoxStream, ProxyError> {
+        if let Some(pool) = &self.preconnect {
+            return pool
+                .take(
+                    &connector.cancel,
+                    connector.logger.clone(),
+                    self.background_dial(&connector.dispatcher, None),
+                )
+                .await;
+        }
         connector
             .dial_vless_transport(&self.stream, &self.server, self.strategy)
             .await
     }
 
+    fn background_dial(
+        &self,
+        dispatcher: &Arc<Dispatcher>,
+        budget: Option<Duration>,
+    ) -> impl Fn() -> futures_util::future::BoxFuture<'static, Result<BoxStream, ProxyError>>
+    + Send
+    + Sync
+    + 'static
+    + use<> {
+        let dispatcher = Arc::downgrade(dispatcher);
+        let server = self.server.clone();
+        let mut stream = self.stream.clone();
+        if let Some(TransportSettings::Typed(settings)) = &stream.transport_settings
+            && settings.r#type == websocket::Config::full_name()
+            && let Ok(mut settings) = settings.unpack::<websocket::Config>()
+            && settings.ed > 0
+        {
+            // Preconnect the transport instead of handing out a deferred WS dial.
+            settings.ed = 0;
+            Arc::make_mut(&mut stream).transport_settings =
+                Some(TransportSettings::Typed(TypedMessage::pack(&settings)));
+        }
+        let strategy = self.strategy;
+        move || {
+            let dispatcher = dispatcher.upgrade();
+            let mut ctx =
+                DialContext::new(server.clone(), stream.clone(), CancellationToken::new());
+            Box::pin(async move {
+                let dispatcher =
+                    dispatcher.ok_or_else(|| io::Error::from(io::ErrorKind::Interrupted))?;
+                ctx.timeout = budget.unwrap_or(dispatcher.dial_timeout);
+                ctx.resolved_addr = dispatcher
+                    .resolve_endpoint(&ctx.destination, strategy)
+                    .await?;
+                let cancel = ctx.cancel.clone().drop_guard();
+                let stream = dispatcher
+                    .transports
+                    .dial(ctx)
+                    .await
+                    .map_err(io::Error::other)?;
+                cancel.disarm();
+                Ok(stream)
+            })
+        }
+    }
+
     async fn dial(&self, connector: &RoutedConnector) -> Result<BoxStream, ProxyError> {
-        let stream = self.encrypt(self.dial_transport(connector).await?).await?.0;
+        self.dial_observed(connector, None).await
+    }
+
+    async fn dial_observed(
+        &self,
+        connector: &RoutedConnector,
+        flow: Option<&mut FlowLog>,
+    ) -> Result<BoxStream, ProxyError> {
+        let stream = self.dial_transport(connector).await?;
+        if let Some(flow) = flow {
+            flow.observe_transport(stream.as_ref());
+        }
+        let stream = self.encrypt(stream).await?.0;
         Ok(Box::new(PolicyTimeoutStream::new(stream, self.policy)))
     }
 
@@ -941,6 +1009,7 @@ impl VlessOutbound {
         connector: &RoutedConnector,
         target: Destination,
         payload: Option<&mut TcpPayload<'_>>,
+        flow: &mut FlowLog,
     ) -> Result<BoxStream, ProxyError> {
         let lazy = self.lazy_for(connector, &target);
         let mut payload = payload.filter(|_| lazy);
@@ -966,6 +1035,7 @@ impl VlessOutbound {
             Some(stream) => stream,
             None => self.dial_transport(connector).await?,
         };
+        flow.observe_transport(transport.as_ref());
         let (stream, resumed) = self.encrypt(transport).await?;
         let mut stream: BoxStream = Box::new(PolicyTimeoutStream::new(stream, self.policy));
         let has_payload = match &mut payload {
@@ -983,7 +1053,7 @@ impl VlessOutbound {
                         Some(EncryptionError::NewHandshake)
                     ) =>
                 {
-                    self.dial(connector).await?
+                    self.dial_observed(connector, Some(flow)).await?
                 }
                 result => return result,
             };
@@ -1075,49 +1145,31 @@ impl Outbound {
             return;
         };
         let Some(pool) = &vless.warm else { return };
-        let dispatcher = Arc::downgrade(dispatcher);
-        let server = vless.server.clone();
-        let mut stream = vless.stream.clone();
-        if let Some(TransportSettings::Typed(settings)) = &stream.transport_settings
-            && settings.r#type == websocket::Config::full_name()
-            && let Ok(mut settings) = settings.unpack::<websocket::Config>()
-            && settings.ed > 0
-        {
-            // WS early data defers the network dial until the first write.
-            // A warm connection performs the upgrade without VLESS data.
-            settings.ed = 0;
-            Arc::make_mut(&mut stream).transport_settings =
-                Some(TransportSettings::Typed(TypedMessage::pack(&settings)));
-        }
-        let strategy = vless.strategy;
-        pool.start(logger, move || {
-            let dispatcher = dispatcher.upgrade();
-            let mut ctx =
-                DialContext::new(server.clone(), stream.clone(), CancellationToken::new());
-            async move {
-                let dispatcher =
-                    dispatcher.ok_or_else(|| io::Error::from(io::ErrorKind::Interrupted))?;
-                ctx.timeout = WARM_TIMEOUT;
-                ctx.resolved_addr = dispatcher
-                    .resolve_endpoint(&ctx.destination, strategy)
-                    .await?;
-                let cancel = ctx.cancel.clone().drop_guard();
-                let stream = dispatcher
-                    .transports
-                    .dial(ctx)
-                    .await
-                    .map_err(io::Error::other)?;
-                // A taken connection outlives the pool.
-                cancel.disarm();
-                Ok(stream)
-            }
-        });
+        pool.start(
+            logger,
+            vless.background_dial(dispatcher, Some(WARM_TIMEOUT)),
+        );
     }
 
-    pub(crate) fn warm(&self) -> Option<&WarmPool> {
-        match &self.handler {
-            OutboundHandler::Vless(vless) => vless.warm.as_ref(),
-            _ => None,
+    pub(crate) fn close_preconnects(&self) {
+        if let OutboundHandler::Vless(vless) = &self.handler {
+            if let Some(pool) = &vless.warm {
+                pool.close();
+            }
+            if let Some(pool) = &vless.preconnect {
+                pool.close();
+            }
+        }
+    }
+
+    pub(crate) async fn stop_preconnects(&self) {
+        if let OutboundHandler::Vless(vless) = &self.handler {
+            if let Some(pool) = &vless.warm {
+                pool.shutdown().await;
+            }
+            if let Some(pool) = &vless.preconnect {
+                pool.shutdown().await;
+            }
         }
     }
 }
@@ -1308,9 +1360,7 @@ impl Dispatcher {
             match &outbound.handler {
                 OutboundHandler::Vless(vless) | OutboundHandler::VlessReverse(vless) => {
                     let _ = outbound.stop_reverse().await;
-                    if let Some(pool) = &vless.warm {
-                        pool.shutdown().await;
-                    }
+                    outbound.stop_preconnects().await;
                     if let Some(mux) = &vless.mux {
                         mux.shutdown().await;
                     }
@@ -1476,6 +1526,11 @@ impl RoutedConnector {
 
 #[async_trait]
 impl Connector for RoutedConnector {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn vision_splice_started(&self) {
+        let _ = self.logger.log(Level::Debug, "CopyRawConn splice");
+    }
+
     fn authenticated(&self, email: Option<&str>, level: u32, route: Option<u16>) {
         if email.is_none() && level == 0 && route.is_none() {
             return;
@@ -1784,7 +1839,8 @@ impl RoutedConnector {
             }
             OutboundHandler::Vless(vless) | OutboundHandler::VlessReverse(vless) => {
                 self.log(original, outbound, AccessStatus::Accepted, None);
-                let flow = FlowLog::new(self.logger.clone(), target.clone(), vless.server.clone());
+                let mut flow =
+                    FlowLog::new(self.logger.clone(), target.clone(), vless.server.clone());
                 let stream = if let Some(pool) = vless.mux.as_ref().and_then(|mux| mux.tcp.as_ref())
                 {
                     pool.open_tcp(target, &self.cancel, |options| async {
@@ -1797,7 +1853,7 @@ impl RoutedConnector {
                     })
                     .await?
                 } else {
-                    vless.connect_tcp(self, target, payload).await?
+                    vless.connect_tcp(self, target, payload, &mut flow).await?
                 };
                 return Ok(outbound.traffic.wrap_flow(stream, Some(flow)));
             }
@@ -2149,7 +2205,7 @@ impl RoutedConnector {
                     Ok(Some(session))
                 }
                 OutboundHandler::Vless(vless) | OutboundHandler::VlessReverse(vless) => {
-                    let flow =
+                    let mut flow =
                         FlowLog::new(self.logger.clone(), target.clone(), vless.server.clone());
                     let pool = match &vless.mux {
                         Some(mux) => mux.udp_pool(&target),
@@ -2195,7 +2251,7 @@ impl RoutedConnector {
                         TunnelUdp::mux(socket, target, traffic)
                     } else if vless.flow.is_vision() || !matches!(target.port.get(), 53 | 443) {
                         let stream = connect_vless_xudp(
-                            vless.dial(self).await?,
+                            vless.dial_observed(self, Some(&mut flow)).await?,
                             &vless.client,
                             target.clone(),
                             global_id,
@@ -2203,7 +2259,7 @@ impl RoutedConnector {
                         TunnelUdp::vless_xudp(stream, target, traffic)
                     } else {
                         let stream = connect_vless_udp_optimistic(
-                            vless.dial(self).await?,
+                            vless.dial_observed(self, Some(&mut flow)).await?,
                             &vless.client,
                             target.clone(),
                         )

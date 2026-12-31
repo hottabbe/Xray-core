@@ -1452,6 +1452,9 @@ fn parse_vless_outbound(
     let mut strategy = DomainStrategy::try_from(socket_strategy.unwrap_or_default())?;
     let xdrive = stream.protocol_name == "xdrive";
     if xdrive {
+        if account.testpre != 0 {
+            return Err("the xdrive transport doesn't support VLESS \"testpre\"".into());
+        }
         if matches!(account.encryption.as_str(), "" | "none") {
             return Err("the xdrive transport needs VLESS encryption".into());
         }
@@ -1537,6 +1540,16 @@ fn parse_vless_outbound(
             }))
         })
         .transpose()?;
+    let preconnect = if reverse.is_none() && account.testpre != 0 {
+        if account.testpre > crate::hray::MAX_TESTPRE {
+            return Err(
+                format!("VLESS testpre must be at most {}", crate::hray::MAX_TESTPRE).into(),
+            );
+        }
+        Some(crate::hray::PreconnectPool::new(account.testpre))
+    } else {
+        None
+    };
     let warm = warm.then_some(env)
         .filter(|_| reverse.is_none() && encryption.is_none() && account.testpre == 0)
         // A preconnected carrier cannot carry the future inbound's PROXY
@@ -1562,6 +1575,7 @@ fn parse_vless_outbound(
         mux,
         reverse,
         warm,
+        preconnect,
     });
     Ok(if outbound.reverse.is_some() {
         OutboundHandler::VlessReverse(outbound)
@@ -1631,9 +1645,6 @@ fn parse_vless_user(user: User, account: &vless::Account, flow: Flow) -> Setting
         parsed = parsed
             .with_flow(flow.as_str())
             .with_testseed(account.testseed.clone());
-    }
-    if account.testpre != 0 {
-        return Err("unsupported VLESS testpre".into());
     }
     if !user.email.is_empty() {
         parsed = parsed.with_email(user.email);

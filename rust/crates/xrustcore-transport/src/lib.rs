@@ -13,6 +13,8 @@ mod quic;
 pub mod raw;
 mod registry;
 mod stream;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use stream::{SpliceDirection, SplicePipe};
 pub mod tls;
 mod upgrade;
 pub mod xdrive;

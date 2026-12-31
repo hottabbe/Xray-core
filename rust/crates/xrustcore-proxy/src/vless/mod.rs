@@ -45,3 +45,5 @@ pub use server::{
 };
 pub use uuid::{Uuid, UuidError};
 pub use xrustcore_mux::{MuxClient, MuxOptions, MuxSessionError, MuxStream};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod splice;

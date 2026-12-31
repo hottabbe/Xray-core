@@ -158,6 +158,10 @@ pub struct TlsInfo<'a> {
 }
 
 impl AsyncStream for TlsStream<BoxStream> {
+    fn tcp_socket(&self) -> Option<&tokio::net::TcpStream> {
+        self.get_ref().0.tcp_socket()
+    }
+
     fn peer_addr(&self) -> io::Result<Option<StreamAddr>> {
         self.get_ref().0.peer_addr()
     }

@@ -1,6 +1,6 @@
 use std::{fmt, io, sync::RwLock};
 
-use xrustcore_apps::log::{AccessRecord, Level, Logger};
+use xrustcore_apps::log::{AccessRecord, Level, LogOutput, Logger};
 use xrustcore_proto::xray::app::log::Config;
 
 use crate::{SettingsResult, config::parse_log};
@@ -11,17 +11,27 @@ use crate::{SettingsResult, config::parse_log};
 pub(crate) struct RuntimeLogger {
     config: Option<Config>,
     current: RwLock<Option<Logger>>,
+    info_enabled: bool,
 }
 
 impl RuntimeLogger {
     pub(crate) fn new(config: Option<Config>) -> SettingsResult<Self> {
-        if let Some(config) = &config {
-            parse_log(config)?;
-        }
+        let info_enabled = config
+            .as_ref()
+            .map(parse_log)
+            .transpose()?
+            .is_some_and(|log| {
+                log.level.allows(Level::Info) && !matches!(log.error, LogOutput::Disabled)
+            });
         Ok(Self {
             config,
             current: RwLock::default(),
+            info_enabled,
         })
+    }
+
+    pub(crate) fn info_enabled(&self) -> bool {
+        self.info_enabled
     }
 
     fn open(&self) -> SettingsResult<Logger> {

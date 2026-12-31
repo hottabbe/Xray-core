@@ -38,6 +38,9 @@ xrustcore-tun.workspace = true
 xrustcore-util.workspace = true
 xrustcore-wireguard.workspace = true
 
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+rustix = { workspace = true, features = ["net"] }
+
 [dev-dependencies]
 data-encoding.workspace = true
 h3.workspace = true

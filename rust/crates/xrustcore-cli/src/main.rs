@@ -4,6 +4,7 @@ mod api;
 mod base64;
 mod convert;
 mod keys;
+mod probe;
 mod reflect;
 mod run;
 mod tls;
@@ -30,6 +31,7 @@ const USAGE: &str = "Usage: xrustcore <command> [arguments]
     vlessenc            Generate VLESS decryption/encryption pairs
     base64              Encode and decode Base64
     api                 Call the Xray gRPC management API
+    probe route12       Check for the Hray Route12 per-connection cutoff
 
 Run 'xrustcore help <command>' for details.";
 const UUID_USAGE: &str = "Usage: xrustcore uuid [-i \"example\"]\n\
@@ -80,6 +82,7 @@ fn run(argv: &[OsString]) -> CliResult {
         Some("convert") => convert::run(args),
         Some("tls") => tls::run(args),
         Some("api") => api::run(args),
+        Some("probe") => probe::run(args),
         Some("run") => run::execute(args),
         Some(flag) if flag.starts_with('-') => run::execute(argv),
         _ => keys::Command::parse(command)?.run(args),
@@ -96,6 +99,7 @@ fn help(args: &[OsString]) -> CliResult {
         [cmd, rest @ ..] if cmd == "convert" => convert::help(rest),
         [cmd, rest @ ..] if cmd == "tls" => tls::help(rest),
         [cmd, rest @ ..] if cmd == "api" => api::help(rest),
+        [cmd, rest @ ..] if cmd == "probe" => probe::help(rest),
         [cmd] => write_line(keys::Command::parse(cmd)?.usage()),
         _ => Err(CliError::Usage(USAGE.into())),
     }

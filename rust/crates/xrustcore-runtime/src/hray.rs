@@ -8,7 +8,7 @@ use std::{
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use tokio::{
-    sync::Notify,
+    sync::{Notify, oneshot},
     task::JoinHandle,
     time::{Instant, sleep, sleep_until, timeout},
 };
@@ -19,6 +19,9 @@ use xrustcore_proxy::{BoxStream, ProxyError};
 use xrustcore_transport::TransportError;
 
 use crate::log::RuntimeLogger;
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod tcp_info;
 
 pub(crate) async fn retry_transport<T, F>(
     fast: bool,
@@ -74,6 +77,8 @@ pub(crate) struct FlowLog {
     via: Destination,
     pub(crate) rx: std::sync::atomic::AtomicU64,
     pub(crate) tx: std::sync::atomic::AtomicU64,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    socket: Option<tcp_info::Socket>,
 }
 
 impl FlowLog {
@@ -85,6 +90,27 @@ impl FlowLog {
             via,
             rx: Default::default(),
             tx: Default::default(),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            socket: None,
+        }
+    }
+
+    pub(crate) fn observe_transport(&mut self, stream: &dyn xrustcore_transport::AsyncStream) {
+        if !self.logger.info_enabled() {
+            return;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            self.socket = stream.tcp_socket().and_then(tcp_info::Socket::new);
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let _ = stream;
+    }
+
+    pub(crate) fn sample_transport(&mut self) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(socket) = &mut self.socket {
+            socket.sample();
         }
     }
 }
@@ -95,21 +121,172 @@ impl Drop for FlowLog {
             Address::Domain(_) => format!("{}:<domain>:{}", dest.network, dest.port),
             _ => dest.to_string(),
         };
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let info = tcp_info::Display(self.socket.as_ref());
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let info = "";
         let _ = self.logger.log(
             Level::Info,
             format_args!(
-                "hray.flow target={} via={} dur_ms={} rx={} tx={}",
+                "hray.flow target={} via={} dur_ms={} rx={} tx={}{}",
                 endpoint(&self.target),
                 endpoint(&self.via),
                 self.start.elapsed().as_millis(),
                 self.rx.get_mut(),
                 self.tx.get_mut(),
+                info,
             ),
         );
     }
 }
 
 pub(crate) const WARM_TAG: &str = "hray-telegram-warm";
+pub(crate) const MAX_TESTPRE: u32 = 128;
+const PRECONNECT_TTL: Duration = Duration::from_secs(120);
+const PRECONNECT_DELAY: Duration = Duration::from_millis(200);
+
+struct Preconnected {
+    stream: BoxStream,
+    expires: Instant,
+    taken: oneshot::Sender<()>,
+}
+
+#[derive(Default)]
+struct PreconnectState {
+    ready: Mutex<VecDeque<Preconnected>>,
+    notify: Notify,
+    cancel: CancellationToken,
+}
+
+/// One idle transport per slot. Workers start on the first checkout and
+/// wait for a consumer before dialing a replacement. No VLESS bytes are sent.
+pub(crate) struct PreconnectPool {
+    count: u32,
+    state: Arc<PreconnectState>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl PreconnectPool {
+    pub(crate) fn new(count: u32) -> Self {
+        Self {
+            count,
+            state: Arc::default(),
+            worker: Mutex::default(),
+        }
+    }
+
+    pub(crate) async fn take<F>(
+        &self,
+        cancel: &CancellationToken,
+        logger: Arc<RuntimeLogger>,
+        dial: impl Fn() -> F + Send + Sync + 'static,
+    ) -> Result<BoxStream, ProxyError>
+    where
+        F: Future<Output = Result<BoxStream, ProxyError>> + Send + 'static,
+    {
+        if !cancel.is_cancelled() && !self.state.cancel.is_cancelled() {
+            let mut worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            if worker.is_none() && !self.state.cancel.is_cancelled() {
+                let state = self.state.clone();
+                let count = self.count;
+                *worker = Some(tokio::spawn(async move {
+                    let mut slots: FuturesUnordered<_> = (0..count)
+                        .map(|_| state.fill_slot(&logger, &dial))
+                        .collect();
+                    tokio::select! {
+                        biased;
+                        () = state.cancel.cancelled() => {}
+                        _ = slots.next() => {}
+                    }
+                }));
+            }
+        }
+        loop {
+            let notified = self.state.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if cancel.is_cancelled() || self.state.cancel.is_cancelled() {
+                return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+            }
+            let entry = self
+                .state
+                .ready
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front();
+            if let Some(entry) = entry {
+                let _ = entry.taken.send(());
+                if Instant::now() < entry.expires {
+                    return Ok(entry.stream);
+                }
+                continue;
+            }
+            tokio::select! {
+                () = cancel.cancelled() => {}
+                () = self.state.cancel.cancelled() => {}
+                () = notified => {}
+            }
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        self.state.cancel.cancel();
+        self.state
+            .ready
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        self.close();
+        let worker = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(worker) = worker {
+            let _ = worker.await;
+        }
+    }
+}
+
+impl Drop for PreconnectPool {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl PreconnectState {
+    async fn fill_slot<F>(&self, logger: &RuntimeLogger, dial: &impl Fn() -> F)
+    where
+        F: Future<Output = Result<BoxStream, ProxyError>>,
+    {
+        loop {
+            match dial().await {
+                Ok(stream) => {
+                    let (taken, received) = oneshot::channel();
+                    {
+                        let mut ready = self.ready.lock().unwrap_or_else(|e| e.into_inner());
+                        if self.cancel.is_cancelled() {
+                            return;
+                        }
+                        ready.push_back(Preconnected {
+                            stream,
+                            expires: Instant::now() + PRECONNECT_TTL,
+                            taken,
+                        });
+                    }
+                    self.notify.notify_waiters();
+                    let _ = received.await;
+                }
+                Err(error) => {
+                    let _ = logger.log(Level::Warning, format_args!("pre-connect failed: {error}"));
+                }
+            }
+            // Go uses 200 ms after a handoff. Also pace failures so a local
+            // refusal cannot turn the workers into a hot retry loop.
+            sleep(PRECONNECT_DELAY).await;
+        }
+    }
+}
+
 const WARM_COUNT: usize = 3;
 pub(crate) const WARM_TIMEOUT: Duration = Duration::from_secs(3);
 const WARM_TTL: Duration = Duration::from_secs(20);
@@ -281,6 +458,7 @@ mod tests {
         time::advance,
     };
     use xrustcore_net::{default_dial_timeout_with_env, hray_fast_dial};
+    use xrustcore_transport::AsyncStream;
     use xrustcore_util::PlatformEnv;
 
     #[tokio::test(start_paused = true)]
@@ -320,6 +498,48 @@ mod tests {
 
     async fn ready_dial(endpoint: SocketAddr) -> Result<BoxStream, ProxyError> {
         Ok(Box::new(TcpStream::connect(endpoint).await?))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn testpre_discards_expired_connections_and_closes_idle_slots() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let logger = Arc::new(RuntimeLogger::default());
+        let cancel = CancellationToken::new();
+        let pool = PreconnectPool::new(1);
+        drop(
+            pool.take(&cancel, logger.clone(), move || ready_dial(addr))
+                .await
+                .unwrap(),
+        );
+        let (mut first, _) = listener.accept().await.unwrap();
+        assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
+
+        advance(PRECONNECT_DELAY).await;
+        let (mut expired, expired_addr) = listener.accept().await.unwrap();
+        while pool.state.ready.lock().unwrap().is_empty() {
+            yield_now().await;
+        }
+        advance(PRECONNECT_TTL).await;
+        let replacement = pool
+            .take(&cancel, logger.clone(), move || ready_dial(addr))
+            .await
+            .unwrap();
+        assert_eq!(expired.read(&mut [0]).await.unwrap(), 0);
+        assert_ne!(
+            replacement.tcp_socket().unwrap().local_addr().unwrap(),
+            expired_addr
+        );
+        listener.accept().await.unwrap();
+        advance(PRECONNECT_DELAY).await;
+        let (mut idle, _) = listener.accept().await.unwrap();
+        pool.shutdown().await;
+        assert_eq!(idle.read(&mut [0]).await.unwrap(), 0);
+        assert!(
+            pool.take(&cancel, logger, move || ready_dial(addr))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test(start_paused = true)]

@@ -331,7 +331,7 @@ struct CarrierConnector {
 #[async_trait]
 impl Connector for CarrierConnector {
     async fn connect(&self, server: Destination) -> Result<BoxStream, ProxyError> {
-        let flow = FlowLog::new(
+        let mut flow = FlowLog::new(
             self.connector.logger.clone(),
             server.clone(),
             server.clone(),
@@ -340,6 +340,7 @@ impl Connector for CarrierConnector {
             .connector
             .dial_vless_transport(&self.stream, &server, self.strategy)
             .await?;
+        flow.observe_transport(stream.as_ref());
         if let Some(encryption) = &self.encryption {
             stream = Box::new(
                 timeout(self.handshake_timeout, encryption.handshake(stream))

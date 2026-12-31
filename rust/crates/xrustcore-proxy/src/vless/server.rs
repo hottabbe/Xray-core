@@ -722,6 +722,10 @@ where
         write_response_header(vision.get_mut(), config).await?;
     }
     let stream = PrefixedStream::new(prefix, vision);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    return super::splice::relay(stream, target, config.policy_timeouts(), connector.as_ref())
+        .await;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     relay_tcp_policy(stream, target, config.policy_timeouts(), "relay").await
 }
 

@@ -781,9 +781,7 @@ impl HandlerBackend for Handlers {
                     .stop_reverse()
                     .await
                     .map_err(|error| Status::internal(error.to_string()))?;
-                if let Some(warm) = outbound.warm() {
-                    warm.shutdown().await;
-                }
+                outbound.stop_preconnects().await;
                 if let OutboundHandler::WireGuard(client) = &outbound.handler {
                     client.shutdown().await;
                 }

@@ -311,6 +311,18 @@ pub(crate) async fn accept(
 }
 
 impl AsyncStream for RealityStream<BoxStream> {
+    fn tcp_socket(&self) -> Option<&tokio::net::TcpStream> {
+        self.get_ref().tcp_socket()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn splice_socket(&self, direction: crate::SpliceDirection) -> Option<&tokio::net::TcpStream> {
+        if direction == crate::SpliceDirection::Write && self.is_raw_writer() {
+            return self.get_ref().splice_socket(direction);
+        }
+        None
+    }
+
     fn peer_addr(&self) -> io::Result<Option<StreamAddr>> {
         self.get_ref().peer_addr()
     }

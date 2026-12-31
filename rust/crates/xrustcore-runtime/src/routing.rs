@@ -254,9 +254,7 @@ impl RoutingState {
         next.rebuild(&deferred, &self.env)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let mut active = self.current.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(warm) = outbound.warm() {
-            warm.close();
-        }
+        outbound.close_preconnects();
         on_remove();
         *active = Arc::new(next);
         Ok(Some(outbound.clone()))

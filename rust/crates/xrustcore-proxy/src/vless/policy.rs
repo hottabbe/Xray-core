@@ -17,7 +17,7 @@ use std::{
 };
 
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     sync::Notify,
     time::{Instant, Sleep, sleep_until},
 };
@@ -134,17 +134,24 @@ impl PolicyClock {
     }
 }
 
-enum DirectionError {
+pub(super) enum DirectionError {
     Timeout,
     Cancelled,
     Io(io::Error),
 }
 
-async fn copy_direction<R, W>(
+pub(super) enum CopyStep {
+    Buffered(usize),
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    Spliced,
+}
+
+pub(super) async fn copy_direction<R, W>(
     mut reader: R,
     mut writer: W,
     clock: Arc<PolicyClock>,
     cancel: CancellationToken,
+    mut splice: impl FnMut(&mut Context<'_>, &mut [u8]) -> Option<Poll<io::Result<CopyStep>>>,
 ) -> Result<(), DirectionError>
 where
     R: AsyncRead + Unpin,
@@ -156,14 +163,26 @@ where
             biased;
             () = cancel.cancelled() => return Err(DirectionError::Cancelled),
             () = clock.wait() => return Err(DirectionError::Timeout),
-            result = reader.read(&mut buffer) => result,
+            result = std::future::poll_fn(|cx| {
+                if let Some(result) = splice(cx, &mut buffer) {
+                    return result;
+                }
+                let mut buf = ReadBuf::new(&mut buffer);
+                Pin::new(&mut reader).poll_read(cx, &mut buf)
+                    .map_ok(|()| CopyStep::Buffered(buf.filled().len()))
+            }) => result,
         };
         match read {
-            Ok(0) => {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Ok(CopyStep::Spliced) => {
+                clock.touch();
+                tokio::task::consume_budget().await;
+            }
+            Ok(CopyStep::Buffered(0)) => {
                 let _ = writer.shutdown().await;
                 return Ok(());
             }
-            Ok(size) => {
+            Ok(CopyStep::Buffered(size)) => {
                 clock.touch();
                 let write = writer.write_all(&buffer[..size]);
                 tokio::pin!(write);
@@ -221,13 +240,26 @@ where
         outbound_writer,
         Arc::clone(&clock),
         cancel.clone(),
+        |_, _| None,
     );
     let downlink = copy_direction(
         outbound_reader,
         inbound_writer,
         Arc::clone(&clock),
         cancel.clone(),
+        |_, _| None,
     );
+    relay_directions(uplink, downlink, clock, cancel, timeouts, phase).await
+}
+
+pub(super) async fn relay_directions(
+    uplink: impl Future<Output = Result<(), DirectionError>>,
+    downlink: impl Future<Output = Result<(), DirectionError>>,
+    clock: Arc<PolicyClock>,
+    cancel: CancellationToken,
+    timeouts: PolicyTimeouts,
+    phase: &'static str,
+) -> Result<(), ProxyError> {
     tokio::pin!(uplink, downlink);
     let mut uplink_done = false;
     let mut downlink_done = false;
@@ -562,6 +594,35 @@ impl<S: AsyncStream> AsyncStream for PolicyTimeoutStream<S> {
 
     fn tls_info(&self) -> Option<TlsInfo<'_>> {
         self.inner.tls_info()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn splice_socket(
+        &self,
+        direction: xrustcore_transport::SpliceDirection,
+    ) -> Option<&tokio::net::TcpStream> {
+        self.inner.splice_socket(direction)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn poll_splice(
+        &mut self,
+        cx: &mut Context<'_>,
+        pipe: &xrustcore_transport::SplicePipe,
+        direction: xrustcore_transport::SpliceDirection,
+        limit: usize,
+    ) -> Poll<io::Result<usize>> {
+        self.check()?;
+        let writing = direction == xrustcore_transport::SpliceDirection::Write;
+        let result = self.inner.poll_splice(cx, pipe, direction, limit);
+        if let Poll::Ready(Ok(n)) = result {
+            if !writing {
+                self.on_read(n);
+            } else if n != 0 {
+                self.touch();
+            }
+        }
+        self.finish(cx, writing, result)
     }
 }
 

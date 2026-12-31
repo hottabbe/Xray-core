@@ -79,7 +79,7 @@ async fn hray_lazy_drops_empty_flows_and_dials_silent_clients_after_peek() {
         assert!(log.contains("hray.lazy.skip"), "{log}");
         assert!(
             log.lines()
-                .any(|line| line.contains("hray.flow") && line.ends_with("rx=6 tx=0")),
+                .any(|line| line.contains("hray.flow") && flow_counts(line, 6, 0)),
             "{log}"
         );
     })
@@ -142,14 +142,46 @@ async fn hray_client_first_preserves_sniffed_prefix_and_reports_exact_plain_byte
             )),
             "{flow}"
         );
-        assert!(
-            flow.ends_with(&format!("rx=6 tx={}", input.len())),
-            "{flow}"
-        );
+        assert!(flow_counts(flow, 6, input.len()), "{flow}");
+        assert_tcp_info(flow);
         assert!(log.contains("hray.lazy.hit"), "{log}");
     })
     .await
     .unwrap();
+}
+
+pub(super) fn flow_counts(line: &str, rx: usize, tx: usize) -> bool {
+    let counts = format!(" rx={rx} tx={tx}");
+    line.split_once(&counts)
+        .is_some_and(|(_, tail)| tail.is_empty() || tail.starts_with(' '))
+}
+
+pub(super) fn assert_tcp_info(line: &str) {
+    if cfg!(any(target_os = "linux", target_os = "android")) {
+        for field in [
+            "rtt_us",
+            "rttvar_us",
+            "min_rtt_us",
+            "retrans",
+            "retrans_bytes",
+            "lost",
+            "cwnd",
+            "mss",
+            "delivery_bps",
+        ] {
+            let value = line
+                .split_whitespace()
+                .find_map(|part| part.strip_prefix(&format!("{field}=")))
+                .unwrap_or_else(|| panic!("missing {field}: {line}"))
+                .parse::<u64>()
+                .unwrap();
+            if matches!(field, "rtt_us" | "cwnd" | "mss") {
+                assert!(value > 0, "{line}");
+            }
+        }
+    } else {
+        assert!(!line.contains("rtt_us="), "{line}");
+    }
 }
 
 #[tokio::test]
@@ -272,15 +304,14 @@ async fn hray_warm_excludes_encryption_testpre_and_reverse() {
 
         tunnel["settings"]["encryption"] = json!("none");
         tunnel["settings"]["testpre"] = json!(1);
-        let error = Runtime::from_config_value(&ConfigValue::Json(json!({"outbounds": [tunnel]})))
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unsupported VLESS testpre"));
-
-        tunnel["settings"]
-            .as_object_mut()
-            .unwrap()
-            .remove("testpre");
+        let preconnect = runtime(json!({"outbounds": [tunnel]}));
+        preconnect.start().await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(150), remote.accept())
+                .await
+                .is_err()
+        );
+        preconnect.shutdown().await.unwrap();
         tunnel["settings"]
             .as_object_mut()
             .unwrap()
@@ -302,6 +333,118 @@ async fn hray_warm_excludes_encryption_testpre_and_reverse() {
         );
         reverse.shutdown().await.unwrap();
         expect_tunnel_closed(carrier).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn testpre_starts_on_demand_and_refills_used_slots() {
+    timeout(LIMIT, async {
+        let remote = listener().await;
+        let mut tunnel = outbound(remote.local_addr().unwrap());
+        tunnel["tag"] = json!(WARM);
+        tunnel["settings"]["testpre"] = json!(2);
+        let runtime = runtime(json!({
+            "inbounds": [inbound("socks", "socks")],
+            "outbounds": [tunnel],
+        }));
+        runtime.start().await.unwrap();
+        let socks = runtime.local_addrs()[0].addr;
+        let target: Destination = "127.0.0.1:12345".parse().unwrap();
+        let (mut abandoned, _) = socks_dial(socks, target.clone()).await;
+        abandoned.shutdown().await.unwrap();
+        expect_tunnel_closed(abandoned).await;
+        assert!(
+            timeout(Duration::from_millis(125), remote.accept())
+                .await
+                .is_err()
+        );
+
+        let (mut client, _) = socks_dial(socks, target.clone()).await;
+        client.write_all(b"first").await.unwrap();
+        let (mut a, _) = remote.accept().await.unwrap();
+        let (mut b, _) = remote.accept().await.unwrap();
+        let (used, got) = tokio::select! {
+            got = request(&mut a) => (&mut a, got),
+            got = request(&mut b) => (&mut b, got),
+        };
+        assert_eq!(got.destination, target);
+        let mut data = [0; 5];
+        used.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"first");
+        used.write_all(b"\0\0OK").await.unwrap();
+        assert_eq!(client.read_u16().await.unwrap(), u16::from_be_bytes(*b"OK"));
+        let (replacement, _) = remote.accept().await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(50), remote.accept())
+                .await
+                .is_err()
+        );
+        runtime.shutdown().await.unwrap();
+        for stream in [a, b, replacement] {
+            expect_tunnel_closed(stream).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires XRUSTCORE_GO_XRAY=/path/to/xray"]
+async fn testpre_rust_client_to_go_server() {
+    timeout(Duration::from_secs(30), async {
+        let reservation = listener().await;
+        let remote = reservation.local_addr().unwrap();
+        let mut incoming = inbound("incoming", "vless");
+        incoming["port"] = json!(remote.port());
+        drop(reservation);
+        let mut go = super::vision::go_xray(
+            json!({
+                "inbounds": [incoming],
+                "outbounds": [{"protocol": "freedom", "settings": {
+                    "firewall": [{"action": "allow", "ip": ["127.0.0.1/32"]}]
+                }}]
+            }),
+            remote,
+        )
+        .await;
+
+        let origin = listener().await;
+        let target: Destination = origin.local_addr().unwrap().to_string().parse().unwrap();
+        let echo = tokio::spawn(echo(origin, 2));
+        let mut tunnel = outbound(remote);
+        tunnel["settings"]["testpre"] = json!(2);
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("error.log");
+        let runtime = runtime(json!({
+            "log": {"error": log, "loglevel": "info"},
+            "inbounds": [inbound("socks", "socks")],
+            "outbounds": [tunnel],
+        }));
+        runtime.start().await.unwrap();
+        for _ in 0..2 {
+            let (mut client, status) =
+                socks_dial(runtime.local_addrs()[0].addr, target.clone()).await;
+            assert_eq!(status, Socks5ReplyCode::Success);
+            client.write_all(b"preconnected").await.unwrap();
+            let mut answer = [0; 12];
+            client.read_exact(&mut answer).await.unwrap();
+            assert_eq!(&answer, b"preconnected");
+            client.shutdown().await.unwrap();
+        }
+        echo.await.unwrap();
+        runtime.shutdown().await.unwrap();
+        go.kill().await.unwrap();
+        let output = std::fs::read_to_string(log).unwrap();
+        let flows = output
+            .lines()
+            .filter(|line| line.contains("hray.flow"))
+            .collect::<Vec<_>>();
+        assert_eq!(flows.len(), 2, "{output}");
+        for flow in flows {
+            assert_tcp_info(flow);
+        }
     })
     .await
     .unwrap();

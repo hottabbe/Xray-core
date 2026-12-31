@@ -67,6 +67,7 @@ impl Traffic {
             stream,
             traffic: self.clone(),
             flow,
+            closing_write: false,
         })
     }
 
@@ -196,6 +197,7 @@ struct Counted {
     stream: BoxStream,
     traffic: Traffic,
     flow: Option<FlowLog>,
+    closing_write: bool,
 }
 
 impl AsyncRead for Counted {
@@ -238,6 +240,12 @@ impl AsyncWrite for Counted {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.closing_write {
+            self.closing_write = true;
+            if let Some(flow) = &mut self.flow {
+                flow.sample_transport();
+            }
+        }
         Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
@@ -261,5 +269,38 @@ impl AsyncStream for Counted {
 
     fn hysteria_identity(&self) -> Option<&HysteriaIdentity> {
         self.stream.hysteria_identity()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn splice_socket(
+        &self,
+        direction: xrustcore_transport::SpliceDirection,
+    ) -> Option<&tokio::net::TcpStream> {
+        self.stream.splice_socket(direction)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn poll_splice(
+        &mut self,
+        cx: &mut Context<'_>,
+        pipe: &xrustcore_transport::SplicePipe,
+        direction: xrustcore_transport::SpliceDirection,
+        limit: usize,
+    ) -> Poll<io::Result<usize>> {
+        let result = self.stream.poll_splice(cx, pipe, direction, limit);
+        if let Poll::Ready(Ok(n)) = result {
+            if direction == xrustcore_transport::SpliceDirection::Read {
+                self.traffic.read(n);
+                if let Some(flow) = &self.flow {
+                    flow.rx.fetch_add(n as u64, Ordering::Relaxed);
+                }
+            } else {
+                self.traffic.written(n);
+                if let Some(flow) = &self.flow {
+                    flow.tx.fetch_add(n as u64, Ordering::Relaxed);
+                }
+            }
+        }
+        result
     }
 }

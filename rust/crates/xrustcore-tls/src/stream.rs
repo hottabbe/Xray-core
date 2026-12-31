@@ -177,6 +177,12 @@ impl<S, N> Stream<S, N> {
         &self.io
     }
 
+    /// True after the last protected write was flushed and the write half
+    /// is still open. The read half can remain protected independently.
+    pub fn is_raw_writer(&self) -> bool {
+        self.output.raw && !self.output.closing && !self.failed
+    }
+
     /// Opt in only on the TLS 1.3 layer immediately below VLESS Vision.
     /// `Incoming` reads exact record sizes, so the only read-ahead to drain
     /// on a handoff is the remaining authenticated application plaintext.
