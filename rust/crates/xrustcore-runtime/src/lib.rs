@@ -34,13 +34,13 @@ pub use xrustcore_apps::observatory::{
 };
 use xrustcore_apps::stats::StatsRegistry;
 use xrustcore_config::{BuiltConfig, ConfigError, ConfigValue, build_config_with_env};
-use xrustcore_core::{CoreError, Instance};
-use xrustcore_net::Network;
+use xrustcore_core::{CancellationToken, CoreError, Instance};
+use xrustcore_net::{Destination, Network};
 use xrustcore_proto::xray;
 pub use xrustcore_tun::{IpDevice, MultiQueueDevice};
 use xrustcore_util::PlatformEnv;
 
-use inbound::Listeners;
+use inbound::{Listeners, Protocol};
 pub use tun::TunFlowAdmission;
 
 /// Failure to build or run a proxy instance.
@@ -50,6 +50,8 @@ pub enum RuntimeError {
     Build(#[from] ConfigError),
     #[error("{0}")]
     Config(String),
+    #[error("{0}")]
+    Dial(String),
     #[error(transparent)]
     Lifecycle(#[from] CoreError),
 }
@@ -68,6 +70,10 @@ pub struct BoundInbound {
 pub struct Runtime {
     instance: Instance,
     listeners: Arc<Listeners>,
+    dispatcher: Arc<dispatch::Dispatcher>,
+    logger: Arc<log::RuntimeLogger>,
+    cancel: CancellationToken,
+    tun_inbound_tags: Vec<String>,
     stats: Option<Arc<StatsRegistry>>,
     observatories: Vec<Arc<ObservationStore>>,
 }
@@ -94,8 +100,18 @@ impl Runtime {
         let instance = Instance::new();
         let stats = config.stats.clone();
         let dispatcher = config.dispatcher.clone();
+        let logger = config.log.clone();
         let probes = config.observatories.clone();
-        let listeners = Arc::new(Listeners::new(config, instance.child_token()));
+        let cancel = instance.child_token();
+        let tun_inbound_tags = config
+            .inbounds
+            .iter()
+            .filter_map(|(_, inbound)| match inbound.protocol.snapshot().as_ref() {
+                Protocol::Tun(_) => Some(inbound.tag.clone()),
+                _ => None,
+            })
+            .collect();
+        let listeners = Arc::new(Listeners::new(config, cancel.clone()));
         instance.register_component("proxy listeners", listeners.clone())?;
         let mut observatories = Vec::new();
         for probe in probes {
@@ -117,9 +133,59 @@ impl Runtime {
         Ok(Self {
             instance,
             listeners,
+            dispatcher,
+            logger,
+            cancel,
+            tun_inbound_tags,
             stats,
             observatories,
         })
+    }
+
+    /// Tags of configured `protocol: tun` inbounds, in configuration order.
+    pub fn tun_inbound_tags(&self) -> Vec<String> {
+        self.tun_inbound_tags.clone()
+    }
+
+    /// Perform construction-side effects needed by libXray `testXray`:
+    /// open/create configured log sinks and close them again. Listeners and
+    /// TUN devices are not opened, and the instance is not started.
+    pub fn validate_for_test(&self) -> Result<(), RuntimeError> {
+        self.logger
+            .validate()
+            .map_err(|error| RuntimeError::Config(error.to_string()))
+    }
+
+    /// Whether the proxy instance is currently started.
+    pub fn is_running(&self) -> bool {
+        self.instance.is_running()
+    }
+
+    /// Dial a TCP target through exactly the named configured outbound,
+    /// bypassing routing rules. Requires a started runtime.
+    pub async fn dial_tcp_outbound(
+        &self,
+        outbound_tag: &str,
+        target: Destination,
+    ) -> Result<xrustcore_proxy::BoxStream, RuntimeError> {
+        if !self.instance.is_running() {
+            return Err(RuntimeError::Dial("runtime is not running".into()));
+        }
+        if target.network != Network::Tcp {
+            return Err(RuntimeError::Dial(format!(
+                "outbound {outbound_tag:?} requires a TCP destination, got {}",
+                target.network
+            )));
+        }
+        self.dispatcher
+            .connect_tagged_by_name(
+                outbound_tag,
+                target,
+                self.logger.clone(),
+                self.cancel.clone(),
+            )
+            .await
+            .map_err(|error| RuntimeError::Dial(error.to_string()))
     }
 
     /// Open all configured listeners before starting the proxy accept loops.

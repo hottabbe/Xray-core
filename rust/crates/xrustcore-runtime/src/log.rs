@@ -52,6 +52,13 @@ impl RuntimeLogger {
         Ok(())
     }
 
+    /// Open and immediately close the configured sinks without touching the
+    /// active logger, matching construction-time validation side effects.
+    pub(crate) fn validate(&self) -> SettingsResult<()> {
+        let _logger = self.open()?;
+        Ok(())
+    }
+
     pub(crate) fn restart(&self) -> SettingsResult<()> {
         let logger = self.open()?;
         let mut current = self.current.write().unwrap_or_else(|e| e.into_inner());

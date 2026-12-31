@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use xrustcore_geodata::{
     Cidr, Domain, GeoData, GeoIp, GeoIpDb, GeoIpList, GeoSite, GeoSiteDb, GeoSiteList, domain,
 };
-use xrustcore_net::{Address, Destination, Port};
+use xrustcore_net::{Address, Destination, Port, ProcessFinder, set_process_finder};
 use xrustcore_router::{
     ConditionError, Conditions, RouteContext, Router, RouterConfig, RouterError, RuleConfig,
 };
@@ -283,6 +283,7 @@ fn session_metadata_conditions_are_anded_and_route_only_keeps_the_dial_ip() {
         vless_route: strings(&["2-4"]),
         local_ip: strings(&["2001:db8::/32"]),
         local_port: strings(&["1080"]),
+        ..Conditions::default()
     });
     let mut content = Content {
         protocol: "socks".into(),
@@ -531,4 +532,153 @@ fn malformed_rules_fail_at_compile_time() {
             "{conditions:?}"
         );
     }
+}
+
+type ProcessCall = (String, String, u16, String, u16);
+
+static PROCESS_FINDER_LOCK: Mutex<()> = Mutex::new(());
+
+struct RecordingUidFinder {
+    uid: i64,
+    calls: Mutex<Vec<ProcessCall>>,
+}
+
+impl ProcessFinder for RecordingUidFinder {
+    fn find_process(
+        &self,
+        network: &str,
+        src_ip: &str,
+        src_port: u16,
+        dest_ip: &str,
+        dest_port: u16,
+    ) -> i64 {
+        self.calls.lock().unwrap().push((
+            network.to_owned(),
+            src_ip.to_owned(),
+            src_port,
+            dest_ip.to_owned(),
+            dest_port,
+        ));
+        self.uid
+    }
+}
+
+struct ResetProcessFinder;
+
+impl Drop for ResetProcessFinder {
+    fn drop(&mut self) {
+        set_process_finder(None, 0);
+    }
+}
+
+#[test]
+fn process_rule_matches_finder_result_with_effective_endpoints() {
+    let _serial = PROCESS_FINDER_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let _reset = ResetProcessFinder;
+    let finder = Arc::new(RecordingUidFinder {
+        uid: 12345,
+        calls: Mutex::new(Vec::new()),
+    });
+    set_process_finder(Some(finder.clone()), 0);
+
+    let process_router = router(Conditions {
+        process: strings(&["12345"]),
+        ..Conditions::default()
+    });
+    let inbound = Inbound {
+        source: Some("tcp:198.51.100.7:5555".parse().unwrap()),
+        ..Inbound::default()
+    };
+    let target: Destination = "tcp:192.0.2.10:443".parse().unwrap();
+    let outbound = Outbound {
+        original_target: Some(target.clone()),
+        target: Some("tcp:192.0.2.99:8443".parse().unwrap()),
+        ..Outbound::default()
+    };
+    let context = RouteContext {
+        inbound: Some(&inbound),
+        outbound: Some(&outbound),
+        ..RouteContext::default()
+    }
+    .with_target(&target);
+    assert_eq!(process_router.match_route(&context).outbound_tag, "chosen");
+    {
+        let calls = finder.calls.lock().unwrap();
+        assert_eq!(
+            calls.as_slice(),
+            [(
+                "tcp".to_owned(),
+                "198.51.100.7".to_owned(),
+                5555,
+                "192.0.2.10".to_owned(),
+                443,
+            )]
+        );
+    }
+
+    // A source IP is mandatory; without it no process lookup is attempted.
+    let missing_source = process_router.match_route(&RouteContext::default().with_target(&target));
+    assert!(missing_source.used_default);
+    assert_eq!(finder.calls.lock().unwrap().len(), 1);
+
+    // Non-IP original targets pass empty destination IP and port zero.
+    let domain_target: Destination = "tcp:example.test:80".parse().unwrap();
+    let outbound = Outbound {
+        original_target: Some(domain_target.clone()),
+        ..Outbound::default()
+    };
+    let context = RouteContext {
+        inbound: Some(&inbound),
+        outbound: Some(&outbound),
+        ..RouteContext::default()
+    };
+    assert_eq!(process_router.match_route(&context).outbound_tag, "chosen");
+    {
+        let calls = finder.calls.lock().unwrap();
+        assert_eq!(calls.last().unwrap().3, "");
+        assert_eq!(calls.last().unwrap().4, 0);
+    }
+
+    // UDP targets reach the finder with the "udp" network name.
+    let udp_target: Destination = "udp:192.0.2.10:53".parse().unwrap();
+    let outbound = Outbound {
+        original_target: Some(udp_target.clone()),
+        ..Outbound::default()
+    };
+    let context = RouteContext {
+        inbound: Some(&inbound),
+        outbound: Some(&outbound),
+        ..RouteContext::default()
+    };
+    assert_eq!(process_router.match_route(&context).outbound_tag, "chosen");
+    assert_eq!(finder.calls.lock().unwrap().last().unwrap().0, "udp");
+
+    // A different configured process name does not match this UID.
+    let other_router = router(Conditions {
+        process: strings(&["not-this"]),
+        ..Conditions::default()
+    });
+    assert!(other_router.match_route(&context).used_default);
+}
+
+#[test]
+fn process_rule_needs_non_empty_condition_or_other_fields() {
+    assert!(matches!(
+        Router::new(
+            config(vec![rule(
+                Conditions {
+                    process: vec![],
+                    ..Conditions::default()
+                },
+                "chosen"
+            )]),
+            None
+        ),
+        Err(RouterError::RuleCondition {
+            source: ConditionError::Empty,
+            ..
+        })
+    ));
 }

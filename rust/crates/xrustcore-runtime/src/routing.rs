@@ -394,7 +394,6 @@ fn least_load_settings(config: router::StrategyLeastLoadConfig) -> LeastLoadConf
 
 fn parse_rule(rule: router::RoutingRule, geo: &mut GeoAssets<'_>) -> SettingsResult<RuleConfig> {
     if !rule.attributes.is_empty()
-        || !rule.process.is_empty()
         || rule.webhook.is_some()
         || !rule.local_os.is_empty()
         || rule.user_level_list.is_some()
@@ -423,6 +422,7 @@ fn parse_rule(rule: router::RoutingRule, geo: &mut GeoAssets<'_>) -> SettingsRes
             user: rule.user_email,
             vless_route: ports(rule.vless_route_list)?,
             protocol: rule.protocol,
+            process: rule.process,
             domain: rule
                 .domain
                 .into_iter()

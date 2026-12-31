@@ -8,7 +8,7 @@ use thiserror::Error;
 use xrustcore_geodata::{
     Cidr, Domain, GeoData, GeoIpMatcher, GeoSiteMatcher, MatcherError, domain,
 };
-use xrustcore_net::{Destination, Network, Port};
+use xrustcore_net::{Destination, Network, Port, ProcessInfo};
 
 use crate::RouteContext;
 use crate::context::destination_ip;
@@ -33,6 +33,7 @@ pub struct Conditions {
     pub vless_route: Vec<String>,
     pub local_ip: Vec<String>,
     pub local_port: Vec<String>,
+    pub process: Vec<String>,
 }
 
 #[derive(Debug, Error)]
@@ -77,6 +78,7 @@ pub(crate) enum Condition {
     VlessRoute(Ports),
     LocalIp(Ips),
     LocalPort(Ports),
+    Process(ProcessMatcher),
 }
 
 impl Conditions {
@@ -149,6 +151,9 @@ impl Conditions {
         if !self.domain.is_empty() {
             compiled.push(Condition::Domain(Domains::compile(self.domain, geo)?));
         }
+        if !self.process.is_empty() {
+            compiled.push(Condition::Process(ProcessMatcher::compile(self.process)));
+        }
         if compiled.is_empty() {
             return Err(ConditionError::Empty);
         }
@@ -202,7 +207,124 @@ impl Condition {
                 .and_then(destination_ip)
                 .is_some_and(|ip| ips.matches(ip)),
             Self::LocalPort(ports) => ports.matches(endpoint_port(local)),
+            Self::Process(matcher) => matcher.matches(context),
         }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ProcessMatcher {
+    process_names: Vec<String>,
+    abs_paths: Vec<String>,
+    folders: Vec<String>,
+    match_xray_self: bool,
+}
+
+impl ProcessMatcher {
+    fn compile(names: Vec<String>) -> Self {
+        let mut matcher = Self::default();
+        for name in names {
+            if name == "self/" {
+                matcher.match_xray_self = true;
+                continue;
+            }
+            let name = if name == "xray/" {
+                let Ok(path) = std::env::current_exe() else {
+                    continue;
+                };
+                path.to_string_lossy().into_owned()
+            } else {
+                name
+            };
+            let name = to_slash(&name);
+            if name.is_empty() {
+                continue;
+            }
+            if name.ends_with('/') {
+                matcher.folders.push(name);
+            } else if name.contains('/') {
+                matcher.abs_paths.push(name);
+            } else {
+                let name = name.strip_suffix(".exe").unwrap_or(&name);
+                if !name.is_empty() {
+                    matcher.process_names.push(name.to_owned());
+                }
+            }
+        }
+        matcher
+    }
+
+    fn matches(&self, context: &RouteContext<'_>) -> bool {
+        let Some(source) = context.inbound.and_then(|inbound| inbound.source.as_ref()) else {
+            return false;
+        };
+        let Some(src_ip) = destination_ip(source) else {
+            return false;
+        };
+        let network = match context.network() {
+            Some(Network::Tcp) => "tcp",
+            Some(Network::Udp) => "udp",
+            _ => return false,
+        };
+        let destination = context
+            .outbound
+            .and_then(|outbound| outbound.original_target.as_ref())
+            .or(context.target)
+            .or_else(|| context.dial_target());
+        let (dest_ip, dest_port) = destination
+            .and_then(|destination| {
+                destination_ip(destination).map(|ip| (ip_string(ip), destination.port.get()))
+            })
+            .unwrap_or_default();
+        let Ok(info) = xrustcore_net::find_process(
+            network,
+            &ip_string(src_ip),
+            source.port.get(),
+            &dest_ip,
+            dest_port,
+        ) else {
+            return false;
+        };
+        self.matches_info(&info)
+    }
+
+    fn matches_info(&self, info: &ProcessInfo) -> bool {
+        if self.match_xray_self && info.pid == std::process::id() as i32 {
+            return true;
+        }
+        if !info.name.is_empty() && self.process_names.iter().any(|name| name == &info.name) {
+            return true;
+        }
+        if !info.path.is_empty()
+            && (self.abs_paths.iter().any(|path| path == &info.path)
+                || self
+                    .folders
+                    .iter()
+                    .any(|folder| info.path.starts_with(folder.as_str())))
+        {
+            return true;
+        }
+        false
+    }
+}
+
+fn to_slash(name: &str) -> String {
+    #[cfg(windows)]
+    {
+        name.replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        name.to_owned()
+    }
+}
+
+fn ip_string(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => ip
+            .to_ipv4_mapped()
+            .map_or_else(|| ip.to_string(), |ip| ip.to_string()),
     }
 }
 
@@ -451,4 +573,75 @@ fn compile_regex(field: &'static str, pattern: &str) -> Result<Regex, ConditionE
         pattern: pattern.to_owned(),
         source,
     })
+}
+
+#[cfg(test)]
+mod process_tests {
+    use super::*;
+
+    #[test]
+    fn process_matcher_classifies_and_matches_like_go() {
+        let matcher = ProcessMatcher::compile(vec![
+            "self/".into(),
+            "curl.exe".into(),
+            "curl".into(),
+            "/usr/bin/wget".into(),
+            "/opt/bin/".into(),
+            "".into(),
+            ".exe".into(),
+        ]);
+        assert!(matcher.match_xray_self);
+        assert_eq!(matcher.process_names, ["curl", "curl"]);
+        assert_eq!(matcher.abs_paths, ["/usr/bin/wget"]);
+        assert_eq!(matcher.folders, ["/opt/bin/"]);
+        assert!(matcher.matches_info(&ProcessInfo {
+            pid: std::process::id() as i32,
+            name: String::new(),
+            path: String::new(),
+        }));
+        assert!(!matcher.matches_info(&ProcessInfo {
+            pid: std::process::id() as i32 + 1,
+            name: "missing".into(),
+            path: "/bin/missing".into(),
+        }));
+        assert!(matcher.matches_info(&ProcessInfo {
+            pid: 1,
+            name: "curl".into(),
+            path: String::new(),
+        }));
+        assert!(matcher.matches_info(&ProcessInfo {
+            pid: 1,
+            name: "other".into(),
+            path: "/usr/bin/wget".into(),
+        }));
+        assert!(matcher.matches_info(&ProcessInfo {
+            pid: 1,
+            name: "other".into(),
+            path: "/opt/bin/other".into(),
+        }));
+        assert!(!matcher.matches_info(&ProcessInfo {
+            pid: 1,
+            name: String::new(),
+            path: String::new(),
+        }));
+    }
+
+    #[test]
+    fn process_matcher_rewrites_xray_and_ignores_empty_entries() {
+        let exe = std::env::current_exe().unwrap();
+        let exe = to_slash(&exe.to_string_lossy());
+        let matcher = ProcessMatcher::compile(vec!["xray/".into(), String::new()]);
+        assert_eq!(matcher.abs_paths, [exe.as_str()]);
+        assert!(matcher.matches_info(&ProcessInfo {
+            pid: 1,
+            name: "other".into(),
+            path: exe,
+        }));
+        let empty = ProcessMatcher::compile(vec![String::new()]);
+        assert!(!empty.matches_info(&ProcessInfo {
+            pid: 1,
+            name: String::new(),
+            path: String::new(),
+        }));
+    }
 }

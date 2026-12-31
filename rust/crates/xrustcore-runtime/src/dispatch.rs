@@ -1360,6 +1360,38 @@ impl Dispatcher {
         Ok(self.open_transport(ctx).await?)
     }
 
+    /// Dial a target through exactly the named outbound, bypassing routing
+    /// rules, for libXray forced-outbound probes.
+    pub(crate) async fn connect_tagged_by_name(
+        self: &Arc<Self>,
+        tag: &str,
+        target: Destination,
+        logger: Arc<RuntimeLogger>,
+        cancel: CancellationToken,
+    ) -> Result<BoxStream, ProxyError> {
+        let table = self.routing.snapshot();
+        let outbound = table.tagged(tag).cloned().ok_or_else(|| {
+            ProxyError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("unknown outbound tag {tag:?}"),
+            ))
+        })?;
+        let connector = RoutedConnector {
+            dispatcher: self.clone(),
+            sniffing: Arc::new(Sniffing::default()),
+            inbound: Inbound {
+                name: "libxray".into(),
+                ..Inbound::default()
+            },
+            original_destination: None,
+            user: Arc::default(),
+            inbound_traffic: Traffic::disabled(),
+            logger,
+            cancel,
+        };
+        connector.connect_tagged(target, &outbound).await
+    }
+
     pub(crate) fn close_reverse_portals(&self) {
         for outbound in &self.routing.snapshot().outbounds {
             if let OutboundHandler::ReversePortal(portal) = &outbound.handler {

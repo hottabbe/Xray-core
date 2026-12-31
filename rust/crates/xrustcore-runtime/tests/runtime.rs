@@ -1,4 +1,11 @@
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, Ordering},
+    },
+    time::Duration,
+};
 
 use serde_json::{Value, json};
 use tokio::{
@@ -8,11 +15,12 @@ use tokio::{
     time::timeout,
 };
 use xrustcore_config::{ConfigValue, build_config};
+use xrustcore_net::{Destination, ProcessFinder, set_process_finder};
 use xrustcore_proto::TypedMessage;
 use xrustcore_proxy::socks::{
     Socks5ReplyCode, SocksCommand, SocksRequest, decode_reply, encode_request,
 };
-use xrustcore_runtime::{BoundInbound, Runtime};
+use xrustcore_runtime::{BoundInbound, Runtime, RuntimeError};
 
 const LIMIT: Duration = Duration::from_secs(5);
 
@@ -371,4 +379,209 @@ fn malformed_proto_and_missing_route_target_fail_before_start() {
         .unwrap()
         .to_string();
     assert!(error.contains("empty routing port list"), "{error}");
+}
+
+type ProcessCall = (String, String, u16, String, u16);
+
+struct MockProcessFinder {
+    uid: AtomicI64,
+    calls: Mutex<Vec<ProcessCall>>,
+}
+
+impl ProcessFinder for MockProcessFinder {
+    fn find_process(
+        &self,
+        network: &str,
+        src_ip: &str,
+        src_port: u16,
+        dest_ip: &str,
+        dest_port: u16,
+    ) -> i64 {
+        self.calls.lock().unwrap().push((
+            network.to_owned(),
+            src_ip.to_owned(),
+            src_port,
+            dest_ip.to_owned(),
+            dest_port,
+        ));
+        self.uid.load(Ordering::SeqCst)
+    }
+}
+
+struct ResetMockProcessFinder;
+
+impl Drop for ResetMockProcessFinder {
+    fn drop(&mut self) {
+        set_process_finder(None, 0);
+    }
+}
+
+#[tokio::test]
+async fn process_rule_selects_outbound_from_mock_process_finder_uid() {
+    timeout(LIMIT, async {
+        let _reset = ResetMockProcessFinder;
+        let finder = Arc::new(MockProcessFinder {
+            uid: AtomicI64::new(12345),
+            calls: Mutex::new(Vec::new()),
+        });
+        set_process_finder(Some(finder.clone()), 0);
+        let origin = listener().await;
+        let origin_addr = origin.local_addr().unwrap();
+        let runtime = runtime(json!({
+            "inbounds":[{"listen":"127.0.0.1","port":0,"tag":"socks","protocol":"socks"}],
+            "outbounds":[
+                {"tag":"direct","protocol":"freedom"},
+                {"tag":"drop","protocol":"blackhole"}
+            ],
+            "routing":{"rules":[{"process":["12345"],"outboundTag":"drop"}]}
+        }));
+        runtime.start().await.unwrap();
+        let proxy = runtime.local_addrs()[0].addr;
+
+        let (mut blocked, status) = socks(proxy, false, &origin_addr.to_string()).await;
+        assert_eq!(status, Socks5ReplyCode::GeneralFailure);
+        assert_eq!(blocked.read(&mut [0]).await.unwrap(), 0);
+        {
+            let calls = finder.calls.lock().unwrap();
+            let (network, src_ip, src_port, dest_ip, dest_port) =
+                calls.last().expect("process finder was not called");
+            assert_eq!(network, "tcp");
+            assert_eq!(src_ip, "127.0.0.1");
+            assert_ne!(*src_port, 0);
+            assert_eq!(dest_ip, &origin_addr.ip().to_string());
+            assert_eq!(*dest_port, origin_addr.port());
+        }
+
+        // The same rule must stop matching when the finder reports another UID.
+        finder.uid.store(67890, Ordering::SeqCst);
+        let origin_task = tokio::spawn(async move {
+            let (mut stream, _) = origin.accept().await.unwrap();
+            let mut bytes = [0u8; 2];
+            stream.read_exact(&mut bytes).await.unwrap();
+            stream.write_all(&bytes).await.unwrap();
+        });
+        let (mut allowed, status) = socks(proxy, false, &origin_addr.to_string()).await;
+        assert_eq!(status, Socks5ReplyCode::Success);
+        allowed.write_all(b"ok").await.unwrap();
+        let mut reply = [0u8; 2];
+        allowed.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ok");
+        origin_task.await.unwrap();
+        runtime.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn runtime_lists_tun_tags_and_validates_logs_without_starting() {
+    let dir = tempfile::tempdir().unwrap();
+    let error_log = dir.path().join("error.log");
+    let access_log = dir.path().join("access.log");
+    let config = json!({
+        "log":{
+            "loglevel":"debug",
+            "error":error_log.to_string_lossy(),
+            "access":access_log.to_string_lossy()
+        },
+        "inbounds":[
+            {"tag":"tun-first","protocol":"tun","settings":{"name":"tunfirst","mtu":1400}},
+            {"tag":"socks","listen":"127.0.0.1","port":0,"protocol":"socks"},
+            {"tag":"tun-second","protocol":"tun","settings":{"name":"tunsecond","mtu":1400}}
+        ],
+        "outbounds":[{"tag":"direct","protocol":"freedom"}]
+    });
+    let validated = runtime(config);
+    assert_eq!(validated.tun_inbound_tags(), ["tun-first", "tun-second"]);
+    assert!(!validated.is_running());
+    assert!(!error_log.exists());
+    assert!(!access_log.exists());
+    validated.validate_for_test().unwrap();
+    assert!(error_log.exists());
+    assert!(access_log.exists());
+    assert!(!validated.is_running());
+    assert!(validated.local_addrs().is_empty());
+    // Validation is repeatable and leaves the runtime startable/inactive.
+    validated.validate_for_test().unwrap();
+    drop(validated);
+
+    let missing = dir.path().join("missing").join("error.log");
+    let broken = runtime(json!({
+        "log":{"loglevel":"debug","error":missing.to_string_lossy()},
+        "outbounds":[{"tag":"direct","protocol":"freedom"}]
+    }));
+    let error = broken.validate_for_test().unwrap_err();
+    assert!(matches!(error, RuntimeError::Config(_)));
+    assert!(error.to_string().contains("could not open log"), "{error}");
+}
+
+#[tokio::test]
+async fn dial_tcp_outbound_uses_named_outbound_and_reports_errors() {
+    timeout(LIMIT, async {
+        let origin = listener().await;
+        let origin_addr = origin.local_addr().unwrap();
+        let target: Destination = origin_addr.to_string().parse().unwrap();
+        let runtime = runtime(json!({
+            "outbounds":[
+                {"tag":"direct","protocol":"freedom"},
+                {"tag":"drop","protocol":"blackhole"}
+            ]
+        }));
+        assert!(!runtime.is_running());
+        let error = runtime
+            .dial_tcp_outbound("direct", target.clone())
+            .await
+            .err()
+            .expect("dial before start must fail");
+        assert!(matches!(error, RuntimeError::Dial(_)));
+        assert!(error.to_string().contains("not running"), "{error}");
+
+        runtime.start().await.unwrap();
+        assert!(runtime.is_running());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = origin.accept().await.unwrap();
+            let mut bytes = [0u8; 4];
+            stream.read_exact(&mut bytes).await.unwrap();
+            stream.write_all(&bytes).await.unwrap();
+        });
+        let mut stream = runtime
+            .dial_tcp_outbound("direct", target.clone())
+            .await
+            .unwrap();
+        stream.write_all(b"ping").await.unwrap();
+        let mut reply = [0u8; 4];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ping");
+        server.await.unwrap();
+
+        let error = runtime
+            .dial_tcp_outbound("drop", target.clone())
+            .await
+            .err()
+            .expect("blackhole outbound must fail");
+        assert!(matches!(error, RuntimeError::Dial(_)));
+        assert!(error.to_string().contains("blackhole"), "{error}");
+
+        let error = runtime
+            .dial_tcp_outbound("missing", target.clone())
+            .await
+            .err()
+            .expect("unknown outbound tag must fail");
+        assert!(matches!(error, RuntimeError::Dial(_)));
+        assert!(
+            error.to_string().contains("unknown outbound tag"),
+            "{error}"
+        );
+
+        runtime.shutdown().await.unwrap();
+        assert!(!runtime.is_running());
+        let error = runtime
+            .dial_tcp_outbound("direct", target)
+            .await
+            .err()
+            .expect("dial after shutdown must fail");
+        assert!(matches!(error, RuntimeError::Dial(_)));
+    })
+    .await
+    .unwrap();
 }
