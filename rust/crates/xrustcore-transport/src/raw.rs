@@ -1,27 +1,34 @@
 //! RAW TCP and Unix streams, and packet-oriented RAW UDP sockets.
 
-use std::{sync::Arc, time::Duration};
+use std::{io, pin::Pin, sync::Arc, task::Context, task::Poll, time::Duration};
 
 use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpListener,
     sync::Mutex,
     task::{JoinHandle, JoinSet},
 };
 use xrustcore_core::async_trait;
-use xrustcore_net::{Address, Destination, DialOptions, ListenOptions, Network};
+use xrustcore_net::{
+    Address, CustomSockopt, Destination, DialOptions, ListenOptions, Network, SocketOptions,
+    TproxyMode, tcp_original_destination,
+};
 use xrustcore_proto::{
     Name,
-    xray::transport::internet::{SocketConfig, headers::noop::ConnectionConfig},
+    xray::transport::internet::{
+        SocketConfig, headers::noop::ConnectionConfig, socket_config::TProxyMode as ProtoTproxy,
+    },
 };
 use xrustcore_session::CancellationToken;
 use xrustcore_tls::{Accepted, Fallback, RealityClientConfig, RealityServer};
 
 use crate::{
-    BoxStream, DialContext, ListenContext, Listener, MemoryStreamConfig, SecurityType, StreamAddr,
-    StreamDialer, StreamListener, TransportError, TransportSettings,
+    AsyncStream, BoxStream, DialContext, HysteriaDatagram, HysteriaIdentity, ListenContext,
+    Listener, MemoryStreamConfig, SecurityType, StreamAddr, StreamDialer, StreamListener,
+    TransportError, TransportSettings,
     finalmask::{PacketIo, TcpChain},
     stream::with_budget,
-    tls::{self, reality},
+    tls::{self, TlsInfo, reality},
     unified_protocol_name,
 };
 
@@ -161,7 +168,7 @@ pub(crate) async fn dial_tuned(
         return Err(TransportError::UnsupportedDialerProxy(tag.to_owned()));
     }
     let dest = &ctx.destination;
-    socket_options(sockopt, dest.network == Network::Tcp)?;
+    let dial_socket = dial_socket_options(sockopt)?;
     let masks = ctx.stream_config.finalmask.tcp_chain()?;
 
     let resolved;
@@ -189,6 +196,7 @@ pub(crate) async fn dial_tuned(
                 connect_timeout: ctx.timeout,
                 address_family: ctx.address_family,
                 domain_strategy: ctx.resolve_strategy,
+                socket: dial_socket,
                 ..DialOptions::default()
             };
             let tcp = options.dial_tcp(dest).await?;
@@ -235,7 +243,7 @@ pub(crate) async fn listen(
     ctx: ListenContext,
     upgrade: Option<Arc<dyn Acceptor>>,
 ) -> Result<Box<dyn Listener>, TransportError> {
-    let (socket, masks, server) = tokio::select! {
+    let (socket, options, masks, server) = tokio::select! {
         biased;
         () = ctx.cancel.cancelled() => return Err(TransportError::Cancelled),
         result = async {
@@ -250,27 +258,42 @@ pub(crate) async fn listen(
                 SecurityType::Reality => Some(Server::Reality(reality::server(&ctx).await?, ctx.stream_config.tls.vision_direct)),
                 other => return Err(TransportError::UnsupportedSecurity(other)),
             };
-            Ok::<_, TransportError>((bind_raw(&ctx).await?, masks, server))
+            let (socket, options) = bind_raw(&ctx).await?;
+            Ok::<_, TransportError>((socket, options, masks, server))
         } => result?,
     };
+    let accept_proxy_protocol =
+        options.accept_proxy_protocol || raw_accepts_proxy_protocol(&ctx.stream_config);
     Ok(Box::new(RawListener::new(
-        socket, masks, server, upgrade, ctx,
+        socket,
+        masks,
+        server,
+        upgrade,
+        ctx,
+        options.socket.tproxy,
+        accept_proxy_protocol,
     )?))
 }
 
-async fn bind_raw(ctx: &ListenContext) -> Result<BoundSocket, TransportError> {
+fn raw_accepts_proxy_protocol(config: &MemoryStreamConfig) -> bool {
+    matches!(
+        &config.transport_settings,
+        Some(TransportSettings::Raw(raw)) if raw.accept_proxy_protocol
+    )
+}
+
+async fn bind_raw(ctx: &ListenContext) -> Result<(BoundSocket, ListenOptions), TransportError> {
     let options = socket_options(
         ctx.stream_config.sockopt.as_ref(),
         ctx.bind.network == Network::Tcp,
     )?;
-    match ctx.bind.network {
-        Network::Tcp => Ok(BoundSocket::Tcp(options.listen_tcp(&ctx.bind).await?)),
+    let socket = match ctx.bind.network {
+        Network::Tcp => BoundSocket::Tcp(options.listen_tcp(&ctx.bind).await?),
         #[cfg(unix)]
-        Network::Unix => Ok(BoundSocket::Unix(xrustcore_net::listen_unix(unix_path(
-            &ctx.bind,
-        )?)?)),
-        other => Err(TransportError::UnsupportedNetwork(other)),
-    }
+        Network::Unix => BoundSocket::Unix(xrustcore_net::listen_unix(unix_path(&ctx.bind)?)?),
+        other => return Err(TransportError::UnsupportedNetwork(other)),
+    };
+    Ok((socket, options))
 }
 
 #[cfg(unix)]
@@ -313,9 +336,6 @@ pub(crate) fn validate_security(config: &MemoryStreamConfig) -> Result<(), Trans
 fn validate_raw(config: &MemoryStreamConfig) -> Result<(), TransportError> {
     match &config.transport_settings {
         Some(TransportSettings::Raw(raw)) => {
-            if raw.accept_proxy_protocol {
-                return Err(TransportError::UnsupportedSetting("acceptProxyProtocol"));
-            }
             if let Some(header) = &raw.header_settings {
                 if header.r#type != ConnectionConfig::full_name() {
                     return Err(TransportError::UnsupportedSetting("raw header"));
@@ -340,16 +360,58 @@ pub(crate) fn socket_options(
     let mut options = ListenOptions::default();
     if let Some(sockopt) = sockopt {
         options.ipv6_only = allow_v6only && sockopt.v6only;
-        let supported = SocketConfig {
-            v6only: options.ipv6_only,
-            dialer_proxy: sockopt.dialer_proxy.clone(),
-            ..SocketConfig::default()
-        };
-        if sockopt != &supported {
-            return Err(TransportError::UnsupportedSetting("sockopt"));
-        }
+        options.socket = socket_config_values(sockopt);
+        options.accept_proxy_protocol = sockopt.accept_proxy_protocol;
     }
     Ok(options)
+}
+
+/// Public listener-option conversion for runtime UDP listeners.
+pub fn listen_options(
+    sockopt: Option<&SocketConfig>,
+    allow_v6only: bool,
+) -> Result<ListenOptions, TransportError> {
+    socket_options(sockopt, allow_v6only)
+}
+
+pub fn dial_socket_options(
+    sockopt: Option<&SocketConfig>,
+) -> Result<SocketOptions, TransportError> {
+    Ok(sockopt.map(socket_config_values).unwrap_or_default())
+}
+
+fn socket_config_values(sockopt: &SocketConfig) -> SocketOptions {
+    SocketOptions {
+        mark: sockopt.mark as u32,
+        interface: (!sockopt.interface.is_empty()).then(|| sockopt.interface.clone()),
+        tproxy: match ProtoTproxy::try_from(sockopt.tproxy) {
+            Ok(ProtoTproxy::TProxy) => TproxyMode::Tproxy,
+            Ok(ProtoTproxy::Redirect) => TproxyMode::Redirect,
+            _ => TproxyMode::Off,
+        },
+        receive_original_destination: sockopt.receive_original_dest_address,
+        tcp_fast_open: sockopt.tfo,
+        tcp_keepalive_idle: sockopt.tcp_keep_alive_idle,
+        tcp_keepalive_interval: sockopt.tcp_keep_alive_interval,
+        tcp_congestion: (!sockopt.tcp_congestion.is_empty())
+            .then(|| sockopt.tcp_congestion.clone()),
+        tcp_window_clamp: sockopt.tcp_window_clamp,
+        tcp_user_timeout: sockopt.tcp_user_timeout,
+        tcp_max_seg: sockopt.tcp_max_seg,
+        tcp_mptcp: sockopt.tcp_mptcp,
+        custom_sockopt: sockopt
+            .custom_sockopt
+            .iter()
+            .map(|custom| CustomSockopt {
+                system: custom.system.clone(),
+                network: custom.network.clone(),
+                level: custom.level.clone(),
+                opt: custom.opt.clone(),
+                value: custom.value.clone(),
+                kind: custom.r#type.clone(),
+            })
+            .collect(),
+    }
 }
 
 enum BoundSocket {
@@ -367,11 +429,18 @@ impl BoundSocket {
         }
     }
 
-    async fn accept(&self) -> Result<BoxStream, TransportError> {
+    async fn accept(
+        &self,
+        tproxy: TproxyMode,
+    ) -> Result<(BoxStream, Option<Destination>), TransportError> {
         match self {
-            Self::Tcp(socket) => Ok(Box::new(socket.accept().await?.0)),
+            Self::Tcp(socket) => {
+                let (stream, _) = socket.accept().await?;
+                let original = tcp_original_destination(&stream, tproxy);
+                Ok((Box::new(stream), original))
+            }
             #[cfg(unix)]
-            Self::Unix(socket) => Ok(Box::new(socket.accept().await?.0)),
+            Self::Unix(socket) => Ok((Box::new(socket.accept().await?.0), None)),
         }
     }
 }
@@ -383,7 +452,7 @@ enum Server {
 }
 
 enum Handshake {
-    Stream(BoxStream),
+    Stream(BoxStream, Option<Destination>),
     Relay(Fallback<BoxStream>),
 }
 
@@ -392,7 +461,14 @@ async fn handshake(
     masks: TcpChain,
     server: Option<Server>,
     upgrade: Option<Arc<dyn Acceptor>>,
+    accept_proxy_protocol: bool,
+    original: Option<Destination>,
 ) -> Result<Option<Handshake>, TransportError> {
+    let stream = if accept_proxy_protocol {
+        crate::finalmask::proxy::read(stream).await?
+    } else {
+        stream
+    };
     let Some(stream) = masks.wrap_server(stream).await? else {
         return Ok(None);
     };
@@ -412,7 +488,7 @@ async fn handshake(
         Some(upgrade) => upgrade.accept(stream).await?,
         None => Some(stream),
     };
-    Ok(stream.map(Handshake::Stream))
+    Ok(stream.map(|stream| Handshake::Stream(stream, original)))
 }
 
 struct AcceptState {
@@ -430,6 +506,8 @@ struct RawListener {
     handshake_timeout: Duration,
     cancel: CancellationToken,
     close_on_cancel: JoinHandle<()>,
+    original_destination_mode: TproxyMode,
+    accept_proxy_protocol: bool,
 }
 
 impl RawListener {
@@ -439,6 +517,8 @@ impl RawListener {
         server: Option<Server>,
         upgrade: Option<Arc<dyn Acceptor>>,
         ctx: ListenContext,
+        original_destination_mode: TproxyMode,
+        accept_proxy_protocol: bool,
     ) -> Result<Self, TransportError> {
         let address = socket.local_addr()?;
         // One listener-scoped job, cancelled with the accept set on close.
@@ -475,6 +555,8 @@ impl RawListener {
             handshake_timeout: ctx.handshake_timeout,
             cancel,
             close_on_cancel,
+            original_destination_mode,
+            accept_proxy_protocol,
         })
     }
 }
@@ -510,25 +592,44 @@ impl Listener for RawListener {
                 }
                 Some(result) = state.handshakes.join_next(), if !state.handshakes.is_empty() => {
                     match result?? {
-                        Some(Handshake::Stream(stream)) => return Ok(stream),
+                        Some(Handshake::Stream(stream, original)) => {
+                            return Ok(wrap_original_destination(stream, original));
+                        }
                         Some(Handshake::Relay(relay)) if state.relays.len() < MAX_FALLBACKS => {
                             state.relays.spawn(relay.relay());
                         }
                         _ => continue,
                     }
                 }
-                stream = state.socket.accept(), if state.handshakes.len() < MAX_HANDSHAKES => {
-                    if self.masks.is_empty() && self.server.is_none() && self.upgrade.is_none() {
-                        return stream;
+                accepted = state.socket.accept(self.original_destination_mode), if state.handshakes.len() < MAX_HANDSHAKES => {
+                    let (stream, original) = accepted?;
+                    if self.masks.is_empty()
+                        && self.server.is_none()
+                        && self.upgrade.is_none()
+                        && !self.accept_proxy_protocol
+                    {
+                        return Ok(wrap_original_destination(stream, original));
                     }
                     let masks = self.masks.clone();
                     let server = self.server.clone();
                     let upgrade = self.upgrade.clone();
-                    let stream = stream?;
+                    let accept_proxy_protocol = self.accept_proxy_protocol;
                     let cancel = self.cancel.clone();
                     let timeout = self.handshake_timeout;
                     state.handshakes.spawn(async move {
-                        with_budget(&cancel, timeout, handshake(stream, masks, server, upgrade)).await
+                        with_budget(
+                            &cancel,
+                            timeout,
+                            handshake(
+                                stream,
+                                masks,
+                                server,
+                                upgrade,
+                                accept_proxy_protocol,
+                                original,
+                            ),
+                        )
+                        .await
                     });
                 }
             }
@@ -537,5 +638,86 @@ impl Listener for RawListener {
 
     async fn close(self: Box<Self>) {
         self.socket.lock().await.take();
+    }
+}
+
+struct OriginalDestinationStream {
+    inner: BoxStream,
+    original: Option<Destination>,
+}
+
+fn wrap_original_destination(stream: BoxStream, original: Option<Destination>) -> BoxStream {
+    match original {
+        Some(original) => Box::new(OriginalDestinationStream {
+            inner: stream,
+            original: Some(original),
+        }),
+        None => stream,
+    }
+}
+
+impl AsyncStream for OriginalDestinationStream {
+    fn peer_addr(&self) -> io::Result<Option<StreamAddr>> {
+        self.inner.peer_addr()
+    }
+
+    fn local_addr(&self) -> io::Result<Option<StreamAddr>> {
+        self.inner.local_addr()
+    }
+
+    fn hysteria_datagram(&self) -> Option<HysteriaDatagram> {
+        self.inner.hysteria_datagram()
+    }
+
+    fn hysteria_identity(&self) -> Option<&HysteriaIdentity> {
+        self.inner.hysteria_identity()
+    }
+
+    fn tls_info(&self) -> Option<TlsInfo<'_>> {
+        self.inner.tls_info()
+    }
+
+    fn original_destination(&self) -> Option<Destination> {
+        self.original.clone()
+    }
+}
+
+impl AsyncRead for OriginalDestinationStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for OriginalDestinationStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
 }

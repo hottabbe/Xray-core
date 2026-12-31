@@ -238,3 +238,72 @@ fn fuzz_like_byte_inputs_do_not_panic() {
         }
     }
 }
+
+#[test]
+fn maps_proto_socket_options_to_net_listen_and_dial_types() {
+    use xrustcore_net::TproxyMode;
+    use xrustcore_proto::xray::transport::internet::{
+        CustomSockopt, socket_config::TProxyMode as ProtoTproxy,
+    };
+
+    let config = SocketConfig {
+        mark: 7,
+        tfo: 32,
+        tproxy: ProtoTproxy::Redirect as i32,
+        receive_original_dest_address: true,
+        accept_proxy_protocol: true,
+        tcp_keep_alive_interval: 7,
+        tcp_keep_alive_idle: 30,
+        tcp_congestion: "cubic".into(),
+        interface: "lo".into(),
+        v6only: true,
+        tcp_window_clamp: 65535,
+        tcp_user_timeout: 5000,
+        tcp_max_seg: 1200,
+        tcp_mptcp: true,
+        custom_sockopt: vec![CustomSockopt {
+            system: "linux".into(),
+            network: "tcp".into(),
+            level: "6".into(),
+            opt: "1".into(),
+            value: "2".into(),
+            r#type: "int".into(),
+        }],
+        ..Default::default()
+    };
+    let listen = xrustcore_transport::raw::listen_options(Some(&config), true).unwrap();
+    assert!(listen.ipv6_only);
+    assert!(listen.accept_proxy_protocol);
+    assert_eq!(listen.socket.mark, 7);
+    assert_eq!(listen.socket.tfo_value(), 32);
+    assert_eq!(listen.socket.tproxy, TproxyMode::Redirect);
+    assert!(listen.socket.receive_original_destination);
+    assert_eq!(listen.socket.tcp_keepalive_idle, 30);
+    assert_eq!(listen.socket.tcp_keepalive_interval, 7);
+    assert_eq!(listen.socket.tcp_congestion.as_deref(), Some("cubic"));
+    assert_eq!(listen.socket.interface.as_deref(), Some("lo"));
+    assert_eq!(listen.socket.tcp_window_clamp, 65535);
+    assert_eq!(listen.socket.tcp_user_timeout, 5000);
+    assert_eq!(listen.socket.tcp_max_seg, 1200);
+    assert!(listen.socket.tcp_mptcp);
+    assert_eq!(listen.socket.custom_sockopt.len(), 1);
+    assert_eq!(listen.socket.custom_sockopt[0].kind, "int");
+
+    let dial = xrustcore_transport::raw::dial_socket_options(Some(&config)).unwrap();
+    assert_eq!(dial, listen.socket);
+    assert_eq!(
+        xrustcore_transport::raw::dial_socket_options(None).unwrap(),
+        Default::default()
+    );
+    // Unknown numeric enum values are treated as Off, as in Go's switch.
+    let unknown = SocketConfig {
+        tproxy: 99,
+        ..Default::default()
+    };
+    assert_eq!(
+        xrustcore_transport::raw::dial_socket_options(Some(&unknown))
+            .unwrap()
+            .tproxy,
+        TproxyMode::Off
+    );
+}

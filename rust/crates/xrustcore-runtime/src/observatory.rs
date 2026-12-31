@@ -225,6 +225,7 @@ impl Component for Observatory {
             dispatcher: self.dispatcher.clone(),
             sniffing: Arc::new(Sniffing::default()),
             inbound: Inbound::default(),
+            original_destination: None,
             user: Arc::default(),
             inbound_traffic: crate::stats::Traffic::disabled(),
             logger: Arc::new(crate::log::RuntimeLogger::default()),

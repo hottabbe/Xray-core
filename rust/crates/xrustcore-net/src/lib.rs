@@ -8,6 +8,7 @@ mod dial;
 mod keepalive;
 mod listen;
 mod socket;
+mod sockopt;
 
 use std::{
     fmt,
@@ -29,6 +30,10 @@ pub use listen::{ListenOptions, listen_tcp, listen_udp};
 pub use socket::{AddressAttempt, AddressAttempts, SocketError};
 #[cfg(unix)]
 pub use socket::{dial_unix, listen_unix};
+pub use sockopt::{
+    CustomSockopt, SocketOptions, TproxyMode, bind_transparent_udp, recv_udp_with_original,
+    tcp_original_destination,
+};
 
 /// An invalid textual address or wire address field.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]

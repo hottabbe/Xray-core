@@ -345,43 +345,48 @@ async fn raw_rejects_security_and_unapplied_settings_before_opening_sockets() {
             Err(TransportError::UnsupportedSecurity(security)) if security == ty
         ));
     }
-    for (config, setting) in [
-        (
-            MemoryStreamConfig {
-                finalmask: FinalMask {
-                    tcp: vec![TypedMessage::default()],
-                    ..Default::default()
-                },
+    for (config, setting) in [(
+        MemoryStreamConfig {
+            finalmask: FinalMask {
+                tcp: vec![TypedMessage::default()],
                 ..Default::default()
             },
-            "finalmask",
-        ),
-        (
-            MemoryStreamConfig {
-                sockopt: Some(SocketConfig {
-                    mark: 1,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            "sockopt",
-        ),
-        (
-            MemoryStreamConfig {
-                transport_settings: Some(TransportSettings::Raw(raw::Config {
-                    accept_proxy_protocol: true,
-                    ..Default::default()
-                })),
-                ..Default::default()
-            },
-            "acceptProxyProtocol",
-        ),
-    ] {
+            ..Default::default()
+        },
+        "finalmask",
+    )] {
         assert!(matches!(
             registry.listen(ListenContext::new(endpoint.clone(), Arc::new(config), CancellationToken::new())).await,
             Err(TransportError::UnsupportedSetting(name)) if name == setting
         ));
     }
+    let custom = Arc::new(MemoryStreamConfig {
+        sockopt: Some(SocketConfig {
+            custom_sockopt: vec![xrustcore_proto::xray::transport::internet::CustomSockopt {
+                network: "tcp".into(),
+                opt: "1".into(),
+                value: "1".into(),
+                r#type: "int".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    assert!(matches!(
+        registry
+            .listen(ListenContext::new(
+                endpoint.clone(),
+                custom,
+                CancellationToken::new()
+            ))
+            .await,
+        Err(TransportError::Socket(
+            xrustcore_net::SocketError::UnsupportedOption {
+                option: "customSockopt"
+            }
+        ))
+    ));
     let noop = Arc::new(MemoryStreamConfig {
         transport_settings: Some(TransportSettings::Raw(raw::Config {
             header_settings: Some(TypedMessage::pack(&ConnectionConfig::default())),
@@ -459,4 +464,136 @@ async fn raw_rejects_proxy_and_invalid_endpoints() {
         result,
         Err(TransportError::UnsupportedNetwork(Network::Unix))
     ));
+}
+
+#[tokio::test]
+async fn raw_listener_captures_original_destination_in_tproxy_and_redirect_modes() {
+    use xrustcore_proto::xray::transport::internet::socket_config::TProxyMode as ProtoTproxy;
+
+    timeout(TEST_TIMEOUT, async {
+        let registry = TransportRegistry::new();
+        for (mode, expected) in [(ProtoTproxy::TProxy, true), (ProtoTproxy::Redirect, false)] {
+            let config = Arc::new(MemoryStreamConfig {
+                sockopt: Some(SocketConfig {
+                    tproxy: mode.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            let mut listener = registry
+                .listen(ListenContext::new(
+                    "127.0.0.1:0".parse().unwrap(),
+                    config,
+                    CancellationToken::new(),
+                ))
+                .await
+                .unwrap();
+            let bound = tcp_addr(listener.local_addr());
+            let client = registry
+                .dial(DialContext::new(
+                    bound.to_string().parse().unwrap(),
+                    Arc::default(),
+                    CancellationToken::new(),
+                ))
+                .await
+                .unwrap();
+            let server = listener.accept().await.unwrap();
+            let original = server.original_destination();
+            if expected {
+                assert_eq!(
+                    original,
+                    Some(Destination {
+                        network: Network::Tcp,
+                        address: Address::Ipv4(Ipv4Addr::LOCALHOST),
+                        port: Port::new(bound.port()),
+                    })
+                );
+            } else {
+                assert!(original.is_none(), "normal connection is not redirected");
+            }
+            echo_test(client, server).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn raw_accept_proxy_protocol_requires_header_and_reports_real_peers() {
+    timeout(TEST_TIMEOUT, async {
+        let registry = TransportRegistry::new();
+        let raw_config = || {
+            Arc::new(MemoryStreamConfig {
+                transport_settings: Some(TransportSettings::Raw(raw::Config {
+                    accept_proxy_protocol: true,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })
+        };
+        let sockopt_config = || {
+            Arc::new(MemoryStreamConfig {
+                sockopt: Some(SocketConfig {
+                    accept_proxy_protocol: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+        for config in [raw_config(), sockopt_config()] {
+            let mut listener = registry
+                .listen(ListenContext::new(
+                    "127.0.0.1:0".parse().unwrap(),
+                    config,
+                    CancellationToken::new(),
+                ))
+                .await
+                .unwrap();
+            let bound = tcp_addr(listener.local_addr());
+
+            // Missing header must reject the connection.
+            let mut bad = tokio::net::TcpStream::connect(bound).await.unwrap();
+            bad.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+            let error = match listener.accept().await {
+                Ok(_) => panic!("connection without PROXY header must be rejected"),
+                Err(error) => error,
+            };
+            assert!(
+                error.to_string().contains("malformed PROXY header"),
+                "{error}"
+            );
+            drop(bad);
+
+            let mut client = registry
+                .dial(DialContext::new(
+                    bound.to_string().parse().unwrap(),
+                    Arc::default(),
+                    CancellationToken::new(),
+                ))
+                .await
+                .unwrap();
+            client
+                .write_all(b"PROXY TCP4 192.0.2.1 198.51.100.2 12345 443\r\nhello")
+                .await
+                .unwrap();
+            let mut server = listener.accept().await.unwrap();
+            assert_eq!(
+                tcp_addr(&server.peer_addr().unwrap().unwrap()),
+                "192.0.2.1:12345".parse::<SocketAddr>().unwrap()
+            );
+            assert_eq!(
+                tcp_addr(&server.local_addr().unwrap().unwrap()),
+                "198.51.100.2:443".parse::<SocketAddr>().unwrap()
+            );
+            let mut bytes = [0; 5];
+            server.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"hello");
+            server.write_all(b"world").await.unwrap();
+            let mut reply = [0; 5];
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"world");
+        }
+    })
+    .await
+    .unwrap();
 }

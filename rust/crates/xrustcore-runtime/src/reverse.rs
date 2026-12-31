@@ -297,6 +297,7 @@ impl ReverseWorker {
                 name: "vless-reverse".into(),
                 ..Inbound::default()
             },
+            original_destination: None,
         };
         connector.authenticated(
             self.config.client.user.email.as_deref(),

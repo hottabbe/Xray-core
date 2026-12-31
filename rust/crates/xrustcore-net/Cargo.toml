@@ -14,6 +14,9 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
 xrustcore-util.workspace = true
 
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+nix = { workspace = true, features = ["net", "uio"] }
+
 [dev-dependencies]
 serde_json.workspace = true
 socket2 = { version = "0.6", features = ["all"] }

@@ -173,7 +173,7 @@ async fn decode(
     }
 }
 
-pub(super) async fn read(mut inner: BoxStream) -> Result<BoxStream, TransportError> {
+pub(crate) async fn read(mut inner: BoxStream) -> Result<BoxStream, TransportError> {
     match decode(&mut inner).await? {
         Some((peer, local)) => Ok(Box::new(Proxied { inner, peer, local })),
         None => Ok(inner),

@@ -61,6 +61,7 @@ impl DnsDispatch {
                 name: "dns".to_owned(),
                 ..Inbound::default()
             },
+            original_destination: None,
             user: Arc::default(),
             inbound_traffic: crate::stats::Traffic::disabled(),
             logger: logger.clone(),

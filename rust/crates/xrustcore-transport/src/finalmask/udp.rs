@@ -352,7 +352,7 @@ impl UdpChain {
         {
             return Err(TransportError::UnsupportedDialerProxy(tag.to_owned()));
         }
-        raw::socket_options(ctx.stream_config.sockopt.as_ref(), false)?;
+        let socket_options = raw::dial_socket_options(ctx.stream_config.sockopt.as_ref())?;
         if let Some(ip) = ctx.resolved_addr {
             if !matches!(dest.address, Address::Domain(_)) {
                 return Err(TransportError::InvalidConfig(
@@ -368,6 +368,7 @@ impl UdpChain {
             connect_timeout: ctx.timeout,
             address_family: ctx.address_family,
             domain_strategy: ctx.resolve_strategy,
+            socket: socket_options,
             ..DialOptions::default()
         };
         if let Some(plan) = self.tunnel.take() {
@@ -705,6 +706,22 @@ impl PacketIo {
             return Err(io::ErrorKind::WriteZero.into());
         }
         Ok(())
+    }
+
+    /// Reads one datagram and, on an unmasked listener, its original
+    /// destination from `IP_RECVORIGDSTADDR`/`IPV6_RECVORIGDSTADDR`.
+    pub async fn recv_from_original(
+        &self,
+        out: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr, Option<Destination>)> {
+        if self.masks.is_empty()
+            && self.peer.is_none()
+            && let Socket::Fixed(socket) = &self.socket
+        {
+            return xrustcore_net::recv_udp_with_original(socket, out).await;
+        }
+        let (size, peer) = self.recv_from(out).await?;
+        Ok((size, peer, None))
     }
 
     pub async fn recv_from(&self, out: &mut [u8]) -> io::Result<(usize, SocketAddr)> {

@@ -71,6 +71,15 @@ pub enum SocketError {
         destination: Destination,
         timeout: Duration,
     },
+    /// A configured socket option value is invalid before any socket is opened.
+    #[error("invalid socket option {option}: {reason}")]
+    InvalidOption {
+        option: &'static str,
+        reason: String,
+    },
+    /// A configured socket option cannot be applied on this platform or role.
+    #[error("socket option {option} is not supported")]
+    UnsupportedOption { option: &'static str },
 }
 
 pub(super) async fn resolve(

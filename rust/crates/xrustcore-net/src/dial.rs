@@ -10,7 +10,9 @@ use std::{
 };
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use socket2::SockRef;
+#[cfg(target_os = "linux")]
+use socket2::Protocol as SockProtocol;
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 #[cfg(unix)]
 use std::os::fd::AsFd;
 use tokio::{
@@ -20,7 +22,8 @@ use tokio::{
 use xrustcore_util::PlatformEnv;
 
 use crate::{
-    AddressAttempt, AddressAttempts, Destination, Network, SocketError, TcpKeepAliveConfig,
+    AddressAttempt, AddressAttempts, Destination, Network, SocketError, SocketOptions,
+    TcpKeepAliveConfig,
     socket::{DEFAULT_CONNECT_TIMEOUT, resolve, try_addresses},
 };
 
@@ -200,7 +203,7 @@ pub enum AddressFamilyPreference {
 /// System dial options. Each dial owns its socket attempts; dropping the
 /// future cancels them. An OS resolver call already in progress may finish in
 /// the background, but cannot start socket attempts after cancellation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DialOptions {
     /// Enable TCP Happy Eyeballs (staggered attempts, at most two in flight).
     pub happy_eyeballs: bool,
@@ -210,6 +213,9 @@ pub struct DialOptions {
     pub domain_strategy: DomainStrategy,
     /// Address family preference or constraint.
     pub address_family: AddressFamilyPreference,
+    /// Socket options applied before connect/bind (mark, interface, tproxy,
+    /// TCP options and keepalive).
+    pub socket: SocketOptions,
 }
 
 impl Default for DialOptions {
@@ -219,6 +225,7 @@ impl Default for DialOptions {
             connect_timeout: default_dial_timeout(),
             domain_strategy: DomainStrategy::AsIs,
             address_family: AddressFamilyPreference::System,
+            socket: SocketOptions::default(),
         }
     }
 }
@@ -241,8 +248,14 @@ pub async fn dial_udp(dest: &Destination) -> Result<UdpSocket, SocketError> {
 impl DialOptions {
     /// Dials a TCP stream, returning the first successful attempt.
     pub async fn dial_tcp(&self, dest: &Destination) -> Result<TcpStream, SocketError> {
-        self.dial_tcp_with_keepalive(dest, TcpKeepAliveConfig::default())
-            .await
+        let keepalive =
+            self.socket
+                .dial_keepalive()
+                .map_err(|error| SocketError::InvalidOption {
+                    option: "TcpKeepAliveIdle",
+                    reason: error.to_string(),
+                })?;
+        self.dial_tcp_inner(dest, keepalive).await
     }
 
     /// Dials a TCP stream with a caller-supplied keepalive policy.
@@ -251,7 +264,16 @@ impl DialOptions {
         dest: &Destination,
         keepalive: TcpKeepAliveConfig,
     ) -> Result<TcpStream, SocketError> {
+        self.dial_tcp_inner(dest, keepalive).await
+    }
+
+    async fn dial_tcp_inner(
+        &self,
+        dest: &Destination,
+        keepalive: TcpKeepAliveConfig,
+    ) -> Result<TcpStream, SocketError> {
         self.with_deadline(dest, async {
+            self.socket.validate(Network::Tcp, false, true)?;
             let started = Instant::now();
             let mut addresses = self.addresses(dest, Network::Tcp).await?;
             if self.happy_eyeballs {
@@ -263,8 +285,9 @@ impl DialOptions {
             } else {
                 1
             };
+            let socket_options = self.socket.clone();
             tcp_attempts(addresses, concurrency, budget, move |address| {
-                connect_with_keepalive(address, keepalive)
+                connect_with_keepalive_owned(address, keepalive, socket_options.clone())
             })
             .await
             .map_err(|attempts| connect_error(dest, attempts))
@@ -276,16 +299,11 @@ impl DialOptions {
     /// socket. UDP connect selects a peer; it does not verify reachability.
     pub async fn dial_udp(&self, dest: &Destination) -> Result<UdpSocket, SocketError> {
         self.with_deadline(dest, async {
+            self.socket.validate(Network::Udp, false, true)?;
             let addresses = self.addresses(dest, Network::Udp).await?;
-            try_addresses(addresses, |peer| async move {
-                let local = match peer {
-                    SocketAddr::V4(_) => SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0),
-                    SocketAddr::V6(_) => SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0),
-                };
-                let socket = UdpSocket::bind(local).await?;
-                apply_outbound_interface(&socket, peer.ip())?;
-                socket.connect(peer).await?;
-                Ok(socket)
+            let socket_options = self.socket.clone();
+            try_addresses(addresses, move |peer| {
+                connect_udp_owned(peer, socket_options.clone())
             })
             .await
             .map_err(|attempts| connect_error(dest, attempts))
@@ -335,15 +353,58 @@ impl DialOptions {
 async fn connect_with_keepalive(
     address: SocketAddr,
     keepalive: TcpKeepAliveConfig,
+    socket_options: &SocketOptions,
 ) -> io::Result<TcpStream> {
-    let socket = if address.is_ipv4() {
-        TcpSocket::new_v4()?
-    } else {
-        TcpSocket::new_v6()?
-    };
+    let protocol = tcp_protocol(socket_options.tcp_mptcp);
+    let socket = Socket::new(Domain::for_address(address), Type::STREAM, Some(protocol))?;
+    socket.set_nonblocking(true)?;
+    socket_options.apply_outbound(&SockRef::from(&socket), Network::Tcp, address.is_ipv6())?;
     keepalive.apply(&SockRef::from(&socket))?;
     apply_outbound_interface(&socket, address.ip())?;
+    let std_stream: std::net::TcpStream = socket.into();
+    let socket = TcpSocket::from_std_stream(std_stream);
     socket.connect(address).await
+}
+
+async fn connect_with_keepalive_owned(
+    address: SocketAddr,
+    keepalive: TcpKeepAliveConfig,
+    socket_options: SocketOptions,
+) -> io::Result<TcpStream> {
+    connect_with_keepalive(address, keepalive, &socket_options).await
+}
+
+async fn connect_udp_owned(
+    peer: SocketAddr,
+    socket_options: SocketOptions,
+) -> io::Result<UdpSocket> {
+    let local = match peer {
+        SocketAddr::V4(_) => SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0),
+        SocketAddr::V6(_) => SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0),
+    };
+    let socket = Socket::new(Domain::for_address(peer), Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_nonblocking(true)?;
+    apply_outbound_interface(&socket, peer.ip())?;
+    socket_options.apply_outbound(&SockRef::from(&socket), Network::Udp, peer.is_ipv6())?;
+    socket.bind(&local.into())?;
+    let std_socket: std::net::UdpSocket = socket.into();
+    let socket = UdpSocket::from_std(std_socket)?;
+    socket.connect(peer).await?;
+    Ok(socket)
+}
+
+#[cfg(target_os = "linux")]
+fn tcp_protocol(mptcp: bool) -> Protocol {
+    if mptcp {
+        SockProtocol::MPTCP
+    } else {
+        Protocol::TCP
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn tcp_protocol(_mptcp: bool) -> Protocol {
+    Protocol::TCP
 }
 
 fn connect_error(dest: &Destination, attempts: AddressAttempts) -> SocketError {

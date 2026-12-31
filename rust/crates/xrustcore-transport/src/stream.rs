@@ -191,6 +191,12 @@ pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {
     fn tls_info(&self) -> Option<TlsInfo<'_>> {
         None
     }
+
+    /// Original destination captured by a TPROXY/REDIRECT listener before
+    /// transport wrapping. `None` for ordinary or multiplexed streams.
+    fn original_destination(&self) -> Option<Destination> {
+        None
+    }
 }
 
 pub type BoxStream = Box<dyn AsyncStream>;
@@ -214,6 +220,10 @@ impl AsyncStream for BoxStream {
 
     fn tls_info(&self) -> Option<TlsInfo<'_>> {
         (**self).tls_info()
+    }
+
+    fn original_destination(&self) -> Option<Destination> {
+        (**self).original_destination()
     }
 }
 

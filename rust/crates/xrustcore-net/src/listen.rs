@@ -4,19 +4,24 @@ use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::net::{TcpListener, UdpSocket};
 
 use crate::{
-    Destination, Network, SocketError, TcpKeepAliveConfig,
+    Destination, Network, SocketError, SocketOptions, TcpKeepAliveConfig,
     socket::{resolve, try_addresses},
 };
 
 const TCP_BACKLOG: i32 = 1024;
 
 /// Bind options applied before opening a listener.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ListenOptions {
     /// For IPv6 sockets, set `IPV6_V6ONLY`. Defaults to false, so an `[::]`
     /// bind accepts both families on platforms that support dual stack.
     /// Ignored on IPv4 sockets.
     pub ipv6_only: bool,
+    /// Socket options from `streamSettings.sockopt`.
+    pub socket: SocketOptions,
+    /// Wrap the accepted TCP stream in a PROXY protocol reader (handled by
+    /// the transport listener because it needs the byte stream).
+    pub accept_proxy_protocol: bool,
 }
 
 /// Binds a TCP listener. A zero port requests an ephemeral port.
@@ -32,8 +37,7 @@ pub async fn listen_udp(bind: &Destination) -> Result<UdpSocket, SocketError> {
 impl ListenOptions {
     /// Binds a TCP listener, using `SO_REUSEADDR` on Unix.
     pub async fn listen_tcp(&self, bind: &Destination) -> Result<TcpListener, SocketError> {
-        self.listen_tcp_with_keepalive(bind, TcpKeepAliveConfig::default())
-            .await
+        self.listen_tcp_with_keepalive_override(bind, None).await
     }
 
     /// Sets the TCP keepalive policy on the listening socket for inheritance
@@ -43,12 +47,35 @@ impl ListenOptions {
         bind: &Destination,
         keepalive: TcpKeepAliveConfig,
     ) -> Result<TcpListener, SocketError> {
+        self.listen_tcp_with_keepalive_override(bind, Some(keepalive))
+            .await
+    }
+
+    async fn listen_tcp_with_keepalive_override(
+        &self,
+        bind: &Destination,
+        keepalive: Option<TcpKeepAliveConfig>,
+    ) -> Result<TcpListener, SocketError> {
+        self.socket.validate(Network::Tcp, true, false)?;
         self.listen(bind, Network::Tcp, |address| async move {
-            let socket = self.socket(address, Type::STREAM, Protocol::TCP)?;
-            keepalive.apply(&SockRef::from(&socket))?;
+            let socket =
+                self.socket(address, Type::STREAM, Protocol::TCP, self.socket.tcp_mptcp)?;
+            {
+                let reference = SockRef::from(&socket);
+                self.socket.apply_inbound(
+                    &reference,
+                    Network::Tcp,
+                    address.is_ipv6(),
+                    keepalive,
+                )?;
+            }
             // Windows SO_REUSEADDR may allow another listener to take over the port.
             #[cfg(unix)]
             socket.set_reuse_address(true)?;
+            #[cfg(all(unix, not(target_os = "solaris")))]
+            if self.socket.tproxy.is_enabled() || self.socket.receive_original_destination {
+                let _ = socket.set_reuse_port(true);
+            }
             socket.bind(&address.into())?;
             socket.listen(TCP_BACKLOG)?;
             TcpListener::from_std(socket.into())
@@ -58,8 +85,18 @@ impl ListenOptions {
 
     /// Binds an unconnected UDP socket for `send_to`/`recv_from`.
     pub async fn listen_udp(&self, bind: &Destination) -> Result<UdpSocket, SocketError> {
+        self.socket.validate(Network::Udp, true, false)?;
         self.listen(bind, Network::Udp, |address| async move {
-            let socket = self.socket(address, Type::DGRAM, Protocol::UDP)?;
+            let socket = self.socket(address, Type::DGRAM, Protocol::UDP, false)?;
+            {
+                let reference = SockRef::from(&socket);
+                self.socket
+                    .apply_inbound(&reference, Network::Udp, address.is_ipv6(), None)?;
+            }
+            #[cfg(all(unix, not(target_os = "solaris")))]
+            if self.socket.tproxy.is_enabled() || self.socket.receive_original_destination {
+                let _ = socket.set_reuse_port(true);
+            }
             socket.bind(&address.into())?;
             UdpSocket::from_std(socket.into())
         })
@@ -85,7 +122,14 @@ impl ListenOptions {
             })
     }
 
-    fn socket(&self, address: SocketAddr, kind: Type, protocol: Protocol) -> io::Result<Socket> {
+    fn socket(
+        &self,
+        address: SocketAddr,
+        kind: Type,
+        protocol: Protocol,
+        mptcp: bool,
+    ) -> io::Result<Socket> {
+        let protocol = mptcp_protocol(protocol, mptcp);
         let socket = Socket::new(Domain::for_address(address), kind, Some(protocol))?;
         if address.is_ipv6() {
             socket.set_only_v6(self.ipv6_only)?;
@@ -93,4 +137,14 @@ impl ListenOptions {
         socket.set_nonblocking(true)?;
         Ok(socket)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn mptcp_protocol(protocol: Protocol, mptcp: bool) -> Protocol {
+    if mptcp { Protocol::MPTCP } else { protocol }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn mptcp_protocol(protocol: Protocol, _mptcp: bool) -> Protocol {
+    protocol
 }

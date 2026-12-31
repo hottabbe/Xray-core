@@ -673,13 +673,22 @@ pub(crate) fn parse_inbound(
         other => return Err(format!("unsupported inbound protocol {other:?}").into()),
     };
 
-    let receiver = inbound
+    let mut receiver = inbound
         .receiver_settings
         .as_ref()
         .ok_or("missing receiver_settings")?
         .unpack::<ReceiverConfig>()?;
     if receiver.receive_original_destination {
-        return Err("unsupported original destination capture".into());
+        // Go always.go: followRedirect enables original destination capture
+        // and defaults TPROXY mode to REDIRECT when the user left it Off.
+        let stream_settings = receiver.stream_settings.get_or_insert_default();
+        let socket = stream_settings.socket_settings.get_or_insert_default();
+        if socket.tproxy == 0 {
+            socket.tproxy =
+                xrustcore_proto::xray::transport::internet::socket_config::TProxyMode::Redirect
+                    .into();
+        }
+        socket.receive_original_dest_address = true;
     }
     let sniffing = Sniffing::build(receiver.sniffing_settings.unwrap_or_default(), geo)?;
     let hysteria = match &protocol {
@@ -891,9 +900,6 @@ fn parse_dokodemo(
     config: dokodemo::Config,
     policy: Option<&app::policy::Config>,
 ) -> SettingsResult<Dokodemo> {
-    if config.follow_redirect || !config.port_map.is_empty() {
-        return Err("unsupported dokodemo followRedirect or portMap".into());
-    }
     let (mut tcp, mut udp) = (false, false);
     for network in config.allowed_networks {
         match ProtoNetwork::try_from(network)? {
@@ -905,20 +911,44 @@ fn parse_dokodemo(
     if !tcp && !udp {
         return Err("dokodemo requires at least one network (tcp or udp)".into());
     }
-    let address = parse_address(
-        config
-            .rewrite_address
-            .ok_or("missing dokodemo destination address")?,
-    )?;
+    let follow_redirect = config.follow_redirect;
+    let address = config.rewrite_address.map(parse_address).transpose()?;
     let port = Port::try_from(config.rewrite_port)?;
-    if port.get() == 0 {
-        return Err("dokodemo destination port must be nonzero".into());
+    if !follow_redirect {
+        if address.is_none() {
+            return Err("missing dokodemo destination address".into());
+        }
+        if port.get() == 0 {
+            return Err("dokodemo destination port must be nonzero".into());
+        }
+    }
+    let mut port_map = HashMap::new();
+    for (listen_port, target) in config.port_map {
+        let (host, port_text) =
+            split_host_port(&target).ok_or_else(|| format!("invalid portMap: {target}"))?;
+        let mapped_address = if host.is_empty() {
+            None
+        } else {
+            Some(xrustcore_net::Address::parse_host(host)?)
+        };
+        let mapped_port = if port_text.is_empty() {
+            None
+        } else {
+            Some(
+                port_text
+                    .parse::<Port>()
+                    .map_err(|_| format!("invalid portMap: {target}"))?,
+            )
+        };
+        port_map.insert(listen_port, (mapped_address, mapped_port));
     }
     Ok(Dokodemo {
         tcp,
         udp,
         address,
         port,
+        follow_redirect,
+        port_map,
         dial_timeout: handshake(policy, config.user_level).unwrap_or(Duration::from_secs(20)),
         idle_timeout: connection_idle(policy, config.user_level),
     })
@@ -1730,16 +1760,13 @@ fn parse_stream(
         }
         _ => {}
     }
-    if let Some(TransportSettings::Raw(raw)) = &stream.transport_settings {
-        if raw.accept_proxy_protocol {
-            return Err("unsupported RAW acceptProxyProtocol".into());
+    if let Some(TransportSettings::Raw(raw)) = &stream.transport_settings
+        && let Some(header) = &raw.header_settings
+    {
+        if header.r#type != ConnectionConfig::full_name() {
+            return Err("unsupported RAW header".into());
         }
-        if let Some(header) = &raw.header_settings {
-            if header.r#type != ConnectionConfig::full_name() {
-                return Err("unsupported RAW header".into());
-            }
-            header.unpack::<ConnectionConfig>()?;
-        }
+        header.unpack::<ConnectionConfig>()?;
     }
     if let Some(socket) = &mut stream.sockopt {
         // Build emits this default whenever a text config has sockopt.
@@ -1752,17 +1779,22 @@ fn parse_stream(
         {
             socket.happy_eyeballs = None;
         }
-        let mut supported = SocketConfig {
-            v6only: inbound && socket.v6only,
+        let mut unsupported = SocketConfig {
+            dialer_proxy: socket.dialer_proxy.clone(),
+            address_port_strategy: socket.address_port_strategy,
+            happy_eyeballs: socket.happy_eyeballs,
             ..SocketConfig::default()
         };
-        if matches!(
+        if !inbound {
+            unsupported.v6only = socket.v6only;
+        }
+        if !matches!(
             stream.protocol_name.as_str(),
             "websocket" | "httpupgrade" | "grpc" | "xhttp" | "chimera"
         ) {
-            supported.trusted_x_forwarded_for = socket.trusted_x_forwarded_for.clone();
+            unsupported.trusted_x_forwarded_for = socket.trusted_x_forwarded_for.clone();
         }
-        if *socket != supported {
+        if unsupported != SocketConfig::default() {
             return Err("unsupported stream sockopt".into());
         }
     }
@@ -1770,6 +1802,22 @@ fn parse_stream(
         stream.validate_xdrive_settings()?;
     }
     Ok(stream)
+}
+
+fn split_host_port(input: &str) -> Option<(&str, &str)> {
+    let (host, port) = input.rsplit_once(':')?;
+    let host = if let Some(bracketed) = host.strip_prefix('[') {
+        bracketed.strip_suffix(']')?
+    } else {
+        if host.contains(':') {
+            return None;
+        }
+        host
+    };
+    if host.contains(['[', ']']) || port.contains(['[', ']']) {
+        return None;
+    }
+    Some((host, port))
 }
 
 pub(crate) fn parse_ip(bytes: &[u8]) -> SettingsResult<IpAddr> {

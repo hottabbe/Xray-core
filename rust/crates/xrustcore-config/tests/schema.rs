@@ -702,3 +702,113 @@ fn empty_pointer_fields_and_port_list_keep_go_dump_semantics() {
         })
     );
 }
+
+#[test]
+fn sockopt_and_dokodemo_redirect_fields_survive_build() {
+    let config = build(json!({
+        "inbounds": [{
+            "protocol": "dokodemo-door",
+            "listen": "127.0.0.1",
+            "port": 1234,
+            "streamSettings": {
+                "sockopt": {
+                    "mark": 7,
+                    "tcpFastOpen": true,
+                    "tproxy": "redirect",
+                    "acceptProxyProtocol": true,
+                    "tcpKeepAliveIdle": 30,
+                    "tcpKeepAliveInterval": 7,
+                    "tcpCongestion": "cubic",
+                    "tcpWindowClamp": 65535,
+                    "tcpMaxSeg": 1200,
+                    "tcpUserTimeout": 5000,
+                    "v6only": true,
+                    "interface": "lo",
+                    "tcpMptcp": true,
+                    "customSockopt": [{
+                        "system": "linux", "network": "tcp", "level": "6",
+                        "opt": "1", "value": "2", "type": "int"
+                    }]
+                }
+            },
+            "settings": {
+                "network": "tcp,udp",
+                "followRedirect": true,
+                "portMap": {"1000": "127.0.0.1:2000"},
+                "userLevel": 1
+            }
+        }],
+        "outbounds": [{"protocol": "freedom"}]
+    }));
+    let inbound = &config.inbound[0];
+    let receiver: ReceiverConfig = unpack(&inbound.receiver_settings);
+    assert!(receiver.receive_original_destination);
+    let stream = receiver.stream_settings.unwrap();
+    let socket = stream.socket_settings.unwrap();
+    assert_eq!(socket.mark, 7);
+    assert_eq!(socket.tfo, 256);
+    assert_eq!(
+        socket.tproxy,
+        xrustcore_proto::xray::transport::internet::socket_config::TProxyMode::Redirect as i32
+    );
+    assert!(socket.accept_proxy_protocol);
+    assert_eq!(socket.tcp_keep_alive_idle, 30);
+    assert_eq!(socket.tcp_keep_alive_interval, 7);
+    assert_eq!(socket.tcp_congestion, "cubic");
+    assert_eq!(socket.tcp_window_clamp, 65535);
+    assert_eq!(socket.tcp_max_seg, 1200);
+    assert_eq!(socket.tcp_user_timeout, 5000);
+    assert!(socket.v6only);
+    assert_eq!(socket.interface, "lo");
+    assert!(socket.tcp_mptcp);
+    assert_eq!(socket.custom_sockopt.len(), 1);
+    assert_eq!(socket.custom_sockopt[0].value, "2");
+    let dokodemo: xrustcore_proto::xray::proxy::dokodemo::Config = unpack(&inbound.proxy_settings);
+    assert!(dokodemo.follow_redirect);
+    assert_eq!(dokodemo.user_level, 1);
+    assert_eq!(dokodemo.rewrite_port, 0);
+    assert_eq!(dokodemo.allowed_networks.len(), 2);
+    assert_eq!(
+        dokodemo.port_map.get("1000").map(String::as_str),
+        Some("127.0.0.1:2000")
+    );
+
+    for (text, expected) in [
+        ("tproxy", 1),
+        ("TProxy", 1),
+        ("redirect", 2),
+        ("off", 0),
+        ("unknown", 0),
+        ("", 0),
+    ] {
+        let config = build(json!({
+            "outbounds": [{
+                "protocol": "freedom",
+                "streamSettings": {"sockopt": {"tproxy": text}}
+            }]
+        }));
+        assert_eq!(
+            sender(&config, 0)
+                .stream_settings
+                .unwrap()
+                .socket_settings
+                .unwrap()
+                .tproxy,
+            expected,
+            "{text}"
+        );
+    }
+
+    let error = build_config(&ConfigValue::Json(json!({
+        "outbounds": [{
+            "protocol": "freedom",
+            "streamSettings": {"sockopt": {"tcpFastOpen": "yes"}}
+        }]
+    })))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("tcpFastOpen: only boolean and integer value is acceptable"),
+        "{error}"
+    );
+}

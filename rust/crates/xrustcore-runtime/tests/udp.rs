@@ -526,8 +526,6 @@ async fn dokodemo_udp_blackhole_and_bind_rollback() {
 fn invalid_dokodemo_settings_fail_before_start() {
     let base = dokodemo_config("udp", 1234);
     for (field, value, message) in [
-        ("followRedirect", json!(true), "followRedirect"),
-        ("portMap", json!({"1000":"127.0.0.1:1234"}), "portMap"),
         (
             "network",
             json!([]),
@@ -544,6 +542,7 @@ fn invalid_dokodemo_settings_fail_before_start() {
             json!(0),
             "dokodemo destination port must be nonzero",
         ),
+        ("portMap", json!({"1000":"::1:1234"}), "invalid portMap"),
     ] {
         let mut config = base.clone();
         config["inbounds"][0]["settings"][field] = value;

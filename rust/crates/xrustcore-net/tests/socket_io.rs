@@ -82,7 +82,12 @@ async fn tcp_ipv6_echo_and_v6only_setting() -> TestResult {
         }
     }
     let bind = "[::1]:0".parse()?;
-    let listener = ListenOptions { ipv6_only: true }.listen_tcp(&bind).await?;
+    let listener = ListenOptions {
+        ipv6_only: true,
+        ..ListenOptions::default()
+    }
+    .listen_tcp(&bind)
+    .await?;
     assert!(socket2::SockRef::from(&listener).only_v6()?);
     let dial = listener.local_addr()?.to_string().parse()?;
     tcp_echo(listener, &dial).await
@@ -218,5 +223,414 @@ async fn unix_abstract_socket_is_released_on_drop() -> TestResult {
     let _server = timeout(LIMIT, listener.accept()).await??;
     drop(listener);
     let _reopened = listen_unix(&name)?;
+    Ok(())
+}
+
+#[test]
+fn socket_options_validation_and_tfo_mapping() {
+    use xrustcore_net::{CustomSockopt, Network, SocketError, SocketOptions, TproxyMode};
+
+    let mut options = SocketOptions::default();
+    assert_eq!(options.tfo_value(), -1);
+    options.tcp_fast_open = -5;
+    assert_eq!(options.tfo_value(), 0);
+    options.tcp_fast_open = 256;
+    assert_eq!(options.tfo_value(), 256);
+    assert!(matches!(
+        options.validate(Network::Tcp, true, false),
+        Err(SocketError::UnsupportedOption {
+            option: "tcpFastOpen"
+        })
+    ));
+    assert!(options.validate(Network::Tcp, false, true).is_ok());
+    assert!(options.validate(Network::Udp, true, false).is_ok());
+
+    let clamp = SocketOptions {
+        tcp_window_clamp: 65_535,
+        ..Default::default()
+    };
+    assert!(matches!(
+        clamp.validate(Network::Tcp, false, true),
+        Err(SocketError::UnsupportedOption {
+            option: "tcpWindowClamp"
+        })
+    ));
+    assert!(clamp.validate(Network::Udp, false, true).is_ok());
+
+    let foreign_custom = SocketOptions {
+        custom_sockopt: vec![CustomSockopt {
+            system: "not-this-os".into(),
+            network: "tcp".into(),
+            opt: "1".into(),
+            value: "1".into(),
+            kind: "int".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(foreign_custom.validate(Network::Tcp, false, true).is_ok());
+    let mut custom = foreign_custom.clone();
+    custom.custom_sockopt[0].system.clear();
+    assert!(matches!(
+        custom.validate(Network::Tcp, false, true),
+        Err(SocketError::UnsupportedOption {
+            option: "customSockopt"
+        })
+    ));
+    let mut bad = custom.clone();
+    bad.custom_sockopt[0].opt.clear();
+    assert!(matches!(
+        bad.validate(Network::Tcp, false, true),
+        Err(SocketError::InvalidOption {
+            option: "customSockopt",
+            ..
+        })
+    ));
+
+    let keepalive = SocketOptions {
+        tcp_keepalive_idle: -1,
+        tcp_keepalive_interval: 30,
+        ..Default::default()
+    };
+    assert!(matches!(
+        keepalive.validate(Network::Tcp, true, false),
+        Err(SocketError::InvalidOption {
+            option: "tcpKeepAliveIdle",
+            ..
+        })
+    ));
+    let tproxy = SocketOptions {
+        tproxy: TproxyMode::Tproxy,
+        ..Default::default()
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    assert!(matches!(
+        tproxy.validate(Network::Tcp, true, false),
+        Err(SocketError::UnsupportedOption { option: "tproxy" })
+    ));
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    assert!(tproxy.validate(Network::Tcp, true, false).is_ok());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn listener_applies_tcp_socket_options() -> TestResult {
+    use socket2::SockRef;
+    use xrustcore_net::{ListenOptions, SocketOptions};
+
+    let bind = "127.0.0.1:0".parse()?;
+    let options = ListenOptions {
+        socket: SocketOptions {
+            tcp_keepalive_idle: 30,
+            tcp_keepalive_interval: 7,
+            tcp_congestion: Some("cubic".into()),
+            tcp_user_timeout: 5000,
+            tcp_max_seg: 1200,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let listener = options.listen_tcp(&bind).await?;
+    let socket = SockRef::from(&listener);
+    assert!(socket.keepalive()?);
+    assert_eq!(socket.tcp_keepalive_time()?, Duration::from_secs(30));
+    assert_eq!(socket.tcp_keepalive_interval()?, Duration::from_secs(7));
+    assert_eq!(
+        socket.tcp_user_timeout()?,
+        Some(Duration::from_millis(5000))
+    );
+    assert_eq!(socket.tcp_mss()?, 1200);
+    assert!(socket.tcp_congestion()?.starts_with(b"cubic"));
+
+    let disabled = ListenOptions {
+        socket: SocketOptions {
+            tcp_keepalive_idle: -1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let listener = disabled.listen_tcp(&bind).await?;
+    assert!(!SockRef::from(&listener).keepalive()?);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn dial_applies_socket_options() -> TestResult {
+    use socket2::SockRef;
+    use xrustcore_net::{DialOptions, SocketOptions};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let dest: Destination = listener.local_addr()?.to_string().parse()?;
+
+    let missing_interface = DialOptions {
+        connect_timeout: LIMIT,
+        socket: SocketOptions {
+            interface: Some("definitely-missing0".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let error = missing_interface
+        .dial_tcp(&dest)
+        .await
+        .expect_err("missing interface must fail the dial");
+    assert!(
+        error.to_string().contains("failed to bind to interface"),
+        "{error}"
+    );
+
+    let can_mark = {
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )?;
+        socket.set_mark(1).is_ok()
+    };
+    let options = DialOptions {
+        connect_timeout: LIMIT,
+        socket: SocketOptions {
+            mark: 7,
+            interface: Some("lo".into()),
+            tcp_fast_open: 256,
+            tcp_congestion: Some("cubic".into()),
+            tcp_user_timeout: 4000,
+            tcp_max_seg: 1200,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let client = options.dial_tcp(&dest).await?;
+    let _ = listener.accept().await?;
+    let socket = SockRef::from(&client);
+    assert_eq!(socket.device()?, Some(b"lo".to_vec()));
+    if can_mark {
+        assert_eq!(socket.mark()?, 7);
+    }
+    assert_eq!(
+        socket.tcp_user_timeout()?,
+        Some(Duration::from_millis(4000))
+    );
+    let negotiated_mss = socket.tcp_mss()?;
+    assert!(
+        (1000..=1200).contains(&negotiated_mss),
+        "unexpected negotiated MSS {negotiated_mss}"
+    );
+    assert!(socket.tcp_congestion()?.starts_with(b"cubic"));
+
+    let disabled_tfo = DialOptions {
+        connect_timeout: LIMIT,
+        socket: SocketOptions {
+            tcp_fast_open: -1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let _ = disabled_tfo.dial_tcp(&dest).await?;
+    let _ = listener.accept().await?;
+
+    let udp_server = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let udp_dest: Destination = format!("udp:{}", udp_server.local_addr()?).parse()?;
+    let udp_client = DialOptions {
+        connect_timeout: LIMIT,
+        socket: SocketOptions {
+            mark: 7,
+            interface: Some("lo".into()),
+            tproxy: xrustcore_net::TproxyMode::Tproxy,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+    .dial_udp(&udp_dest)
+    .await?;
+    let socket = SockRef::from(&udp_client);
+    assert_eq!(socket.device()?, Some(b"lo".to_vec()));
+    if can_mark {
+        assert_eq!(socket.mark()?, 7);
+        assert!(socket.ip_transparent_v4()?);
+    }
+    udp_client.send(b"udp").await?;
+    let mut buffer = [0u8; 8];
+    let (size, _) = timeout(LIMIT, udp_server.recv_from(&mut buffer)).await??;
+    assert_eq!(&buffer[..size], b"udp");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn udp_listener_reports_original_destination() -> TestResult {
+    use xrustcore_net::{
+        ListenOptions, SocketOptions, bind_transparent_udp, recv_udp_with_original,
+    };
+
+    let options = ListenOptions {
+        socket: SocketOptions {
+            receive_original_destination: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let server = options.listen_udp(&"udp:127.0.0.1:0".parse()?).await?;
+    let local = server.local_addr()?;
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    client.send_to(b"orig", local).await?;
+    let mut buffer = [0u8; 32];
+    let (size, peer, original) =
+        timeout(LIMIT, recv_udp_with_original(&server, &mut buffer)).await??;
+    assert_eq!(&buffer[..size], b"orig");
+    assert_eq!(peer, client.local_addr()?);
+    let original = original.expect("IP_RECVORIGDSTADDR control message");
+    assert_eq!(original.network, Network::Udp);
+    assert_eq!(original.address, Address::from(local.ip()));
+    assert_eq!(original.port.get(), local.port());
+
+    match bind_transparent_udp("127.0.0.1:0".parse()?, 0).await {
+        Ok(socket) => assert_ne!(socket.local_addr()?.port(), 0),
+        Err(error)
+            if error.kind() == io::ErrorKind::PermissionDenied
+                || error.raw_os_error() == Some(1) => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn tcp_mptcp_works_when_kernel_supports_it() -> TestResult {
+    use xrustcore_net::{DialOptions, ListenOptions, SocketOptions};
+
+    let options = ListenOptions {
+        socket: SocketOptions {
+            tcp_mptcp: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let listener = match options.listen_tcp(&"127.0.0.1:0".parse()?).await {
+        Ok(listener) => listener,
+        Err(SocketError::AttemptsFailed { .. }) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let dest: Destination = listener.local_addr()?.to_string().parse()?;
+    let dial_options = DialOptions {
+        connect_timeout: LIMIT,
+        socket: SocketOptions {
+            tcp_mptcp: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let _client = dial_options.dial_tcp(&dest).await?;
+    let _ = listener.accept().await?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn listener_and_dial_apply_mark_and_transparent_when_permitted() -> TestResult {
+    use socket2::SockRef;
+    use xrustcore_net::{ListenOptions, SocketOptions, TproxyMode};
+
+    let can_mark = {
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )?;
+        socket.set_mark(1).is_ok()
+    };
+    if !can_mark {
+        eprintln!("skipping mark/tproxy test without CAP_NET_ADMIN");
+        return Ok(());
+    }
+    let listener = ListenOptions {
+        socket: SocketOptions {
+            mark: 7,
+            tproxy: TproxyMode::Tproxy,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+    .listen_tcp(&"127.0.0.1:0".parse()?)
+    .await?;
+    let socket = SockRef::from(&listener);
+    assert_eq!(socket.mark()?, 7);
+    assert!(socket.ip_transparent_v4()?);
+
+    let dest: Destination = listener.local_addr()?.to_string().parse()?;
+    let client = DialOptions {
+        connect_timeout: LIMIT,
+        socket: SocketOptions {
+            mark: 9,
+            tproxy: TproxyMode::Tproxy,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+    .dial_tcp(&dest)
+    .await?;
+    let socket = SockRef::from(&client);
+    assert_eq!(socket.mark()?, 9);
+    assert!(socket.ip_transparent_v4()?);
+    let _ = listener.accept().await?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn transparent_udp_can_bind_nonlocal_and_spoof_source() -> TestResult {
+    use xrustcore_net::bind_transparent_udp;
+
+    let fake = match bind_transparent_udp("192.0.2.1:0".parse()?, 0).await {
+        Ok(socket) => socket,
+        Err(error)
+            if error.kind() == io::ErrorKind::PermissionDenied
+                || error.raw_os_error() == Some(1) =>
+        {
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let source = fake.local_addr()?;
+    assert_eq!(source.ip(), "192.0.2.1".parse::<std::net::IpAddr>()?);
+    fake.send_to(b"spoof", client.local_addr()?).await?;
+    let mut buffer = [0u8; 16];
+    let (size, peer) = timeout(LIMIT, client.recv_from(&mut buffer)).await??;
+    assert_eq!(&buffer[..size], b"spoof");
+    assert_eq!(peer, source);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn udp_original_destination_ipv6_when_available() -> TestResult {
+    use xrustcore_net::{ListenOptions, SocketOptions, recv_udp_with_original};
+
+    if tokio::net::UdpSocket::bind("[::1]:0").await.is_err() {
+        eprintln!("skipping IPv6 UDP original destination test");
+        return Ok(());
+    }
+    let server = ListenOptions {
+        socket: SocketOptions {
+            receive_original_destination: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+    .listen_udp(&"udp:[::1]:0".parse()?)
+    .await?;
+    let local = server.local_addr()?;
+    let client = tokio::net::UdpSocket::bind("[::1]:0").await?;
+    client.send_to(b"v6", local).await?;
+    let mut buffer = [0u8; 8];
+    let (size, peer, original) =
+        timeout(LIMIT, recv_udp_with_original(&server, &mut buffer)).await??;
+    assert_eq!(&buffer[..size], b"v6");
+    assert_eq!(peer, client.local_addr()?);
+    let original = original.expect("IPV6_RECVORIGDSTADDR control message");
+    assert_eq!(original.address, Address::from(local.ip()));
+    assert_eq!(original.port.get(), local.port());
     Ok(())
 }

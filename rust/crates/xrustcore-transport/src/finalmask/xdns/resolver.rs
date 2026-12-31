@@ -134,7 +134,7 @@ pub(super) async fn start(
             tls::Client::prepare(&ctx).await?;
         }
         let pool = Arc::new(Pool {
-            options: *options,
+            options: options.clone(),
             ctx,
             uri,
             h3,

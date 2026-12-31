@@ -1394,6 +1394,8 @@ pub(crate) struct RoutedConnector {
     pub(crate) dispatcher: Arc<Dispatcher>,
     pub(crate) sniffing: Arc<Sniffing>,
     pub(crate) inbound: Inbound,
+    /// Original destination captured by a TPROXY/REDIRECT listener.
+    pub(crate) original_destination: Option<Destination>,
     pub(crate) user: Arc<OnceLock<UserSession>>,
     pub(crate) inbound_traffic: Traffic,
     pub(crate) logger: Arc<RuntimeLogger>,

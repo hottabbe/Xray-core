@@ -13,7 +13,7 @@ use tokio::{
 };
 use xrustcore_apps::log::Level;
 use xrustcore_core::{CancellationToken, Component, ComponentResult, async_trait};
-use xrustcore_net::{Destination, ListenOptions, Network, Port};
+use xrustcore_net::{Address, Destination, Network, Port};
 use xrustcore_proto::xray::core::InboundHandlerConfig;
 use xrustcore_proxy::{
     Connector, DirectConnector, ProxyError,
@@ -184,6 +184,7 @@ impl InboundConfig {
                 .into(),
                 ..Inbound::default()
             },
+            original_destination: None,
             user: Arc::default(),
             inbound_traffic: self.traffic.clone(),
             logger,
@@ -558,13 +559,14 @@ impl InboundConfig {
                     address: endpoint.address.clone(),
                     port: udp_port,
                 };
-                let options = ListenOptions {
-                    ipv6_only: inbound
-                        .stream
-                        .sockopt
-                        .as_ref()
-                        .is_some_and(|socket| socket.v6only),
-                };
+                let options =
+                    xrustcore_transport::raw::listen_options(inbound.stream.sockopt.as_ref(), true)
+                        .map_err(|error| {
+                            format!(
+                                "inbound {:?}: invalid sockopt for {endpoint}: {error}",
+                                inbound.tag
+                            )
+                        })?;
                 let masks = inbound.stream.finalmask.udp_chain()?;
                 let bind_error = |error: &dyn std::fmt::Display| {
                     format!(
@@ -896,9 +898,19 @@ async fn serve(
         Ok(Some(StreamAddr::Ip(addr))) => Some(addr),
         _ => None,
     };
+    let original_destination = stream.original_destination();
+    if let Some(target) = &original_destination
+        && is_loopback_destination(&inbound, target)
+    {
+        let _ = logger.log(
+            Level::Error,
+            format_args!("inbound {:?}: loopback connection detected", inbound.tag),
+        );
+        return;
+    }
     let datagram = stream.hysteria_datagram().is_some();
     let identity = stream.hysteria_identity();
-    let connector = inbound.connector(
+    let mut connector = inbound.connector(
         dispatcher,
         logger.clone(),
         cancel.clone(),
@@ -906,6 +918,7 @@ async fn serve(
         peer,
         local,
     );
+    connector.original_destination = original_destination;
     #[cfg(unix)]
     let connector = {
         let mut connector = connector;
@@ -1061,6 +1074,42 @@ fn fallback_metadata(
         .with_name(name)
         .with_alpn(alpn)
         .with_addresses(Some(peer), local)
+}
+
+fn is_loopback_destination(inbound: &InboundConfig, target: &Destination) -> bool {
+    if target.network != Network::Tcp {
+        return false;
+    }
+    let target_is_loopback = match &target.address {
+        Address::Ipv4(ip) => ip.is_loopback(),
+        Address::Ipv6(ip) => {
+            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|ip| ip.is_loopback())
+        }
+        Address::Domain(_) | Address::Unix(_) => false,
+    };
+    inbound.endpoints.iter().any(|endpoint| {
+        if endpoint.network != Network::Tcp || endpoint.port != target.port {
+            return false;
+        }
+        match (&endpoint.address, &target.address) {
+            (Address::Ipv4(bind), Address::Ipv4(ip)) => {
+                (bind.is_unspecified() && ip.is_loopback()) || bind == ip
+            }
+            (Address::Ipv6(bind), Address::Ipv6(ip)) => {
+                (bind.is_unspecified()
+                    && (ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|ip| ip.is_loopback())))
+                    || bind == ip
+            }
+            (Address::Ipv6(bind), Address::Ipv4(ip)) => {
+                (bind.is_unspecified() || bind.to_ipv4_mapped().is_some_and(|bind| bind == *ip))
+                    && (ip.is_loopback() || bind.to_ipv4_mapped().is_some_and(|bind| bind == *ip))
+            }
+            (Address::Domain(name), _) if name.eq_ignore_ascii_case("localhost") => {
+                target_is_loopback
+            }
+            _ => false,
+        }
+    })
 }
 
 pub(crate) fn endpoint(network: Network, addr: SocketAddr) -> Destination {

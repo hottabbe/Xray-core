@@ -39,6 +39,7 @@ struct Settings {
     ed: u32,
     heartbeat: u32,
     trusted_xff: Vec<String>,
+    accept_proxy_protocol: bool,
 }
 
 fn unpack<T: Name + Default>(config: &MemoryStreamConfig) -> Result<T, TransportError> {
@@ -89,9 +90,6 @@ impl Upgrade {
                 (c.host, c.path, c.header, c.ed, 0, c.accept_proxy_protocol)
             }
         };
-        if proxy {
-            return Err(TransportError::UnsupportedSetting("acceptProxyProtocol"));
-        }
         if !path.starts_with('/') {
             path.insert(0, '/');
         }
@@ -105,6 +103,7 @@ impl Upgrade {
             ed,
             heartbeat,
             trusted_xff: Vec::new(),
+            accept_proxy_protocol: proxy,
         })
     }
 }
@@ -168,9 +167,12 @@ async fn connect(
 impl StreamListener for Upgrade {
     async fn listen(&self, mut ctx: ListenContext) -> Result<Box<dyn Listener>, TransportError> {
         let mut settings = self.settings(&ctx.stream_config)?;
-        if ctx.stream_config.sockopt.is_some()
-            && let Some(opts) = &mut Arc::make_mut(&mut ctx.stream_config).sockopt
-        {
+        if settings.accept_proxy_protocol || ctx.stream_config.sockopt.is_some() {
+            let memory = Arc::make_mut(&mut ctx.stream_config);
+            let opts = memory.sockopt.get_or_insert_default();
+            if settings.accept_proxy_protocol {
+                opts.accept_proxy_protocol = true;
+            }
             settings.trusted_xff = take_xff(opts);
         }
         ctx.handshake_timeout = ctx.handshake_timeout.min(SERVER_TIMEOUT);
