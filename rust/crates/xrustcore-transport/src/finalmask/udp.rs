@@ -8,7 +8,7 @@ use bytes::Bytes;
 use tokio::{
     io::ReadBuf,
     net::UdpSocket,
-    sync::{Mutex, mpsc},
+    sync::{Mutex, mpsc, oneshot},
     time::Instant,
 };
 use xrustcore_net::{Address, Destination, ListenOptions, Network};
@@ -541,13 +541,23 @@ pub struct PacketIo {
 
 pub(super) type Packet = (Bytes, SocketAddr);
 
+pub(super) enum Completion {
+    Report(oneshot::Sender<io::Result<()>>),
+    Queued { noise: bool },
+}
+
+enum Outbox {
+    Tunnel(mpsc::Sender<Packet>),
+    Proxy(mpsc::Sender<(Bytes, Completion)>),
+}
+
 /// DNS resolvers, proxy links and ICMP echo have no single writable UDP fd. Use a
 /// bounded queue as the readiness boundary for both Tokio and Quinn.
 pub(super) struct Tunnel {
     pub(super) local: SocketAddr,
     pub(super) peer: Option<SocketAddr>,
     sizes: std::ops::RangeInclusive<usize>,
-    tx: mpsc::Sender<Packet>,
+    tx: Outbox,
     pub(super) inbox: Inbox,
     task: tokio::task::JoinHandle<()>,
 }
@@ -569,6 +579,27 @@ impl Tunnel {
         F: FnOnce(mpsc::Receiver<Packet>, mpsc::Sender<Packet>) -> Fut,
         Fut: Future<Output = ()> + Send + 'static,
     {
+        Self::spawn_with(local, peer, sizes, Outbox::Tunnel, run)
+    }
+
+    pub(super) fn spawn_proxy<F, Fut>(local: SocketAddr, peer: SocketAddr, run: F) -> Self
+    where
+        F: FnOnce(mpsc::Receiver<(Bytes, Completion)>, mpsc::Sender<Packet>) -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        Self::spawn_with(local, Some(peer), 0..=u16::MAX as usize, Outbox::Proxy, run)
+    }
+
+    fn spawn_with<T, Fut>(
+        local: SocketAddr,
+        peer: Option<SocketAddr>,
+        sizes: std::ops::RangeInclusive<usize>,
+        outbox: fn(mpsc::Sender<T>) -> Outbox,
+        run: impl FnOnce(mpsc::Receiver<T>, mpsc::Sender<Packet>) -> Fut,
+    ) -> Self
+    where
+        Fut: Future<Output = ()> + Send + 'static,
+    {
         let (tx, rx) = mpsc::channel(256);
         let (out, inbox) = Inbox::new();
         let task = tokio::spawn(run(rx, out));
@@ -576,7 +607,7 @@ impl Tunnel {
             local,
             peer,
             sizes,
-            tx,
+            tx: outbox(tx),
             inbox,
             task,
         }
@@ -591,28 +622,47 @@ impl Tunnel {
     }
 
     pub(super) async fn send(&self, data: &[u8], peer: Option<SocketAddr>) -> io::Result<usize> {
-        self.tx
-            .send(self.packet(data, peer)?)
-            .await
-            .map_err(|_| io::ErrorKind::NotConnected)?;
+        let packet = self.packet(data, peer)?;
+        match &self.tx {
+            Outbox::Tunnel(tx) => tx
+                .send(packet)
+                .await
+                .map_err(|_| io::ErrorKind::NotConnected)?,
+            Outbox::Proxy(tx) => {
+                // Await the actual write, including through nested tagged links.
+                // FinalMask decides which errors to ignore and when to start a delay.
+                let (done, result) = oneshot::channel();
+                tx.send((packet.0, Completion::Report(done)))
+                    .await
+                    .map_err(|_| io::ErrorKind::NotConnected)?;
+                result.await.map_err(|_| io::ErrorKind::NotConnected)??;
+            }
+        }
         Ok(data.len())
     }
 
     pub(super) async fn writable(&self) -> io::Result<()> {
-        self.tx
-            .reserve()
-            .await
-            .map(drop)
-            .map_err(|_| io::ErrorKind::NotConnected.into())
+        match &self.tx {
+            Outbox::Tunnel(tx) => tx.reserve().await.map(drop),
+            Outbox::Proxy(tx) => tx.reserve().await.map(drop),
+        }
+        .map_err(|_| io::ErrorKind::NotConnected.into())
     }
 
-    pub(super) fn try_send(&self, data: &[u8], peer: SocketAddr) -> io::Result<usize> {
-        self.tx
-            .try_send(self.packet(data, Some(peer))?)
-            .map_err(|e| match e {
+    pub(super) fn try_send(&self, data: &[u8], peer: SocketAddr, noise: bool) -> io::Result<usize> {
+        fn kind<T>(e: mpsc::error::TrySendError<T>) -> io::ErrorKind {
+            match e {
                 mpsc::error::TrySendError::Full(_) => io::ErrorKind::WouldBlock,
                 mpsc::error::TrySendError::Closed(_) => io::ErrorKind::NotConnected,
-            })?;
+            }
+        }
+        let packet = self.packet(data, Some(peer))?;
+        match &self.tx {
+            Outbox::Tunnel(tx) => tx.try_send(packet).map_err(kind)?,
+            Outbox::Proxy(tx) => tx
+                .try_send((packet.0, Completion::Queued { noise }))
+                .map_err(kind)?,
+        }
         Ok(data.len())
     }
 }
@@ -683,10 +733,10 @@ impl PacketIo {
         let extra = self
             .masks
             .encode(self.peer.is_some(), peer, &mut data, None)?;
-        let write = |bytes: &[u8]| -> io::Result<()> {
+        let write = |bytes: &[u8], noise| -> io::Result<()> {
             let sent = match &self.socket {
-                Socket::Turn(c) => c.try_send(bytes)?,
-                Socket::Tunnel(c) => c.try_send(bytes, peer)?,
+                Socket::Turn(c) => c.try_send(bytes, noise)?,
+                Socket::Tunnel(c) => c.try_send(bytes, peer, noise)?,
                 socket if self.peer.is_some() => socket.physical()?.try_send(bytes)?,
                 socket => socket.physical()?.try_send_to(bytes, peer)?,
             };
@@ -696,12 +746,12 @@ impl PacketIo {
             Ok(())
         };
         for frame in extra {
-            let result = write(&frame.data);
+            let result = write(&frame.data, frame.noise);
             if !frame.noise {
                 result?;
             }
         }
-        write(&data)?;
+        write(&data, false)?;
         self.masks.sent(peer);
         Ok(())
     }

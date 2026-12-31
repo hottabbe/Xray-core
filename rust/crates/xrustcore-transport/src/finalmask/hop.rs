@@ -221,13 +221,7 @@ impl Socket {
             (Self::Realm(c), Some(addr)) => c.socket.send_to(data, addr).await,
             (Self::Realm(_), None) => Err(io::ErrorKind::NotConnected.into()),
             (Self::Tunnel(c), _) => c.send(data, peer).await,
-            (Self::Turn(c), _) => loop {
-                c.socket().writable().await?;
-                match c.try_send(data) {
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                    result => break result,
-                }
-            },
+            (Self::Turn(c), _) => c.send(data).await,
             (Self::Rotating(pair, _), _) => {
                 let s = pair.borrow().0.clone();
                 s.send(data).await

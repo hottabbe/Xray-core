@@ -8,7 +8,7 @@ use tokio::net::UdpSocket;
 use xrustcore_net::{Address, Destination, DialOptions};
 use xrustcore_session::CancellationToken;
 
-use super::udp::Tunnel;
+use super::udp::{Completion, Tunnel};
 use crate::{BoxStream, DialContext, DialerProxy, TransportError, raw, stream::with_budget};
 
 #[derive(Clone, Default)]
@@ -87,30 +87,31 @@ impl BaseDialer {
         .await?;
         // Drive each direction independently: cancelling a framed stream
         // read whenever a packet is written can lose a partial frame.
-        let tunnel = Tunnel::spawn(
-            local,
-            Some(peer),
-            0..=u16::MAX as usize,
-            move |mut rx, tx| async move {
-                let upload = async {
-                    while let Some((packet, _)) = rx.recv().await {
-                        if link.send(&packet).await.is_err() {
-                            break;
+        let tunnel = Tunnel::spawn_proxy(local, peer, move |mut rx, tx| async move {
+            let upload = async {
+                while let Some((packet, completion)) = rx.recv().await {
+                    let result = link.send(&packet).await;
+                    match completion {
+                        Completion::Report(done) => {
+                            let _ = done.send(result);
                         }
+                        // Nonblocking callers cannot observe a late error.
+                        Completion::Queued { noise: false } if result.is_err() => break,
+                        Completion::Queued { .. } => {}
                     }
-                };
-                let download = async {
-                    let mut buf = vec![0; 65536];
-                    while let Ok(n) = link.recv(&mut buf).await {
-                        let Some(data) = buf.get(..n) else { break };
-                        if tx.send((Bytes::copy_from_slice(data), peer)).await.is_err() {
-                            break;
-                        }
+                }
+            };
+            let download = async {
+                let mut buf = vec![0; 65536];
+                while let Ok(n) = link.recv(&mut buf).await {
+                    let Some(data) = buf.get(..n) else { break };
+                    if tx.send((Bytes::copy_from_slice(data), peer)).await.is_err() {
+                        break;
                     }
-                };
-                tokio::select! { () = upload => (), () = download => () }
-            },
-        );
+                }
+            };
+            tokio::select! { () = upload => (), () = download => () }
+        });
         Ok(BaseUdp::Proxy(tunnel, dest.clone()))
     }
 }
@@ -149,10 +150,10 @@ impl BaseUdp {
         }
     }
 
-    pub(super) fn try_send(&self, data: &[u8]) -> io::Result<usize> {
+    pub(super) fn try_send(&self, data: &[u8], noise: bool) -> io::Result<usize> {
         match self {
             Self::Direct(s) => s.try_send(data),
-            Self::Proxy(t, _) => t.try_send(data, self.peer_addr()?),
+            Self::Proxy(t, _) => t.try_send(data, self.peer_addr()?, noise),
         }
     }
 

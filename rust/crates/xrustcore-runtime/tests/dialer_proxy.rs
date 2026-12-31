@@ -168,6 +168,54 @@ async fn udp_redirect_preserves_domains_boundaries_masks_and_counters() {
 }
 
 #[tokio::test]
+async fn scripted_noise_write_failure_preserves_tagged_udp_session_and_delay() {
+    bounded(async {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("burst.lua");
+        // Fits the Lua plan but exceeds the IPv4 UDP payload limit. Only the
+        // innermost tagged handler sees the error from the physical socket.
+        std::fs::write(
+            &script,
+            r#"function HandleNoise(plan)
+                plan:Add("start")
+                plan:Add(string.rep("x", 65524), 25)
+                plan:Add("end")
+            end"#,
+        )
+        .unwrap();
+        let wire = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let runtime = start_config(json!({
+            "inbounds":[{"protocol":"dokodemo-door","listen":"127.0.0.1","port":0,
+                "settings":{"network":"udp","address":"127.0.0.1","port":wire.local_addr().unwrap().port()}}],
+            "outbounds":[
+                {"tag":"outer","protocol":"freedom","streamSettings":{
+                    "sockopt":{"dialerProxy":"relay"},
+                    "udpMasks":[{"type":"noise","settings":{"script":script}}]}},
+                {"tag":"relay","protocol":"freedom","streamSettings":{"sockopt":{"dialerProxy":"wire"}}},
+                {"tag":"wire","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}
+            ]
+        })).await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(runtime.local_addrs()[0].addr).await.unwrap();
+        let started = tokio::time::Instant::now();
+        client.send(b"one").await.unwrap();
+        let mut buf = [0; 32];
+        for expected in [b"start".as_slice(), b"end", b"one"] {
+            let (n, _) = wire.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], expected);
+            if expected == b"end" {
+                assert!(started.elapsed() >= Duration::from_millis(25));
+            }
+        }
+        client.send(b"two").await.unwrap();
+        let (n, _) = wire.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"two");
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn mkcp_udp_redirect_reports_missing_handler_and_cross_transport_cycle() {
     bounded(async {
         for (tag, reason) in [("missing", "no outbound handler"), ("socks", "cycle")] {

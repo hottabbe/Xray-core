@@ -305,12 +305,12 @@ impl Conn {
         &self.link.socket
     }
 
-    pub(super) fn try_send(&self, data: &[u8]) -> io::Result<usize> {
+    fn encode(&self, data: &[u8]) -> io::Result<Option<Vec<u8>>> {
         if self.inbox.closed() {
             return Err(io::ErrorKind::NotConnected.into());
         }
         if data.is_empty() {
-            return Ok(0);
+            return Ok(None);
         }
         if data.len() > MAX_PACKET {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -328,11 +328,29 @@ impl Conn {
             b.address(XOR_PEER, self.link.peer)?;
             b.finish(None, true)?
         };
-        if self.socket().try_send(&wire)? != wire.len() {
+        Ok(Some(wire))
+    }
+
+    fn sent(&self, written: usize, expected: usize) -> io::Result<()> {
+        if written != expected {
             return Err(io::ErrorKind::WriteZero.into());
         }
         if self.link.bind && self.link.sent.fetch_add(1, Ordering::Relaxed) == 3 {
             self.link.wake.notify_one();
+        }
+        Ok(())
+    }
+
+    pub(super) async fn send(&self, data: &[u8]) -> io::Result<usize> {
+        if let Some(wire) = self.encode(data)? {
+            self.sent(self.socket().send(&wire).await?, wire.len())?;
+        }
+        Ok(data.len())
+    }
+
+    pub(super) fn try_send(&self, data: &[u8], noise: bool) -> io::Result<usize> {
+        if let Some(wire) = self.encode(data)? {
+            self.sent(self.socket().try_send(&wire, noise)?, wire.len())?;
         }
         Ok(data.len())
     }
@@ -526,7 +544,7 @@ impl Control {
                         .request(REFRESH, 0)
                         .and_then(|b| b.finish(self.auth.as_ref().map(|a| &a.key), true))
                     {
-                        let _ = self.socket.try_send(&wire);
+                        let _ = self.socket.try_send(&wire, false);
                     }
                     return;
                 }
