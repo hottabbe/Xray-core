@@ -10,8 +10,12 @@ use xrustcore_proto::{
     },
 };
 use xrustcore_proxy::{
-    hysteria::HysteriaUser, masque::MasqueUser, shadowsocks::ShadowsocksServerConfig,
-    trojan::TrojanServerConfig, vless::reverse::PublicPortal, vmess::VmessServerConfig,
+    hysteria::HysteriaUser,
+    masque::{MasqueTunnelRegistry, MasqueUser},
+    shadowsocks::ShadowsocksServerConfig,
+    trojan::TrojanServerConfig,
+    vless::reverse::PublicPortal,
+    vmess::VmessServerConfig,
 };
 use xrustcore_transport::{HysteriaIdentity, ListenContext, TransportSettings};
 
@@ -24,6 +28,7 @@ use crate::{
 
 pub(crate) struct LiveProtocol {
     current: RwLock<Snapshot>,
+    masque_tunnels: Option<Arc<MasqueTunnelRegistry>>,
 }
 
 struct Snapshot {
@@ -33,6 +38,8 @@ struct Snapshot {
 
 impl LiveProtocol {
     pub(crate) fn new(protocol: Protocol, settings: &TypedMessage) -> SettingsResult<Self> {
+        let masque_tunnels =
+            matches!(&protocol, Protocol::Masque(_)).then(|| Arc::new(MasqueTunnelRegistry::new()));
         let users = match &protocol {
             Protocol::Vless { .. } => Some(settings.unpack::<vless::inbound::Config>()?.users),
             Protocol::Vmess(_) => Some(settings.unpack::<vmess::inbound::Config>()?.user),
@@ -53,7 +60,13 @@ impl LiveProtocol {
                 protocol: Arc::new(protocol),
                 users,
             }),
+            masque_tunnels,
         })
+    }
+
+    /// Active-tunnel registry for a MASQUE inbound (shared with the server).
+    pub(crate) fn masque_tunnel_registry(&self) -> Option<Arc<MasqueTunnelRegistry>> {
+        self.masque_tunnels.clone()
     }
 
     pub(crate) fn snapshot(&self) -> Arc<Protocol> {
@@ -253,6 +266,7 @@ impl InboundConfig {
         if email.is_empty() {
             return Err(Status::invalid_argument("Email must not be empty."));
         }
+        let masque_tunnels = self.protocol.masque_tunnel_registry();
         let mut active = self
             .protocol
             .current
@@ -301,6 +315,10 @@ impl InboundConfig {
         }
         users.remove(index);
         active.protocol = Arc::new(next);
+        drop(active);
+        if let Some(registry) = masque_tunnels {
+            let _ = registry.remove_user(email);
+        }
         Ok(())
     }
 

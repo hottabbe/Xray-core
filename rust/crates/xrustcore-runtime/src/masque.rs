@@ -25,14 +25,14 @@ use xrustcore_proxy::{
     Connector, ProxyError, UdpConnector,
     masque::{
         MasqueAuthenticator, MasqueProxyConfig, MasqueProxyServer, MasqueServerHandler, MasqueUser,
-        MasqueUsers,
+        MasqueUsers, parse_basic_authorization,
     },
 };
 use xrustcore_transport::{
     PrefixedStream,
     masque::{MasqueRequest, MasqueServer},
 };
-use xrustcore_tun::{TcpStream, UdpFlow};
+use xrustcore_tun::{Reject443Event, TcpStream, UdpFlow};
 
 use crate::{
     SettingsResult,
@@ -49,20 +49,39 @@ const UDP_BUFFER: usize = 65_535;
 
 pub(crate) struct InboundMasqueAuth {
     inbound: Arc<InboundConfig>,
+    logger: Arc<RuntimeLogger>,
 }
 
 impl InboundMasqueAuth {
-    pub(crate) fn new(inbound: Arc<InboundConfig>) -> Self {
-        Self { inbound }
+    pub(crate) fn new(inbound: Arc<InboundConfig>, logger: Arc<RuntimeLogger>) -> Self {
+        Self { inbound, logger }
     }
 }
 
 impl MasqueAuthenticator for InboundMasqueAuth {
     fn authenticate(&self, request: &MasqueRequest) -> Option<MasqueUser> {
         let users = self.inbound.protocol.masque_users();
-        MasqueUsers::new(users)
+        let user = MasqueUsers::new(users)
             .ok()?
-            .authenticate_headers(&request.headers)
+            .authenticate_headers(&request.headers);
+        if user.is_none() {
+            let name = parse_basic_authorization(&request.headers)
+                .map(|(name, _)| name)
+                .unwrap_or_default();
+            let _ = self.logger.log(
+                Level::Debug,
+                format_args!("MASQUE: authentication failed for {name}"),
+            );
+        }
+        user
+    }
+
+    fn contains_user(&self, user: &MasqueUser) -> bool {
+        let users = self.inbound.protocol.masque_users();
+        MasqueUsers::new(users)
+            .ok()
+            .and_then(|users| users.get(&user.email).cloned())
+            .is_some_and(|current| current.password == user.password && current.level == user.level)
     }
 }
 
@@ -362,14 +381,25 @@ pub(crate) async fn serve_masque(
         return Err("MASQUE listener requires a MASQUE inbound".into());
     };
     let config = config.clone();
-    let auth = Arc::new(InboundMasqueAuth::new(inbound.clone()));
+    let auth = Arc::new(InboundMasqueAuth::new(inbound.clone(), logger.clone()));
+    let registry = inbound.protocol.masque_tunnel_registry();
     let handler = Arc::new(InboundMasqueHandler::new(
         inbound,
         dispatcher,
         logger.clone(),
         &config,
     ));
-    let server = MasqueProxyServer::new(config, auth, handler);
+    let mut server = MasqueProxyServer::new(config.clone(), auth, handler);
+    if let Some(registry) = registry {
+        server = server.with_tunnel_registry(registry);
+    }
+    if config.reject_udp_443() {
+        let _ = logger.log(Level::Debug, "hray.icmp.reject443");
+        let event_logger = logger.clone();
+        server = server.with_reject_event(Reject443Event::new(move || {
+            let _ = event_logger.log(Level::Debug, "hray.udp443.icmp");
+        }));
+    }
     if let Err(error) = server.run(listener, cancel).await {
         let _ = logger.log(Level::Debug, format_args!("MASQUE listener: {error}"));
     }

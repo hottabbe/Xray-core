@@ -11,6 +11,7 @@ mod auth;
 mod client;
 mod config;
 mod device;
+mod pool;
 mod server;
 
 pub use auth::{
@@ -19,7 +20,10 @@ pub use auth::{
 };
 pub use client::MasqueClientTunnel;
 pub use config::{MasqueProxyConfig, MasqueServerConfig};
-pub use server::{MasqueProxyServer, MasqueServerHandler};
+pub use pool::{MasqueXmuxPool, XmuxLease, XmuxPool, XmuxSelection, XmuxTunnel};
+pub use server::{
+    MasqueProxyServer, MasqueServerHandler, MasqueTunnelRegistration, MasqueTunnelRegistry,
+};
 
 use xrustcore_transport::{TransportError, connectip::ConnectIpError};
 

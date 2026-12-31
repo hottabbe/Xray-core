@@ -474,7 +474,7 @@ impl InboundConfig {
         }
         if matches!(protocol.as_ref(), Protocol::Masque(_)) {
             let auth: Arc<dyn MasqueAuthenticator> =
-                Arc::new(InboundMasqueAuth::new(inbound.clone()));
+                Arc::new(InboundMasqueAuth::new(inbound.clone(), logger.clone()));
             let filter = auth_request_filter(auth);
             for endpoint in &inbound.endpoints {
                 let mut ctx =

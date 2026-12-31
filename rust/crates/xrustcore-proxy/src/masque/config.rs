@@ -18,6 +18,7 @@ pub struct MasqueServerConfig {
     pub mtu: u32,
     pub handshake_timeout: Duration,
     pub idle_timeout: Duration,
+    pub reject_udp_443: bool,
 }
 
 impl Default for MasqueServerConfig {
@@ -28,6 +29,7 @@ impl Default for MasqueServerConfig {
             mtu: 0,
             handshake_timeout: Duration::from_secs(20),
             idle_timeout: Duration::from_secs(300),
+            reject_udp_443: false,
         }
     }
 }
@@ -47,6 +49,7 @@ pub struct MasqueProxyConfig {
     pub(crate) mtu: usize,
     pub(crate) handshake_timeout: Duration,
     pub(crate) idle_timeout: Duration,
+    pub(crate) reject_udp_443: bool,
 }
 
 impl MasqueProxyConfig {
@@ -96,6 +99,7 @@ impl MasqueProxyConfig {
             mtu,
             handshake_timeout: config.handshake_timeout,
             idle_timeout: config.idle_timeout,
+            reject_udp_443: config.reject_udp_443,
         })
     }
 
@@ -117,6 +121,10 @@ impl MasqueProxyConfig {
 
     pub fn idle_timeout(&self) -> Duration {
         self.idle_timeout
+    }
+
+    pub fn reject_udp_443(&self) -> bool {
+        self.reject_udp_443
     }
 
     pub(crate) fn build_pools(&self) -> Result<Vec<AddressPool>, MasqueError> {

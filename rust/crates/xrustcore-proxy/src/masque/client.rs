@@ -47,6 +47,7 @@ pub struct MasqueClientTunnel {
     cancel: CancellationToken,
     alive: Arc<AtomicBool>,
     closed: AtomicBool,
+    close_lock: tokio::sync::Mutex<()>,
     tasks: StdMutex<Vec<JoinHandle<()>>>,
 }
 
@@ -54,6 +55,18 @@ impl MasqueClientTunnel {
     /// Dial the CONNECT-IP server and start the userspace stack on the
     /// assigned (or WARP-configured) local addresses.
     pub async fn connect(ctx: &DialContext, remote_dns: &[IpAddr]) -> Result<Self, MasqueError> {
+        Self::connect_with_reject(ctx, remote_dns, false).await
+    }
+
+    /// Like [`Self::connect`], with the Hray `hray.icmp.reject443` stack flag.
+    /// The dialect flag is accepted for parity with Go `wireguard.CreateNetTUN`;
+    /// as in Go, the client stack has no inbound handler, so rejection only
+    /// applies to the MASQUE server-side stack with an accept handler.
+    pub async fn connect_with_reject(
+        ctx: &DialContext,
+        remote_dns: &[IpAddr],
+        reject_udp_443: bool,
+    ) -> Result<Self, MasqueError> {
         let conn = MasqueClient::connect(ctx).await?;
         let local_addrs = conn.local_addrs();
         if local_addrs.is_empty() {
@@ -67,7 +80,9 @@ impl MasqueClientTunnel {
                 "the tunnel can only carry {max_packet}-byte packets, less than {MIN_PACKET_SIZE}"
             )));
         }
-        let mut tun = TunConfig::remote().mtu(MIN_PACKET_SIZE);
+        let mut tun = TunConfig::remote()
+            .mtu(MIN_PACKET_SIZE)
+            .reject_udp_443(reject_udp_443);
         for addr in &local_addrs {
             tun = tun.address(*addr);
         }
@@ -155,6 +170,7 @@ impl MasqueClientTunnel {
             cancel,
             alive,
             closed: AtomicBool::new(false),
+            close_lock: tokio::sync::Mutex::new(()),
             tasks: StdMutex::new(vec![reader, request_task, assignment_task]),
         })
     }
@@ -382,8 +398,10 @@ impl MasqueClientTunnel {
         Ok(message)
     }
 
-    /// Close the tunnel, its stack and all background tasks.
+    /// Close the tunnel, its stack and all background tasks. Concurrent
+    /// callers wait for the first close to finish before returning.
     pub async fn close(&self) {
+        let _guard = self.close_lock.lock().await;
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }

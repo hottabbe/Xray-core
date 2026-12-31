@@ -22,7 +22,9 @@ use xrustcore_transport::{
     connectip::{AddressPool, IpHeader, IpPrefix, MIN_PACKET_SIZE, WriteResult},
     masque::{MasqueConn, MasqueServer},
 };
-use xrustcore_tun::{Config as TunConfig, DeviceError, IpDevice, Stack, TcpStream, UdpFlow};
+use xrustcore_tun::{
+    Config as TunConfig, DeviceError, IpDevice, Reject443Event, Stack, TcpStream, UdpFlow,
+};
 
 use super::{MasqueAuthenticator, MasqueError, MasqueProxyConfig, MasqueUser, config::full_routes};
 
@@ -50,6 +52,133 @@ pub trait MasqueServerHandler: Send + Sync {
         flow: UdpFlow,
         cancel: CancellationToken,
     );
+}
+
+struct RegistryState {
+    next_id: u64,
+    tunnels: HashMap<String, Vec<(u64, CancellationToken)>>,
+}
+
+/// Active MASQUE tunnels by user email. Removing a user through the Handler
+/// API cancels every tunnel of that user, matching Go `Server.RemoveUser`
+/// which closes active connections and cancels the account context.
+#[derive(Default)]
+pub struct MasqueTunnelRegistry {
+    state: StdMutex<RegistryState>,
+}
+
+impl std::fmt::Debug for MasqueTunnelRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MasqueTunnelRegistry")
+            .field("active", &self.active())
+            .finish()
+    }
+}
+
+impl Default for RegistryState {
+    fn default() -> Self {
+        Self {
+            next_id: 1,
+            tunnels: HashMap::new(),
+        }
+    }
+}
+
+impl MasqueTunnelRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(
+        self: &Arc<Self>,
+        email: &str,
+        cancel: CancellationToken,
+    ) -> MasqueTunnelRegistration {
+        let key = email.to_ascii_lowercase();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1).max(1);
+        state
+            .tunnels
+            .entry(key.clone())
+            .or_default()
+            .push((id, cancel));
+        drop(state);
+        MasqueTunnelRegistration {
+            registry: self.clone(),
+            email: key,
+            id,
+        }
+    }
+
+    /// Cancel all tunnels belonging to `email`; returns how many were active.
+    pub fn remove_user(&self, email: &str) -> usize {
+        let key = email.to_ascii_lowercase();
+        let removed = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            state.tunnels.remove(&key).unwrap_or_default()
+        };
+        let count = removed.len();
+        for (_, cancel) in removed {
+            cancel.cancel();
+        }
+        count
+    }
+
+    pub fn active(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .tunnels
+            .values()
+            .map(Vec::len)
+            .sum()
+    }
+
+    pub fn active_for(&self, email: &str) -> usize {
+        let key = email.to_ascii_lowercase();
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .tunnels
+            .get(&key)
+            .map_or(0, Vec::len)
+    }
+
+    fn unregister(&self, email: &str, id: u64) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let remove_key = if let Some(entries) = state.tunnels.get_mut(email) {
+            entries.retain(|(entry_id, _)| *entry_id != id);
+            entries.is_empty()
+        } else {
+            false
+        };
+        if remove_key {
+            state.tunnels.remove(email);
+        }
+    }
+}
+
+/// RAII registration of one active tunnel in a [`MasqueTunnelRegistry`].
+pub struct MasqueTunnelRegistration {
+    registry: Arc<MasqueTunnelRegistry>,
+    email: String,
+    id: u64,
+}
+
+impl Drop for MasqueTunnelRegistration {
+    fn drop(&mut self) {
+        self.registry.unregister(&self.email, self.id);
+    }
 }
 
 struct ServerTunnel {
@@ -239,6 +368,8 @@ pub struct MasqueProxyServer {
     config: Arc<MasqueProxyConfig>,
     auth: Arc<dyn MasqueAuthenticator>,
     handler: Arc<dyn MasqueServerHandler>,
+    registry: Option<Arc<MasqueTunnelRegistry>>,
+    reject_event: Option<Reject443Event>,
 }
 
 impl MasqueProxyServer {
@@ -251,7 +382,21 @@ impl MasqueProxyServer {
             config,
             auth,
             handler,
+            registry: None,
+            reject_event: None,
         }
+    }
+
+    /// Attach the per-inbound active tunnel registry used by `RemoveUser`.
+    pub fn with_tunnel_registry(mut self, registry: Arc<MasqueTunnelRegistry>) -> Self {
+        self.registry = Some(registry);
+        self
+    }
+
+    /// Attach the Hray `hray.udp443.icmp` debug event callback.
+    pub fn with_reject_event(mut self, event: Reject443Event) -> Self {
+        self.reject_event = Some(event);
+        self
     }
 
     pub async fn run(
@@ -283,7 +428,11 @@ impl MasqueProxyServer {
 
         let mut tun = TunConfig::remote()
             .accept_incoming(true)
-            .mtu(self.config.mtu);
+            .mtu(self.config.mtu)
+            .reject_udp_443(self.config.reject_udp_443);
+        if let Some(event) = self.reject_event.clone() {
+            tun = tun.reject_udp_443_event(event);
+        }
         for addr in &self.config.local_addrs {
             tun = tun.address(*addr);
         }
@@ -346,10 +495,21 @@ impl MasqueProxyServer {
                             shared: shared.clone(),
                             tunnel: tunnel.clone(),
                         };
+                        let registration = self
+                            .registry
+                            .as_ref()
+                            .map(|registry| registry.register(&tunnel.user.email, tunnel.cancel.clone()));
+                        if !self.auth.contains_user(&tunnel.user) {
+                            tunnel.cancel.cancel();
+                            drop(registration);
+                            drop(guard);
+                            tunnel.conn.close().await;
+                            continue;
+                        }
                         let device = device.clone();
                         let shared = shared.clone();
                         tunnel_tasks.spawn(async move {
-                            run_tunnel(tunnel, guard, queue_rx, device, shared).await;
+                            run_tunnel(tunnel, guard, registration, queue_rx, device, shared).await;
                         });
                     }
                     Err(TransportError::Cancelled) => break Ok(()),
@@ -489,6 +649,7 @@ async fn accept_udp_loop(
 async fn run_tunnel(
     tunnel: Arc<ServerTunnel>,
     guard: ReleaseGuard,
+    _registration: Option<MasqueTunnelRegistration>,
     mut queue_rx: mpsc::Receiver<Vec<u8>>,
     device: ServerDevice,
     shared: Arc<ServerShared>,

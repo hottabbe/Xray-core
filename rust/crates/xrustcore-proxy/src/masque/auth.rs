@@ -126,6 +126,13 @@ pub fn unauthorized_reject() -> MasqueReject {
 /// Authenticates an incoming CONNECT-IP request.
 pub trait MasqueAuthenticator: Send + Sync {
     fn authenticate(&self, request: &MasqueRequest) -> Option<MasqueUser>;
+
+    /// Re-check that a just-authenticated user is still present after the
+    /// tunnel is registered, closing the RemoveUser race like Go's
+    /// `validator.contains` check.
+    fn contains_user(&self, _user: &MasqueUser) -> bool {
+        true
+    }
 }
 
 /// Static authenticator backed by a user table.
@@ -149,6 +156,12 @@ impl StaticMasqueAuth {
 impl MasqueAuthenticator for StaticMasqueAuth {
     fn authenticate(&self, request: &MasqueRequest) -> Option<MasqueUser> {
         self.users.authenticate_headers(&request.headers)
+    }
+
+    fn contains_user(&self, user: &MasqueUser) -> bool {
+        self.users
+            .get(&user.email)
+            .is_some_and(|current| current.password == user.password && current.level == user.level)
     }
 }
 

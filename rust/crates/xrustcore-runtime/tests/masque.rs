@@ -1,10 +1,13 @@
 use std::{
     fs::File,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use rcgen::{CertifiedKey, KeyPair, generate_simple_self_signed};
@@ -12,6 +15,7 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
+    sync::watch,
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
@@ -27,7 +31,11 @@ use xrustcore_dns::wire::{Message, Record, RecordClass, RecordData, RecordType};
 use xrustcore_net::{Destination, Network, Port};
 use xrustcore_proto::{
     TypedMessage,
-    xray::{common::protocol::User, proxy::masque as masque_proto},
+    xray::{
+        common::protocol::User,
+        proxy::masque as masque_proto,
+        transport::internet::{TransportConfig, masque as transport_masque, tls as tls_proto},
+    },
 };
 use xrustcore_proxy::connect_socks5;
 use xrustcore_proxy::socks::{
@@ -35,6 +43,10 @@ use xrustcore_proxy::socks::{
     decode_udp_packet, encode_request, encode_udp_packet,
 };
 use xrustcore_runtime::Runtime;
+use xrustcore_session::CancellationToken;
+use xrustcore_transport::{
+    DialContext, MemoryStreamConfig, StreamConfig, connectip::WriteResult, masque::MasqueClient,
+};
 use xrustcore_util::base64;
 
 const NAME: &str = "masque.runtime.test";
@@ -296,6 +308,169 @@ async fn socks_udp_associate(proxy: SocketAddr) -> (TcpStream, UdpSocket, Socket
     (control, client, relay)
 }
 
+async fn echo_exact<S>(stream: S, payload: &[u8])
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let write = async {
+        writer.write_all(payload).await.unwrap();
+        writer.flush().await.unwrap();
+    };
+    let read = async {
+        let mut reply = vec![0u8; payload.len()];
+        reader.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, payload);
+    };
+    tokio::join!(write, read);
+}
+
+async fn free_udp_port() -> u16 {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.local_addr().unwrap().port()
+}
+
+async fn wait_udp_port(child: &mut Child, addr: SocketAddr, log: &Path) {
+    for _ in 0..200 {
+        match UdpSocket::bind(addr).await {
+            Ok(socket) => drop(socket),
+            Err(_) => return,
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            let output = std::fs::read_to_string(log).unwrap_or_default();
+            panic!("Go Xray exited early with {status}:\n{output}");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let output = std::fs::read_to_string(log).unwrap_or_default();
+    let _ = child.kill();
+    panic!("Go Xray did not listen on UDP {addr}:\n{output}");
+}
+
+fn raw_masque_memory(path: &str, key: &CertifiedKey<KeyPair>, alpn: &[&str]) -> MemoryStreamConfig {
+    let tls = tls_proto::Config {
+        server_name: NAME.into(),
+        disable_system_root: true,
+        certificate: vec![tls_proto::Certificate {
+            certificate: key.cert.der().to_vec(),
+            usage: tls_proto::certificate::Usage::AuthorityVerify.into(),
+            ..Default::default()
+        }],
+        next_protocol: alpn.iter().map(|value| (*value).to_owned()).collect(),
+        ..Default::default()
+    };
+    let mut headers = std::collections::HashMap::new();
+    headers.insert(
+        "Authorization".into(),
+        format!("Basic {}", base64::STANDARD.encode(b"u@example.com:secret")),
+    );
+    let masque = transport_masque::Config {
+        path: path.into(),
+        headers,
+        ..Default::default()
+    };
+    let masque_msg = TypedMessage::pack(&masque);
+    let tls_msg = TypedMessage::pack(&tls);
+    MemoryStreamConfig::try_from(StreamConfig {
+        protocol_name: "masque".into(),
+        transport_settings: vec![TransportConfig {
+            protocol_name: "masque".into(),
+            settings: Some(masque_msg),
+        }],
+        security_type: tls_msg.r#type.clone(),
+        security_settings: vec![tls_msg],
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+async fn raw_masque_connect(
+    addr: SocketAddr,
+    memory: MemoryStreamConfig,
+) -> xrustcore_transport::masque::MasqueConn {
+    MasqueClient::connect(&DialContext::new(
+        addr.to_string().parse().unwrap(),
+        Arc::new(memory),
+        CancellationToken::new(),
+    ))
+    .await
+    .unwrap()
+}
+
+async fn spawn_udp_echo_counted(
+    socket: UdpSocket,
+) -> (SocketAddr, Arc<Mutex<usize>>, JoinHandle<()>) {
+    let addr = socket.local_addr().unwrap();
+    let count = Arc::new(Mutex::new(0usize));
+    let counter = count.clone();
+    let task = tokio::spawn(async move {
+        let mut buffer = vec![0u8; 65_535];
+        loop {
+            let Ok((size, peer)) = socket.recv_from(&mut buffer).await else {
+                break;
+            };
+            *counter.lock().unwrap() += 1;
+            let _ = socket.send_to(&buffer[..size], peer).await;
+        }
+    });
+    (addr, count, task)
+}
+
+struct TcpRelay {
+    addr: SocketAddr,
+    accepted: Arc<AtomicUsize>,
+    kill: watch::Sender<u64>,
+    task: JoinHandle<()>,
+}
+
+impl TcpRelay {
+    fn kill_all(&self) {
+        self.kill.send_modify(|generation| *generation += 1);
+    }
+
+    fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
+    }
+}
+
+async fn spawn_tcp_relay(target: SocketAddr) -> TcpRelay {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (kill_tx, kill_rx) = watch::channel(0u64);
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counter = accepted.clone();
+    let task = tokio::spawn(async move {
+        let mut tasks = JoinSet::new();
+        loop {
+            tokio::select! {
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+                accepted = listener.accept() => {
+                    let Ok((mut inbound, _)) = accepted else { break };
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let mut kill = kill_rx.clone();
+                    let _ = kill.borrow_and_update();
+                    tasks.spawn(async move {
+                        let Ok(mut outbound) = TcpStream::connect(target).await else {
+                            return;
+                        };
+                        tokio::select! {
+                            _ = kill.changed() => {}
+                            _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                        }
+                    });
+                }
+            }
+        }
+        tasks.abort_all();
+    });
+    TcpRelay {
+        addr,
+        accepted,
+        kill: kill_tx,
+        task,
+    }
+}
+
 async fn run_e2e(alpn: &[&str]) {
     let (redirect, tcp_echo, udp_echo) = spawn_echoes().await;
     let key = key();
@@ -463,19 +638,29 @@ async fn h2_and_h3_shutdown_release_listening_ports() {
 #[tokio::test]
 async fn rollback_releases_bound_masque_listener() {
     timeout(LIMIT, async {
-        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
         let key = key();
-        let mut first = server_config(&key, &["h2"], "127.0.0.1:9".parse().unwrap());
-        first["inbounds"][0]["port"] = json!(port);
-        let mut second = first["inbounds"][0].clone();
-        second["tag"] = json!("masque-2");
-        let mut config = first;
-        config["inbounds"].as_array_mut().unwrap().push(second);
-        let runtime = runtime(config);
-        assert!(runtime.start().await.is_err());
-        let _ = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        for alpn in [&["h2"][..], &["h3"][..]] {
+            let port = if alpn.contains(&"h3") {
+                let probe = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                probe.local_addr().unwrap().port()
+            } else {
+                let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                probe.local_addr().unwrap().port()
+            };
+            let mut first = server_config(&key, alpn, "127.0.0.1:9".parse().unwrap());
+            first["inbounds"][0]["port"] = json!(port);
+            let mut second = first["inbounds"][0].clone();
+            second["tag"] = json!("masque-2");
+            let mut config = first;
+            config["inbounds"].as_array_mut().unwrap().push(second);
+            let runtime = runtime(config);
+            assert!(runtime.start().await.is_err(), "{alpn:?}");
+            if alpn.contains(&"h3") {
+                let _ = UdpSocket::bind(("127.0.0.1", port)).await.unwrap();
+            } else {
+                let _ = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+            }
+        }
     })
     .await
     .unwrap();
@@ -1076,6 +1261,485 @@ async fn users_api_add_remove_list_and_count() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn xmux_pool_rotates_and_serves_parallel_flows() {
+    timeout(Duration::from_secs(30), async {
+        let (redirect, tcp_echo, udp_echo) = spawn_echoes().await;
+        let key = key();
+        let server = start(server_config(&key, &["h2"], redirect)).await;
+        let server_addr = address_of(&server, "masque");
+        let mut cfg = client_config(server_addr, &key, &["h2"], "secret");
+        cfg["outbounds"][0]["streamSettings"]["masqueSettings"]["xmux"] = json!({
+            "maxConnections": 2,
+            "cMaxReuseTimes": 2,
+            "hMaxReusableSecs": 60
+        });
+        let client = start(cfg).await;
+        let socks = address_of(&client, "socks");
+        let target = destination("203.0.113.10:80".parse().unwrap());
+
+        let mut parallel = JoinSet::new();
+        for task_id in 0..4 {
+            let proxy = socks;
+            let target = target.clone();
+            parallel.spawn(async move {
+                let payload: Vec<u8> = (0..16_384)
+                    .map(|index| ((index + task_id * 11) % 251) as u8)
+                    .collect();
+                let stream = socks_connect(proxy, target).await;
+                expect_echo(stream, &payload).await;
+            });
+        }
+        while let Some(result) = parallel.join_next().await {
+            result.unwrap();
+        }
+
+        // cMaxReuseTimes=2 rotates the tunnel after two selections; repeated
+        // sequential requests must keep working through fresh tunnels.
+        for index in 0..5u32 {
+            let stream = socks_connect(socks, target.clone()).await;
+            expect_echo(stream, format!("rotation-{index}").as_bytes()).await;
+        }
+
+        let (_control, udp_client, relay) = socks_udp_associate(socks).await;
+        let udp_target = Destination::new(
+            Network::Udp,
+            IpAddr::from([203, 0, 113, 10]).into(),
+            Port::new(53),
+        )
+        .unwrap();
+        let mut wire = Vec::new();
+        encode_udp_packet(&udp_target, b"pooled udp", &mut wire).unwrap();
+        udp_client.send_to(&wire, relay).await.unwrap();
+        let mut buffer = vec![0u8; 65_535];
+        let (size, from) = timeout(Duration::from_secs(5), udp_client.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from, relay);
+        let (source, reply) = decode_udp_packet(&buffer[..size]).unwrap();
+        assert_eq!(source, udp_target);
+        assert_eq!(reply, b"pooled udp");
+
+        client.shutdown().await.unwrap();
+        server.shutdown().await.unwrap();
+        tcp_echo.abort();
+        udp_echo.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn outbound_tunnel_break_fails_inflight_and_reconnects() {
+    timeout(Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect = listener.local_addr().unwrap();
+        let tcp_echo = spawn_immediate_tcp_echo(listener);
+        let key = key();
+        let server = start(server_config(&key, &["h2"], redirect)).await;
+        let server_addr = address_of(&server, "masque");
+        let relay = spawn_tcp_relay(server_addr).await;
+        let mut cfg = client_config(
+            format!("127.0.0.1:{}", relay.addr.port()).parse().unwrap(),
+            &key,
+            &["h2"],
+            "secret",
+        );
+        cfg["outbounds"][0]["streamSettings"]["masqueSettings"]["xmux"] = json!({
+            "maxConnections": 1
+        });
+        let client = start(cfg).await;
+        let socks = address_of(&client, "socks");
+        let target = destination("203.0.113.10:80".parse().unwrap());
+
+        let mut stream = socks_connect(socks, target.clone()).await;
+        stream.write_all(b"before break").await.unwrap();
+        let mut reply = vec![0u8; 12];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, b"before break");
+        assert_eq!(relay.accepted(), 1);
+
+        // Cut the TCP carrier under the CONNECT-IP tunnel: the in-flight stack
+        // stream must terminate instead of hanging, like Go's tunnel close.
+        relay.kill_all();
+        let mut buffer = [0u8; 16];
+        let result = timeout(Duration::from_secs(5), stream.read(&mut buffer))
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, Ok(0) | Err(_)),
+            "in-flight stream survived tunnel break: {result:?}"
+        );
+        drop(stream);
+
+        // The next new dial prunes the dead tunnel and establishes a fresh one.
+        let stream = socks_connect(socks, target).await;
+        expect_echo(stream, b"after reconnect").await;
+        assert!(
+            relay.accepted() >= 2,
+            "expected a fresh carrier connection, got {}",
+            relay.accepted()
+        );
+
+        client.shutdown().await.unwrap();
+        server.shutdown().await.unwrap();
+        relay.task.abort();
+        tcp_echo.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn outbound_establish_retries_and_last_error_cooldown() {
+    timeout(Duration::from_secs(30), async {
+        // Retry establishment while the server is not up yet.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect = listener.local_addr().unwrap();
+        let tcp_echo = spawn_immediate_tcp_echo(listener);
+        let key = key();
+        let port = free_tcp_port().await;
+        let mut server_cfg = server_config(&key, &["h2"], redirect);
+        server_cfg["inbounds"][0]["port"] = json!(port);
+        let client = start(client_config(
+            format!("127.0.0.1:{port}").parse().unwrap(),
+            &key,
+            &["h2"],
+            "secret",
+        ))
+        .await;
+        let socks = address_of(&client, "socks");
+        let server_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            start(server_cfg).await
+        });
+        let stream = socks_connect(socks, destination("203.0.113.10:80".parse().unwrap())).await;
+        echo_exact(stream, b"retry established").await;
+        let server = timeout(Duration::from_secs(10), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        client.shutdown().await.unwrap();
+        server.shutdown().await.unwrap();
+        tcp_echo.abort();
+
+        // Failed establishment is remembered for retryInterval=1s: a second
+        // request must fail fast without re-running the backoff attempts.
+        let dead_port = free_tcp_port().await;
+        let client = start(client_config(
+            format!("127.0.0.1:{dead_port}").parse().unwrap(),
+            &key,
+            &["h2"],
+            "secret",
+        ))
+        .await;
+        let socks = address_of(&client, "socks");
+        let target = destination("203.0.113.10:80".parse().unwrap());
+        let first_start = Instant::now();
+        let first = timeout(
+            Duration::from_secs(5),
+            connect_socks5(
+                TcpStream::connect(socks).await.unwrap(),
+                &Socks5ClientConfig::default(),
+                target.clone(),
+            ),
+        )
+        .await
+        .unwrap();
+        let first_elapsed = first_start.elapsed();
+        assert!(first.is_err(), "dead server unexpectedly accepted");
+        let second_start = Instant::now();
+        let second = timeout(
+            Duration::from_secs(5),
+            connect_socks5(
+                TcpStream::connect(socks).await.unwrap(),
+                &Socks5ClientConfig::default(),
+                target,
+            ),
+        )
+        .await
+        .unwrap();
+        let second_elapsed = second_start.elapsed();
+        assert!(second.is_err(), "dead server unexpectedly accepted");
+        assert!(
+            first_elapsed >= Duration::from_millis(700),
+            "establish retries did not back off: {first_elapsed:?}"
+        );
+        assert!(
+            second_elapsed < Duration::from_millis(500),
+            "retryInterval cooldown not applied: {second_elapsed:?}"
+        );
+        client.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn server_remove_user_closes_active_tunnel_and_allows_readd() {
+    timeout(Duration::from_secs(25), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect = listener.local_addr().unwrap();
+        let tcp_echo = spawn_immediate_tcp_echo(listener);
+        let key = key();
+        let mut server_cfg = server_config(&key, &["h2"], redirect);
+        server_cfg["api"] = json!({
+            "tag": "api",
+            "listen": "127.0.0.1:0",
+            "services": ["HandlerService"]
+        });
+        let server = start(server_cfg).await;
+        let server_addr = address_of(&server, "masque");
+        let api_addr = server.api_addrs()[0];
+        let mut api = ApiClient::connect(&api_addr.to_string(), LIMIT)
+            .await
+            .unwrap();
+        let client = start(client_config(server_addr, &key, &["h2"], "secret")).await;
+        let socks = address_of(&client, "socks");
+        let target = destination("203.0.113.10:80".parse().unwrap());
+
+        let mut stream = socks_connect(socks, target.clone()).await;
+        stream.write_all(b"before remove").await.unwrap();
+        let mut reply = vec![0u8; 13];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, b"before remove");
+
+        api.handler
+            .alter_inbound(AlterInboundRequest {
+                tag: "masque".into(),
+                operation: Some(TypedMessage::pack(&RemoveUserOperation {
+                    email: "u@example.com".into(),
+                })),
+            })
+            .await
+            .unwrap();
+        let mut buffer = [0u8; 32];
+        let result = timeout(Duration::from_secs(5), stream.read(&mut buffer))
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, Ok(0) | Err(_)),
+            "active connection survived user removal: {result:?}"
+        );
+        drop(stream);
+
+        let user = User {
+            email: "u@example.com".into(),
+            level: 0,
+            account: Some(TypedMessage::pack(&masque_proto::Account {
+                password: "secret".into(),
+            })),
+        };
+        api.handler
+            .alter_inbound(AlterInboundRequest {
+                tag: "masque".into(),
+                operation: Some(TypedMessage::pack(&AddUserOperation { user: Some(user) })),
+            })
+            .await
+            .unwrap();
+
+        // The client pool observed the closed tunnel and reconnects for a new flow.
+        let stream = socks_connect(socks, target).await;
+        expect_echo(stream, b"after readd").await;
+
+        client.shutdown().await.unwrap();
+        server.shutdown().await.unwrap();
+        tcp_echo.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn hray_reject_udp443_on_masque_server_returns_icmp() {
+    timeout(Duration::from_secs(30), async {
+        for (alpn, env_key) in [
+            (&["h2"][..], "hray.icmp.reject443"),
+            (&["h3"][..], "xray.hray.icmp.reject443"),
+        ] {
+            let udp_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let (udp_addr, udp_count, udp_task) = spawn_udp_echo_counted(udp_socket).await;
+            let key = key();
+            let mut server_cfg = server_config(&key, alpn, udp_addr);
+            server_cfg["env"] = json!({env_key: "true"});
+            let log_dir = tempfile::tempdir().unwrap();
+            let log_path = log_dir.path().join("masque.log");
+            server_cfg["log"] = json!({
+                "loglevel": "debug",
+                "access": "none",
+                "error": log_path.to_str().unwrap()
+            });
+            let server = start(server_cfg).await;
+            let server_addr = address_of(&server, "masque");
+            let conn =
+                raw_masque_connect(server_addr, raw_masque_memory("/connect-ip", &key, alpn)).await;
+            let local = *conn
+                .local_addrs()
+                .iter()
+                .find(|addr| addr.is_ipv4())
+                .unwrap();
+            let remote = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+
+            let datagram =
+                xrustcore_tun::udp::build_udp_datagram(local, remote, 12345, 443, b"quic-ish")
+                    .unwrap();
+            let packet = xrustcore_tun::ip::build_ip_packet(local, remote, 17, &datagram).unwrap();
+            assert_eq!(conn.write_packet(&packet).await.unwrap(), WriteResult::Sent);
+            let mut buffer = vec![0u8; 1500];
+            let size = timeout(Duration::from_secs(5), conn.read_packet(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(buffer[0] >> 4, 4, "{alpn:?}: IPv4 reply");
+            assert_eq!(buffer[9], 1, "{alpn:?}: expected ICMPv4");
+            assert_eq!(&buffer[12..16], &[203, 0, 113, 10]);
+            assert_eq!(&buffer[16..20], &local_v4_bytes(local));
+            let icmp = &buffer[20..size];
+            assert_eq!(&icmp[..2], &[3, 3], "{alpn:?}: port unreachable");
+            assert_eq!(
+                u16::from_be_bytes([icmp[8 + 20 + 2], icmp[8 + 20 + 3]]),
+                443
+            );
+            assert_eq!(*udp_count.lock().unwrap(), 0);
+
+            // UDP on another port is forwarded to the server outbound.
+            let datagram =
+                xrustcore_tun::udp::build_udp_datagram(local, remote, 12345, 8443, b"allowed")
+                    .unwrap();
+            let packet = xrustcore_tun::ip::build_ip_packet(local, remote, 17, &datagram).unwrap();
+            assert_eq!(conn.write_packet(&packet).await.unwrap(), WriteResult::Sent);
+            let _size = timeout(Duration::from_secs(5), conn.read_packet(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(buffer[9], 17, "{alpn:?}: expected UDP reply");
+            let udp_len = u16::from_be_bytes([buffer[24], buffer[25]]) as usize;
+            assert_eq!(&buffer[28..20 + udp_len], b"allowed");
+            assert_eq!(*udp_count.lock().unwrap(), 1);
+
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let contents = std::fs::read_to_string(&log_path).unwrap_or_default();
+            assert!(contents.contains("hray.icmp.reject443"), "{contents}");
+            assert!(contents.contains("hray.udp443.icmp"), "{contents}");
+
+            conn.close().await;
+            server.shutdown().await.unwrap();
+            udp_task.abort();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+fn local_v4_bytes(addr: IpAddr) -> [u8; 4] {
+    match addr {
+        IpAddr::V4(ip) => ip.octets(),
+        IpAddr::V6(_) => panic!("expected IPv4 local address"),
+    }
+}
+
+#[tokio::test]
+async fn hray_reject_udp443_does_not_affect_tcp443() {
+    timeout(LIMIT, async {
+        let (redirect, tcp_echo, udp_echo) = spawn_echoes().await;
+        let key = key();
+        let mut server_cfg = server_config(&key, &["h3"], redirect);
+        server_cfg["env"] = json!({"hray.icmp.reject443": "true"});
+        let server = start(server_cfg).await;
+        let server_addr = address_of(&server, "masque");
+        let client = start(client_config(server_addr, &key, &["h3"], "secret")).await;
+        let socks = address_of(&client, "socks");
+        let target = destination("203.0.113.10:443".parse().unwrap());
+        let stream = socks_connect(socks, target).await;
+        expect_echo(stream, b"tcp 443 unaffected").await;
+
+        client.shutdown().await.unwrap();
+        server.shutdown().await.unwrap();
+        tcp_echo.abort();
+        udp_echo.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn h3_custom_path_headers_basic_auth_and_large_udp() {
+    timeout(Duration::from_secs(30), async {
+        let (redirect, tcp_echo, udp_echo) = spawn_echoes().await;
+        let key = key();
+        let mut server_cfg = server_config(&key, &["h3"], redirect);
+        server_cfg["inbounds"][0]["streamSettings"]["masqueSettings"]["path"] =
+            json!("/custom?x=1&y=2");
+        let server = start(server_cfg).await;
+        let server_addr = address_of(&server, "masque");
+
+        let mut bad_cfg = client_config(server_addr, &key, &["h3"], "secret");
+        bad_cfg["outbounds"][0]["streamSettings"]["masqueSettings"]["path"] = json!("/wrong");
+        let bad_client = start(bad_cfg).await;
+        let bad_socks = address_of(&bad_client, "socks");
+        let error = timeout(
+            Duration::from_secs(10),
+            connect_socks5(
+                TcpStream::connect(bad_socks).await.unwrap(),
+                &Socks5ClientConfig::default(),
+                destination("203.0.113.10:80".parse().unwrap()),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(error.is_err(), "mismatched path was accepted");
+        bad_client.shutdown().await.unwrap();
+
+        let auth = base64::STANDARD.encode(b"u@example.com:secret");
+        let mut cfg = client_config(server_addr, &key, &["h3"], "secret");
+        {
+            let settings = cfg["outbounds"][0]["streamSettings"]["masqueSettings"]
+                .as_object_mut()
+                .unwrap();
+            settings.remove("user");
+            settings.remove("pass");
+            settings.insert("path".into(), json!("/custom?y=2&x=1"));
+            settings.insert(
+                "headers".into(),
+                json!({"X-Test": "h3", "Authorization": format!("Basic {auth}")}),
+            );
+        }
+        let client = start(cfg).await;
+        let socks = address_of(&client, "socks");
+        let stream = socks_connect(socks, destination("203.0.113.10:80".parse().unwrap())).await;
+        expect_echo(stream, b"custom path h3").await;
+
+        let (_control, udp_client, relay) = socks_udp_associate(socks).await;
+        let udp_target = Destination::new(
+            Network::Udp,
+            IpAddr::from([203, 0, 113, 10]).into(),
+            Port::new(53),
+        )
+        .unwrap();
+        let payload: Vec<u8> = (0..1100).map(|index| (index % 251) as u8).collect();
+        let mut wire = Vec::new();
+        encode_udp_packet(&udp_target, &payload, &mut wire).unwrap();
+        udp_client.send_to(&wire, relay).await.unwrap();
+        let mut buffer = vec![0u8; 65_535];
+        let (size, from) = timeout(Duration::from_secs(5), udp_client.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from, relay);
+        let (source, reply) = decode_udp_packet(&buffer[..size]).unwrap();
+        assert_eq!(source, udp_target);
+        assert_eq!(reply, payload);
+
+        client.shutdown().await.unwrap();
+        server.shutdown().await.unwrap();
+        tcp_echo.abort();
+        udp_echo.abort();
+    })
+    .await
+    .unwrap();
+}
+
 fn go_xray() -> Option<PathBuf> {
     std::env::var_os("XRUSTCORE_GO_XRAY").map(PathBuf::from)
 }
@@ -1279,6 +1943,196 @@ async fn go_interop_rust_masque_server_go_client_h2() {
         read.unwrap().unwrap();
         assert_eq!(reply, payload);
         drop(stream);
+        let _ = child.kill();
+        let _ = child.wait();
+        server.shutdown().await.unwrap();
+        tcp_echo.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires XRUSTCORE_GO_XRAY=/root/tmp/xray-hray"]
+async fn go_interop_go_masque_server_rust_client_h3() {
+    timeout(Duration::from_secs(60), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect = listener.local_addr().unwrap();
+        let tcp_echo = spawn_immediate_tcp_echo(listener);
+        let key = key();
+        let (cert, secret) = go_cert(&key);
+        let port = free_udp_port().await;
+        let config = json!({
+            "log": {"loglevel": "warning"},
+            "inbounds": [{
+                "tag": "masque",
+                "protocol": "masque",
+                "listen": "127.0.0.1",
+                "port": port,
+                "settings": {
+                    "users": [{"email": "u@example.com", "pass": "secret"}],
+                    "address": ["10.13.0.1/24", "fd13::1/64"],
+                    "mtu": 1300
+                },
+                "streamSettings": {
+                    "network": "masque",
+                    "security": "tls",
+                    "masqueSettings": {"path": "/connect-ip"},
+                    "tlsSettings": {
+                        "alpn": ["h3"],
+                        "certificates": [{"certificate": cert, "key": secret}]
+                    }
+                }
+            }],
+            "outbounds": [{
+                "tag": "direct",
+                "protocol": "freedom",
+                "settings": {
+                    "redirect": redirect.to_string(),
+                    "firewall": [{"action": "allow", "ip": ["127.0.0.1/32"]}]
+                }
+            }]
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (mut child, log) = start_go_xray(dir.path(), &config);
+        let server_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        wait_udp_port(&mut child, server_addr, &log).await;
+        let mut client_cfg = client_config(server_addr, &key, &["h3"], "secret");
+        client_cfg["outbounds"][0]["streamSettings"]["masqueSettings"]["xmux"] =
+            json!({"maxConnections": 2});
+        let client = start(client_cfg).await;
+        let socks = address_of(&client, "socks");
+        let target = destination("203.0.113.10:80".parse().unwrap());
+
+        let mut parallel = JoinSet::new();
+        for (task_id, size) in [
+            (0usize, 1024usize),
+            (1, 64 * 1024),
+            (2, 200 * 1024),
+            (3, 32 * 1024),
+        ] {
+            let proxy = socks;
+            let target = target.clone();
+            parallel.spawn(async move {
+                let payload: Vec<u8> = (0..size)
+                    .map(|index| ((index + task_id * 13) % 251) as u8)
+                    .collect();
+                let stream = connect_socks5(
+                    TcpStream::connect(proxy).await.unwrap(),
+                    &Socks5ClientConfig::default(),
+                    target,
+                )
+                .await
+                .unwrap();
+                echo_exact(stream, &payload).await;
+            });
+        }
+        while let Some(result) = parallel.join_next().await {
+            if let Err(error) = &result {
+                eprintln!(
+                    "Go server log:\n{}",
+                    std::fs::read_to_string(&log).unwrap_or_default()
+                );
+                panic!("h3 Go server interop task failed: {error}");
+            }
+        }
+        client.shutdown().await.unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        tcp_echo.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires XRUSTCORE_GO_XRAY=/root/tmp/xray-hray"]
+async fn go_interop_rust_masque_server_go_client_h3() {
+    timeout(Duration::from_secs(60), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect = listener.local_addr().unwrap();
+        let tcp_echo = spawn_immediate_tcp_echo(listener);
+        let key = key();
+        let port = free_udp_port().await;
+        let mut server_cfg = server_config(&key, &["h3"], redirect);
+        server_cfg["inbounds"][0]["port"] = json!(port);
+        let server = start(server_cfg).await;
+        let server_addr = address_of(&server, "masque");
+        assert_eq!(server_addr.port(), port);
+        let (cert, _) = go_cert(&key);
+        let socks_port = free_tcp_port().await;
+        let config = json!({
+            "log": {"loglevel": "warning"},
+            "inbounds": [{
+                "tag": "socks",
+                "protocol": "socks",
+                "listen": "127.0.0.1",
+                "port": socks_port,
+                "settings": {"udp": true}
+            }],
+            "outbounds": [{
+                "tag": "masque",
+                "protocol": "masque",
+                "settings": {
+                    "address": "127.0.0.1",
+                    "port": server_addr.port(),
+                    "remoteDNS": ["198.51.100.53"]
+                },
+                "streamSettings": {
+                    "network": "masque",
+                    "security": "tls",
+                    "tlsSettings": {
+                        "serverName": NAME,
+                        "disableSystemRoot": true,
+                        "alpn": ["h3"],
+                        "certificates": [{"usage": "verify", "certificate": cert}]
+                    },
+                    "masqueSettings": {
+                        "path": "/connect-ip",
+                        "user": "u@example.com",
+                        "pass": "secret",
+                        "xmux": {"maxConnections": 2}
+                    }
+                }
+            }]
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (mut child, log) = start_go_xray(dir.path(), &config);
+        let socks_addr: SocketAddr = format!("127.0.0.1:{socks_port}").parse().unwrap();
+        wait_port(&mut child, socks_addr, &log).await;
+        let target = destination("203.0.113.10:80".parse().unwrap());
+
+        let mut parallel = JoinSet::new();
+        for (task_id, size) in [
+            (0usize, 1024usize),
+            (1, 64 * 1024),
+            (2, 200 * 1024),
+            (3, 32 * 1024),
+        ] {
+            let target = target.clone();
+            parallel.spawn(async move {
+                let payload: Vec<u8> = (0..size)
+                    .map(|index| ((index + task_id * 17) % 251) as u8)
+                    .collect();
+                let stream = connect_socks5(
+                    TcpStream::connect(socks_addr).await.unwrap(),
+                    &Socks5ClientConfig::default(),
+                    target,
+                )
+                .await
+                .unwrap();
+                echo_exact(stream, &payload).await;
+            });
+        }
+        while let Some(result) = parallel.join_next().await {
+            if let Err(error) = &result {
+                eprintln!(
+                    "Go client log:\n{}",
+                    std::fs::read_to_string(&log).unwrap_or_default()
+                );
+                panic!("h3 Go client interop task failed: {error}");
+            }
+        }
         let _ = child.kill();
         let _ = child.wait();
         server.shutdown().await.unwrap();

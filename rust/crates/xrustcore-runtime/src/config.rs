@@ -31,7 +31,7 @@ use xrustcore_proto::{
         },
         transport::internet::{
             DomainStrategy, HappyEyeballsConfig, SocketConfig, StreamConfig,
-            headers::noop::ConnectionConfig, hysteria, tls, xdrive,
+            headers::noop::ConnectionConfig, hysteria, masque as masque_transport, tls, xdrive,
         },
     },
 };
@@ -666,6 +666,7 @@ pub(crate) fn parse_inbound(
                 mtu: config.mtu,
                 handshake_timeout: handshake(policy, 0).unwrap_or(Duration::from_secs(20)),
                 idle_timeout: connection_idle(policy, 0),
+                reject_udp_443: hray_reject_udp_443(env),
             })?;
             Protocol::Masque(Arc::new(proxy))
         }
@@ -1137,12 +1138,20 @@ pub(crate) fn parse_outbound(
                     })
                     .collect::<SettingsResult<Vec<_>>>()?
             };
+            let xmux = match &stream.transport_settings {
+                Some(TransportSettings::Typed(message)) => {
+                    message.unpack::<masque_transport::Config>()?.xmux
+                }
+                _ => None,
+            };
             OutboundHandler::Masque(Box::new(MasqueOutbound::new(
                 server,
                 DomainStrategy::try_from(socket_strategy.unwrap_or_default())?,
                 Arc::new(stream),
                 remote_dns,
                 handshake(policy, 0).unwrap_or(Duration::from_secs(10)),
+                xmux,
+                hray_reject_udp_443(env),
             )))
         }
         "xray.proxy.shadowsocks.ClientConfig" | "xray.proxy.shadowsocks_2022.ClientConfig" => {
@@ -1598,6 +1607,14 @@ enum HysteriaMode {
     ProxyWithUsers,
 }
 
+/// Hray `hray.icmp.reject443` / `xray.hray.icmp.reject443` (and normalized
+/// `HRAY_*` / `XRAY_HRAY_*` spellings via PlatformEnv). Only exact "true".
+pub(crate) fn hray_reject_udp_443(env: &PlatformEnv) -> bool {
+    env.get("hray.icmp.reject443")
+        .or_else(|| env.get("xray.hray.icmp.reject443"))
+        == Some("true")
+}
+
 fn parse_stream(
     config: Option<StreamConfig>,
     inbound: bool,
@@ -1745,5 +1762,31 @@ pub(crate) fn parse_address(address: IpOrDomain) -> SettingsResult<Address> {
     match address.address.ok_or("missing IP or domain")? {
         ip_or_domain::Address::Ip(ip) => Ok(Address::from(parse_ip(&ip)?)),
         ip_or_domain::Address::Domain(domain) => Ok(Address::parse_host(&domain)?),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use xrustcore_util::PlatformEnv;
+
+    use super::hray_reject_udp_443;
+
+    #[test]
+    fn hray_reject_udp443_env_aliases_and_exact_true() {
+        for key in [
+            "hray.icmp.reject443",
+            "HRAY_ICMP_REJECT443",
+            "xray.hray.icmp.reject443",
+            "XRAY_HRAY_ICMP_REJECT443",
+        ] {
+            let env = PlatformEnv::from_iter([(key, "true")]);
+            assert!(hray_reject_udp_443(&env), "{key}");
+        }
+        for value in ["false", "TRUE", "1", "", " true"] {
+            let env = PlatformEnv::from_iter([("hray.icmp.reject443", value)]);
+            assert!(!hray_reject_udp_443(&env), "{value:?}");
+        }
+        let env = PlatformEnv::from_iter([("UNRELATED", "true")]);
+        assert!(!hray_reject_udp_443(&env));
     }
 }
