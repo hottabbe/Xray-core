@@ -15,6 +15,8 @@ blake3.workspace = true
 ml-dsa.workspace = true
 ml-kem.workspace = true
 rcgen.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -39,6 +41,7 @@ x509-parser = { workspace = true, features = ["verify"] }
 xrustcore-api = { workspace = true, features = ["test-backend"] }
 xrustcore-apps.workspace = true
 xrustcore-proxy.workspace = true
+xrustcore-tls.workspace = true
 
 [lints]
 workspace = true

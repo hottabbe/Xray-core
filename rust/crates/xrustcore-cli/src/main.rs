@@ -187,7 +187,7 @@ impl<'a> Flag<'a> {
             None | Some("1" | "t" | "T" | "true" | "True" | "TRUE") => Ok(true),
             Some("0" | "f" | "F" | "false" | "False" | "FALSE") => Ok(false),
             Some(s) => Err(CliError::Usage(format!(
-                "invalid boolean value {s:?} for -{}\n{}",
+                "invalid boolean value {s:?} for -{}: parse error\n{}",
                 self.name, self.usage
             ))),
         }

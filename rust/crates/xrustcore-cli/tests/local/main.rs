@@ -25,15 +25,22 @@ impl Cli {
     }
 
     fn run(&self, args: &[&str], input: &[u8]) -> Output {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_xrustcore"))
+        self.run_env(args, input, &[])
+    }
+
+    fn run_env(&self, args: &[&str], input: &[u8], envs: &[(&str, &str)]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_xrustcore"));
+        command
             .current_dir(self.dir())
             .env_clear()
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::piped());
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        let mut child = command.spawn().unwrap();
         child.stdin.take().unwrap().write_all(input).unwrap();
         child.wait_with_output().unwrap()
     }
@@ -81,6 +88,8 @@ fn local_help_topics_and_usage_statuses() {
         ("convert", "json"),
         ("tls", "cert"),
         ("tls", "hash"),
+        ("tls", "ping"),
+        ("tls", "ech"),
         ("api", "stats"),
         ("probe", "route12"),
     ] {
@@ -95,11 +104,18 @@ fn local_help_topics_and_usage_statuses() {
 }
 
 #[test]
-fn unsupported_commands_explain_the_missing_functionality() {
+fn tls_help_documents_ping_and_ech_instead_of_unsupported() {
     let cli = Cli::new();
-    for args in [&["tls", "ping", "example.org"][..], &["tls", "ech"]] {
-        cli.error(args, 1, "unsupported");
-    }
+    let usage = cli.ok(&["help", "tls"]);
+    assert!(usage.contains("ping") && usage.contains("ech"));
+    assert!(!usage.contains("unsupported"));
     assert!(cli.ok(&["help", "api"]).contains("gRPC"));
-    assert!(cli.ok(&["tls", "help", "ech"]).contains("unsupported"));
+    assert!(
+        cli.ok(&["tls", "help", "ping"])
+            .contains("xrustcore tls ping [-ip <ip>] <domain>")
+    );
+    assert!(
+        cli.ok(&["tls", "help", "ech"])
+            .contains("xrustcore tls ech [--serverName (string)] [--pem]")
+    );
 }
