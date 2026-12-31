@@ -12,15 +12,27 @@ chacha20poly1305 = { workspace = true, features = ["zeroize"] }
 getrandom.workspace = true
 hkdf.workspace = true
 hmac.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
 ml-kem.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
 sha2.workspace = true
 sha3.workspace = true
+socket2 = { workspace = true, features = ["all"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+url.workspace = true
 x25519-dalek.workspace = true
 xrustcore-config.workspace = true
+xrustcore-core.workspace = true
+xrustcore-dns.workspace = true
 xrustcore-geodata.workspace = true
+xrustcore-net.workspace = true
 xrustcore-proto.workspace = true
+xrustcore-runtime.workspace = true
+xrustcore-transport.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

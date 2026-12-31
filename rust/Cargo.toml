@@ -26,6 +26,7 @@ members = [
     "crates/xrustcore-route12d",
     "crates/xrustcore-bench",
     "crates/xrustcore-libxray",
+    "crates/xrustcore-libxray-ffi",
 ]
 
 [workspace.package]
@@ -136,6 +137,7 @@ tonic-prost-build = { version = "0.14", default-features = false, features = ["t
 tonic-reflection = "0.14"
 tower = { version = "0.5", default-features = false }
 tracing = "0.1"
+url = "2"
 webpki-roots = "1"
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 x509-parser = "0.18"

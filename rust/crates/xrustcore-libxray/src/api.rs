@@ -551,6 +551,7 @@ mod tests {
 
     #[test]
     fn payload_decode_errors_and_no_data_shapes() {
+        let _lock = crate::xray::test_lock();
         let response = parse_response(&invoke(
             r#"{"apiVersion":3,"method":"runXray","payload":"invalid"}"#,
         ));
@@ -559,12 +560,20 @@ mod tests {
         assert!(!response["error"].as_str().unwrap().is_empty());
 
         let response = invoke_payload("stopXray", Value::Null);
-        // stopXray ignores payload and the runtime stub reports not implemented.
+        assert!(response["success"].as_bool().unwrap());
+        assert_eq!(response["data"], json!({}));
+        let response = invoke_payload("runXray", json!({"xrayJson":"not JSON"}));
         assert!(!response["success"].as_bool().unwrap());
-        let response = invoke_payload("runXray", json!({"xrayJson":"{}"}));
-        assert_eq!(response["error"], "not implemented");
-        let response = invoke_payload("testXray", json!({"xrayJson":"{}"}));
-        assert_eq!(response["error"], "not implemented");
+        assert!(response["data"].is_null());
+        assert!(!response["error"].as_str().unwrap().is_empty());
+        let response = invoke_payload(
+            "testXray",
+            json!({
+                "xrayJson": r#"{"log":{"loglevel":"none"},"outbounds":[{"protocol":"freedom","tag":"direct"}]}"#
+            }),
+        );
+        assert!(response["success"].as_bool().unwrap());
+        assert_eq!(response["data"], json!({}));
         let response = invoke_payload("countGeoData", json!({"name":"geoip","geoType":"ip"}));
         assert_eq!(response["error"], "missing datDir");
         assert!(response["data"].is_null());
@@ -669,6 +678,7 @@ mod tests {
 
     #[test]
     fn xray_state_and_version_models() {
+        let _lock = crate::xray::test_lock();
         let response = invoke_payload("getXrayState", Value::Null);
         assert!(response["success"].as_bool().unwrap());
         assert_eq!(response["data"], json!({"running":false}));
@@ -682,6 +692,7 @@ mod tests {
 
     #[test]
     fn ping_batch_wire_shape_and_zero_delay() {
+        let _lock = crate::xray::test_lock();
         let raw = serde_json::to_string(&PingBatchItemResponse {
             success: true,
             delay: 0,

@@ -1,16 +1,15 @@
-//! Pure libXray-compatible API and helpers.
+//! Safe libXray-compatible API and runtime glue.
 //!
-//! This crate contains the safe, synchronous part of the libXray contract:
-//! invoke API v3, port allocation, age support, share-link conversion,
-//! GeoData counting, ping-batch input preparation and callback registration.
-//! Runtime-backed operations (`testXray`, `runXray`, `stopXray` and the probe
-//! execution of `pingBatch`) are intentionally stubbed with `not implemented`
-//! until the runtime integration stage.
+//! This crate implements the libXray invoke API v3, port allocation, age
+//! support, share-link conversion, GeoData counting, runtime lifecycle and
+//! ping batches, callback registration and the Hray Route12 probe. All native
+//! `unsafe` boundary code lives in the separate `xrustcore-libxray-ffi` crate.
 
 #![forbid(unsafe_code)]
 
 pub mod age;
 pub mod api;
+mod executor;
 pub mod geo;
 pub mod hooks;
 pub mod nodep;
