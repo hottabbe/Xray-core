@@ -1,5 +1,6 @@
 use std::{
     io,
+    net::SocketAddr,
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
@@ -11,11 +12,12 @@ use tokio::{
 };
 use xrustcore_core::{CancellationToken, async_trait};
 use xrustcore_mux::FrameEndpoints;
-use xrustcore_net::Destination;
+use xrustcore_net::{Address, Destination};
 use xrustcore_proto::xray::proxy::vless::Account;
 use xrustcore_proto::xray::transport::internet::DomainStrategy;
 use xrustcore_proxy::{
-    BoxStream, Connector, ProxyError,
+    BoxStream, Connector, PolicyTimeoutStream, PolicyTimeouts, ProxyError,
+    udp::{UdpConnector, UdpSession},
     vless::{
         VlessUser,
         encryption::Client,
@@ -210,6 +212,7 @@ pub(crate) struct ReverseWorker {
     pub(crate) sniffing: Arc<Sniffing>,
     pub(crate) encryption: Option<Arc<Client>>,
     pub(crate) running: Mutex<Option<IntranetHandle>>,
+    pub(crate) policy: PolicyTimeouts,
 }
 
 impl ReverseWorker {
@@ -246,6 +249,7 @@ impl ReverseWorker {
         strategy: DomainStrategy,
         cancel: CancellationToken,
     ) -> IntranetWorker {
+        let xudp = dispatcher.xudp.clone();
         let connector = RoutedConnector {
             dispatcher,
             logger,
@@ -269,12 +273,11 @@ impl ReverseWorker {
             strategy,
             encryption: self.encryption.clone(),
             handshake_timeout: self.config.client.handshake_timeout,
+            policy: self.policy,
         });
-        IntranetWorker::new(
-            carrier,
-            Arc::new(LocalDispatcher(connector)),
-            self.config.clone(),
-        )
+        let mut config = self.config.clone();
+        config.xudp = Some(xudp);
+        IntranetWorker::new(carrier, Arc::new(LocalDispatcher(connector)), config)
     }
 }
 
@@ -285,6 +288,7 @@ struct CarrierConnector {
     strategy: DomainStrategy,
     encryption: Option<Arc<Client>>,
     handshake_timeout: std::time::Duration,
+    policy: PolicyTimeouts,
 }
 
 #[async_trait]
@@ -307,6 +311,7 @@ impl Connector for CarrierConnector {
                     .map_err(std::io::Error::from)?,
             );
         }
+        let stream = Box::new(PolicyTimeoutStream::new(stream, self.policy)) as BoxStream;
         // Reverse owns the carrier handshake and multiplexing. Count the
         // carrier stream, including its command/response and control frames.
         Ok(Traffic::disabled().wrap_flow(stream, Some(flow)))
@@ -343,4 +348,30 @@ impl IntranetDispatcher for LocalDispatcher {
             .connect_with_payload(request.target, uplink, prefix)
             .await
     }
+
+    async fn dispatch_udp(
+        &self,
+        request: ReverseRequest,
+        initial_payload: &[u8],
+    ) -> Result<Option<Box<dyn UdpSession>>, ProxyError> {
+        let connector = self.connector(&request);
+        let source = request
+            .endpoints
+            .as_ref()
+            .and_then(|endpoints| endpoints.source.as_ref())
+            .and_then(destination_socket)
+            .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+        connector
+            .connect_udp_with_payload(source, request.target, initial_payload)
+            .await
+    }
+}
+
+fn destination_socket(destination: &Destination) -> Option<SocketAddr> {
+    let ip = match destination.address {
+        Address::Ipv4(ip) => ip.into(),
+        Address::Ipv6(ip) => ip.into(),
+        Address::Domain(_) | Address::Unix(_) => return None,
+    };
+    Some(SocketAddr::new(ip, destination.port.get()))
 }

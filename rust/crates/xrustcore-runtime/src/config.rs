@@ -570,7 +570,7 @@ pub(crate) fn parse_inbound(
             if let Some(timeout) = handshake(policy, 0) {
                 server.handshake_timeout = timeout;
             }
-            server.relay_timeout = connection_idle(policy, 0);
+            server = server.with_policy_timeouts(policy_timeouts(policy, 0));
             server.mux.connect_timeout = Some(server.handshake_timeout);
             server.mux.xudp_proxy_udp_443 = xrustcore_mux::XudpProxyUdp443::Allow;
             Protocol::Vmess(server)
@@ -952,6 +952,17 @@ pub(crate) fn downlink_only(policy: Option<&app::policy::Config>, level: u32) ->
     Duration::from_secs(seconds.into())
 }
 
+pub(crate) fn policy_timeouts(
+    policy: Option<&app::policy::Config>,
+    level: u32,
+) -> xrustcore_proxy::PolicyTimeouts {
+    xrustcore_proxy::PolicyTimeouts::new(
+        connection_idle(policy, level),
+        uplink_only(policy, level),
+        downlink_only(policy, level),
+    )
+}
+
 pub(crate) fn parse_outbound(
     outbound: &OutboundHandlerConfig,
     policy: Option<&app::policy::Config>,
@@ -1005,7 +1016,9 @@ pub(crate) fn parse_outbound(
         stream.validate_masque_settings()?;
     }
     let handler = match settings.r#type.as_str() {
-        "xray.proxy.freedom.Config" => parse_freedom(settings.unpack()?, socket_strategy, stream)?,
+        "xray.proxy.freedom.Config" => {
+            parse_freedom(settings.unpack()?, socket_strategy, stream, policy)?
+        }
         "xray.proxy.wireguard.DeviceConfig" => {
             validate_wireguard_stream(&stream)?;
             OutboundHandler::WireGuard(Box::new(wireguard::Client::new(
@@ -1057,9 +1070,11 @@ pub(crate) fn parse_outbound(
             if let Some(timeout) = handshake(policy, client.user.level) {
                 client.handshake_timeout = timeout;
             }
+            let timeouts = policy_timeouts(policy, client.user.level);
             OutboundHandler::Vmess(Box::new(VmessOutbound {
                 server,
-                response_start_timeout: connection_idle(policy, client.user.level),
+                response_start_timeout: timeouts.connection_idle,
+                policy: timeouts,
                 client,
                 strategy: DomainStrategy::try_from(socket_strategy.unwrap_or_default())?,
                 stream: Arc::new(stream),
@@ -1263,7 +1278,9 @@ fn parse_freedom(
     config: freedom::Config,
     socket_strategy: Option<i32>,
     stream: MemoryStreamConfig,
+    policy: Option<&app::policy::Config>,
 ) -> SettingsResult<OutboundHandler> {
+    let timeouts = policy_timeouts(policy, config.user_level);
     if config.fragment.is_some() || !config.noises.is_empty() {
         return Err("unsupported Freedom fragment or noises".into());
     }
@@ -1297,6 +1314,7 @@ fn parse_freedom(
                 strategy,
                 stream: Arc::new(stream),
                 allow_reverse,
+                policy: timeouts,
             }
         }
         [rule]
@@ -1352,7 +1370,7 @@ fn parse_vless_inbound(
             Ok(user)
         })
         .collect::<SettingsResult<Vec<_>>>()?;
-    let mut server = VlessServerConfig::new(users);
+    let mut server = VlessServerConfig::new(users).with_policy_timeouts(policy_timeouts(policy, 0));
     server.reverse_portals = inbound_portals;
     // The inbound handshake starts before the user is known (Go uses level 0).
     if let Some(timeout) = handshake(policy, 0) {
@@ -1461,6 +1479,7 @@ fn parse_vless_outbound(
     if stream.protocol_name == "chimera" {
         xrustcore_transport::chimera::ClientPlan::new(&stream, &server)?;
     }
+    let timeouts = policy_timeouts(policy, client.user.level);
     let reverse = account
         .reverse
         .as_ref()
@@ -1479,6 +1498,7 @@ fn parse_vless_outbound(
                 sniffing: Arc::new(sniffing),
                 encryption: encryption.clone(),
                 running: Default::default(),
+                policy: timeouts,
             }))
         })
         .transpose()?;
@@ -1500,7 +1520,8 @@ fn parse_vless_outbound(
         strategy,
         stream: Arc::new(stream),
         flow,
-        response_start_timeout: connection_idle(policy, client.user.level),
+        response_start_timeout: timeouts.connection_idle,
+        policy: timeouts,
         client,
         encryption,
         mux,

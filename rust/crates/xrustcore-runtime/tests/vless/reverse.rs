@@ -405,6 +405,127 @@ async fn go_scenario_concurrent_large_streams_and_end() {
 }
 
 #[tokio::test]
+async fn reverse_udp_shares_xudp_manager_and_switches_targets() {
+    use tokio::net::UdpSocket;
+    use xrustcore_proxy::socks::{
+        Socks5ReplyCode, SocksCommand, SocksRequest, decode_reply, decode_udp_packet,
+        encode_request, encode_udp_packet,
+    };
+
+    timeout(RECONNECT_LIMIT, async {
+        let echo1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target1: Destination = format!("udp:{}", echo1.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let target2: Destination = format!("udp:{}", echo2.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let echoes = tokio::spawn(async move {
+            let mut buffer1 = [0u8; 2048];
+            let mut buffer2 = [0u8; 2048];
+            loop {
+                tokio::select! {
+                    result = echo1.recv_from(&mut buffer1) => {
+                        let Ok((size, peer)) = result else { break };
+                        let _ = echo1.send_to(&buffer1[..size], peer).await;
+                    }
+                    result = echo2.recv_from(&mut buffer2) => {
+                        let Ok((size, peer)) = result else { break };
+                        let _ = echo2.send_to(&buffer2[..size], peer).await;
+                    }
+                }
+            }
+        });
+
+        let mut socks = inbound("external", "socks");
+        socks["settings"] = json!({"udp": true});
+        let public = start(json!({
+            "inbounds": [socks, portal("portal", ID, 0)],
+            "outbounds": [{"protocol": "blackhole"}],
+            "routing": {"rules": [{
+                "inboundTag": ["external"], "network": "udp", "outboundTag": "portal"
+            }]}
+        }))
+        .await;
+        let external = bound(&public, "external");
+        let intranet = start(worker_config(bound(&public, "portal"))).await;
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client.local_addr().unwrap();
+        let mut control = TcpStream::connect(external).await.unwrap();
+        control.write_all(&[5, 1, 0]).await.unwrap();
+        let mut greeting = [0u8; 2];
+        control.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [5, 0]);
+        let mut request = Vec::new();
+        encode_request(
+            &SocksRequest {
+                command: SocksCommand::UdpAssociate,
+                destination: format!("udp:{client_addr}").parse().unwrap(),
+            },
+            &mut request,
+        )
+        .unwrap();
+        control.write_all(&request).await.unwrap();
+        let mut raw_reply = [0u8; 10];
+        control.read_exact(&mut raw_reply).await.unwrap();
+        let reply = decode_reply(&raw_reply).unwrap().0;
+        assert_eq!(reply.code, Socks5ReplyCode::Success);
+        let relay: SocketAddr = format!("{}:{}", reply.address, reply.port).parse().unwrap();
+
+        let exchange = async |target: &Destination, payload: &[u8]| {
+            let mut wire = Vec::new();
+            encode_udp_packet(target, payload, &mut wire).unwrap();
+            let mut buffer = [0u8; 2048];
+            timeout(RECONNECT_LIMIT, async {
+                loop {
+                    client.send_to(&wire, relay).await.unwrap();
+                    if let Ok(Ok((size, from))) =
+                        timeout(Duration::from_millis(100), client.recv_from(&mut buffer)).await
+                        && from == relay
+                    {
+                        let (source, body) = decode_udp_packet(&buffer[..size]).unwrap();
+                        assert_eq!(source, *target);
+                        assert_eq!(body, payload);
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        };
+        // Retry until the intranet worker registers (Go worker_interval is 2 s).
+        timeout(RECONNECT_LIMIT, async {
+            loop {
+                let mut wire = Vec::new();
+                encode_udp_packet(&target1, b"ready", &mut wire).unwrap();
+                client.send_to(&wire, relay).await.unwrap();
+                let mut buffer = [0u8; 2048];
+                if let Ok(Ok((size, from))) =
+                    timeout(Duration::from_millis(200), client.recv_from(&mut buffer)).await
+                    && from == relay
+                {
+                    assert_eq!(decode_udp_packet(&buffer[..size]).unwrap().1, b"ready");
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        exchange(&target1, b"reverse-udp-1").await;
+        exchange(&target2, b"reverse-udp-2").await;
+        exchange(&target1, b"reverse-udp-3").await;
+
+        stop(&intranet).await;
+        stop(&public).await;
+        echoes.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn vision_reverse_carrier_over_tls_and_encryption() {
     let (target, echo) = spawn_echo().await;
     let key = identity();

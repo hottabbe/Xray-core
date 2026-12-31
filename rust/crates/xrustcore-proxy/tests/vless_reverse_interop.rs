@@ -12,7 +12,7 @@ use std::{
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpStream, UdpSocket},
     task::JoinHandle,
     time::{sleep, timeout},
 };
@@ -226,6 +226,44 @@ async fn go_intranet_to_rust_public_portal_interop_smoke() {
         assert_eq!(reply, chunk);
     }
     assert_eq!(portal.stats().accepted_workers, 1);
+
+    // Reverse mux UDP session through the same Go intranet worker: Go
+    // freedom handles the UDP target and returns source metadata.
+    let udp_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_addr = udp_echo.local_addr().unwrap();
+    let udp_task = TaskGuard::spawn(async move {
+        let mut buffer = [0u8; 2048];
+        while let Ok((size, peer)) = udp_echo.recv_from(&mut buffer).await {
+            let _ = udp_echo.send_to(&buffer[..size], peer).await;
+        }
+    });
+    let udp_target = Destination::new(
+        Network::Udp,
+        Address::from(udp_addr.ip()),
+        Port::new(udp_addr.port()),
+    )
+    .unwrap();
+    let udp = timeout(
+        WAIT,
+        portal.open_udp_session(udp_target.clone(), None, None),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    timeout(WAIT, udp.send_to(&udp_target, b"reverse-udp"))
+        .await
+        .unwrap()
+        .unwrap();
+    let (source, payload) = timeout(WAIT, udp.recv_packet())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(source, udp_target);
+    assert_eq!(payload, b"reverse-udp");
+    timeout(WAIT, udp.shutdown()).await.unwrap().unwrap();
+    drop(udp);
+    drop(udp_task);
 
     drop(child);
     drop(public_task);

@@ -91,6 +91,23 @@ pub trait UdpSession: Send + Sync {
 
     async fn send(&self, payload: &[u8]) -> Result<(), ProxyError>;
 
+    /// Sends one datagram to an explicit destination.
+    ///
+    /// Sessions backed by XUDP/multiplex (or another target-aware protocol)
+    /// may switch destinations on the same established link, matching Go's
+    /// `UDPDispatcher` reuse of one dispatched link per association. Fixed
+    /// target sessions ignore `target` and use their dial destination.
+    async fn send_to(&self, target: &Destination, payload: &[u8]) -> Result<(), ProxyError> {
+        let _ = target;
+        self.send(payload).await
+    }
+
+    /// Reports whether [`Self::send_to`] routes to a different destination on
+    /// the same established link without opening another session.
+    fn supports_target_change(&self) -> bool {
+        false
+    }
+
     /// Receive one datagram with its source. Dropping the future must not consume
     /// a datagram (handlers race this call against sends, idle timers and shutdown).
     async fn recv(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr), ProxyError>;

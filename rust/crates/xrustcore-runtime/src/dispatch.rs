@@ -9,7 +9,7 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
-    sync::broadcast,
+    sync::{broadcast, watch},
     time::{Instant, timeout},
 };
 use xrustcore_api::routing::RoutingContext;
@@ -31,7 +31,7 @@ use xrustcore_proto::{
     },
 };
 use xrustcore_proxy::{
-    AsyncStream, BoxStream, Connector, ProxyError,
+    AsyncStream, BoxStream, Connector, PolicyTimeoutStream, PolicyTimeouts, ProxyError,
     connector::TunnelReply,
     http::{HttpProxyClientConfig, connect_http_proxy},
     hysteria::{HysteriaClientConfig, connect_hysteria, connect_hysteria_udp},
@@ -53,7 +53,7 @@ use xrustcore_proxy::{
         connect_vless,
         encryption::{Client, EncryptionError},
         mux::connect_vless_mux_optimistic,
-        reverse::INTERNAL_DOMAIN,
+        reverse::{INTERNAL_DOMAIN, PublicPortal, ReverseUdpSocket},
         vision::Flow,
         xudp::connect_vless_xudp,
     },
@@ -92,6 +92,7 @@ pub(crate) enum OutboundHandler {
         strategy: DomainStrategy,
         stream: Arc<MemoryStreamConfig>,
         allow_reverse: bool,
+        policy: PolicyTimeouts,
     },
     ReversePortal(Arc<ReversePortal>),
     Vless(Box<VlessOutbound>),
@@ -625,14 +626,16 @@ pub(crate) struct VmessOutbound {
     pub(crate) strategy: DomainStrategy,
     pub(crate) stream: Arc<MemoryStreamConfig>,
     pub(crate) response_start_timeout: Duration,
+    pub(crate) policy: PolicyTimeouts,
     pub(crate) mux: Option<Multiplex<VmessStream<MuxBoxStream>>>,
 }
 
 impl VmessOutbound {
     async fn dial(&self, connector: &RoutedConnector) -> Result<BoxStream, ProxyError> {
-        connector
+        let stream = connector
             .connect_stream(self.stream.clone(), self.server.clone(), self.strategy)
-            .await
+            .await?;
+        Ok(Box::new(PolicyTimeoutStream::new(stream, self.policy)))
     }
 
     async fn dial_mux(
@@ -894,6 +897,7 @@ pub(crate) struct VlessOutbound {
     pub(crate) client: VlessClientConfig,
     pub(crate) flow: Flow,
     pub(crate) response_start_timeout: Duration,
+    pub(crate) policy: PolicyTimeouts,
     pub(crate) encryption: Option<Arc<Client>>,
     pub(crate) mux: Option<Multiplex<MuxBoxStream>>,
     pub(crate) reverse: Option<Box<ReverseWorker>>,
@@ -928,7 +932,8 @@ impl VlessOutbound {
     }
 
     async fn dial(&self, connector: &RoutedConnector) -> Result<BoxStream, ProxyError> {
-        Ok(self.encrypt(self.dial_transport(connector).await?).await?.0)
+        let stream = self.encrypt(self.dial_transport(connector).await?).await?.0;
+        Ok(Box::new(PolicyTimeoutStream::new(stream, self.policy)))
     }
 
     async fn connect_tcp(
@@ -961,7 +966,8 @@ impl VlessOutbound {
             Some(stream) => stream,
             None => self.dial_transport(connector).await?,
         };
-        let (mut stream, resumed) = self.encrypt(transport).await?;
+        let (stream, resumed) = self.encrypt(transport).await?;
+        let mut stream: BoxStream = Box::new(PolicyTimeoutStream::new(stream, self.policy));
         let has_payload = match &mut payload {
             Some(payload) => payload.read_first(Duration::from_millis(500)).await?,
             None => false,
@@ -1722,6 +1728,7 @@ impl RoutedConnector {
                 strategy,
                 stream,
                 allow_reverse,
+                policy,
             } => {
                 if self.inbound.name == "vless-reverse" && !allow_reverse {
                     let reason = "Freedom requires an explicit firewall allow for VLESS reverse";
@@ -1736,8 +1743,10 @@ impl RoutedConnector {
                 if port.get() != 0 {
                     target.port = *port;
                 }
-                self.connect_stream(stream.clone(), target, *strategy)
-                    .await?
+                let stream = self
+                    .connect_stream(stream.clone(), target, *strategy)
+                    .await?;
+                Box::new(PolicyTimeoutStream::new(stream, *policy)) as BoxStream
             }
             OutboundHandler::ReversePortal(portal) => {
                 if matches!(&target.address, Address::Domain(domain) if domain == INTERNAL_DOMAIN) {
@@ -2028,13 +2037,55 @@ impl RoutedConnector {
                 .await
                 .ok_or_else(|| io::Error::other("no outbound selected"))?;
             let outbound = outbound.as_ref();
-            let session = match &outbound.handler {
+            let udp_policy = match &outbound.handler {
+                OutboundHandler::Freedom { policy, .. } => Some(*policy),
+                OutboundHandler::Vless(vless) => Some(vless.policy),
+                OutboundHandler::Vmess(vmess) => Some(vmess.policy),
+                _ => None,
+            };
+            let mut session = match &outbound.handler {
                 OutboundHandler::Management(_) => {
                     Err(ProxyError::Unsupported("management API UDP"))
                 }
                 OutboundHandler::Metrics(_) => Err(ProxyError::Unsupported("metrics UDP")),
-                OutboundHandler::ReversePortal(_) => {
-                    Err(ProxyError::Unsupported("VLESS reverse UDP"))
+                OutboundHandler::ReversePortal(portal) => {
+                    if matches!(&target.address, Address::Domain(domain) if domain == INTERNAL_DOMAIN)
+                    {
+                        return Err(ProxyError::Unsupported("VLESS reverse control destination"));
+                    }
+                    let endpoints = inbound.source.as_ref().map(|source| FrameEndpoints {
+                        source: Some(source.clone()),
+                        local: inbound.local.clone(),
+                    });
+                    match portal
+                        .open_udp_session(target.clone(), Some(global_id), endpoints)
+                        .await
+                    {
+                        Ok(socket) => {
+                            self.log_from(
+                                &inbound,
+                                &original,
+                                outbound,
+                                AccessStatus::Accepted,
+                                None,
+                            );
+                            Ok(Some(Box::new(ReversePortalUdp {
+                                socket,
+                                target: target.clone(),
+                                traffic: outbound.traffic.clone(),
+                            }) as Box<dyn UdpSession>))
+                        }
+                        Err(error) => {
+                            self.log_from(
+                                &inbound,
+                                &original,
+                                outbound,
+                                AccessStatus::Rejected,
+                                Some(&error.to_string()),
+                            );
+                            Err(error)
+                        }
+                    }
                 }
                 OutboundHandler::Blackhole => {
                     self.log_from(
@@ -2257,12 +2308,16 @@ impl RoutedConnector {
                     }
                 }
             }?;
-            Ok(match self.user.get() {
-                Some(user) => {
-                    session.map(|session| user.traffic.wrap_udp(session, self.user.clone()))
-                }
-                None => session,
-            })
+            if let Some(user) = self.user.get() {
+                session = session.map(|session| user.traffic.wrap_udp(session, self.user.clone()));
+            }
+            if let Some(policy) = udp_policy {
+                session = session.map(|inner| {
+                    Box::new(PolicyTimeoutUdp::new(inner, policy.connection_idle))
+                        as Box<dyn UdpSession>
+                });
+            }
+            Ok(session)
         };
         tokio::select! {
             biased;
@@ -2270,6 +2325,156 @@ impl RoutedConnector {
             result = timeout(DialOptions::default().connect_timeout, operation) =>
                 result.map_err(|_| ProxyError::Timeout("UDP dial"))?,
         }
+    }
+}
+
+struct ReversePortalUdp {
+    socket: ReverseUdpSocket,
+    target: Destination,
+    traffic: Traffic,
+}
+
+#[async_trait]
+impl UdpSession for ReversePortalUdp {
+    async fn send(&self, payload: &[u8]) -> Result<(), ProxyError> {
+        self.socket
+            .send_to(&self.target, payload)
+            .await
+            .map_err(ProxyError::from)?;
+        self.traffic.written(payload.len());
+        Ok(())
+    }
+
+    async fn send_to(&self, target: &Destination, payload: &[u8]) -> Result<(), ProxyError> {
+        self.socket
+            .send_to(target, payload)
+            .await
+            .map_err(ProxyError::from)?;
+        self.traffic.written(payload.len());
+        Ok(())
+    }
+
+    fn supports_target_change(&self) -> bool {
+        true
+    }
+
+    async fn recv(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr), ProxyError> {
+        let (size, source) = self.recv_from(buffer).await?;
+        let ip = match source.address {
+            Address::Ipv4(ip) => ip.into(),
+            Address::Ipv6(ip) => ip.into(),
+            _ => {
+                return Err(ProxyError::Unsupported(
+                    "reverse UDP reply source is not an IP",
+                ));
+            }
+        };
+        Ok((size, SocketAddr::new(ip, source.port.get())))
+    }
+
+    async fn recv_from(&self, buffer: &mut [u8]) -> Result<(usize, Destination), ProxyError> {
+        let (source, payload) = self
+            .socket
+            .recv_packet()
+            .await
+            .map_err(ProxyError::from)?
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "reverse UDP session closed")
+            })?;
+        let count = payload.len().min(buffer.len());
+        buffer[..count].copy_from_slice(&payload[..count]);
+        self.traffic.read(count);
+        Ok((count, source))
+    }
+}
+
+struct PolicyTimeoutUdp {
+    inner: Box<dyn UdpSession>,
+    timeout: Duration,
+    deadline: watch::Sender<Instant>,
+}
+
+async fn wait_udp_deadline(mut rx: watch::Receiver<Instant>) {
+    loop {
+        let deadline = *rx.borrow_and_update();
+        if Instant::now() >= deadline {
+            return;
+        }
+        tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(deadline) => {
+                let current = *rx.borrow();
+                if Instant::now() >= current {
+                    return;
+                }
+            }
+            result = rx.changed() => {
+                if result.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+impl PolicyTimeoutUdp {
+    fn new(inner: Box<dyn UdpSession>, timeout: Duration) -> Self {
+        let deadline = Instant::now() + timeout;
+        let (deadline, _) = watch::channel(deadline);
+        Self {
+            inner,
+            timeout,
+            deadline,
+        }
+    }
+
+    fn touch(&self) {
+        let _ = self.deadline.send_replace(Instant::now() + self.timeout);
+    }
+
+    async fn limited<T>(
+        &self,
+        operation: impl std::future::Future<Output = Result<T, ProxyError>>,
+    ) -> Result<T, ProxyError> {
+        let rx = self.deadline.subscribe();
+        tokio::pin!(operation);
+        tokio::select! {
+            biased;
+            result = &mut operation => {
+                if result.is_ok() {
+                    self.touch();
+                }
+                result
+            }
+            () = wait_udp_deadline(rx) => Err(ProxyError::Timeout("UDP idle")),
+        }
+    }
+}
+
+#[async_trait]
+impl UdpSession for PolicyTimeoutUdp {
+    fn rejection(&self) -> Option<&'static str> {
+        self.inner.rejection()
+    }
+
+    async fn send(&self, payload: &[u8]) -> Result<(), ProxyError> {
+        self.limited(self.inner.send(payload)).await
+    }
+
+    async fn send_to(&self, target: &Destination, payload: &[u8]) -> Result<(), ProxyError> {
+        self.limited(self.inner.send_to(target, payload)).await
+    }
+
+    fn supports_target_change(&self) -> bool {
+        self.inner.supports_target_change()
+    }
+
+    async fn recv(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr), ProxyError> {
+        self.limited(self.inner.recv(buffer)).await
+    }
+
+    async fn recv_from(&self, buffer: &mut [u8]) -> Result<(usize, Destination), ProxyError> {
+        self.limited(self.inner.recv_from(buffer)).await
     }
 }
 

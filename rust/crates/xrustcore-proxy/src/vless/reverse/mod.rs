@@ -36,7 +36,7 @@ pub use intranet::{
     ConnectorDispatcher, IntranetConfig, IntranetDispatcher, IntranetHandle, IntranetWorker,
     ReverseRequest, connect_vless_reverse, serve_intranet, spawn_intranet,
 };
-pub use mux::ReverseSessionStream;
+pub use mux::{ReverseSessionStream, ReverseUdpSocket};
 pub use public::{PublicConfig, PublicPortal, PublicPortalStats};
 pub use xrustcore_mux::FrameEndpoints;
 

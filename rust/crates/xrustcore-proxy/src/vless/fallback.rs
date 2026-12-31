@@ -24,6 +24,7 @@ use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, copy_bidirectional};
 use xrustcore_net::{Address, Destination, Network, Port};
 use xrustcore_proto::xray::proxy::vless::inbound as proto_inbound;
+use xrustcore_transport::PrefixedStream;
 
 use crate::{BoxStream, Connector, ProxyError, timed};
 
@@ -649,6 +650,8 @@ pub struct DirectFallbackConnector<C: Connector + ?Sized> {
     connector: Arc<C>,
 }
 
+use super::policy::{PolicyTimeouts, relay_tcp_policy};
+
 impl<C: Connector + ?Sized> DirectFallbackConnector<C> {
     /// Wraps an existing outbound connector for TCP fallback targets.
     pub fn new(connector: Arc<C>) -> Self {
@@ -716,5 +719,38 @@ where
         copy_bidirectional(stream, &mut target).await?;
         Ok::<(), ProxyError>(())
     })
+    .await
+}
+
+pub(crate) async fn relay_fallback_policy<S>(
+    stream: &mut S,
+    buffered: Vec<u8>,
+    fallback: &FallbackConfig,
+    connector: &dyn FallbackConnector,
+    meta: &FallbackMetadata,
+    handshake_timeout: Duration,
+    relay_timeout: PolicyTimeouts,
+) -> Result<(), ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let target = timed(
+        handshake_timeout,
+        "fallback dial",
+        connector.connect(&fallback.target),
+    )
+    .await?;
+
+    let proxy_header = fallback.xver.encode_header(meta.source, meta.local);
+    let mut initial = Vec::with_capacity(proxy_header.len().saturating_add(buffered.len()));
+    initial.extend_from_slice(&proxy_header);
+    initial.extend_from_slice(&buffered);
+
+    relay_tcp_policy(
+        PrefixedStream::new(initial, &mut *stream),
+        target,
+        relay_timeout,
+        "fallback relay",
+    )
     .await
 }

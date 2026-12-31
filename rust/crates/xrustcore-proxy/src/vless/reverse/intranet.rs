@@ -3,7 +3,7 @@
 
 use std::{
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -12,10 +12,14 @@ use std::{
 use async_trait::async_trait;
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, copy, split},
-    sync::mpsc,
+    sync::{Mutex as AsyncMutex, mpsc},
     task::{JoinHandle, JoinSet},
 };
-use xrustcore_mux::{CancellationToken, FrameEndpoints, FrameOption, SessionStatus};
+use xrustcore_mux::{
+    CancellationToken, FrameEndpoints, FrameOption, MuxSessionError, SessionStatus,
+    UdpConnector as MuxUdpConnector, UdpSession as MuxUdpSession, XudpEndpoint, XudpManager,
+    new_xudp_binding_id,
+};
 use xrustcore_net::{Address, Destination, Network};
 use xrustcore_proto::xray::app::proxyman::SniffingConfig;
 use xrustcore_proto::xray::proxy::vless::Reverse;
@@ -29,9 +33,9 @@ use super::{
     INTERNAL_DOMAIN, ReverseError,
     control::{control_is_active, decode_control},
     mux::{
-        CarrierConfig, CarrierInner, CarrierRole, CloseReason, InboundChunk, OwnedFrame,
-        ReverseSessionStream, SessionEntry, SessionKind, StreamFailure, read_frame_async, run_idle,
-        run_writer,
+        CarrierConfig, CarrierInner, CarrierRole, CloseReason, InboundChunk, MAX_PAYLOAD,
+        OwnedFrame, ReverseSessionStream, SessionEntry, SessionKind, StreamFailure,
+        encode_end_frame, encode_keep_udp_frame, read_frame_async, run_idle, run_writer,
     },
 };
 use crate::{BoxStream, Connector, ProxyError};
@@ -78,6 +82,17 @@ pub trait IntranetDispatcher: Send + Sync {
         _prefix: &mut Vec<u8>,
     ) -> Result<BoxStream, ProxyError> {
         self.dispatch(request).await
+    }
+
+    /// Opens a UDP datagram session for a reverse `New` frame whose target is
+    /// UDP. Implementations wire the local target through their UDP router.
+    async fn dispatch_udp(
+        &self,
+        request: ReverseRequest,
+        _initial_payload: &[u8],
+    ) -> Result<Option<Box<dyn crate::udp::UdpSession>>, ProxyError> {
+        let _ = request;
+        Err(ProxyError::Unsupported("reverse UDP dispatch"))
     }
 }
 
@@ -146,6 +161,9 @@ pub struct IntranetConfig {
     pub write_queue_capacity: usize,
     /// Optional timeout for [`IntranetDispatcher::dispatch`].
     pub dispatch_timeout: Option<Duration>,
+    /// Shared server-side XUDP association table used to drive reverse UDP
+    /// sessions through the same flow/mailbox machinery as forward mux.
+    pub xudp: Option<Arc<XudpManager>>,
 }
 
 impl std::fmt::Debug for IntranetConfig {
@@ -167,6 +185,7 @@ impl std::fmt::Debug for IntranetConfig {
             .field("global_queue_bytes", &self.global_queue_bytes)
             .field("write_queue_capacity", &self.write_queue_capacity)
             .field("dispatch_timeout", &self.dispatch_timeout)
+            .field("xudp", &self.xudp.is_some())
             .finish()
     }
 }
@@ -191,6 +210,7 @@ impl IntranetConfig {
             global_queue_bytes: DEFAULT_GLOBAL_QUEUE_BYTES,
             write_queue_capacity: DEFAULT_WRITE_QUEUE,
             dispatch_timeout: None,
+            xudp: None,
         }
     }
 
@@ -244,6 +264,12 @@ impl IntranetConfig {
         Flow::parse_outbound(self.client.user.flow.as_deref().unwrap_or(""))
             .map_err(|error| ReverseError::Config(error.to_string()))?;
         Ok(())
+    }
+
+    /// Uses a shared server-side XUDP manager for reverse UDP sessions.
+    pub fn with_xudp_manager(mut self, xudp: Arc<XudpManager>) -> Self {
+        self.xudp = Some(xudp);
+        self
     }
 
     fn carrier_config(&self) -> CarrierConfig {
@@ -565,6 +591,7 @@ async fn open_intranet_carrier(
         dispatcher,
         config.tag.clone(),
         config.dispatch_timeout,
+        config.xudp.clone(),
     ));
     if let Some(timeout) = idle_timeout {
         tasks.push(tokio::spawn(run_idle(Arc::clone(&inner), timeout)));
@@ -596,6 +623,7 @@ async fn run_server_reader<S: tokio::io::AsyncRead + Unpin>(
     dispatcher: Arc<dyn IntranetDispatcher>,
     tag: String,
     dispatch_timeout: Option<Duration>,
+    xudp: Option<Arc<XudpManager>>,
 ) {
     let cancel = inner.cancel.clone();
     let mut sessions = JoinSet::new();
@@ -618,6 +646,7 @@ async fn run_server_reader<S: tokio::io::AsyncRead + Unpin>(
                     &tag,
                     dispatch_timeout,
                     &mut sessions,
+                    &xudp,
                 )
                 .await
                 {
@@ -642,6 +671,7 @@ async fn run_server_reader<S: tokio::io::AsyncRead + Unpin>(
     sessions.shutdown().await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_server_frame(
     inner: &Arc<CarrierInner>,
     state: &Arc<AtomicU8>,
@@ -650,6 +680,7 @@ async fn handle_server_frame(
     tag: &str,
     dispatch_timeout: Option<Duration>,
     sessions: &mut JoinSet<()>,
+    xudp: &Option<Arc<XudpManager>>,
 ) -> Result<(), ReverseError> {
     let OwnedFrame { metadata, payload } = frame;
     match metadata.status {
@@ -681,6 +712,45 @@ async fn handle_server_frame(
                     entry.cancel.cancel();
                     let _ = inner.send_end_frame(id, true).await;
                 }
+                return Ok(());
+            }
+            if target.network == Network::Udp {
+                let (entry, rx) = match inner.insert_server_session(id, SessionKind::Udp, true) {
+                    Ok(value) => value,
+                    Err(ReverseError::StreamLimit) => {
+                        let _ = inner.send_end_frame(id, true).await;
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                };
+                let Some(rx) = rx else {
+                    return Err(ReverseError::Protocol(
+                        "reverse UDP session has no queue".into(),
+                    ));
+                };
+                let endpoints = metadata.endpoints.clone();
+                let request = ReverseRequest {
+                    tag: tag.to_owned(),
+                    target: target.clone(),
+                    endpoints,
+                };
+                let task_inner = Arc::clone(inner);
+                let task_entry = Arc::clone(&entry);
+                let task_dispatcher = Arc::clone(dispatcher);
+                let task_xudp = xudp.clone();
+                sessions.spawn(async move {
+                    run_intranet_udp_session(
+                        task_inner,
+                        task_entry,
+                        rx,
+                        request,
+                        task_dispatcher,
+                        dispatch_timeout,
+                        task_xudp,
+                        payload,
+                    )
+                    .await;
+                });
                 return Ok(());
             }
             if target.network != Network::Tcp {
@@ -729,7 +799,9 @@ async fn handle_server_frame(
         }
         SessionStatus::Keep => {
             let Some(entry) = inner.get_session(metadata.session_id) else {
-                if payload.is_some() && inner.remember_unknown(metadata.session_id) {
+                // Go `unknownEnd`: answer a data-bearing Keep for an unknown
+                // session ID with one graceful End.
+                if payload.is_some() {
                     let _ = inner.send_end_frame(metadata.session_id, false).await;
                 }
                 return Ok(());
@@ -749,7 +821,7 @@ async fn handle_server_frame(
                 }
                 return Ok(());
             }
-            if metadata.target.is_some() {
+            if metadata.target.is_some() && entry.kind != SessionKind::Udp {
                 return Err(ReverseError::Protocol(
                     "Keep frame with a UDP target on a TCP reverse stream".into(),
                 ));
@@ -757,7 +829,9 @@ async fn handle_server_frame(
             if let Some(data) = payload
                 && !data.is_empty()
             {
-                let _ = inner.enqueue(&entry, data).await;
+                let _ = inner
+                    .enqueue_with_target(&entry, data, metadata.target)
+                    .await;
             }
             Ok(())
         }
@@ -785,6 +859,375 @@ fn apply_control_message(state: &Arc<AtomicU8>, data: &[u8]) -> Result<(), Rever
     let value = if control_is_active(&control) { 0 } else { 1 };
     state.store(value, Ordering::Release);
     Ok(())
+}
+
+struct ReverseUdpEndpoint {
+    binding_id: u64,
+    session_id: u16,
+    entry: Arc<SessionEntry>,
+    carrier: Weak<CarrierInner>,
+}
+
+#[async_trait]
+impl XudpEndpoint for ReverseUdpEndpoint {
+    fn binding_id(&self) -> u64 {
+        self.binding_id
+    }
+
+    fn session_id(&self) -> u16 {
+        self.session_id
+    }
+
+    fn cancel_token(&self) -> CancellationToken {
+        self.entry.cancel.clone()
+    }
+
+    fn failed(&self, message: &str) {
+        self.entry.set_remote_error(StreamFailure::new(
+            std::io::ErrorKind::ConnectionReset,
+            message.to_owned(),
+        ));
+        if let Some(carrier) = self.carrier.upgrade() {
+            if !carrier.is_closed()
+                && let Ok(bytes) = encode_end_frame(self.session_id, true)
+            {
+                let _ = carrier.try_send_frame(bytes);
+            }
+            carrier.remove_session(self.session_id, &self.entry);
+        }
+        self.entry.cancel.cancel();
+    }
+
+    async fn send_reply(&self, source: &Destination, payload: Vec<u8>) -> bool {
+        let Some(carrier) = self.carrier.upgrade() else {
+            return false;
+        };
+        let Ok(bytes) = encode_keep_udp_frame(self.session_id, Some(source), &payload) else {
+            return false;
+        };
+        carrier.send_frame_bytes(bytes).await.is_ok()
+    }
+}
+
+struct ReverseUdpConnector {
+    dispatcher: Arc<dyn IntranetDispatcher>,
+    request: ReverseRequest,
+    dispatch_timeout: Option<Duration>,
+}
+
+struct SharedUdpSession {
+    session: Arc<dyn crate::udp::UdpSession>,
+    supports_change: bool,
+    target: Destination,
+}
+
+#[derive(Default)]
+struct SwitchState {
+    primary: Option<SharedUdpSession>,
+    secondary: std::collections::HashMap<Destination, Arc<dyn crate::udp::UdpSession>>,
+}
+
+struct ReverseMuxUdpSession {
+    dispatcher: Arc<dyn IntranetDispatcher>,
+    request: ReverseRequest,
+    dispatch_timeout: Option<Duration>,
+    state: AsyncMutex<SwitchState>,
+    replies: mpsc::Sender<(Destination, Vec<u8>)>,
+    reply_rx: AsyncMutex<mpsc::Receiver<(Destination, Vec<u8>)>>,
+    cancel: CancellationToken,
+}
+
+impl Drop for ReverseMuxUdpSession {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl ReverseMuxUdpSession {
+    fn new(
+        dispatcher: Arc<dyn IntranetDispatcher>,
+        request: ReverseRequest,
+        dispatch_timeout: Option<Duration>,
+    ) -> Self {
+        let (replies, reply_rx) = mpsc::channel(64);
+        Self {
+            dispatcher,
+            request,
+            dispatch_timeout,
+            state: AsyncMutex::new(SwitchState::default()),
+            replies,
+            reply_rx: AsyncMutex::new(reply_rx),
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    fn spawn_reader(&self, session: Arc<dyn crate::udp::UdpSession>) {
+        let replies = self.replies.clone();
+        let cancel = self.cancel.child_token();
+        tokio::spawn(async move {
+            let mut buffer = vec![0u8; MAX_PAYLOAD + 1];
+            loop {
+                let result = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    result = session.recv_from(&mut buffer) => result,
+                };
+                let Ok((length, source)) = result else {
+                    break;
+                };
+                if length == 0 || length > MAX_PAYLOAD {
+                    continue;
+                }
+                let payload = buffer[..length].to_vec();
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    result = replies.send((source, payload)) => {
+                        if result.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    async fn connect_target(
+        &self,
+        target: &Destination,
+        payload: &[u8],
+    ) -> Result<Option<Arc<dyn crate::udp::UdpSession>>, MuxSessionError> {
+        let request = ReverseRequest {
+            target: target.clone(),
+            ..self.request.clone()
+        };
+        let dispatch = self.dispatcher.dispatch_udp(request, payload);
+        let result = match self.dispatch_timeout {
+            Some(timeout) => tokio::time::timeout(timeout, dispatch)
+                .await
+                .map_err(|_| MuxSessionError::Connect("reverse UDP dispatch timed out".into()))?,
+            None => dispatch.await,
+        };
+        match result {
+            Ok(Some(session)) => Ok(Some(Arc::from(session))),
+            Ok(None) => Ok(None),
+            Err(error) => Err(MuxSessionError::Connect(error.to_string())),
+        }
+    }
+}
+
+#[async_trait]
+impl MuxUdpConnector for ReverseUdpConnector {
+    async fn connect_udp(
+        &self,
+        _initial_target: Destination,
+    ) -> Result<Box<dyn MuxUdpSession>, MuxSessionError> {
+        Ok(Box::new(ReverseMuxUdpSession::new(
+            Arc::clone(&self.dispatcher),
+            self.request.clone(),
+            self.dispatch_timeout,
+        )))
+    }
+}
+
+#[async_trait]
+impl MuxUdpSession for ReverseMuxUdpSession {
+    async fn send_to(&self, target: &Destination, payload: &[u8]) -> Result<(), MuxSessionError> {
+        let mut state = self.state.lock().await;
+        if let Some(primary) = &state.primary
+            && (primary.supports_change || primary.target == *target)
+        {
+            let session = Arc::clone(&primary.session);
+            drop(state);
+            return session
+                .send_to(target, payload)
+                .await
+                .map_err(|error| MuxSessionError::Connect(error.to_string()));
+        }
+        if let Some(session) = state.secondary.get(target).cloned() {
+            drop(state);
+            return session
+                .send_to(target, payload)
+                .await
+                .map_err(|error| MuxSessionError::Connect(error.to_string()));
+        }
+        let Some(session) = self.connect_target(target, payload).await? else {
+            return Ok(());
+        };
+        let supports_change = session.supports_target_change();
+        self.spawn_reader(Arc::clone(&session));
+        if state.primary.is_none() {
+            state.primary = Some(SharedUdpSession {
+                session: Arc::clone(&session),
+                supports_change,
+                target: target.clone(),
+            });
+        } else {
+            state.secondary.insert(target.clone(), Arc::clone(&session));
+        }
+        drop(state);
+        session
+            .send_to(target, payload)
+            .await
+            .map_err(|error| MuxSessionError::Connect(error.to_string()))
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, Destination), MuxSessionError> {
+        let mut rx = self.reply_rx.lock().await;
+        let (source, payload) = rx
+            .recv()
+            .await
+            .ok_or_else(|| MuxSessionError::Connect("reverse UDP session closed".into()))?;
+        let count = payload.len().min(buf.len());
+        buf[..count].copy_from_slice(&payload[..count]);
+        Ok((count, source))
+    }
+}
+
+fn send_end_best_effort(inner: &CarrierInner, id: u16, failed: bool) {
+    if let Ok(bytes) = encode_end_frame(id, failed) {
+        let _ = inner.try_send_frame(bytes);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_intranet_udp_session(
+    inner: Arc<CarrierInner>,
+    entry: Arc<SessionEntry>,
+    mut rx: mpsc::Receiver<InboundChunk>,
+    request: ReverseRequest,
+    dispatcher: Arc<dyn IntranetDispatcher>,
+    dispatch_timeout: Option<Duration>,
+    xudp: Option<Arc<XudpManager>>,
+    initial: Option<Vec<u8>>,
+) {
+    let id = entry.id;
+    let mut target = request.target.clone();
+    if let Some(manager) = xudp {
+        let endpoint = Arc::new(ReverseUdpEndpoint {
+            binding_id: new_xudp_binding_id(),
+            session_id: id,
+            entry: Arc::clone(&entry),
+            carrier: Arc::downgrade(&inner),
+        });
+        let connector: Arc<dyn MuxUdpConnector> = Arc::new(ReverseUdpConnector {
+            dispatcher,
+            request: request.clone(),
+            dispatch_timeout,
+        });
+        let handle = match manager
+            .bind_transient(connector, target.clone(), dispatch_timeout, endpoint)
+            .await
+        {
+            Ok(handle) => handle,
+            Err(_) => {
+                entry.swap_end_queued(true);
+                send_end_best_effort(&inner, id, true);
+                inner.remove_session(id, &entry);
+                entry.cancel.cancel();
+                return;
+            }
+        };
+        if let Some(payload) = initial
+            && !payload.is_empty()
+            && !handle.send(target.clone(), payload).await
+        {
+            drop(handle);
+            inner.remove_session(id, &entry);
+            entry.cancel.cancel();
+            return;
+        }
+        loop {
+            tokio::select! {
+                biased;
+                () = entry.cancel.cancelled() => break,
+                () = inner.cancel.cancelled() => break,
+                chunk = rx.recv() => {
+                    let Some(chunk) = chunk else { break };
+                    if chunk.data.is_empty() {
+                        continue;
+                    }
+                    if let Some(next) = chunk.target {
+                        target = next;
+                    }
+                    if !handle.send(target.clone(), chunk.data).await {
+                        break;
+                    }
+                }
+            }
+        }
+        drop(handle);
+        inner.remove_session(id, &entry);
+        entry.cancel.cancel();
+        return;
+    }
+
+    let connector = ReverseUdpConnector {
+        dispatcher,
+        request: request.clone(),
+        dispatch_timeout,
+    };
+    let session = match connector.connect_udp(target.clone()).await {
+        Ok(session) => session,
+        Err(_) => {
+            if !entry.swap_end_queued(true) {
+                let _ = inner.send_end_frame(id, true).await;
+            }
+            inner.remove_session(id, &entry);
+            entry.cancel.cancel();
+            return;
+        }
+    };
+    let mut failure = false;
+    if let Some(payload) = initial
+        && !payload.is_empty()
+        && session.send_to(&target, &payload).await.is_err()
+    {
+        failure = true;
+    }
+    let mut buffer = vec![0u8; MAX_PAYLOAD + 1];
+    while !failure {
+        tokio::select! {
+            biased;
+            () = entry.cancel.cancelled() => break,
+            () = inner.cancel.cancelled() => break,
+            chunk = rx.recv() => {
+                let Some(chunk) = chunk else { break };
+                if chunk.data.is_empty() {
+                    continue;
+                }
+                if let Some(next) = chunk.target {
+                    target = next;
+                }
+                if session.send_to(&target, &chunk.data).await.is_err() {
+                    failure = true;
+                }
+            }
+            result = session.recv_from(&mut buffer) => {
+                match result {
+                    Ok((length, source)) => {
+                        if length == 0 || length > MAX_PAYLOAD {
+                            continue;
+                        }
+                        let Ok(bytes) = encode_keep_udp_frame(id, Some(&source), &buffer[..length]) else {
+                            continue;
+                        };
+                        if inner.send_frame_bytes(bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        failure = true;
+                    }
+                }
+            }
+        }
+    }
+    if failure && !entry.swap_end_queued(true) {
+        let _ = inner.send_end_frame(id, true).await;
+    }
+    inner.remove_session(id, &entry);
+    entry.cancel.cancel();
 }
 
 async fn run_intranet_session(

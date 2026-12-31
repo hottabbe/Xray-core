@@ -350,6 +350,12 @@ where
         }
         SessionStatus::Keep => {
             let Some(entry) = carrier.get_session(metadata.session_id) else {
+                // Go `carrier.readFrame`: a `Keep` with data for an unknown
+                // session queues one bounded graceful `End` response so the
+                // peer learns that the logical session is gone.
+                if metadata.option.has_data() {
+                    carrier.unknown_end(metadata.session_id).await;
+                }
                 return Ok(());
             };
             if entry.is_udp() {

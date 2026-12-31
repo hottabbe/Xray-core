@@ -1240,3 +1240,98 @@ async fn mux_server_struct_is_usable() {
     peer.shutdown().await.unwrap();
     assert!(timeout(WAIT, handle).await.unwrap().unwrap().is_ok());
 }
+
+#[tokio::test]
+async fn client_peer_end_closes_write_half_and_keeps_carrier_alive() {
+    let options = MuxOptions {
+        idle_timeout: None,
+        keepalive_interval: None,
+        ..MuxOptions::default()
+    };
+    let (client_stream, peer_stream) = tokio::io::duplex(16 * 1024);
+    let client = MuxClient::new(client_stream, options);
+    let mut stream = timeout(WAIT, client.open_stream(tcp_dest("peer-end.test", 80)))
+        .await
+        .unwrap()
+        .unwrap();
+    let id = stream.session_id();
+    let (mut peer_reader, mut peer_writer) = tokio::io::split(peer_stream);
+    let (new_meta, _) = timeout(WAIT, read_wire_frame(&mut peer_reader))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(new_meta.session_id, id);
+    assert_eq!(new_meta.status, SessionStatus::New);
+
+    let mut raw = Vec::new();
+    encode_frame(
+        &FrameMetadata {
+            session_id: id,
+            status: SessionStatus::End,
+            option: FrameOption::NONE,
+            target: None,
+            global_id: None,
+            endpoints: None,
+        },
+        None,
+        &mut raw,
+    )
+    .unwrap();
+    peer_writer.write_all(&raw).await.unwrap();
+    peer_writer.flush().await.unwrap();
+    let mut byte = [0u8; 1];
+    assert_eq!(
+        timeout(WAIT, stream.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    let error = stream.write_all(b"after-peer-end").await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    drop(stream);
+    // A new session on the same carrier still works after the peer End.
+    let mut next = timeout(WAIT, client.open_stream(tcp_dest("next.test", 80)))
+        .await
+        .unwrap()
+        .unwrap();
+    // Dropping the ended stream emits its graceful End first.
+    let (end_meta, _) = timeout(WAIT, read_wire_frame(&mut peer_reader))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(end_meta.session_id, id);
+    assert_eq!(end_meta.status, SessionStatus::End);
+    let (meta, _) = timeout(WAIT, read_wire_frame(&mut peer_reader))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta.session_id, next.session_id());
+    assert_eq!(meta.status, SessionStatus::New);
+    let mut data = Vec::new();
+    encode_frame(
+        &FrameMetadata {
+            session_id: meta.session_id,
+            status: SessionStatus::Keep,
+            option: FrameOption::DATA,
+            target: None,
+            global_id: None,
+            endpoints: None,
+        },
+        Some(b"ok"),
+        &mut data,
+    )
+    .unwrap();
+    peer_writer.write_all(&data).await.unwrap();
+    peer_writer.flush().await.unwrap();
+    let mut reply = [0u8; 2];
+    timeout(WAIT, next.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&reply, b"ok");
+    client.shutdown().await;
+}

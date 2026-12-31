@@ -18,7 +18,7 @@ use std::{
 use async_trait::async_trait;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf},
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
@@ -451,6 +451,9 @@ struct CarrierState {
     closing: bool,
     sessions: HashMap<u16, Arc<SessionEntry>>,
     next_id: u32,
+    /// Session IDs with a pending bounded `End` response for unknown `Keep`
+    /// frames (Go `carrier.ready[id] == nil`, capped at 16).
+    unknown_ends: std::collections::VecDeque<u16>,
 }
 
 pub(crate) struct Carrier {
@@ -461,6 +464,7 @@ pub(crate) struct Carrier {
     global_budget: Arc<Semaphore>,
     active: AtomicUsize,
     last_activity: Mutex<Instant>,
+    unknown_notify: Notify,
 }
 
 impl Carrier {
@@ -479,11 +483,13 @@ impl Carrier {
                 closing: false,
                 sessions: HashMap::new(),
                 next_id: 1,
+                unknown_ends: std::collections::VecDeque::new(),
             }),
             write_tx,
             global_budget: Arc::new(Semaphore::new(limits.global_queue_bytes)),
             active: AtomicUsize::new(0),
             last_activity: Mutex::new(Instant::now()),
+            unknown_notify: Notify::new(),
         });
         (carrier, write_rx)
     }
@@ -534,11 +540,13 @@ impl Carrier {
                 }
             };
             state.closing = true;
+            state.unknown_ends.clear();
             let sessions = std::mem::take(&mut state.sessions);
             (sessions, effective)
         };
         self.active.store(0, Ordering::Release);
         self.cancel.cancel();
+        self.unknown_notify.notify_waiters();
         if sessions.is_empty() {
             return;
         }
@@ -628,6 +636,7 @@ impl Carrier {
                 "duplicate mux session id {id}"
             )));
         }
+        self.invalidate_unknown_locked(&mut state, id);
         let (tx, rx) = mpsc::channel(self.limits.stream_queue_capacity);
         let entry = Arc::new(SessionEntry::new(
             id,
@@ -678,6 +687,7 @@ impl Carrier {
         let Some(id) = chosen else {
             return Err(MuxSessionError::SessionIdExhausted);
         };
+        self.invalidate_unknown_locked(&mut state, id);
         let (tx, rx) = mpsc::channel(self.limits.stream_queue_capacity);
         let entry = Arc::new(SessionEntry::new(id, self.cancel.child_token(), tx, kind));
         state.sessions.insert(id, Arc::clone(&entry));
@@ -709,6 +719,7 @@ impl Carrier {
                 "duplicate mux session id {id}"
             )));
         }
+        self.invalidate_unknown_locked(&mut state, id);
         let (tx, rx) = mpsc::channel(self.limits.stream_queue_capacity);
         let entry = Arc::new(SessionEntry::new(id, self.cancel.child_token(), tx, kind));
         state.sessions.insert(id, Arc::clone(&entry));
@@ -716,6 +727,55 @@ impl Carrier {
         drop(state);
         self.touch_activity();
         Ok((entry, rx))
+    }
+
+    fn invalidate_unknown_locked(&self, state: &mut CarrierState, id: u16) {
+        let before = state.unknown_ends.len();
+        state.unknown_ends.retain(|value| *value != id);
+        if state.unknown_ends.len() != before {
+            self.unknown_notify.notify_waiters();
+        }
+    }
+
+    /// Queues one graceful `End` for an unknown `Keep` session ID, mirroring
+    /// Go `carrier.unknownEnd`: at most 16 pending IDs and no response when a
+    /// session with the same ID is registered concurrently.
+    pub(crate) async fn unknown_end(&self, id: u16) {
+        loop {
+            let notified = self.unknown_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = lock(&self.state);
+                if state.close_reason.is_some()
+                    || state.closing
+                    || state.sessions.contains_key(&id)
+                    || state.unknown_ends.contains(&id)
+                {
+                    return;
+                }
+                if state.unknown_ends.len() < 16 {
+                    state.unknown_ends.push_back(id);
+                    break;
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return,
+                _ = &mut notified => {}
+            }
+        }
+        let result = match encode_end_frame(id, false) {
+            Ok(bytes) => self.send_frame_bytes(bytes).await,
+            Err(error) => Err(error),
+        };
+        {
+            let mut state = lock(&self.state);
+            state.unknown_ends.retain(|value| *value != id);
+            drop(state);
+            self.unknown_notify.notify_waiters();
+        }
+        let _ = result;
     }
 
     pub(crate) async fn send_message(
@@ -1378,8 +1438,15 @@ impl AsyncWrite for MuxStream {
                 "mux stream write half is closed",
             )));
         }
-        if let RemoteState::Error(failure) = this.entry.remote_state() {
-            return Poll::Ready(Err(failure.to_io_error()));
+        match this.entry.remote_state() {
+            RemoteState::Error(failure) => return Poll::Ready(Err(failure.to_io_error())),
+            RemoteState::End => {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "mux stream ended by peer",
+                )));
+            }
+            RemoteState::Open => {}
         }
         if let Some(reason) = this.carrier.close_reason() {
             let failure = StreamFailure::from_close_reason(&reason);

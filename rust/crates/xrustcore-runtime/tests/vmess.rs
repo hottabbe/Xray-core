@@ -1,7 +1,10 @@
 use std::{
     io::ErrorKind,
     net::SocketAddr,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -827,6 +830,114 @@ async fn vmess_outbound_udp_paths_and_443_policy() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn socks_udp_association_reuses_one_xudp_link_for_multiple_targets() {
+    timeout(LIMIT, async {
+        let remote = runtime(server(json!({})));
+        remote.start().await.unwrap();
+        let remote_addr = remote.local_addrs()[0].addr;
+
+        let tap = listener().await;
+        let tap_addr = tap.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let tap_accepts = Arc::clone(&accepts);
+        let tap_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = tap.accept().await else {
+                    break;
+                };
+                tap_accepts.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let Ok(mut remote) = TcpStream::connect(remote_addr).await else {
+                        return;
+                    };
+                    let _ = copy_bidirectional(&mut client, &mut remote).await;
+                });
+            }
+        });
+
+        let mut socks_in = inbound("socks", "socks");
+        socks_in["settings"] = json!({"udp": true});
+        let local = runtime(json!({
+            "inbounds":[socks_in],
+            "outbounds":[{"protocol":"blackhole"}, outbound(tap_addr, json!({}), "auto")],
+            "routing":{"rules":[{"inboundTag":["socks"],"network":"udp","outboundTag":"tunnel"}]}
+        }));
+        local.start().await.unwrap();
+        let proxy = local.local_addrs()[0].addr;
+
+        let echo1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target1_addr = echo1.local_addr().unwrap();
+        let target2_addr = echo2.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            let mut buffer1 = [0u8; 2048];
+            let mut buffer2 = [0u8; 2048];
+            loop {
+                tokio::select! {
+                    result = echo1.recv_from(&mut buffer1) => {
+                        let Ok((size, peer)) = result else { break };
+                        let _ = echo1.send_to(&buffer1[..size], peer).await;
+                    }
+                    result = echo2.recv_from(&mut buffer2) => {
+                        let Ok((size, peer)) = result else { break };
+                        let _ = echo2.send_to(&buffer2[..size], peer).await;
+                    }
+                }
+            }
+        });
+        let target1: Destination = format!("udp:{target1_addr}").parse().unwrap();
+        let target2: Destination = format!("udp:{target2_addr}").parse().unwrap();
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client.local_addr().unwrap();
+        let (control, reply) = socks_request(
+            proxy,
+            SocksCommand::UdpAssociate,
+            format!("udp:{client_addr}").parse().unwrap(),
+        )
+        .await;
+        let reply = decode_reply(&reply).unwrap().0;
+        assert_eq!(reply.code, Socks5ReplyCode::Success);
+        let relay: SocketAddr = format!("{}:{}", reply.address, reply.port).parse().unwrap();
+
+        let exchange = async |target: &Destination, payload: &[u8]| {
+            let mut wire = Vec::new();
+            encode_udp_packet(target, payload, &mut wire).unwrap();
+            client.send_to(&wire, relay).await.unwrap();
+            let mut buffer = [0u8; 2048];
+            let (size, from) = timeout(Duration::from_secs(3), client.recv_from(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(from, relay);
+            let (source, body) = decode_udp_packet(&buffer[..size]).unwrap();
+            assert_eq!(source, *target);
+            assert_eq!(body, payload);
+        };
+
+        // Alternate targets in one association: the second target must switch
+        // on the same XUDP link without rebinding the first association.
+        exchange(&target1, b"first").await;
+        exchange(&target2, b"second").await;
+        exchange(&target1, b"first-again").await;
+        exchange(&target2, b"second-again").await;
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "one SOCKS UDP association must use one outbound XUDP carrier"
+        );
+
+        drop(control);
+        local.shutdown().await.unwrap();
+        remote.shutdown().await.unwrap();
+        tap_task.abort();
+        echo_task.abort();
+    })
+    .await
+    .unwrap();
+}
+
 fn request(command: RequestCommand, destination: Destination, counter: u8, id: &str) -> Vec<u8> {
     let cmd_key = VmessUser::parse(id).unwrap().cmd_key();
     let timestamp = SystemTime::now()
@@ -1052,4 +1163,45 @@ fn vmess_validates_json_and_typed_accounts_before_bind() {
     account.account = Some(TypedMessage::pack(&decoded));
     proto.outbound[0].proxy_settings = Some(TypedMessage::pack(&proxy));
     assert!(Runtime::from_proto(&proto).is_err());
+}
+
+#[tokio::test]
+async fn vmess_outbound_policy_idle_timeout_uses_sliding_activity() {
+    timeout(LIMIT, async {
+        let remote = runtime(server(json!({})));
+        remote.start().await.unwrap();
+        let remote_addr = remote.local_addrs()[0].addr;
+        let local = runtime(json!({
+            "inbounds": [inbound("socks", "socks")],
+            "outbounds": [{"protocol": "blackhole"}, outbound(remote_addr, json!({}), "auto")],
+            "policy": {"levels": {"1": {"connIdle": 1, "uplinkOnly": 1, "downlinkOnly": 1}}},
+            "routing": {"rules": [{"inboundTag": ["socks"], "outboundTag": "tunnel"}]}
+        }));
+        local.start().await.unwrap();
+        let proxy = local.local_addrs()[0].addr;
+        let origin = listener().await;
+        let target: Destination = origin.local_addr().unwrap().to_string().parse().unwrap();
+        let echo_server = tokio::spawn(echo(origin, 1));
+        let (mut stream, reply) = socks(proxy, target).await;
+        assert_eq!(reply, Socks5ReplyCode::Success);
+        for value in *b"123" {
+            stream.write_all(&[value]).await.unwrap();
+            stream.flush().await.unwrap();
+            let mut byte = [0u8; 1];
+            stream.read_exact(&mut byte).await.unwrap();
+            assert_eq!(byte[0], value);
+            if value != b'3' {
+                sleep(Duration::from_millis(600)).await;
+            }
+        }
+        sleep(Duration::from_millis(1300)).await;
+        timeout(Duration::from_secs(3), closed(&mut stream))
+            .await
+            .unwrap();
+        local.shutdown().await.unwrap();
+        remote.shutdown().await.unwrap();
+        echo_server.abort();
+    })
+    .await
+    .unwrap();
 }

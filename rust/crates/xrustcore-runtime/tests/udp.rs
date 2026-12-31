@@ -611,11 +611,15 @@ async fn socks_xudp_and_tcp_share_carrier_with_routing_and_reuse_limit() {
         assert_eq!(accepts.recv().await, Some(()));
         assert!(timeout(NO_PACKET, accepts.recv()).await.is_err());
 
-        // The fourth admission rolls over to a new carrier. Remote
-        // blackhole drops a routed datagram without affecting older flows.
-        a.send_to(&frame(&blocked, b"drop"), relay_addr(reply_a.clone())).await.unwrap();
+        // One association reuses one outbound link, so a new association is
+        // the fourth admission and rolls over to a new carrier. Remote
+        // blackhole drops its routed datagram without affecting older flows.
+        let (_c, reply_c) = associate(socks, "udp:0.0.0.0:0").await;
+        let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        c.send_to(&frame(&blocked, b"drop"), relay_addr(reply_c)).await.unwrap();
         assert_eq!(accepts.recv().await, Some(()));
         expect_no_packet(&udp_echo).await;
+        expect_no_packet(&c).await;
         expect_no_packet(&a).await;
         echo_round_trip(&a, relay_addr(reply_a), &domain, &udp_echo, b"still alive").await;
         proxy.shutdown().await.unwrap();

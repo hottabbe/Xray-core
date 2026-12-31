@@ -9,7 +9,7 @@
 //! are protobuf `Control` messages, matching Go `proxy/vless/reverse`.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     future::Future,
     io,
     pin::Pin,
@@ -23,7 +23,7 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf},
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
+    sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc},
     task::JoinHandle,
 };
 use xrustcore_mux::{
@@ -36,9 +36,6 @@ use super::{INTERNAL_DOMAIN, ReverseError};
 
 /// Maximum payload in one mux frame (Go `buf.Size`).
 pub(super) const MAX_PAYLOAD: usize = MAX_FRAME_PAYLOAD_SIZE;
-/// Maximum number of unknown session IDs Go remembers for bounded END replies.
-const MAX_UNKNOWN_IDS: usize = 16;
-
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -107,6 +104,7 @@ impl StreamFailure {
 pub(super) enum SessionKind {
     Stream,
     Control,
+    Udp,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -119,6 +117,7 @@ pub(super) enum CarrierRole {
 /// carrier's global payload budget bounded until the stream consumes it.
 pub(super) struct InboundChunk {
     pub(super) data: Vec<u8>,
+    pub(super) target: Option<Destination>,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -191,7 +190,6 @@ struct CarrierState {
     sessions: HashMap<u16, Arc<SessionEntry>>,
     next_id: u32,
     total_created: u64,
-    unknown_ids: HashSet<u16>,
 }
 
 #[derive(Clone, Debug)]
@@ -242,7 +240,6 @@ impl CarrierInner {
                 sessions: HashMap::new(),
                 next_id: 1,
                 total_created: 0,
-                unknown_ids: HashSet::new(),
             }),
             write_tx,
             global_budget: Arc::new(Semaphore::new(config.global_queue_bytes)),
@@ -319,7 +316,6 @@ impl CarrierInner {
                 }
             };
             let sessions: Vec<_> = state.sessions.drain().map(|(_, entry)| entry).collect();
-            state.unknown_ids.clear();
             (effective, sessions)
         };
         self.cancel.cancel();
@@ -369,7 +365,7 @@ impl CarrierInner {
         }
     }
 
-    fn try_send_frame(&self, bytes: Vec<u8>) -> Result<(), Vec<u8>> {
+    pub(super) fn try_send_frame(&self, bytes: Vec<u8>) -> Result<(), Vec<u8>> {
         if self.is_closed() {
             return Err(bytes);
         }
@@ -420,7 +416,7 @@ impl CarrierInner {
         } else {
             candidate + 1
         };
-        let frame = encode_new_frame(id, target, endpoints, initial)?;
+        let frame = encode_new_frame(id, target, endpoints, initial, None)?;
         let (tx, rx) = mpsc::channel(self.stream_queue_capacity);
         let entry = Arc::new(SessionEntry::new(
             id,
@@ -430,7 +426,6 @@ impl CarrierInner {
         ));
         state.sessions.insert(id, Arc::clone(&entry));
         state.total_created = state.total_created.saturating_add(1);
-        state.unknown_ids.remove(&id);
         drop(state);
         self.touch_activity();
         Ok((id, entry, rx, frame))
@@ -452,6 +447,66 @@ impl CarrierInner {
             return Err(error);
         }
         Ok(ReverseSessionStream::new(id, Arc::clone(self), entry, rx))
+    }
+
+    /// Reserves a client-side reverse UDP session without sending its `New`
+    /// frame yet (the first `send_to` writes it, like Go's mux UDP session).
+    pub(super) fn reserve_udp_session(
+        self: &Arc<Self>,
+        target: Destination,
+        endpoints: Option<FrameEndpoints>,
+        global_id: Option<[u8; 8]>,
+    ) -> Result<ReverseUdpSocket, ReverseError> {
+        let mut state = lock(&self.state);
+        if let Some(reason) = &state.reason {
+            return Err(ReverseError::Closed(reason.to_string()));
+        }
+        if self.role == CarrierRole::Client && state.total_created >= u64::from(u16::MAX) {
+            return Err(ReverseError::StreamLimit);
+        }
+        if state.sessions.len() >= self.max_sessions {
+            return Err(ReverseError::StreamLimit);
+        }
+        let start = if state.next_id == 0 { 1 } else { state.next_id };
+        let mut chosen = None;
+        for offset in 0..u32::from(u16::MAX) {
+            let candidate = ((start - 1 + offset) % u32::from(u16::MAX)) + 1;
+            let Ok(id) = u16::try_from(candidate) else {
+                continue;
+            };
+            if !state.sessions.contains_key(&id) {
+                chosen = Some((id, candidate));
+                break;
+            }
+        }
+        let Some((id, candidate)) = chosen else {
+            return Err(ReverseError::SessionIdExhausted);
+        };
+        state.next_id = if candidate == u32::from(u16::MAX) {
+            1
+        } else {
+            candidate + 1
+        };
+        let (tx, rx) = mpsc::channel(self.stream_queue_capacity);
+        let entry = Arc::new(SessionEntry::new(
+            id,
+            SessionKind::Udp,
+            Some(tx),
+            self.cancel.child_token(),
+        ));
+        state.sessions.insert(id, Arc::clone(&entry));
+        state.total_created = state.total_created.saturating_add(1);
+        drop(state);
+        self.touch_activity();
+        Ok(ReverseUdpSocket::new(
+            id,
+            target,
+            endpoints,
+            global_id,
+            Arc::clone(self),
+            entry,
+            rx,
+        ))
     }
 
     /// Inserts a server-side session, aborting any previous session with the
@@ -485,25 +540,21 @@ impl CarrierInner {
         let entry = Arc::new(SessionEntry::new(id, kind, tx, self.cancel.child_token()));
         state.sessions.insert(id, Arc::clone(&entry));
         state.total_created = state.total_created.saturating_add(1);
-        state.unknown_ids.remove(&id);
         drop(state);
         self.touch_activity();
         Ok((entry, rx))
     }
 
-    pub(super) fn remember_unknown(&self, id: u16) -> bool {
-        let mut state = lock(&self.state);
-        if state.sessions.contains_key(&id) || state.unknown_ids.contains(&id) {
-            return false;
-        }
-        if state.unknown_ids.len() >= MAX_UNKNOWN_IDS {
-            return false;
-        }
-        state.unknown_ids.insert(id);
-        true
+    pub(super) async fn enqueue(&self, entry: &Arc<SessionEntry>, data: Vec<u8>) -> bool {
+        self.enqueue_with_target(entry, data, None).await
     }
 
-    pub(super) async fn enqueue(&self, entry: &Arc<SessionEntry>, data: Vec<u8>) -> bool {
+    pub(super) async fn enqueue_with_target(
+        &self,
+        entry: &Arc<SessionEntry>,
+        data: Vec<u8>,
+        target: Option<Destination>,
+    ) -> bool {
         if data.is_empty() {
             return true;
         }
@@ -530,6 +581,7 @@ impl CarrierInner {
         };
         let chunk = InboundChunk {
             data,
+            target,
             _permit: permit,
         };
         tokio::select! {
@@ -558,6 +610,7 @@ pub(super) fn encode_new_frame(
     target: &Destination,
     endpoints: Option<FrameEndpoints>,
     payload: Option<&[u8]>,
+    global_id: Option<[u8; 8]>,
 ) -> Result<Vec<u8>, ReverseError> {
     let metadata = FrameMetadata {
         session_id: id,
@@ -568,11 +621,39 @@ pub(super) fn encode_new_frame(
             FrameOption::NONE
         },
         target: Some(target.clone()),
-        global_id: None,
+        global_id: if endpoints.is_none() { global_id } else { None },
         endpoints,
     };
     let mut output = Vec::new();
     encode_frame(&metadata, payload, &mut output)?;
+    Ok(output)
+}
+
+pub(super) fn encode_udp_new_frame(
+    id: u16,
+    target: &Destination,
+    endpoints: Option<FrameEndpoints>,
+    global_id: Option<[u8; 8]>,
+    payload: &[u8],
+) -> Result<Vec<u8>, ReverseError> {
+    encode_new_frame(id, target, endpoints, Some(payload), global_id)
+}
+
+pub(super) fn encode_keep_udp_frame(
+    id: u16,
+    target: Option<&Destination>,
+    payload: &[u8],
+) -> Result<Vec<u8>, ReverseError> {
+    let metadata = FrameMetadata {
+        session_id: id,
+        status: SessionStatus::Keep,
+        option: FrameOption::DATA,
+        target: target.cloned(),
+        global_id: None,
+        endpoints: None,
+    };
+    let mut output = Vec::new();
+    encode_frame(&metadata, Some(payload), &mut output)?;
     Ok(output)
 }
 
@@ -788,7 +869,9 @@ async fn handle_client_frame(
             let Some(entry) = inner.get_session(metadata.session_id) else {
                 return Ok(());
             };
-            if metadata.target.is_some() && entry.kind != SessionKind::Control {
+            if metadata.target.is_some()
+                && !matches!(entry.kind, SessionKind::Control | SessionKind::Udp)
+            {
                 return Err(ReverseError::Protocol(
                     "Keep frame with a UDP target on a TCP reverse stream".into(),
                 ));
@@ -796,7 +879,9 @@ async fn handle_client_frame(
             if let Some(data) = payload
                 && !data.is_empty()
             {
-                let _ = inner.enqueue(&entry, data).await;
+                let _ = inner
+                    .enqueue_with_target(&entry, data, metadata.target)
+                    .await;
             }
             Ok(())
         }
@@ -1110,6 +1195,204 @@ impl AsyncWrite for ReverseSessionStream {
             }
             Poll::Pending => Poll::Pending,
         }
+    }
+}
+
+struct UdpRecvState {
+    rx: mpsc::Receiver<InboundChunk>,
+    last_source: Option<Destination>,
+}
+
+struct UdpSendState {
+    started: bool,
+    last_target: Option<Destination>,
+}
+
+/// Client-side reverse UDP datagram session (public portal side).
+pub struct ReverseUdpSocket {
+    id: u16,
+    initial_target: Destination,
+    endpoints: Option<FrameEndpoints>,
+    global_id: Option<[u8; 8]>,
+    carrier: Arc<CarrierInner>,
+    entry: Arc<SessionEntry>,
+    recv: AsyncMutex<UdpRecvState>,
+    send: AsyncMutex<UdpSendState>,
+    closed: AtomicBool,
+}
+
+impl ReverseUdpSocket {
+    fn new(
+        id: u16,
+        initial_target: Destination,
+        endpoints: Option<FrameEndpoints>,
+        global_id: Option<[u8; 8]>,
+        carrier: Arc<CarrierInner>,
+        entry: Arc<SessionEntry>,
+        rx: mpsc::Receiver<InboundChunk>,
+    ) -> Self {
+        Self {
+            id,
+            initial_target,
+            endpoints,
+            global_id,
+            carrier,
+            entry,
+            recv: AsyncMutex::new(UdpRecvState {
+                rx,
+                last_source: None,
+            }),
+            send: AsyncMutex::new(UdpSendState {
+                started: false,
+                last_target: None,
+            }),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    /// Returns the 16-bit mux.cool session identifier.
+    pub const fn session_id(&self) -> u16 {
+        self.id
+    }
+
+    /// Reports whether the socket or its carrier closed.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+            || self.carrier.is_closed()
+            || !matches!(self.entry.remote_state(), RemoteState::Open)
+    }
+
+    fn check_state(&self) -> Result<(), ReverseError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(ReverseError::Closed("reverse UDP socket is closed".into()));
+        }
+        if let Some(reason) = self.carrier.close_reason() {
+            return Err(ReverseError::Closed(reason.to_string()));
+        }
+        match self.entry.remote_state() {
+            RemoteState::Error(failure) => {
+                return Err(ReverseError::Io(failure.to_io_error()));
+            }
+            RemoteState::End => {
+                return Err(ReverseError::Closed(
+                    "reverse UDP socket ended by peer".into(),
+                ));
+            }
+            RemoteState::Open => {}
+        }
+        Ok(())
+    }
+
+    /// Sends one datagram to `target`. The first call emits the `New` frame;
+    /// later calls emit `Keep` frames with target metadata when it changes.
+    pub async fn send_to(&self, target: &Destination, payload: &[u8]) -> Result<(), ReverseError> {
+        self.check_state()?;
+        if target.network != Network::Udp {
+            return Err(ReverseError::Protocol(
+                "reverse UDP destination is not UDP".into(),
+            ));
+        }
+        if payload.is_empty() || payload.len() > MAX_PAYLOAD {
+            return Err(ReverseError::Protocol(
+                "invalid reverse UDP payload length".into(),
+            ));
+        }
+        let mut state = self.send.lock().await;
+        self.check_state()?;
+        let bytes = if !state.started {
+            encode_udp_new_frame(
+                self.id,
+                &self.initial_target,
+                self.endpoints.clone(),
+                self.global_id,
+                payload,
+            )?
+        } else if state.last_target.as_ref() == Some(target) {
+            encode_keep_udp_frame(self.id, None, payload)?
+        } else {
+            encode_keep_udp_frame(self.id, Some(target), payload)?
+        };
+        self.carrier.send_frame_bytes(bytes).await?;
+        state.started = true;
+        state.last_target = Some(target.clone());
+        Ok(())
+    }
+
+    /// Receives one datagram and its source destination.
+    pub async fn recv_packet(&self) -> Result<Option<(Destination, Vec<u8>)>, ReverseError> {
+        let mut state = self.recv.lock().await;
+        loop {
+            if let RemoteState::Error(failure) = self.entry.remote_state() {
+                return Err(ReverseError::Io(failure.to_io_error()));
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            match state.rx.recv().await {
+                Some(chunk) => {
+                    if chunk.data.is_empty() {
+                        continue;
+                    }
+                    if let Some(target) = chunk.target {
+                        state.last_source = Some(target);
+                    }
+                    let source = state
+                        .last_source
+                        .clone()
+                        .unwrap_or_else(|| self.initial_target.clone());
+                    return Ok(Some((source, chunk.data)));
+                }
+                None => {
+                    return match self.entry.remote_state() {
+                        RemoteState::Error(failure) => Err(ReverseError::Io(failure.to_io_error())),
+                        RemoteState::Open | RemoteState::End => Ok(None),
+                    };
+                }
+            }
+        }
+    }
+
+    /// Sends a graceful `End` once and removes the logical session.
+    pub async fn shutdown(&self) -> Result<(), ReverseError> {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let result = if self.carrier.is_closed() {
+            Err(ReverseError::Closed("reverse carrier is closed".into()))
+        } else {
+            self.carrier.send_end_frame(self.id, false).await
+        };
+        self.carrier.remove_session(self.id, &self.entry);
+        self.entry.cancel.cancel();
+        result
+    }
+}
+
+impl Drop for ReverseUdpSocket {
+    fn drop(&mut self) {
+        let already = self.entry.swap_end_queued(true);
+        if !already
+            && !self.carrier.is_closed()
+            && let Ok(bytes) = encode_end_frame(self.id, false)
+            && let Err(bytes) = self.carrier.try_send_frame(bytes)
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let tx = self.carrier.write_tx.clone();
+            let cancel = self.carrier.cancel.clone();
+            handle.spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_millis(200), async {
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => {}
+                        _ = tx.send(bytes) => {}
+                    }
+                })
+                .await;
+            });
+        }
+        self.carrier.remove_session(self.id, &self.entry);
+        self.entry.close_inbound();
+        self.entry.cancel.cancel();
     }
 }
 

@@ -1745,6 +1745,16 @@ async fn udp_malformed_frames_and_unknown_sessions_do_not_panic() {
     .unwrap();
     peer_writer.write_all(&raw).await.unwrap();
     peer_writer.flush().await.unwrap();
+    // Go `unknownEnd`: the unknown Keep session 999 receives a graceful End
+    // before the oversized New session 3 receives End(Error).
+    let (meta, _) = timeout(WAIT, read_wire_frame(&mut peer_reader))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta.session_id, 999);
+    assert_eq!(meta.status, SessionStatus::End);
+    assert!(!meta.option.contains(FrameOption::ERROR));
     let (meta, _) = timeout(WAIT, read_wire_frame(&mut peer_reader))
         .await
         .unwrap()
@@ -2491,4 +2501,87 @@ async fn udp_xudp_mailbox_expiry_releases_blocked_reply_and_backend() {
     drop(client);
     join_server(server_task).await;
     manager.close();
+}
+
+#[tokio::test]
+async fn unknown_keep_data_gets_graceful_end_and_data_less_keep_is_ignored() {
+    let udp = Arc::new(MockUdpConnector::new());
+    let (peer, server_stream) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(serve_mux_with_udp(
+        server_stream,
+        Arc::new(EchoTcpConnector) as Arc<dyn MuxConnector>,
+        Arc::clone(&udp) as Arc<dyn UdpConnector>,
+        no_idle(),
+    ));
+    let (mut peer_reader, mut peer_writer) = tokio::io::split(peer);
+    let mut raw = Vec::new();
+    encode_frame(
+        &FrameMetadata {
+            session_id: 777,
+            status: SessionStatus::Keep,
+            option: FrameOption::DATA,
+            target: None,
+            global_id: None,
+            endpoints: None,
+        },
+        Some(b"unknown-data"),
+        &mut raw,
+    )
+    .unwrap();
+    encode_frame(
+        &FrameMetadata {
+            session_id: 778,
+            status: SessionStatus::Keep,
+            option: FrameOption::NONE,
+            target: None,
+            global_id: None,
+            endpoints: None,
+        },
+        None,
+        &mut raw,
+    )
+    .unwrap();
+    peer_writer.write_all(&raw).await.unwrap();
+    peer_writer.flush().await.unwrap();
+    let (meta, _) = timeout(WAIT, read_wire_frame(&mut peer_reader))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta.session_id, 777);
+    assert_eq!(meta.status, SessionStatus::End);
+    assert!(!meta.option.contains(FrameOption::ERROR));
+    // A Keep without OptionData does not trigger unknownEnd.
+    assert!(
+        timeout(Duration::from_millis(50), read_wire_frame(&mut peer_reader))
+            .await
+            .is_err()
+    );
+    // Repeated unknown data Keep frames each receive a graceful End.
+    let mut raw = Vec::new();
+    encode_frame(
+        &FrameMetadata {
+            session_id: 777,
+            status: SessionStatus::Keep,
+            option: FrameOption::DATA,
+            target: None,
+            global_id: None,
+            endpoints: None,
+        },
+        Some(b"again"),
+        &mut raw,
+    )
+    .unwrap();
+    peer_writer.write_all(&raw).await.unwrap();
+    peer_writer.flush().await.unwrap();
+    let (meta, _) = timeout(WAIT, read_wire_frame(&mut peer_reader))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta.session_id, 777);
+    assert_eq!(meta.status, SessionStatus::End);
+    peer_writer.shutdown().await.unwrap();
+    let result = timeout(WAIT, server).await.unwrap().unwrap();
+    assert!(result.is_ok(), "unexpected server result: {result:?}");
 }

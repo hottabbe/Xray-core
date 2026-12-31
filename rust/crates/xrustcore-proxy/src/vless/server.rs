@@ -16,7 +16,7 @@ use std::{
 };
 
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional, split},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split},
     net::{UdpSocket, lookup_host},
 };
 use xrustcore_mux::{MuxOptions, MuxServer, UdpConnector, XudpManager, serve_mux};
@@ -29,9 +29,10 @@ use super::{
     encode_udp_packet,
     fallback::{
         DirectFallbackConnector, FallbackConnector, FallbackMetadata, FallbackRequest,
-        FallbackTable, http_request_path_incomplete, relay_fallback,
+        FallbackTable, http_request_path_incomplete, relay_fallback_policy,
     },
     mux::ProxyMuxConnector,
+    policy::{PolicyTimeouts, relay_tcp_policy},
     reverse::{PublicPortal, ReverseError},
     uuid::Uuid,
     vision::{Flow, TestSeed, wrap_server},
@@ -144,8 +145,15 @@ pub struct VlessServerConfig {
     /// Budget for request parsing, dialing the target, and writing the
     /// response header; each stage receives this budget separately.
     pub handshake_timeout: Duration,
-    /// Maximum total relay time, including after a half-close (TCP/UDP).
+    /// Inactivity limit while both relay directions are open
+    /// (`policy.timeouts.connectionIdle`).
     pub relay_timeout: Duration,
+    /// Inactivity limit for the remaining uplink after the peer finishes its
+    /// downlink (`policy.timeouts.uplinkOnly`, Go default 1 s).
+    pub uplink_only_timeout: Duration,
+    /// Inactivity limit for the remaining downlink after the peer finishes its
+    /// uplink (`policy.timeouts.downlinkOnly`, Go default 1 s).
+    pub downlink_only_timeout: Duration,
     /// Options for mux.cool carriers accepted with the Mux command (`0x03`).
     ///
     /// Defaults to [`MuxOptions::server_default`] (`idle_timeout` 60 s, no
@@ -187,6 +195,8 @@ impl std::fmt::Debug for VlessServerConfig {
             .field("users", &self.users)
             .field("handshake_timeout", &self.handshake_timeout)
             .field("relay_timeout", &self.relay_timeout)
+            .field("uplink_only_timeout", &self.uplink_only_timeout)
+            .field("downlink_only_timeout", &self.downlink_only_timeout)
             .field("mux", &self.mux)
             .field("udp_connector", &self.udp_connector.is_some())
             .field("xudp", &self.xudp.is_some())
@@ -206,6 +216,8 @@ impl Default for VlessServerConfig {
             users: Vec::new(),
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             relay_timeout: DEFAULT_RELAY_TIMEOUT,
+            uplink_only_timeout: Duration::from_secs(1),
+            downlink_only_timeout: Duration::from_secs(1),
             mux: MuxOptions::server_default(),
             udp_connector: None,
             xudp: None,
@@ -253,6 +265,22 @@ impl VlessServerConfig {
     pub fn with_testseed(mut self, values: impl Into<Vec<u32>>) -> Self {
         self.testseed = values.into();
         self
+    }
+
+    /// Replaces the sliding relay policy timeouts.
+    pub fn with_policy_timeouts(mut self, timeouts: PolicyTimeouts) -> Self {
+        self.relay_timeout = timeouts.connection_idle;
+        self.uplink_only_timeout = timeouts.uplink_only;
+        self.downlink_only_timeout = timeouts.downlink_only;
+        self
+    }
+
+    pub(crate) fn policy_timeouts(&self) -> PolicyTimeouts {
+        PolicyTimeouts::new(
+            self.relay_timeout,
+            self.uplink_only_timeout,
+            self.downlink_only_timeout,
+        )
     }
 }
 
@@ -440,14 +468,14 @@ where
                         &buffered,
                     );
                     let selected = fallback.table.select(&request)?;
-                    return relay_fallback(
+                    return relay_fallback_policy(
                         &mut stream,
                         buffered,
                         selected,
                         fallback.connector,
                         fallback.meta,
                         config.handshake_timeout,
-                        config.relay_timeout,
+                        config.policy_timeouts(),
                     )
                     .await;
                 }
@@ -529,7 +557,7 @@ where
                 write_response_header(&mut stream, config).await?;
             }
             let mut early_data = early_data;
-            let mut target = timed(
+            let target = timed(
                 config.handshake_timeout,
                 "dial",
                 connector.connect_with_payload(request.destination, &mut stream, &mut early_data),
@@ -540,12 +568,8 @@ where
                 write_response_header(&mut stream, config).await?;
             }
 
-            let mut stream = PrefixedStream::new(early_data, stream);
-            timed(config.relay_timeout, "relay", async {
-                copy_bidirectional(&mut stream, &mut target).await?;
-                Ok::<(), ProxyError>(())
-            })
-            .await
+            let stream = PrefixedStream::new(early_data, stream);
+            relay_tcp_policy(stream, target, config.policy_timeouts(), "relay").await
         }
         RequestCommand::Udp => {
             let session: Box<dyn UdpSession> = if let Some((connector, source)) = udp_connector {
@@ -573,10 +597,11 @@ where
                 write_response_header(&mut stream, config).await?;
             }
 
-            timed(
-                config.relay_timeout,
-                "relay",
-                relay_udp(stream, session.as_ref(), early_data),
+            relay_udp(
+                stream,
+                session.as_ref(),
+                early_data,
+                config.policy_timeouts(),
             )
             .await
         }
@@ -684,7 +709,7 @@ where
     let raw = PrefixedStream::new(early_data, stream);
     let mut vision = wrap_server(raw, uuid, testseed);
     let mut prefix = Vec::new();
-    let mut target = timed(
+    let target = timed(
         config.handshake_timeout,
         "dial",
         connector.connect_with_payload(destination, &mut vision, &mut prefix),
@@ -693,12 +718,8 @@ where
     if !early_reply {
         write_response_header(vision.get_mut(), config).await?;
     }
-    let mut stream = PrefixedStream::new(prefix, vision);
-    timed(config.relay_timeout, "relay", async {
-        copy_bidirectional(&mut stream, &mut target).await?;
-        Ok::<(), ProxyError>(())
-    })
-    .await
+    let stream = PrefixedStream::new(prefix, vision);
+    relay_tcp_policy(stream, target, config.policy_timeouts(), "relay").await
 }
 
 struct DirectUdp {
@@ -801,6 +822,7 @@ async fn relay_udp<S>(
     stream: S,
     session: &dyn UdpSession,
     early_data: Vec<u8>,
+    timeouts: PolicyTimeouts,
 ) -> Result<(), ProxyError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -812,6 +834,8 @@ where
     // buffer) from the largest payload the VLESS writer accepts.
     let mut reply_buf = vec![0u8; MAX_UDP_PAYLOAD + 1];
     let mut reply_wire = Vec::with_capacity(MAX_UDP_PAYLOAD + 2);
+    let mut timeout = timeouts.connection_idle;
+    let mut uplink_open = true;
 
     loop {
         // Forward every complete length-prefixed packet already buffered.
@@ -828,22 +852,40 @@ where
             pending.drain(..total);
         }
 
+        let deadline = tokio::time::Instant::now() + timeout;
         tokio::select! {
-            result = reader.read(&mut read_buf) => {
+            biased;
+            () = tokio::time::sleep_until(deadline) => {
+                if uplink_open {
+                    return Err(ProxyError::Timeout("relay"));
+                }
+                // Go arms DownlinkOnly after the client stream EOF; expiry
+                // closes the downlink-only UDP session cleanly.
+                return Ok(());
+            }
+            result = reader.read(&mut read_buf), if uplink_open => {
                 let read = result?;
                 if read == 0 {
                     if pending.is_empty() {
                         if let Some(reason) = session.rejection() {
                             return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason).into());
                         }
-                        return Ok(());
+                        uplink_open = false;
+                        timeout = timeouts.downlink_only;
+                        continue;
                     }
                     return Err(VlessError::Truncated.into());
                 }
                 pending.extend_from_slice(&read_buf[..read]);
+                timeout = timeouts.connection_idle;
             }
             result = session.recv_from(&mut reply_buf) => {
                 let (length, _source) = result?;
+                timeout = if uplink_open {
+                    timeouts.connection_idle
+                } else {
+                    timeouts.downlink_only
+                };
                 if length == 0 || length > MAX_UDP_PAYLOAD {
                     // Go's MultiLengthPacketWriter skips empty and oversized
                     // buffers (payload + 2-byte prefix must fit buf.Size).

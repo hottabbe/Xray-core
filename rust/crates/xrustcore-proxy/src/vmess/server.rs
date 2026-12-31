@@ -30,7 +30,7 @@ use std::{
 };
 
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional, join, split},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, join, split},
     net::{TcpListener, UdpSocket, lookup_host},
 };
 use xrustcore_mux::{BoxUdpSession, MuxServer, serve_mux};
@@ -54,6 +54,7 @@ use super::{
     validate_auth_id_time,
 };
 use crate::connector::ProxyMuxConnector;
+use crate::vless::policy::{PolicyTimeouts, relay_tcp_policy};
 use crate::{Connector, ProxyError, timed};
 
 const AEAD_LENGTH_CIPHERTEXT_LEN: usize = 2 + super::AEAD_TAG_LEN;
@@ -137,7 +138,7 @@ where
                 write_response(&mut write_inner, &response_wire, config).await?;
             }
 
-            let mut target = timed(
+            let target = timed(
                 config.handshake_timeout,
                 "dial",
                 connector.connect_with_payload(destination, &mut reader, &mut prefix),
@@ -147,13 +148,9 @@ where
                 write_response(&mut write_inner, &response_wire, config).await?;
             }
             let writer = VmessWriteHalf::new(write_inner, writer, true);
-            let mut vmess = PrefixedStream::new(prefix, join(reader, writer));
+            let vmess = PrefixedStream::new(prefix, join(reader, writer));
 
-            timed(config.relay_timeout, "relay", async {
-                copy_bidirectional(&mut vmess, &mut target).await?;
-                Ok::<(), ProxyError>(())
-            })
-            .await
+            relay_tcp_policy(vmess, target, config.policy_timeouts(), "relay").await
         }
         RequestCommand::Udp => {
             if destination.network != Network::Udp {
@@ -183,10 +180,12 @@ where
             let (read_inner, write_inner) = split(stream);
             let packet_reader = VmessPacketReader::new(read_inner, decoder);
             let packet_writer = VmessPacketWriter::new(write_inner, writer, true);
-            timed(
-                config.relay_timeout,
-                "relay",
-                relay_udp(packet_reader, packet_writer, target, destination),
+            relay_udp(
+                packet_reader,
+                packet_writer,
+                target,
+                destination,
+                config.policy_timeouts(),
             )
             .await
         }
@@ -317,6 +316,7 @@ async fn relay_udp<R, W>(
     mut writer: VmessPacketWriter<W>,
     target: UdpTarget,
     destination: Destination,
+    timeouts: PolicyTimeouts,
 ) -> Result<(), ProxyError>
 where
     R: AsyncRead + Unpin,
@@ -326,20 +326,39 @@ where
     // One extra byte distinguishes an oversized datagram (truncated to the
     // buffer length) from the largest payload the VMess packet writer accepts.
     let mut recv_buf = vec![0u8; max_payload.saturating_add(1).max(1)];
+    let mut timeout = timeouts.connection_idle;
+    let mut uplink_open = true;
     loop {
+        let deadline = tokio::time::Instant::now() + timeout;
         tokio::select! {
-            packet = reader.recv_packet() => {
+            biased;
+            () = tokio::time::sleep_until(deadline) => {
+                if uplink_open {
+                    return Err(ProxyError::Timeout("relay"));
+                }
+                return Ok(());
+            }
+            packet = reader.recv_packet(), if uplink_open => {
                 match packet? {
                     Some(payload) => {
                         if !payload.is_empty() {
                             target.send(&destination, &payload).await?;
                         }
+                        timeout = timeouts.connection_idle;
                     }
-                    None => return Ok(()),
+                    None => {
+                        uplink_open = false;
+                        timeout = timeouts.downlink_only;
+                    }
                 }
             }
             received = target.recv(&mut recv_buf) => {
                 let length = received?;
+                timeout = if uplink_open {
+                    timeouts.connection_idle
+                } else {
+                    timeouts.downlink_only
+                };
                 if length == 0 || length > max_payload {
                     continue;
                 }

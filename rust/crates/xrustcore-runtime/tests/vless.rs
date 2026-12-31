@@ -1173,3 +1173,116 @@ fn vless_config_reports_unsupported_options() {
         assert!(error.contains(expected), "{path}: {error}");
     }
 }
+
+#[tokio::test]
+async fn vless_policy_sliding_idle_activity_and_half_close() {
+    timeout(LIMIT, async {
+        let config = runtime(json!({
+            "inbounds": [inbound("incoming", "vless")],
+            "outbounds": [{"protocol": "freedom"}],
+            "policy": {"levels": {"0": {"connIdle": 1, "uplinkOnly": 3, "downlinkOnly": 1}}}
+        }));
+        config.start().await.unwrap();
+        let proxy = config.local_addrs()[0].addr;
+        let client_config = VlessClientConfig::new(ID.parse().unwrap());
+
+        // Idle connection: connectionIdle closes both sides after ~1 s.
+        let origin = listener().await;
+        let target: Destination = origin.local_addr().unwrap().to_string().parse().unwrap();
+        let accept = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.unwrap();
+            let mut buffer = [0u8; 64];
+            while socket.read(&mut buffer).await.unwrap_or(0) != 0 {}
+        });
+        let mut idle = connect_vless(
+            TcpStream::connect(proxy).await.unwrap(),
+            &client_config,
+            target,
+        )
+        .await
+        .unwrap();
+        let started = tokio::time::Instant::now();
+        let mut byte = [0u8; 1];
+        let result = timeout(Duration::from_secs(3), idle.read(&mut byte))
+            .await
+            .unwrap();
+        assert!(matches!(result, Ok(0) | Err(_)), "{result:?}");
+        assert!(started.elapsed() < Duration::from_millis(2500));
+        accept.await.unwrap();
+
+        // Activity resets connectionIdle across both directions.
+        let origin = listener().await;
+        let target: Destination = origin.local_addr().unwrap().to_string().parse().unwrap();
+        let echo = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.unwrap();
+            let mut buffer = [0u8; 64];
+            loop {
+                match socket.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(size) => {
+                        if socket.write_all(&buffer[..size]).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let mut active = connect_vless(
+            TcpStream::connect(proxy).await.unwrap(),
+            &client_config,
+            target,
+        )
+        .await
+        .unwrap();
+        for value in *b"abc" {
+            active.write_all(&[value]).await.unwrap();
+            active.flush().await.unwrap();
+            let mut reply = [0u8; 1];
+            active.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply[0], value);
+            if value != b'c' {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        let mut buffer = [0u8; 1];
+        assert!(matches!(
+            timeout(Duration::from_secs(2), active.read(&mut buffer))
+                .await
+                .unwrap(),
+            Ok(0) | Err(_)
+        ));
+        echo.await.unwrap();
+
+        // Uplink EOF arms downlinkOnly: target keeps its write half open for
+        // 5 s, but the tunnel closes after the 1 s downlinkOnly timeout.
+        let origin = listener().await;
+        let target: Destination = origin.local_addr().unwrap().to_string().parse().unwrap();
+        let hold = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.unwrap();
+            let mut request = Vec::new();
+            let _ = socket.read_to_end(&mut request).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let mut half = connect_vless(
+            TcpStream::connect(proxy).await.unwrap(),
+            &client_config,
+            target,
+        )
+        .await
+        .unwrap();
+        half.write_all(b"half").await.unwrap();
+        half.flush().await.unwrap();
+        half.shutdown().await.unwrap();
+        let started = tokio::time::Instant::now();
+        let mut rest = Vec::new();
+        let _ = timeout(Duration::from_millis(2500), half.read_to_end(&mut rest))
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(2500));
+        hold.abort();
+        config.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}

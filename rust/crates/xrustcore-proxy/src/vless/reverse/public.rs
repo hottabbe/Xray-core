@@ -21,8 +21,8 @@ use super::{
     ControlState, ReverseError,
     control::{encode_control, random_control},
     mux::{
-        CarrierConfig, CarrierInner, CloseReason, MAX_PAYLOAD, ReverseSessionStream, SessionKind,
-        control_destination, spawn_client_tasks,
+        CarrierConfig, CarrierInner, CloseReason, MAX_PAYLOAD, ReverseSessionStream,
+        ReverseUdpSocket, SessionKind, control_destination, spawn_client_tasks,
     },
 };
 
@@ -419,23 +419,7 @@ impl PublicPortal {
         target: Destination,
         endpoints: Option<FrameEndpoints>,
     ) -> Result<ReverseSessionStream, crate::ProxyError> {
-        let candidates: Vec<Arc<PublicWorker>> = {
-            let state = lock(&self.state);
-            if state.closed {
-                return Err(ReverseError::Rejected("public portal is closed".into()).into());
-            }
-            let mut candidates: Vec<_> = state
-                .workers
-                .iter()
-                .filter(|worker| !worker.is_closed())
-                .cloned()
-                .collect();
-            candidates.sort_by_key(|worker| (worker.state_rank(), worker.active_connections()));
-            if candidates.is_empty() {
-                return Err(ReverseError::NoWorkers(self.config.tag.clone()).into());
-            }
-            candidates
-        };
+        let candidates = self.session_candidates()?;
 
         let mut session = None;
         let mut last_error = None;
@@ -447,6 +431,58 @@ impl PublicPortal {
             {
                 Ok(stream) => {
                     session = Some(stream);
+                    break;
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        let Some(session) = session else {
+            let error =
+                last_error.unwrap_or_else(|| ReverseError::NoWorkers(self.config.tag.clone()));
+            return Err(error.into());
+        };
+        self.total_sessions.fetch_add(1, Ordering::AcqRel);
+        Ok(session)
+    }
+
+    fn session_candidates(&self) -> Result<Vec<Arc<PublicWorker>>, crate::ProxyError> {
+        let state = lock(&self.state);
+        if state.closed {
+            return Err(ReverseError::Rejected("public portal is closed".into()).into());
+        }
+        let mut candidates: Vec<_> = state
+            .workers
+            .iter()
+            .filter(|worker| !worker.is_closed())
+            .cloned()
+            .collect();
+        candidates.sort_by_key(|worker| (worker.state_rank(), worker.active_connections()));
+        if candidates.is_empty() {
+            return Err(ReverseError::NoWorkers(self.config.tag.clone()).into());
+        }
+        Ok(candidates)
+    }
+
+    /// Opens one logical reverse UDP session to `target` on a live worker.
+    ///
+    /// The first datagram emits the mux `New` frame with reverse endpoints
+    /// (Go reverse mux wire format) or, when no endpoints are available, the
+    /// optional 8-byte XUDP GlobalID.
+    pub async fn open_udp_session(
+        &self,
+        target: Destination,
+        global_id: Option<[u8; 8]>,
+        endpoints: Option<FrameEndpoints>,
+    ) -> Result<ReverseUdpSocket, crate::ProxyError> {
+        let mut session = None;
+        let mut last_error = None;
+        for worker in self.session_candidates()? {
+            match worker
+                .carrier
+                .reserve_udp_session(target.clone(), endpoints.clone(), global_id)
+            {
+                Ok(socket) => {
+                    session = Some(socket);
                     break;
                 }
                 Err(error) => last_error = Some(error),

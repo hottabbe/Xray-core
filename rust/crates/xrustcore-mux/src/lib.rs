@@ -34,6 +34,7 @@ pub use session::{
 };
 pub use tokio_util::sync::CancellationToken;
 pub use udp::{
-    BoxUdpSession, MuxUdpSocket, UdpConnector, UdpSession, XudpManager, XudpManagerConfig,
+    BoxUdpSession, MuxUdpSocket, UdpConnector, UdpSession, XudpEndpoint, XudpFlowHandle,
+    XudpManager, XudpManagerConfig, new_xudp_binding_id,
 };
 pub use xudp::{MAX_XUDP_PAYLOAD, XUDP_GLOBAL_ID_LEN, validate_xudp_payload};

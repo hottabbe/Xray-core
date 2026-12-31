@@ -30,7 +30,7 @@ use super::replay::{
     VmessSessionId,
 };
 use super::{RequestOption, SecurityType, VmessError, cmd_key_from_bytes, server_behavior_seed};
-use crate::{DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_RELAY_TIMEOUT};
+use crate::{DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_RELAY_TIMEOUT, vless::policy::PolicyTimeouts};
 
 /// A configured VMess user.
 ///
@@ -160,8 +160,15 @@ pub struct VmessServerConfig {
     /// Budget for reading the request header, dialing the target and writing
     /// the response header; each stage receives this budget separately.
     pub handshake_timeout: Duration,
-    /// Maximum total relay time, including after a half-close.
+    /// Inactivity limit while both relay directions are open
+    /// (`policy.timeouts.connectionIdle`).
     pub relay_timeout: Duration,
+    /// Inactivity limit for the remaining uplink after the peer finishes its
+    /// downlink (`policy.timeouts.uplinkOnly`, Go default 1 s).
+    pub uplink_only_timeout: Duration,
+    /// Inactivity limit for the remaining downlink after the peer finishes its
+    /// uplink (`policy.timeouts.downlinkOnly`, Go default 1 s).
+    pub downlink_only_timeout: Duration,
     /// Shared AuthID and session replay filters.
     pub replay: VmessReplay,
     /// Options for mux.cool carriers accepted with the Mux command (`0x03`).
@@ -196,6 +203,8 @@ impl std::fmt::Debug for VmessServerConfig {
             .field("users", &self.users)
             .field("handshake_timeout", &self.handshake_timeout)
             .field("relay_timeout", &self.relay_timeout)
+            .field("uplink_only_timeout", &self.uplink_only_timeout)
+            .field("downlink_only_timeout", &self.downlink_only_timeout)
             .field("replay", &self.replay)
             .field("mux", &self.mux)
             .field("udp_connector", &self.udp_connector.is_some())
@@ -211,6 +220,8 @@ impl Default for VmessServerConfig {
             users: Vec::new(),
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             relay_timeout: DEFAULT_RELAY_TIMEOUT,
+            uplink_only_timeout: Duration::from_secs(1),
+            downlink_only_timeout: Duration::from_secs(1),
             replay: VmessReplay::default(),
             mux: MuxOptions::server_default(),
             udp_connector: None,
@@ -235,10 +246,26 @@ impl VmessServerConfig {
         self
     }
 
-    /// Sets the total relay budget.
+    /// Sets the connection-idle relay budget.
     pub fn with_relay_timeout(mut self, timeout: Duration) -> Self {
         self.relay_timeout = timeout;
         self
+    }
+
+    /// Replaces the sliding relay policy timeouts.
+    pub fn with_policy_timeouts(mut self, timeouts: PolicyTimeouts) -> Self {
+        self.relay_timeout = timeouts.connection_idle;
+        self.uplink_only_timeout = timeouts.uplink_only;
+        self.downlink_only_timeout = timeouts.downlink_only;
+        self
+    }
+
+    pub(crate) fn policy_timeouts(&self) -> PolicyTimeouts {
+        PolicyTimeouts::new(
+            self.relay_timeout,
+            self.uplink_only_timeout,
+            self.downlink_only_timeout,
+        )
     }
 
     /// Sets the mux.cool server options used by the Mux command (`0x03`).

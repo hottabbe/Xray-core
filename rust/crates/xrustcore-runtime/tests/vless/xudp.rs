@@ -146,3 +146,136 @@ async fn oversized_and_malformed_udp_frames_do_not_panic_runtime() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn socks_udp_association_reuses_one_vless_xudp_link_for_multiple_targets() {
+    use super::{listener, outbound};
+    use std::{
+        net::SocketAddr,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+    use xrustcore_proxy::socks::{
+        Socks5ReplyCode, SocksCommand, SocksRequest, decode_reply, decode_udp_packet,
+        encode_request, encode_udp_packet,
+    };
+
+    timeout(LIMIT, async {
+        let remote = runtime(json!({
+            "inbounds": [inbound("remote", "vless")],
+            "outbounds": [{"protocol": "freedom", "settings": {"firewall": [{"action": "allow"}]}}]
+        }));
+        remote.start().await.unwrap();
+        let remote_addr = remote.local_addrs()[0].addr;
+
+        let tap = listener().await;
+        let tap_addr = tap.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let tap_accepts = Arc::clone(&accepts);
+        let tap_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = tap.accept().await else {
+                    break;
+                };
+                tap_accepts.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let Ok(mut remote) = TcpStream::connect(remote_addr).await else {
+                        return;
+                    };
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
+                });
+            }
+        });
+
+        let mut socks_in = inbound("socks", "socks");
+        socks_in["settings"] = json!({"udp": true});
+        let mut tunnel = outbound(tap_addr);
+        tunnel["settings"]["multiplex"] = json!({"hrayNoUdpMux": true});
+        let local = runtime(json!({
+            "inbounds": [socks_in],
+            "outbounds": [{"protocol": "blackhole"}, tunnel],
+            "routing": {"rules": [{
+                "inboundTag": ["socks"], "network": "udp", "outboundTag": "tunnel"
+            }]}
+        }));
+        local.start().await.unwrap();
+        let proxy = local.local_addrs()[0].addr;
+
+        let echo1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target1: Destination = format!("udp:{}", echo1.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let target2: Destination = format!("udp:{}", echo2.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let echoes = tokio::spawn(async move {
+            let mut buffer1 = [0u8; 2048];
+            let mut buffer2 = [0u8; 2048];
+            loop {
+                tokio::select! {
+                    result = echo1.recv_from(&mut buffer1) => {
+                        let Ok((size, peer)) = result else { break };
+                        let _ = echo1.send_to(&buffer1[..size], peer).await;
+                    }
+                    result = echo2.recv_from(&mut buffer2) => {
+                        let Ok((size, peer)) = result else { break };
+                        let _ = echo2.send_to(&buffer2[..size], peer).await;
+                    }
+                }
+            }
+        });
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client.local_addr().unwrap();
+        let mut control = TcpStream::connect(proxy).await.unwrap();
+        control.write_all(&[5, 1, 0]).await.unwrap();
+        let mut greeting = [0u8; 2];
+        control.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [5, 0]);
+        let mut request = Vec::new();
+        encode_request(
+            &SocksRequest {
+                command: SocksCommand::UdpAssociate,
+                destination: format!("udp:{client_addr}").parse().unwrap(),
+            },
+            &mut request,
+        )
+        .unwrap();
+        control.write_all(&request).await.unwrap();
+        let mut raw_reply = [0u8; 10];
+        control.read_exact(&mut raw_reply).await.unwrap();
+        let reply = decode_reply(&raw_reply).unwrap().0;
+        assert_eq!(reply.code, Socks5ReplyCode::Success);
+        let relay: SocketAddr = format!("{}:{}", reply.address, reply.port).parse().unwrap();
+
+        let exchange = async |target: &Destination, payload: &[u8]| {
+            let mut wire = Vec::new();
+            encode_udp_packet(target, payload, &mut wire).unwrap();
+            client.send_to(&wire, relay).await.unwrap();
+            let mut buffer = [0u8; 2048];
+            let (size, from) = timeout(Duration::from_secs(3), client.recv_from(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(from, relay);
+            let (source, body) = decode_udp_packet(&buffer[..size]).unwrap();
+            assert_eq!(source, *target);
+            assert_eq!(body, payload);
+        };
+        exchange(&target1, b"vless-1").await;
+        exchange(&target2, b"vless-2").await;
+        exchange(&target1, b"vless-3").await;
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+        drop(control);
+        local.shutdown().await.unwrap();
+        remote.shutdown().await.unwrap();
+        tap_task.abort();
+        echoes.abort();
+    })
+    .await
+    .unwrap();
+}

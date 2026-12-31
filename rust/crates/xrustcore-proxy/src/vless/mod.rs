@@ -6,6 +6,7 @@ mod encoding;
 pub mod encryption;
 pub mod fallback;
 pub mod mux;
+pub mod policy;
 pub mod reverse;
 pub mod server;
 mod uuid;
@@ -30,11 +31,13 @@ pub use mux::{
     DirectUdpConnector, ProxyMuxConnector, VlessMuxClient, connect_vless_mux,
     connect_vless_mux_with_options,
 };
+pub use policy::{PolicyTimeoutStream, PolicyTimeouts};
 pub use reverse::{
     ConnectorDispatcher, Control, ControlState, FrameEndpoints, INTERNAL_DOMAIN, IntranetConfig,
     IntranetDispatcher, IntranetHandle, IntranetWorker, PublicConfig, PublicPortal,
-    PublicPortalStats, ReverseError, ReverseRequest, ReverseSessionStream, control_is_active,
-    decode_control, encode_control, random_control, serve_intranet, spawn_intranet,
+    PublicPortalStats, ReverseError, ReverseRequest, ReverseSessionStream, ReverseUdpSocket,
+    control_is_active, decode_control, encode_control, random_control, serve_intranet,
+    spawn_intranet,
 };
 pub use server::{
     VlessServerConfig, VlessUser, handle_vless, handle_vless_with_fallback,

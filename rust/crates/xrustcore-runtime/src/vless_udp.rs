@@ -199,6 +199,10 @@ impl TunnelUdp {
 #[async_trait]
 impl UdpSession for TunnelUdp {
     async fn send(&self, payload: &[u8]) -> Result<(), ProxyError> {
+        self.send_to(&self.target, payload).await
+    }
+
+    async fn send_to(&self, target: &Destination, payload: &[u8]) -> Result<(), ProxyError> {
         let limit = match &self.link {
             UdpLink::Mux { .. } | UdpLink::Xudp { .. } => xrustcore_mux::MAX_XUDP_PAYLOAD,
             UdpLink::Vless { .. } => MAX_UDP_PAYLOAD,
@@ -209,11 +213,9 @@ impl UdpSession for TunnelUdp {
             return Ok(());
         }
         match &self.link {
-            UdpLink::Mux { socket, .. } => socket.send_to(self.target.clone(), payload).await?,
+            UdpLink::Mux { socket, .. } => socket.send_to(target.clone(), payload).await?,
             UdpLink::Vless { writer, .. } => writer.lock().await.send_packet(payload).await?,
-            UdpLink::Xudp { writer, .. } => {
-                writer.lock().await.send_to(&self.target, payload).await?
-            }
+            UdpLink::Xudp { writer, .. } => writer.lock().await.send_to(target, payload).await?,
             UdpLink::Vmess { writer, .. } => writer.lock().await.send_packet(payload).await?,
         }
         self.traffic.written(payload.len());
@@ -221,6 +223,10 @@ impl UdpSession for TunnelUdp {
             flow.tx.fetch_add(payload.len() as u64, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    fn supports_target_change(&self) -> bool {
+        matches!(self.link, UdpLink::Mux { .. } | UdpLink::Xudp { .. })
     }
 
     async fn recv(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr), ProxyError> {

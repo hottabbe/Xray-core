@@ -979,3 +979,137 @@ fn vision_validates_json_and_proto_flow_seed_and_multiplex() {
         "{actual}"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires XRUSTCORE_GO_XRAY=/path/to/xray"]
+async fn timers_go_server_and_rust_server_policy_interop_smoke() {
+    timeout(Duration::from_secs(30), async {
+        // Go VLESS inbound + freedom applies Go policy timers to the relay.
+        let reserve = listener().await;
+        let go_addr = reserve.local_addr().unwrap();
+        drop(reserve);
+        let go_config = json!({
+            "log": {"loglevel": "warning"},
+            "policy": {"levels": {"0": {"connIdle": 1, "uplinkOnly": 1, "downlinkOnly": 1}}},
+            "inbounds": [{
+                "tag": "vless-in", "listen": "127.0.0.1", "port": go_addr.port(),
+                "protocol": "vless",
+                "settings": {"decryption": "none", "clients": [{"id": ID}]}
+            }],
+            "outbounds": [{"protocol": "freedom", "settings": {"firewall": [{"action": "allow"}]}}]
+        });
+        let mut go = go_xray(go_config, go_addr).await;
+        let origin = listener().await;
+        let target: Destination = origin.local_addr().unwrap().to_string().parse().unwrap();
+        let echo = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.unwrap();
+            let mut buffer = [0u8; 128];
+            loop {
+                match socket.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(size) => {
+                        if socket.write_all(&buffer[..size]).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let client_config = VlessClientConfig::new(ID.parse().unwrap());
+        let mut stream = xrustcore_proxy::vless::client::connect_vless_with_flow_optimistic(
+            TcpStream::connect(go_addr).await.unwrap(),
+            &client_config,
+            target.clone(),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        for value in *b"abc" {
+            stream.write_all(&[value]).await.unwrap();
+            stream.flush().await.unwrap();
+            let mut reply = [0u8; 1];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply[0], value);
+            if value != b'c' {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(1400)).await;
+        let mut byte = [0u8; 1];
+        assert!(matches!(
+            timeout(Duration::from_secs(3), stream.read(&mut byte))
+                .await
+                .unwrap(),
+            Ok(0) | Err(_)
+        ));
+        echo.abort();
+        go.kill().await.unwrap();
+
+        // Rust VLESS inbound policy timers against a Go SOCKS client.
+        let config = runtime(json!({
+            "inbounds": [inbound("incoming", "vless")],
+            "outbounds": [{"protocol": "freedom"}],
+            "policy": {"levels": {"0": {"connIdle": 1, "uplinkOnly": 1, "downlinkOnly": 1}}}
+        }));
+        config.start().await.unwrap();
+        let proxy = config.local_addrs()[0].addr;
+        let socks_port = {
+            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            socket.local_addr().unwrap().port()
+        };
+        let socks_addr = SocketAddr::from(([127, 0, 0, 1], socks_port));
+        let go_client = json!({
+            "log": {"loglevel": "warning"},
+            "inbounds": [{
+                "listen": "127.0.0.1", "port": socks_port,
+                "protocol": "socks", "settings": {"auth": "noauth"}
+            }],
+            "outbounds": [{
+                "protocol": "vless",
+                "settings": {"address": "127.0.0.1", "port": proxy.port(), "id": ID, "encryption": "none"}
+            }]
+        });
+        let mut go = go_xray(go_client, socks_addr).await;
+        let origin = listener().await;
+        let target: Destination = origin.local_addr().unwrap().to_string().parse().unwrap();
+        let echo = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.unwrap();
+            let mut buffer = [0u8; 128];
+            loop {
+                match socket.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(size) => {
+                        if socket.write_all(&buffer[..size]).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let (mut stream, status) = socks_dial(socks_addr, target).await;
+        assert_eq!(status, Socks5ReplyCode::Success);
+        for value in *b"123" {
+            stream.write_all(&[value]).await.unwrap();
+            stream.flush().await.unwrap();
+            let mut reply = [0u8; 1];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply[0], value);
+            if value != b'3' {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(1400)).await;
+        let mut byte = [0u8; 1];
+        assert!(matches!(
+            timeout(Duration::from_secs(3), stream.read(&mut byte))
+                .await
+                .unwrap(),
+            Ok(0) | Err(_)
+        ));
+        echo.abort();
+        go.kill().await.unwrap();
+        config.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
