@@ -4,6 +4,7 @@ use std::{
 };
 
 use http::{Version, header::AUTHORIZATION};
+use http_body_util::{BodyExt, StreamBody};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
@@ -58,6 +59,23 @@ fn json_reply(value: Value) -> Reply {
     r.headers_mut()
         .insert(DATE, "Wed, 01 Jan 2025 00:00:00 GMT".parse().unwrap());
     r
+}
+
+fn interrupted_reply(status: u16, prefix: Bytes, length: usize) -> Reply {
+    use futures_util::{StreamExt, stream};
+    use hyper::body::Frame;
+    use std::io;
+
+    let data = stream::once(async { Ok(Frame::data(prefix)) });
+    let reset = stream::once(async {
+        sleep(Duration::from_millis(100)).await;
+        Err(io::Error::from(io::ErrorKind::ConnectionReset))
+    });
+    http::Response::builder()
+        .status(status)
+        .header(CONTENT_LENGTH, length)
+        .body(StreamBody::new(data.chain(reset)).boxed_unsync())
+        .unwrap()
 }
 
 fn parts(r: &Request<Bytes>) -> (Value, Option<Bytes>) {
@@ -220,7 +238,7 @@ pub(super) fn handle(s: &mut Drive, r: Request<Bytes>) -> Reply {
                 }
                 if s.partial && bytes.len() > slots::BLOCK + 42 {
                     s.partial = false;
-                    return reply(200, bytes.slice(..slots::BLOCK + 42));
+                    return interrupted_reply(200, bytes.slice(..slots::BLOCK + 42), bytes.len());
                 }
                 return reply(200, bytes.clone());
             }
@@ -464,6 +482,28 @@ async fn drive_retry_after_uses_server_clock_and_redirect_strips_bearer() {
 }
 
 #[tokio::test]
+async fn long_quota_cooldown_does_not_hold_callers_or_send_more_requests() {
+    let (store, state) = setup(config()).await;
+    let mut limited = interrupted_reply(503, Bytes::from_static(b"incomplete"), 100);
+    limited
+        .headers_mut()
+        .insert("retry-after", "99999999999999999999999".parse().unwrap());
+    state.lock().unwrap().faults.push_back(limited);
+    timeout(Duration::from_secs(3), async {
+        assert!(matches!(
+            store.stream_ids().await,
+            Err(TransportError::HttpStatus(503))
+        ));
+        let (a, b) = tokio::join!(store.announcements(), store.media("some-id", 512));
+        assert!(matches!(a, Err(TransportError::HttpStatus(503))));
+        assert!(matches!(b, Err(TransportError::HttpStatus(503))));
+        assert_eq!(state.lock().unwrap().calls, 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn malformed_tokens_lists_ids_and_pagination() {
     let (store, state) = setup(config()).await;
     for body in [
@@ -698,6 +738,68 @@ async fn range_resume_tags_and_ambiguous_patch_readback() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn resumed_media_rejects_changed_etag_and_mismatched_range_or_size() {
+    let data = vec![b'X'; slots::BLOCK + 37];
+    let frame = Frame {
+        seq: 3,
+        body: Body::Stream(data.len()),
+        ack: Credit::default(),
+        request_watermark: false,
+    };
+    let mut wire = Vec::new();
+    for block in data.chunks(slots::BLOCK) {
+        wire.extend_from_slice(&frame.seq.to_be_bytes());
+        wire.extend_from_slice(block);
+    }
+    let wire = Bytes::from(wire);
+    let offset = slots::BLOCK + 8;
+    let range = format!("bytes {offset}-{}/{}", wire.len() - 1, wire.len());
+    for (etag, range, body, valid) in [
+        ("\"new\"", range.clone(), wire.slice(offset..), false),
+        (
+            "\"original\"",
+            "bytes 0-44/45".into(),
+            wire.slice(offset..),
+            false,
+        ),
+        (
+            "\"original\"",
+            range.clone(),
+            wire.slice(offset..wire.len() - 1),
+            false,
+        ),
+        ("\"original\"", range, wire.slice(offset..), true),
+    ] {
+        let (store, state) = setup(config()).await;
+        let mut partial = interrupted_reply(200, wire.slice(..offset + 8), wire.len());
+        partial
+            .headers_mut()
+            .insert(ETAG, "\"original\"".parse().unwrap());
+        let resumed = || {
+            let mut r = reply(206, body.clone());
+            r.headers_mut().insert(ETAG, etag.parse().unwrap());
+            r.headers_mut()
+                .insert(CONTENT_RANGE, range.parse().unwrap());
+            r
+        };
+        state
+            .lock()
+            .unwrap()
+            .faults
+            .extend([partial, resumed(), resumed()]);
+        let result = store.frame_media("id", &frame, data.len(), None).await;
+        if valid {
+            assert_eq!(result.unwrap(), data);
+            assert_eq!(state.lock().unwrap().calls, 2);
+        } else {
+            assert!(
+                matches!(result, Err(TransportError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData)
+            );
+        }
+    }
 }
 
 #[tokio::test]

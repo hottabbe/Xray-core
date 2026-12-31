@@ -1,8 +1,8 @@
-use std::{convert::Infallible, sync::Mutex};
+use std::{convert::Infallible, io, sync::Mutex};
 
 use bytes::Bytes;
 use http::{Request, Response};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
 use hyper::{body::Incoming, service::service_fn};
 use hyper_util::{
     rt::{TokioExecutor, TokioIo},
@@ -16,12 +16,16 @@ use xrustcore_proto::xray::{app::proxyman::SenderConfig, transport::internet::tl
 use super::*;
 use crate::StreamAddr;
 
-pub(in crate::xdrive) type Reply = Response<Full<Bytes>>;
+pub(in crate::xdrive) type Reply = Response<UnsyncBoxBody<Bytes, io::Error>>;
 
 pub(in crate::xdrive) fn reply(code: u16, body: impl Into<Bytes>) -> Reply {
     Response::builder()
         .status(code)
-        .body(Full::new(body.into()))
+        .body(
+            Full::new(body.into())
+                .map_err(|never| match never {})
+                .boxed_unsync(),
+        )
         .unwrap()
 }
 

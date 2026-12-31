@@ -25,6 +25,7 @@ use crate::{MemoryStreamConfig, TransportError};
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 const SPACING: Duration = Duration::from_micros(12_500);
+const MAX_INLINE_COOLDOWN: Duration = Duration::from_secs(60);
 
 struct Token {
     authorization: HeaderValue,
@@ -43,7 +44,7 @@ enum Cache {
 struct Clock {
     next: Option<Instant>,
     delete: Option<Instant>,
-    until: Option<Instant>,
+    cooldown: Option<(Instant, StatusCode)>,
     penalty: u64,
 }
 
@@ -82,8 +83,8 @@ impl Api {
         self.clock
             .lock()
             .await
-            .until
-            .is_some_and(|until| until > Instant::now())
+            .cooldown
+            .is_some_and(|(until, _)| until > Instant::now())
     }
 
     pub(super) async fn new(
@@ -138,10 +139,10 @@ impl Api {
         }
     }
 
-    async fn cooldown(&self, headers: &HeaderMap) {
+    async fn cooldown(&self, status: StatusCode, headers: &HeaderMap) {
         let mut clock = self.clock.lock().await;
         let now = Instant::now();
-        let mut until = clock.until.unwrap_or(now);
+        let mut until = clock.cooldown.map_or(now, |(until, _)| until);
         if until <= now {
             if now.duration_since(until) > Duration::from_secs(60) {
                 clock.penalty = 0;
@@ -149,15 +150,34 @@ impl Api {
             clock.penalty = (clock.penalty * 2).clamp(2000, 30_000);
             until = now + Duration::from_millis(fastrand::u64(clock.penalty / 2..clock.penalty));
         }
-        let after = service::retry_after(headers, true).min(Duration::from_secs(3600));
-        clock.until = Some(until.max(now + after));
+        let maximum = Duration::from_secs(3600);
+        let after = headers
+            .get(RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+            .map_or_else(
+                || service::retry_after(headers, true),
+                |value| Duration::from_secs(value.parse().unwrap_or(u64::MAX)),
+            )
+            .min(maximum);
+        let until = until.max(now + after);
+        if clock.cooldown.is_none_or(|(previous, _)| until > previous) {
+            clock.cooldown = Some((until, status));
+        }
     }
 
-    async fn pace(&self, method: &Method) {
+    async fn pace(&self, method: &Method) -> Result<()> {
+        let deadline = Instant::now() + MAX_INLINE_COOLDOWN;
         loop {
             let mut clock = self.clock.lock().await;
             let now = Instant::now();
-            let mut ready = clock.until.unwrap_or(now);
+            let mut ready = match clock.cooldown {
+                Some((until, status)) if until > deadline && until > now => {
+                    return Err(TransportError::HttpStatus(status.as_u16()));
+                }
+                Some((until, _)) => until,
+                None => now,
+            };
             if *method == Method::GET || *method == Method::DELETE {
                 ready = ready.max(clock.next.unwrap_or(now));
             }
@@ -171,7 +191,7 @@ impl Api {
                 if *method == Method::DELETE {
                     clock.delete = Some(now + Duration::from_millis(200));
                 }
-                return;
+                return Ok(());
             }
             drop(clock);
             sleep_until(ready).await;
@@ -191,7 +211,7 @@ impl Api {
             _ => (),
         }
         for attempt in 0..ATTEMPTS {
-            self.pace(&Method::GET).await;
+            self.pace(&Method::GET).await?;
             let request = Request::post(TOKEN_URL)
                 .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .body(self.form.clone())
@@ -230,7 +250,7 @@ impl Api {
                     if service::retryable(r.status())
                         || r.status() == StatusCode::REQUEST_TIMEOUT =>
                 {
-                    self.cooldown(r.headers()).await;
+                    self.cooldown(r.status(), r.headers()).await;
                     TransportError::HttpStatus(r.status().as_u16())
                 }
                 Ok(r) => {
@@ -279,7 +299,12 @@ impl Api {
                     StatusCode::PARTIAL_CONTENT => range_length.unwrap_or_default(),
                     _ => 0,
                 };
-                if r.body().is_empty() || r.body().len() >= expected {
+                // These statuses are sufficient on their own, even when the
+                // server cuts the error body short. In particular don't turn
+                // a 429 with Retry-After into a fast connection-reset retry.
+                let status_only = service::retryable(r.status())
+                    || matches!(r.status().as_u16(), 401 | 404 | 416);
+                if !status_only && (r.body().is_empty() || r.body().len() >= expected) {
                     return Err(e.into());
                 }
             }
@@ -362,7 +387,7 @@ impl Api {
         let mut unauthorized = false;
         for attempt in 0..attempts {
             let token = self.token().await?;
-            self.pace(req.method()).await;
+            self.pace(req.method()).await?;
             if token.expires <= Instant::now()
                 || !matches!(&*self.cache.lock().await, Cache::Valid(t) if Arc::ptr_eq(t, &token))
             {
@@ -382,7 +407,7 @@ impl Api {
                     if limited
                         || service::retryable(status) && r.headers().contains_key(RETRY_AFTER)
                     {
-                        self.cooldown(r.headers()).await;
+                        self.cooldown(status, r.headers()).await;
                     }
                     if status == StatusCode::UNAUTHORIZED {
                         let mut cache = self.cache.lock().await;

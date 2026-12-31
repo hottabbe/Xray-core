@@ -16,7 +16,10 @@ use bytes::Bytes;
 use data_encoding::BASE64;
 use http::{
     Method, Request, StatusCode,
-    header::{ACCEPT_ENCODING, CONTENT_RANGE, CONTENT_TYPE, DATE, RANGE},
+    header::{
+        ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, DATE, ETAG,
+        RANGE,
+    },
 };
 use serde::{
     Deserialize, Deserializer,
@@ -471,6 +474,7 @@ impl DriveStorage {
         let mut stale = false;
         let mut alternate = false;
         let mut previous_start = None;
+        let mut etag = None;
         for attempt in 0..service::ATTEMPTS {
             if attempt != 0 {
                 sleep(Duration::from_millis(200)).await;
@@ -478,12 +482,12 @@ impl DriveStorage {
             let start = data.len();
             let offset = start / slots::BLOCK * BLOCK_WIRE;
             let mut req = get(format!("{FILES}/{id}?alt=media&supportsAllDrives=true"))?;
+            req.headers_mut()
+                .insert(ACCEPT_ENCODING, http::HeaderValue::from_static("identity"));
             if offset != 0 {
                 let range = format!("bytes={offset}-{}", total - 1);
                 req.headers_mut()
                     .insert(RANGE, range.parse().map_err(|_| bad())?);
-                req.headers_mut()
-                    .insert(ACCEPT_ENCODING, http::HeaderValue::from_static("identity"));
             }
             let response = if std::mem::take(&mut alternate) {
                 self.api.media_rescue(req, total, total - offset).await
@@ -506,18 +510,62 @@ impl DriveStorage {
                 }
                 r => r?,
             };
-            let from = match r.status() {
-                StatusCode::OK => 0,
-                StatusCode::PARTIAL_CONTENT
-                    if r.headers()
-                        .get(CONTENT_RANGE)
-                        .is_some_and(|v| *v == format!("bytes {offset}-{}/{total}", total - 1))
-                        && offset != 0 =>
-                {
-                    offset
+            let headers = r.headers();
+            let only = |key| {
+                let mut values = headers.get_all(key).iter();
+                let value = values.next();
+                if values.next().is_some() {
+                    return Err(bad());
                 }
+                Ok(value)
+            };
+            if only(CONTENT_ENCODING)?
+                .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
+            {
+                return Err(bad());
+            }
+            let range = only(CONTENT_RANGE)?;
+            let from = match r.status() {
+                StatusCode::OK if range.is_none() => Some(0),
+                StatusCode::PARTIAL_CONTENT if offset != 0 => range
+                    .filter(|v| **v == format!("bytes {offset}-{}/{total}", total - 1))
+                    .map(|_| offset),
                 _ => return Err(bad()),
             };
+            let length = only(CONTENT_LENGTH)?
+                .map(|value| {
+                    let value = value.to_str().map_err(|_| bad())?;
+                    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(bad());
+                    }
+                    value.parse::<usize>().map_err(|_| bad())
+                })
+                .transpose()?;
+            let Some(from) = from.filter(|&from| length.is_none_or(|n| n == total - from)) else {
+                // A shorter generation can be temporarily visible under the same ID.
+                if !stale {
+                    stale = true;
+                    continue;
+                }
+                return Err(bad());
+            };
+            let response_tag = only(ETAG)?;
+            if let Some(value) = response_tag {
+                let tag = value.as_bytes();
+                let opaque = tag.strip_prefix(b"W/").unwrap_or(tag);
+                if opaque
+                    .strip_prefix(b"\"")
+                    .and_then(|value| value.strip_suffix(b"\""))
+                    .is_none_or(|value| {
+                        !value
+                            .iter()
+                            .all(|&b| b == 0x21 || (0x23..=0x7e).contains(&b) || b >= 0x80)
+                    })
+                    || etag.as_ref().is_some_and(|saved| saved != value)
+                {
+                    return Err(bad());
+                }
+            }
             if r.body().len() > total - from {
                 return Err(bad());
             }
@@ -544,6 +592,9 @@ impl DriveStorage {
             }
             if data.len() == size {
                 return Ok(data.into());
+            }
+            if data.len() > start && etag.is_none() {
+                etag = response_tag.cloned();
             }
             if older {
                 if stale {
