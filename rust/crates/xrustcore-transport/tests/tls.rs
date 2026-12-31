@@ -250,6 +250,54 @@ async fn security_layer_wraps_tcp_with_pem_files_and_ip_without_sni() {
 }
 
 #[tokio::test]
+async fn master_key_log_writes_nss_secrets_and_unopenable_path_does_not_fail() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    let (identity, root) = self_signed(NAME);
+    let dir = tempfile::tempdir().unwrap();
+    let server_log = dir.path().join("server.keys");
+    let client_log = dir.path().join("client.keys");
+    let mut server_config = server(identity);
+    server_config.master_key_log = server_log.to_string_lossy().into_owned();
+    let mut client_config = client(vec![root]);
+    client_config.master_key_log = client_log.to_string_lossy().into_owned();
+    let mut listener = listen(&server_config).await;
+    let (c, s) = handshake(&mut *listener, &client_config).await;
+    exchange(c, s).await;
+    for path in [&server_log, &client_log] {
+        let text = fs::read_to_string(path).unwrap();
+        assert!(!text.is_empty(), "{path:?} was not written");
+        for line in text.lines() {
+            let fields: Vec<_> = line.split(' ').collect();
+            assert_eq!(fields.len(), 3, "unexpected key log line {line:?}");
+            assert!(fields[0].contains("SECRET"), "unexpected label {line:?}");
+            assert_eq!(fields[1].len(), 64);
+            assert!(!fields[2].is_empty() && fields[2].len() % 2 == 0);
+        }
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    drop(listener);
+
+    // Go logs an open failure and continues without a key log writer.
+    let (identity, root) = self_signed(NAME);
+    let mut failed_log = server(identity);
+    failed_log.master_key_log = dir
+        .path()
+        .join("missing-dir")
+        .join("keys.log")
+        .to_string_lossy()
+        .into_owned();
+    let mut listener = listen(&failed_log).await;
+    let (c, s) = handshake(&mut *listener, &client(vec![root])).await;
+    exchange(c, s).await;
+}
+
+#[tokio::test]
 async fn inline_der_and_go_mislabeled_pkcs8() {
     let pair = generate_simple_self_signed(vec![NAME.into()]).unwrap();
     let der = pair.cert.der().to_vec();

@@ -13,6 +13,7 @@ use xrustcore_proto::xray::transport::internet::tls::Config;
 use super::{
     PeerVerification,
     certificates::{self, ServerKeys, invalid},
+    keylog,
     verify::{PeerVerifier, WarpSpkiVerifier},
 };
 use crate::{SecurityType, TransportError};
@@ -42,9 +43,6 @@ pub(super) fn validate(
         return Err(TransportError::UnsupportedSetting(
             "TLS cipherSuites/curvePreferences",
         ));
-    }
-    if !matches!(config.master_key_log.as_str(), "" | "none") {
-        return Err(TransportError::UnsupportedSetting("TLS masterKeyLog"));
     }
     match (config.min_version.as_str(), config.max_version.as_str()) {
         ("" | "1.2", "" | "1.3") => Ok(BOTH),
@@ -210,6 +208,7 @@ fn build_client(
             "pinnedPeerCertSha256 requires 32-byte hashes",
         ));
     }
+    let key_log = keylog::open(&config.master_key_log);
     let mut certs = certificates::load(config.certificate, false)?;
     if !config.disable_system_root {
         add_default_roots(&mut certs.roots, config.use_system_ca)?;
@@ -267,6 +266,9 @@ fn build_client(
         None => builder.with_no_client_auth(),
     };
     client.alpn_protocols = protocols;
+    if let Some(log) = key_log {
+        client.key_log = log;
+    }
     client.resumption = if config.enable_session_resumption {
         Resumption::in_memory_sessions(128)
     } else {
@@ -313,6 +315,7 @@ fn server_with_provider(
             "TLS server peer pins or names",
         ));
     }
+    let key_log = keylog::open(&config.master_key_log);
     let certs = certificates::load(config.certificate, true)?;
     let keys = ServerKeys::new(certs.identities, config.reject_unknown_sni, &provider)?;
     let builder = ServerConfig::builder_with_provider(provider.clone())
@@ -329,6 +332,9 @@ fn server_with_provider(
     let keys = Arc::new(keys);
     let mut server = builder.with_cert_resolver(keys.clone());
     server.alpn_protocols = protocols;
+    if let Some(log) = key_log {
+        server.key_log = log;
+    }
     if config.enable_session_resumption {
         server.ticketer = ring::Ticketer::new()
             .map_err(|_| TransportError::InvalidConfig("cannot initialize TLS ticket keys"))?;

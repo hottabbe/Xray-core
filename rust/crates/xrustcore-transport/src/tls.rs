@@ -8,6 +8,7 @@
 mod certificates;
 mod config;
 mod ech;
+mod keylog;
 pub(crate) mod reality;
 mod verify;
 mod vision;
