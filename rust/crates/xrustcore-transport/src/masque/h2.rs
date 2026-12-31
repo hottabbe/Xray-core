@@ -1,13 +1,17 @@
 //! Minimal HTTP/2 CONNECT-IP transport built on the `h2` crate.
 
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+mod lifecycle;
+#[cfg(test)]
+mod tests;
+
+use std::{future::poll_fn, io, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
 
 use bytes::{Buf, Bytes};
 use h2::{RecvStream, SendStream, client::SendRequest, ext::Protocol, server::SendResponse};
 use http::{Method, Request, Response, StatusCode, Uri};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::mpsc,
+    sync::{mpsc, oneshot},
     task::JoinHandle,
     time::timeout,
 };
@@ -30,6 +34,7 @@ use crate::{
     },
     stream::StreamAddr,
 };
+use lifecycle::Activity;
 
 pub(crate) struct H2Read {
     stream: RecvStream,
@@ -108,9 +113,8 @@ impl TunnelWrite for H2Write {
 }
 
 pub(crate) struct H2Client {
-    sender: Option<SendRequest<Bytes>>,
+    ready: Option<oneshot::Receiver<(SendRequest<Bytes>, bool)>>,
     driver: Option<JoinHandle<()>>,
-    ping: Option<JoinHandle<()>>,
     local: Option<SocketAddr>,
     remote: Option<SocketAddr>,
 }
@@ -128,43 +132,42 @@ impl H2Client {
     {
         let mut builder = h2::client::Builder::new();
         builder
+            .header_table_size(64 << 10)
+            .enable_push(false)
             .initial_window_size(H2_STREAM_WINDOW)
             .initial_connection_window_size(H2_CONNECTION_WINDOW)
             .max_header_list_size(H2_MAX_HEADER_LIST_SIZE)
-            .max_frame_size(16 * 1024)
             .max_concurrent_reset_streams(64);
+        let (activity, stream) = Activity::observe(stream, false);
         let (sender, mut connection): (SendRequest<Bytes>, _) = builder
             .handshake(stream)
             .await
             .map_err(TransportError::Http2)?;
-        let ping_pong = connection.ping_pong();
-        let cancel_driver = cancel.clone();
+        let (notify, ready) = oneshot::channel();
+        let period = settings.h2_keep_alive;
         let driver = tokio::spawn(async move {
+            let mut initial = Some((sender, notify));
+            let drive = poll_fn(|cx| {
+                let result = Pin::new(&mut connection).poll(cx);
+                if result.is_pending()
+                    && activity.settings_applied()
+                    && let Some((sender, notify)) = initial.take()
+                {
+                    let enabled = sender.is_extended_connect_protocol_enabled();
+                    let _ = notify.send((sender, enabled));
+                }
+                result
+            });
             tokio::select! {
                 biased;
-                () = cancel_driver.cancelled() => (),
-                _ = &mut connection => (),
+                () = cancel.cancelled() => (),
+                () = activity.client(period) => (),
+                _ = drive => (),
             }
-        });
-        let keep_alive = settings.h2_keep_alive;
-        let ping = keep_alive.and_then(|period| {
-            let mut ping = ping_pong?;
-            if period.is_zero() {
-                return None;
-            }
-            Some(tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(period).await;
-                    if ping.ping(h2::Ping::opaque()).await.is_err() {
-                        break;
-                    }
-                }
-            }))
         });
         Ok(Self {
-            sender: Some(sender),
+            ready: Some(ready),
             driver: Some(driver),
-            ping,
             local,
             remote,
         })
@@ -200,20 +203,19 @@ impl H2Client {
         }
         *request.headers_mut() = built.headers.clone();
 
-        let mut sender = self
-            .sender
+        let ready = self
+            .ready
             .take()
             .ok_or(TransportError::InvalidConfig("HTTP/2 client already used"))?;
-        if !warp {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-            while !sender.is_extended_connect_protocol_enabled() {
-                if tokio::time::Instant::now() >= deadline {
-                    return Err(TransportError::InvalidConfig(
-                        "HTTP/2 server did not enable extended CONNECT",
-                    ));
-                }
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
+        let (mut sender, enabled) = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(TransportError::Cancelled),
+            result = ready => result.map_err(|_| io::Error::from(io::ErrorKind::UnexpectedEof))?,
+        };
+        if !warp && !enabled {
+            return Err(TransportError::InvalidConfig(
+                "HTTP/2 server did not enable extended CONNECT",
+            ));
         }
         let (response_future, send_stream) = sender
             .send_request(request, false)
@@ -251,7 +253,6 @@ impl H2Client {
         conn.set_shutdown(TransportShutdown::H2 {
             cancel,
             driver: self.driver.take(),
-            ping: self.ping.take(),
         });
         Ok(conn)
     }
@@ -261,9 +262,6 @@ impl Drop for H2Client {
     fn drop(&mut self) {
         if let Some(driver) = self.driver.take() {
             driver.abort();
-        }
-        if let Some(ping) = self.ping.take() {
-            ping.abort();
         }
     }
 }
@@ -291,18 +289,27 @@ pub(super) async fn serve_connection(
         .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS)
         .initial_window_size(H2_STREAM_WINDOW)
         .initial_connection_window_size(H2_CONNECTION_WINDOW)
-        .max_header_list_size(H2_MAX_HEADER_LIST_SIZE)
-        .max_frame_size(16 * 1024);
+        .max_header_list_size(H2_MAX_HEADER_LIST_SIZE);
     builder.enable_connect_protocol();
+    let (activity, stream) = Activity::observe(stream, true);
     let handshake = builder.handshake::<_, Bytes>(stream);
-    let mut connection = match timeout(budget, handshake).await {
-        Ok(Ok(connection)) => connection,
-        Ok(Err(_)) | Err(_) => return,
+    let mut connection = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return,
+        result = timeout(budget, handshake) => match result {
+            Ok(Ok(connection)) => connection,
+            _ => return,
+        }
     };
+    let cancel = cancel.child_token();
+    let _guard = cancel.clone().drop_guard();
+    let monitor = activity.server();
+    tokio::pin!(monitor);
     loop {
         tokio::select! {
             biased;
             () = cancel.cancelled() => break,
+            () = &mut monitor => break,
             next = connection.accept() => {
                 let Some(result) = next else { break };
                 let Ok((request, respond)) = result else { break };

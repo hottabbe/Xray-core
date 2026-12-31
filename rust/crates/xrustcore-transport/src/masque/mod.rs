@@ -153,7 +153,6 @@ pub(super) enum TransportShutdown {
     H2 {
         cancel: CancellationToken,
         driver: Option<JoinHandle<()>>,
-        ping: Option<JoinHandle<()>>,
     },
     H3 {
         cancel: CancellationToken,
@@ -164,17 +163,10 @@ pub(super) enum TransportShutdown {
 impl TransportShutdown {
     fn close(self) {
         match self {
-            Self::H2 {
-                cancel,
-                driver,
-                ping,
-            } => {
+            Self::H2 { cancel, driver } => {
                 cancel.cancel();
                 if let Some(driver) = driver {
                     driver.abort();
-                }
-                if let Some(ping) = ping {
-                    ping.abort();
                 }
             }
             Self::H3 { cancel, conn } => {
