@@ -347,41 +347,66 @@ fn runtime_build_defers_socket_validation_and_ignores_dial_only_fields_on_listen
     }));
 }
 
-struct IptablesRule {
-    args: Vec<String>,
+#[cfg(target_os = "linux")]
+fn run(command: &str) {
+    let mut args = command.split_whitespace();
+    let status = std::process::Command::new(args.next().unwrap())
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "{command}: {status}");
 }
 
-impl IptablesRule {
-    fn add(args: &[&str]) -> Result<Self, String> {
-        let status = std::process::Command::new("iptables")
-            .args(["-t", "nat", "-A"])
-            .args(args)
-            .status()
-            .map_err(|error| error.to_string())?;
-        if !status.success() {
-            return Err(format!("iptables -A {} failed", args.join(" ")));
-        }
-        Ok(Self {
-            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
-        })
+// Re-exec just this test. All rules, addresses and routes disappear with the
+// child namespace even on panic. Never fall back to the caller's network.
+#[cfg(target_os = "linux")]
+fn in_private_network() -> bool {
+    const PARENT: &str = "XRUST_TPROXY_PARENT_NETNS";
+    let netns = std::fs::read_link("/proc/self/ns/net").unwrap();
+    if let Some(parent) = std::env::var_os(PARENT) {
+        assert_ne!(netns.as_os_str(), parent);
+        assert_eq!(
+            std::fs::read_to_string("/proc/net/dev")
+                .unwrap()
+                .lines()
+                .skip(2)
+                .count(),
+            1
+        );
+        run("ip link set lo up");
+        return true;
     }
-}
-
-impl Drop for IptablesRule {
-    fn drop(&mut self) {
-        let _ = std::process::Command::new("iptables")
-            .args(["-t", "nat", "-D"])
-            .args(&self.args)
-            .status();
-    }
+    let status = std::process::Command::new("unshare")
+        .args(["--net", "--"])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--nocapture",
+            "--exact",
+            std::thread::current().name().unwrap(),
+        ])
+        .env(PARENT, netns)
+        .status()
+        .unwrap();
+    assert!(status.success(), "isolated test failed: {status}");
+    false
 }
 
 /// Full TCP REDIRECT roundtrip. Requires root/CAP_NET_ADMIN and iptables NAT.
 /// Run with:
 ///   cargo test -p xrustcore-runtime --test tproxy -- --ignored
+#[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires CAP_NET_ADMIN and iptables nat"]
+#[ignore = "requires unshare -n, CAP_NET_ADMIN and iptables nat"]
 async fn tproxy_tcp_redirect_follows_original_destination_with_mark_bypass() {
+    use xrustcore_proto::{TypedMessage, xray::transport::internet::splithttp};
+    use xrustcore_transport::{
+        BoxStream, DialContext, MemoryStreamConfig, TransportRegistry, TransportSettings,
+    };
+
+    if !in_private_network() {
+        return;
+    }
     timeout(LIMIT, async {
         let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let echo_addr = echo.local_addr().unwrap();
@@ -390,30 +415,10 @@ async fn tproxy_tcp_redirect_follows_original_destination_with_mark_bypass() {
         drop(reserved);
         let target_port = echo_addr.port().to_string();
         let listen_port = listen_addr.port().to_string();
-        let _rule = match IptablesRule::add(&[
-            "OUTPUT",
-            "-p",
-            "tcp",
-            "-d",
-            "127.0.0.1",
-            "--dport",
-            &target_port,
-            "-m",
-            "mark",
-            "!",
-            "--mark",
-            "0x2a",
-            "-j",
-            "REDIRECT",
-            "--to-ports",
-            &listen_port,
-        ]) {
-            Ok(rule) => rule,
-            Err(error) => {
-                eprintln!("skipping TCP redirect test: {error}");
-                return;
-            }
-        };
+        run(&format!(
+            "iptables -t nat -A OUTPUT -p tcp -d 127.0.0.1 --dport {target_port} \
+            -m mark ! --mark 0x2a -j REDIRECT --to-ports {listen_port}"
+        ));
         let config = json!({
             "log": {"loglevel": "none"},
             "inbounds": [{
@@ -429,18 +434,49 @@ async fn tproxy_tcp_redirect_follows_original_destination_with_mark_bypass() {
                 "streamSettings": {"sockopt": {"mark": 42}}
             ,"settings":{"firewall":[{"action":"allow"}]}}]
         });
-        let runtime = runtime(config);
-        runtime.start().await.unwrap();
-        let mut client = TcpStream::connect(echo_addr).await.unwrap();
-        let peer = echo_once(&echo, b"redirected");
-        let roundtrip = async {
-            client.write_all(b"redirected").await.unwrap();
-            let mut reply = [0; 10];
-            client.read_exact(&mut reply).await.unwrap();
-            assert_eq!(&reply, b"redirected");
-        };
-        tokio::join!(peer, roundtrip);
-        runtime.shutdown().await.unwrap();
+        for xhttp in [false, true] {
+            let mut inbound = config.clone();
+            if xhttp {
+                inbound["inbounds"][0]["streamSettings"] = json!({
+                    "network":"xhttp","xhttpSettings":{"path":"/door","mode":"stream-one"}
+                });
+            }
+            let runtime = runtime(inbound);
+            runtime.start().await.unwrap();
+            let registry = TransportRegistry::new();
+            let mut client: BoxStream = if xhttp {
+                let memory = MemoryStreamConfig {
+                    protocol_name: "xhttp".into(),
+                    transport_settings: Some(TransportSettings::Typed(TypedMessage::pack(
+                        &splithttp::Config {
+                            path: "/door".into(),
+                            mode: "stream-one".into(),
+                            ..Default::default()
+                        },
+                    ))),
+                    ..Default::default()
+                };
+                registry
+                    .dial(DialContext::new(
+                        echo_addr.to_string().parse().unwrap(),
+                        memory.into(),
+                        Default::default(),
+                    ))
+                    .await
+                    .unwrap()
+            } else {
+                Box::new(TcpStream::connect(echo_addr).await.unwrap())
+            };
+            let peer = echo_once(&echo, b"redirected");
+            let roundtrip = async {
+                client.write_all(b"redirected").await.unwrap();
+                let mut reply = [0; 10];
+                client.read_exact(&mut reply).await.unwrap();
+                assert_eq!(&reply, b"redirected");
+            };
+            tokio::join!(peer, roundtrip);
+            runtime.shutdown().await.unwrap();
+        }
     })
     .await
     .unwrap();
@@ -502,9 +538,7 @@ async fn runtime_applies_valid_and_rejects_invalid_socket_options() {
     .unwrap();
 }
 
-/// Smoke check that the UDP original-destination cmsg helper works with a
-/// normal listener; full UDP TPROXY requires iptables/policy routing and is
-/// covered by the manual steps in AGENTS/reports/m2-tproxy.md.
+/// Ordinary dokodemo replies still use the listener in non-redirect mode.
 #[tokio::test]
 async fn dokodemo_udp_socket_options_and_original_dst_capture() {
     timeout(LIMIT, async {
@@ -548,4 +582,84 @@ async fn dokodemo_udp_socket_options_and_original_dst_capture() {
     })
     .await
     .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires unshare -n, iproute2, CAP_NET_ADMIN and iptables TPROXY"]
+async fn udp_tproxy_preserves_each_target_and_masks_transparent_replies() {
+    if !in_private_network() {
+        return;
+    }
+    run("ip addr add 192.0.2.1/32 dev lo");
+    assert!(xrustcore_net::is_local_ip("192.0.2.1".parse().unwrap()));
+    assert!(!xrustcore_net::is_local_ip("127.0.0.2".parse().unwrap()));
+    // Give locally generated packets an initial route, then recirculate via
+    // lo for PREROUTING. Neither target is assigned to an interface.
+    run("ip route add 198.51.100.0/24 dev lo src 192.0.2.1");
+    run("ip rule add fwmark 1 lookup 100");
+    run("ip route add local 0.0.0.0/0 dev lo table 100");
+    run("iptables -t mangle -A OUTPUT -p udp -d 198.51.100.0/24 -j MARK --set-mark 1");
+    run(
+        "iptables -t mangle -A PREROUTING -p udp -d 198.51.100.0/24 \
+        -j TPROXY --on-ip 127.0.0.1 --on-port 18080 --tproxy-mark 1/1",
+    );
+
+    timeout(LIMIT, async {
+        for masked in [false, true] {
+            // Freedom redirects to the real echo socket to keep the target
+            // ports free for FakeUDP. Only the original addresses may pass.
+            let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut config = json!({
+                "log":{"loglevel":"none"},
+                "inbounds":[{
+                    "listen":"127.0.0.1", "port":18080, "protocol":"dokodemo-door",
+                    "settings":{"network":"udp", "followRedirect":true,
+                        "address":"127.0.0.1","port":1,"portMap":{"18080":"127.0.0.1:2"}},
+                    "streamSettings":{"sockopt":{"tproxy":"tproxy","mark":42}}
+                }],
+                "routing":{"rules":[{"type":"field","ip":["198.51.100.0/24"],"outboundTag":"echo"}]},
+                "outbounds":[{"protocol":"blackhole","tag":"drop"},
+                    {"protocol":"freedom","tag":"echo","settings":{
+                        "redirect":echo.local_addr().unwrap().to_string(),
+                        "firewall":[{"action":"allow"}]
+                    }}]
+            });
+            if masked {
+                config["inbounds"][0]["streamSettings"]["finalmask"] = json!({"udp":[
+                    {"type":"header-custom","settings":{
+                        "client":[{"type":"str","packet":"query"}],
+                        "server":[{"type":"str","packet":"reply"}]}},
+                    {"type":"header-custom","settings":{"mode":"standalone",
+                        "client":[{"type":"str","packet":"hello"}],
+                        "server":[{"type":"str","packet":"ack"}]}}
+                ]});
+            }
+            let runtime = runtime(config);
+            runtime.start().await.unwrap();
+            let client = UdpSocket::bind("192.0.2.1:0").await.unwrap();
+            let mut buf = [0; 64];
+            let first = SocketAddr::from(([198,51,100,1], 32001));
+            let second = SocketAddr::from(([198,51,100,2], 32002));
+            if masked {
+                client.send_to(b"wrong mask", second).await.unwrap();
+                client.send_to(b"hello", first).await.unwrap();
+                let (n, src) = client.recv_from(&mut buf).await.unwrap();
+                assert_eq!(src, first);
+                assert_eq!(&buf[..n], b"ack");
+            }
+            for target in [first, second, first] {
+                let query: &[u8] = if masked { b"queryping" } else { b"ping" };
+                client.send_to(query, target).await.unwrap();
+                let (n, src) = echo.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"ping");
+                echo.send_to(b"pong", src).await.unwrap();
+                let (n, src) = client.recv_from(&mut buf).await.unwrap();
+                assert_eq!(src, target);
+                let expected: &[u8] = if masked { b"replypong" } else { b"pong" };
+                assert_eq!(&buf[..n], expected);
+            }
+            runtime.shutdown().await.unwrap();
+        }
+    }).await.unwrap();
 }

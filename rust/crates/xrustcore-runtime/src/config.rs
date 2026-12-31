@@ -927,14 +927,6 @@ fn parse_dokodemo(
     let follow_redirect = config.follow_redirect;
     let address = config.rewrite_address.map(parse_address).transpose()?;
     let port = Port::try_from(config.rewrite_port)?;
-    if !follow_redirect {
-        if address.is_none() {
-            return Err("missing dokodemo destination address".into());
-        }
-        if port.get() == 0 {
-            return Err("dokodemo destination port must be nonzero".into());
-        }
-    }
     let mut port_map = HashMap::new();
     for (listen_port, target) in config.port_map {
         let (host, port_text) =

@@ -13,7 +13,7 @@ use tokio::{
 };
 use xrustcore_apps::log::Level;
 use xrustcore_core::{CancellationToken, Component, ComponentResult, async_trait};
-use xrustcore_net::{Address, Destination, Network, Port};
+use xrustcore_net::{Destination, Network, Port};
 use xrustcore_proto::xray::core::InboundHandlerConfig;
 use xrustcore_proxy::{
     Connector, DirectConnector, ProxyError,
@@ -200,7 +200,7 @@ enum BoundListener {
         #[cfg(unix)]
         _path: Option<crate::management::SocketPath>,
     },
-    Datagram(PacketIo),
+    Datagram(PacketIo, Destination),
     Masque(MasqueProxyServer),
     Tun(crate::tun::TunBinding),
 }
@@ -210,7 +210,7 @@ impl BoundListener {
         match self {
             Self::Stream { listener, .. } => listener.close().await,
             Self::Masque(listener) => listener.close().await,
-            Self::Datagram(_) => {}
+            Self::Datagram(..) => {}
             Self::Tun(binding) => binding.close().await,
         }
     }
@@ -249,8 +249,9 @@ impl ActiveInbound {
                             BoundListener::Stream { listener, .. } => {
                                 accept_loop(listener, inbound, dispatcher, logger, cancel).await
                             }
-                            BoundListener::Datagram(socket) => {
-                                serve_udp(socket, inbound, dispatcher, logger, cancel).await
+                            BoundListener::Datagram(socket, gateway) => {
+                                serve_udp(socket, gateway, inbound, dispatcher, logger, cancel)
+                                    .await
                             }
                             BoundListener::Masque(listener) => {
                                 serve_masque(listener, inbound, dispatcher, logger, cancel).await
@@ -617,7 +618,7 @@ impl InboundConfig {
                     addr: socket.local_addr()?,
                     network: Network::Udp,
                 });
-                listeners.push(BoundListener::Datagram(socket));
+                listeners.push(BoundListener::Datagram(socket, endpoint));
             }
         }
         Ok(())
@@ -774,6 +775,7 @@ impl Component for Listeners {
 
 async fn serve_udp(
     socket: PacketIo,
+    gateway: Destination,
     inbound: Arc<InboundConfig>,
     dispatcher: Arc<Dispatcher>,
     logger: Arc<crate::log::RuntimeLogger>,
@@ -786,7 +788,7 @@ async fn serve_udp(
             .await;
     }
     if matches!(protocol.as_ref(), Protocol::Dokodemo(_)) {
-        return dokodemo::serve_udp(socket, inbound, dispatcher, logger, cancel).await;
+        return dokodemo::serve_udp(socket, gateway, inbound, dispatcher, logger, cancel).await;
     }
     let local = socket.local_addr()?;
     // RoutedConnector substitutes the actual source for each UDP flow.
@@ -844,6 +846,13 @@ async fn accept_loop(
     logger: Arc<crate::log::RuntimeLogger>,
     cancel: CancellationToken,
 ) -> ComponentResult {
+    // Compare with this listener, not every port in the inbound range, nor
+    // the accepted stream's (possibly redirected or PROXY) local endpoint.
+    let gateway = match listener.local_addr() {
+        StreamAddr::Ip(addr) => Some(*addr),
+        #[cfg(unix)]
+        StreamAddr::Unix(_) => None,
+    };
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
@@ -857,7 +866,7 @@ async fn accept_loop(
             result = listener.accept(), if connections.len() < MAX_CONNECTIONS_PER_LISTENER => {
                 match result {
                     Ok(stream) => {
-                        connections.spawn(serve(stream, inbound.clone(), dispatcher.clone(), logger.clone(), cancel.clone()));
+                        connections.spawn(serve(stream, gateway, inbound.clone(), dispatcher.clone(), logger.clone(), cancel.clone()));
                     }
                     Err(TransportError::Cancelled) => break,
                     Err(error @ (TransportError::TlsHandshake(_)
@@ -898,6 +907,7 @@ async fn accept_loop(
 
 async fn serve(
     stream: BoxStream,
+    gateway: Option<SocketAddr>,
     inbound: Arc<InboundConfig>,
     dispatcher: Arc<Dispatcher>,
     logger: Arc<crate::log::RuntimeLogger>,
@@ -921,8 +931,8 @@ async fn serve(
         _ => None,
     };
     let original_destination = stream.original_destination();
-    if let Some(target) = &original_destination
-        && is_loopback_destination(&inbound, target)
+    if let (Some(gateway), Some(target)) = (gateway, &original_destination)
+        && is_loopback_destination(gateway, target)
     {
         let _ = logger.log(
             Level::Error,
@@ -1115,40 +1125,33 @@ fn fallback_metadata(
         .with_addresses(Some(peer), local)
 }
 
-fn is_loopback_destination(inbound: &InboundConfig, target: &Destination) -> bool {
-    if target.network != Network::Tcp {
+fn is_loopback_destination(gateway: SocketAddr, target: &Destination) -> bool {
+    if target.network != Network::Tcp || gateway.port() != target.port.get() {
         return false;
     }
-    let target_is_loopback = match &target.address {
-        Address::Ipv4(ip) => ip.is_loopback(),
-        Address::Ipv6(ip) => {
-            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|ip| ip.is_loopback())
-        }
-        Address::Domain(_) | Address::Unix(_) => false,
+    let Some(target) = target.socket_addr() else {
+        return false;
     };
-    inbound.endpoints.iter().any(|endpoint| {
-        if endpoint.network != Network::Tcp || endpoint.port != target.port {
-            return false;
-        }
-        match (&endpoint.address, &target.address) {
-            (Address::Ipv4(bind), Address::Ipv4(ip)) => {
-                (bind.is_unspecified() && ip.is_loopback()) || bind == ip
-            }
-            (Address::Ipv6(bind), Address::Ipv6(ip)) => {
-                (bind.is_unspecified()
-                    && (ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|ip| ip.is_loopback())))
-                    || bind == ip
-            }
-            (Address::Ipv6(bind), Address::Ipv4(ip)) => {
-                (bind.is_unspecified() || bind.to_ipv4_mapped().is_some_and(|bind| bind == *ip))
-                    && (ip.is_loopback() || bind.to_ipv4_mapped().is_some_and(|bind| bind == *ip))
-            }
-            (Address::Domain(name), _) if name.eq_ignore_ascii_case("localhost") => {
-                target_is_loopback
-            }
-            _ => false,
-        }
-    })
+    let bind = gateway.ip().to_canonical();
+    if bind.is_unspecified() {
+        xrustcore_net::is_local_ip(target.ip())
+    } else {
+        bind == target.ip()
+    }
+}
+
+#[test]
+fn loopback_checks_only_the_accepting_tcp_listener() {
+    let matches = |bind: &str, target: &str| {
+        is_loopback_destination(bind.parse().unwrap(), &target.parse().unwrap())
+    };
+    assert!(matches("127.0.0.1:80", "[::ffff:127.0.0.1]:80"));
+    assert!(!matches("127.0.0.1:80", "127.0.0.2:80"));
+    assert!(!matches("127.0.0.1:80", "[::1]:80"));
+    assert!(matches("[::]:80", "127.0.0.1:80"));
+    assert!(matches("0.0.0.0:80", "127.0.0.1:80"));
+    assert!(!matches("0.0.0.0:80", "127.0.0.1:81"));
+    assert!(!matches("0.0.0.0:80", "udp:127.0.0.1:80"));
 }
 
 pub(crate) fn endpoint(network: Network, addr: SocketAddr) -> Destination {

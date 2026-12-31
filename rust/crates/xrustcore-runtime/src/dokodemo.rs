@@ -43,9 +43,19 @@ impl Dokodemo {
     fn non_redirect_destination(
         &self,
         network: Network,
-        local_port: Option<Port>,
+        local: Option<&Destination>,
     ) -> Option<Destination> {
-        let mut address = self.address.clone()?;
+        // Go defaults each missing component separately, before applying
+        // portMap (which may itself specify just a host or just a port).
+        let mut address =
+            self.address
+                .clone()
+                .unwrap_or_else(|| match local.map(|dest| &dest.address) {
+                    Some(Address::Ipv4(_)) => Address::Ipv4(std::net::Ipv4Addr::LOCALHOST),
+                    Some(Address::Ipv6(_)) => Address::Ipv6(std::net::Ipv6Addr::LOCALHOST),
+                    _ => Address::Domain("localhost".into()),
+                });
+        let local_port = local.map(|dest| dest.port);
         let mut port = self.port;
         if port.get() == 0 {
             port = local_port?;
@@ -68,15 +78,6 @@ impl Dokodemo {
         })
     }
 
-    fn local_port(connector: &RoutedConnector) -> Option<Port> {
-        connector
-            .inbound
-            .local
-            .as_ref()
-            .or(connector.inbound.gateway.as_ref())
-            .map(|destination| destination.port)
-    }
-
     fn tcp_target(&self, connector: &RoutedConnector) -> Option<Destination> {
         if self.follow_redirect {
             if let Some(original) = &connector.original_destination {
@@ -96,13 +97,17 @@ impl Dokodemo {
             }
             return self.fallback_destination(Network::Tcp);
         }
-        self.non_redirect_destination(Network::Tcp, Self::local_port(connector))
+        let inbound = &connector.inbound;
+        self.non_redirect_destination(
+            Network::Tcp,
+            inbound.local.as_ref().or(inbound.gateway.as_ref()),
+        )
     }
 
     fn udp_target(
         &self,
         original: Option<Destination>,
-        local_port: Port,
+        gateway: &Destination,
     ) -> Option<(Destination, bool)> {
         if self.follow_redirect {
             if let Some(original) = original.filter(|target| target.port.get() != 0) {
@@ -119,7 +124,7 @@ impl Dokodemo {
                 .fallback_destination(Network::Udp)
                 .map(|target| (target, false));
         }
-        self.non_redirect_destination(Network::Udp, Some(local_port))
+        self.non_redirect_destination(Network::Udp, Some(gateway))
             .map(|target| (target, false))
     }
 
@@ -147,16 +152,9 @@ impl Dokodemo {
     }
 }
 
-fn target_socket_addr(destination: &Destination) -> Option<SocketAddr> {
-    match &destination.address {
-        Address::Ipv4(ip) => Some(SocketAddr::new((*ip).into(), destination.port.get())),
-        Address::Ipv6(ip) => Some(SocketAddr::new((*ip).into(), destination.port.get())),
-        _ => None,
-    }
-}
-
 pub(crate) async fn serve_udp(
     socket: PacketIo,
+    mut gateway: Destination,
     inbound: Arc<InboundConfig>,
     dispatcher: Arc<Dispatcher>,
     logger: Arc<RuntimeLogger>,
@@ -167,13 +165,16 @@ pub(crate) async fn serve_udp(
         return Err("UDP listener requires dokodemo".into());
     };
     let local = socket.local_addr()?;
-    let local_port = Port::new(local.port());
-    let receive_original = config.follow_redirect
-        || inbound
-            .stream
-            .sockopt
-            .as_ref()
-            .is_some_and(|socket| socket.receive_original_dest_address);
+    // Tunnel masks can report a synthetic local address. Prefer the
+    // configured family and port, except for an ephemeral bind.
+    if gateway.port.get() == 0 {
+        gateway.port = Port::new(local.port());
+    }
+    let receive_original = inbound
+        .stream
+        .sockopt
+        .as_ref()
+        .is_some_and(|socket| socket.receive_original_dest_address);
     let mark = inbound
         .stream
         .sockopt
@@ -181,7 +182,9 @@ pub(crate) async fn serve_udp(
         .map_or(0, |socket| socket.mark as u32);
     let socket = Arc::new(socket);
     let mut buffer = vec![0; PACKET_BUFFER];
-    let mut clients = HashMap::<SocketAddr, mpsc::Sender<Vec<u8>>>::new();
+    // Each relay has one fixed upstream and one reply source. A source
+    // alone is insufficient when the client sends to multiple targets.
+    let mut clients = HashMap::<(SocketAddr, Option<SocketAddr>), mpsc::Sender<Vec<u8>>>::new();
     let mut sessions = JoinSet::new();
     let outcome = loop {
         tokio::select! {
@@ -189,9 +192,9 @@ pub(crate) async fn serve_udp(
             () = cancel.cancelled() => break Ok(()),
             Some(result) = sessions.join_next() => {
                 match result {
-                    Ok(source) => {
-                        if clients.get(&source).is_some_and(mpsc::Sender::is_closed) {
-                            clients.remove(&source);
+                    Ok(key) => {
+                        if clients.get(&key).is_some_and(mpsc::Sender::is_closed) {
+                            clients.remove(&key);
                         }
                     }
                     Err(error) => {
@@ -201,7 +204,9 @@ pub(crate) async fn serve_udp(
                 }
             }
             packet = async {
-                if receive_original {
+                if config.follow_redirect {
+                    socket.recv_from_transparent(&mut buffer, mark).await
+                } else if receive_original {
                     socket.recv_from_original(&mut buffer).await
                 } else {
                     socket
@@ -211,17 +216,19 @@ pub(crate) async fn serve_udp(
                 }
             } => {
                 let (size, source, original) = match packet {
+                    Ok((0, _, _)) => continue,
                     Ok(packet) => packet,
                     Err(error) => break Err(error.into()),
                 };
                 inbound.traffic.read(size);
-                if let Some(tx) = clients.get(&source).filter(|tx| !tx.is_closed()) {
+                let key = (source, original.as_ref().and_then(Destination::socket_addr));
+                if let Some(tx) = clients.get(&key).filter(|tx| !tx.is_closed()) {
                     if tx.capacity() > 0 {
                         let _ = tx.try_send(buffer[..size].to_vec());
                     }
                 } else if sessions.len() < MAX_CLIENTS {
                     let Some((target, destination_overridden)) =
-                        config.udp_target(original, local_port)
+                        config.udp_target(original.clone(), &gateway)
                     else {
                         let _ = logger.log(
                             Level::Debug,
@@ -237,16 +244,17 @@ pub(crate) async fn serve_udp(
                         source,
                         Some(local),
                     );
-                    connector.original_destination = Some(target.clone());
+                    connector.original_destination = original;
+                    connector.inbound.gateway = Some(gateway.clone());
                     let idle = config.idle_timeout;
                     let (tx, rx) = mpsc::channel(PACKET_QUEUE);
                     let _ = tx.try_send(buffer[..size].to_vec());
-                    clients.insert(source, tx);
+                    clients.insert(key, tx);
                     let socket = socket.clone();
                     let traffic = inbound.traffic.clone();
                     sessions.spawn(async move {
                         let fake = if destination_overridden {
-                            match target_socket_addr(&target) {
+                            match target.socket_addr() {
                                 Some(address) => match xrustcore_net::bind_transparent_udp(address, mark).await {
                                     Ok(socket) => Some(socket),
                                     Err(error) => {
@@ -254,7 +262,7 @@ pub(crate) async fn serve_udp(
                                             Level::Debug,
                                             format_args!("inbound {:?} dokodemo UDP transparent socket {address}: {error}", connector.inbound.tag),
                                         );
-                                        return source;
+                                        return key;
                                     }
                                 },
                                 None => None,
@@ -276,7 +284,7 @@ pub(crate) async fn serve_udp(
                         {
                             let _ = connector.logger.log(Level::Debug, format_args!("inbound {:?} UDP client {source}: {error}", connector.inbound.tag));
                         }
-                        source
+                        key
                     });
                 }
             }
@@ -321,7 +329,7 @@ async fn relay(
                 result = session.recv_from(&mut reply) => {
                     let (size, _) = result?;
                     let sent = if let Some(fake) = fake {
-                        fake.send_to(&reply[..size], source).await?
+                        socket.send_transparent(&reply[..size], source, fake).await?
                     } else {
                         socket.send_to(&reply[..size], source).await?
                     };
@@ -362,6 +370,7 @@ mod tests {
 
     #[test]
     fn target_selection_matches_dokodemo_and_port_map_semantics() {
+        let gateway = "udp:0.0.0.0:1000".parse().unwrap();
         let normal = config(false, 80);
         let target = normal
             .udp_target(
@@ -370,7 +379,7 @@ mod tests {
                     address: Address::Ipv4(std::net::Ipv4Addr::new(192, 0, 2, 1)),
                     port: Port::new(53),
                 }),
-                Port::new(1000),
+                &gateway,
             )
             .unwrap();
         assert_eq!(target.0.port, Port::new(2000));
@@ -386,14 +395,12 @@ mod tests {
             address: Address::Ipv4(std::net::Ipv4Addr::new(192, 0, 2, 1)),
             port: Port::new(53),
         };
-        let target = follow
-            .udp_target(Some(original.clone()), Port::new(1000))
-            .unwrap();
+        let target = follow.udp_target(Some(original.clone()), &gateway).unwrap();
         assert_eq!(target.0, original);
         assert!(target.1);
 
         // followRedirect ignores portMap and falls back to rewriteAddress/port.
-        let fallback = follow.udp_target(None, Port::new(1000)).unwrap();
+        let fallback = follow.udp_target(None, &gateway).unwrap();
         assert_eq!(
             fallback.0.address,
             Address::Ipv4(std::net::Ipv4Addr::LOCALHOST)
@@ -402,6 +409,14 @@ mod tests {
         assert!(!fallback.1);
 
         follow.address = None;
-        assert!(follow.udp_target(None, Port::new(1000)).is_none());
+        assert!(follow.udp_target(None, &gateway).is_none());
+
+        let mut defaults = config(false, 0);
+        defaults.address = None;
+        let v6 = "udp:[::]:1001".parse().unwrap();
+        assert_eq!(
+            defaults.udp_target(None, &v6).unwrap().0,
+            "udp:[::1]:1001".parse().unwrap()
+        );
     }
 }

@@ -533,16 +533,6 @@ fn invalid_dokodemo_settings_fail_before_start() {
             "dokodemo requires at least one network",
         ),
         ("network", json!("quic"), "unsupported dokodemo network"),
-        (
-            "address",
-            Value::Null,
-            "missing dokodemo destination address",
-        ),
-        (
-            "port",
-            json!(0),
-            "dokodemo destination port must be nonzero",
-        ),
         ("portMap", json!({"1000":"::1:1234"}), "invalid portMap"),
     ] {
         let mut config = base.clone();
@@ -553,6 +543,42 @@ fn invalid_dokodemo_settings_fail_before_start() {
             .to_string();
         assert!(error.contains(message), "{error}");
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test]
+async fn dokodemo_udp_port_map_defaults_and_original_without_follow_redirect() {
+    timeout(LIMIT, async {
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let reserved = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bound = reserved.local_addr().unwrap();
+        let mut config = dokodemo_config("udp", 0);
+        let door = &mut config["inbounds"][0];
+        door["port"] = json!(bound.port());
+        door["settings"] = json!({
+            "network":"udp","port":0,
+            "portMap":{bound.port().to_string():format!(":{}", echo.local_addr().unwrap().port())}
+        });
+        door["streamSettings"] = json!({
+            "sockopt":{"receiveOriginalDestAddress":true},
+            "finalmask":{"udp":[{"type":"header-custom","settings":{
+                "client":[{"type":"str","packet":"query"}],
+                "server":[{"type":"str","packet":"reply"}]
+            }}]}
+        });
+        let runtime = runtime(config);
+        drop(reserved);
+        runtime.start().await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.send_to(b"queryping", bound).await.unwrap();
+        let (payload, peer) = recv(&echo).await;
+        assert_eq!(payload, b"ping");
+        echo.send_to(b"pong", peer).await.unwrap();
+        assert_eq!(recv(&client).await, (b"replypong".to_vec(), bound));
+        runtime.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
