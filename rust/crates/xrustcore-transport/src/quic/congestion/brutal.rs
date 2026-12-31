@@ -152,23 +152,33 @@ impl BrutalSender {
             ack_count += info.ack_count;
             loss_count += info.loss_count;
         }
-        if ack_count + loss_count < MIN_SAMPLE_COUNT {
-            self.ack_rate = 1.0;
+        let total = ack_count + loss_count;
+        let rate = if total >= MIN_SAMPLE_COUNT {
+            Some(ack_count as f64 / total as f64)
         } else {
-            let rate = ack_count as f64 / (ack_count + loss_count) as f64;
-            self.ack_rate = rate.max(MIN_ACK_RATE);
-        }
+            None
+        };
+        self.ack_rate = rate.unwrap_or(1.0).max(MIN_ACK_RATE);
         if let Some(last) = &mut self.last_debug
             && current_timestamp - *last >= 2
         {
             *last = current_timestamp;
-            super::diagnostic(
-                "BrutalSender",
-                format_args!(
-                    "ACK rate: {:.2} (ack={ack_count}, loss={loss_count})",
-                    self.ack_rate
-                ),
-            );
+            let report = |status: std::fmt::Arguments<'_>| {
+                let rtt = self.rtt_stats.smoothed_rtt.as_millis();
+                super::diagnostic(
+                    "BrutalSender",
+                    format_args!(
+                        "{status} (total={total}, ack={ack_count}, loss={loss_count}, rtt={rtt})"
+                    ),
+                );
+            };
+            match rate {
+                None => report(format_args!("Not enough samples")),
+                Some(r) if r < MIN_ACK_RATE => report(format_args!(
+                    "ACK rate too low: {r:.2}, clamped to {MIN_ACK_RATE:.2}"
+                )),
+                Some(r) => report(format_args!("ACK rate: {r:.2}")),
+            }
         }
     }
 
