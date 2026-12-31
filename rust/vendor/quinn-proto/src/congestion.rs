@@ -135,12 +135,14 @@ pub trait PacketController {
     /// and detecting losses. Both slices are in ascending packet number
     /// order. `prior_in_flight` precedes removal of either set of packets.
     /// `rtt` is present only if this ACK supplied a new RTT sample.
+    /// `spurious` contains late ACKs of previously declared losses.
     fn on_feedback(
         &mut self,
         now: Instant,
         prior_in_flight: u64,
         rtt: Option<&RttEstimator>,
         lost: &[PacketInfo],
+        spurious: &[u64],
         acked: &[PacketInfo],
     );
 }

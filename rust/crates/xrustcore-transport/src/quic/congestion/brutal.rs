@@ -265,6 +265,7 @@ impl PacketController for BrutalController {
         prior: u64,
         rtt: Option<&RttEstimator>,
         lost: &[PacketInfo],
+        _spurious: &[u64],
         acked: &[PacketInfo],
     ) {
         if let Some(rtt) = rtt {

@@ -98,7 +98,9 @@ impl PacketBuilder {
             SpaceId::Data if space.crypto.is_some() => Header::Short {
                 dst_cid,
                 number,
-                spin: if conn.spin_enabled {
+                spin: if conn.config.quic_go_packetization {
+                    false
+                } else if conn.spin_enabled {
                     conn.spin
                 } else {
                     conn.rng.random()
@@ -131,7 +133,10 @@ impl PacketBuilder {
             }),
         };
         let partial_encode = header.encode(buffer);
-        if conn.peer_params.grease_quic_bit && conn.rng.random() {
+        if !conn.config.quic_go_packetization
+            && conn.peer_params.grease_quic_bit
+            && conn.rng.random()
+        {
             buffer[partial_encode.start] ^= FIXED_BIT;
         }
 
@@ -226,12 +231,13 @@ impl PacketBuilder {
         };
 
         let wire_size = size as u16;
-        let size = match padded || ack_eliciting {
+        let size = match (padded && !conn.config.quic_go_packetization) || ack_eliciting {
             true => size as u16,
             false => 0,
         };
 
         let packet = SentPacket {
+            ordinal: conn.spaces[space_id].sent_count,
             path_generation: conn.path.generation(),
             largest_acked: sent.largest_acked,
             time_sent: now,
@@ -257,7 +263,11 @@ impl PacketBuilder {
             );
         }
         conn.stats.path.sent_packets += 1;
-        conn.reset_keep_alive(now);
+        // quic-go schedules a single keepalive from the last received
+        // packet, not from local writes (including the keepalive itself).
+        if !conn.config.quic_go_packetization {
+            conn.reset_keep_alive(now);
+        }
         if size != 0 {
             if ack_eliciting {
                 conn.spaces[space_id].time_of_last_ack_eliciting_packet = Some(now);

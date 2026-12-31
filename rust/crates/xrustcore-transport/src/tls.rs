@@ -11,6 +11,7 @@ mod ech;
 mod keylog;
 mod ocsp;
 mod preferences;
+pub(crate) use preferences::chrome_quic;
 pub(crate) mod reality;
 mod verify;
 mod vision;

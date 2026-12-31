@@ -33,6 +33,10 @@ pub(super) struct PacketSpace {
     /// The largest packet number the remote peer acknowledged in an ACK frame.
     pub(super) largest_acked_packet: Option<u64>,
     pub(super) largest_acked_packet_sent: Instant,
+    /// The shared quic-go PN sequence includes other spaces and skipped
+    /// numbers. Count actual sends in this space for the loss threshold.
+    pub(super) sent_count: u64,
+    pub(super) largest_acked_ordinal: u64,
     /// The highest-numbered ACK-eliciting packet we've sent
     pub(super) largest_ack_eliciting_sent: u64,
     /// Number of packets in `sent_packets` with numbers above `largest_ack_eliciting_sent`
@@ -82,6 +86,8 @@ impl PacketSpace {
             next_packet_number: 0,
             largest_acked_packet: None,
             largest_acked_packet_sent: now,
+            sent_count: 0,
+            largest_acked_ordinal: 0,
             largest_ack_eliciting_sent: 0,
             unacked_non_ack_eliciting_tail: 0,
             sent_packets: BTreeMap::new(),
@@ -252,6 +258,7 @@ impl PacketSpace {
             self.unacked_non_ack_eliciting_tail += 1;
         }
 
+        self.sent_count += 1;
         self.sent_packets.insert(number, packet);
         forgotten
     }
@@ -281,6 +288,7 @@ impl IndexMut<SpaceId> for [PacketSpace; 3] {
 /// Represents one or more packets subject to retransmission
 #[derive(Debug, Clone)]
 pub(super) struct SentPacket {
+    pub(super) ordinal: u64,
     /// [`PathData::generation`](super::PathData::generation) of the path on which this packet was sent
     pub(super) path_generation: u64,
     /// The time the packet was sent.
@@ -847,21 +855,31 @@ impl PendingAcks {
 ///
 /// [optimistic ACK attacks]: https://www.rfc-editor.org/rfc/rfc9000.html#name-optimistic-ack-attack
 pub(super) struct PacketNumberFilter {
-    /// Next outgoing packet number to skip
+    /// Absolute PN in Quinn mode, remaining application packets in quic-go mode.
     next_skipped_packet_number: u64,
-    /// Most recently skipped packet number
-    prev_skipped_packet_number: Option<u64>,
+    skipped: tinyvec::ArrayVec<[u64; 4]>,
+    go_period: Option<u32>,
     /// Next packet number to skip is randomly selected from 2^n..2^n+1
     exponent: u32,
 }
 
 impl PacketNumberFilter {
-    pub(super) fn new(rng: &mut (impl Rng + ?Sized)) -> Self {
+    pub(super) fn new(rng: &mut (impl Rng + ?Sized), quic_go: bool) -> Self {
+        if quic_go {
+            // apernet/quic-go internal/ackhandler/packet_number_generator.go
+            return Self {
+                next_skipped_packet_number: 3 + rng.random_range(0..512),
+                skipped: Default::default(),
+                go_period: Some(512),
+                exponent: 0,
+            };
+        }
         // First skipped PN is in 0..64
         let exponent = 6;
         Self {
             next_skipped_packet_number: rng.random_range(0..2u64.saturating_pow(exponent)),
-            prev_skipped_packet_number: None,
+            skipped: Default::default(),
+            go_period: None,
             exponent,
         }
     }
@@ -870,12 +888,16 @@ impl PacketNumberFilter {
     pub(super) fn disabled() -> Self {
         Self {
             next_skipped_packet_number: u64::MAX,
-            prev_skipped_packet_number: None,
+            skipped: Default::default(),
+            go_period: None,
             exponent: u32::MAX,
         }
     }
 
     pub(super) fn peek(&self, n: u64) -> u64 {
+        if self.go_period.is_some() {
+            return n + u64::from(self.next_skipped_packet_number == 0);
+        }
         if n < self.next_skipped_packet_number {
             return n;
         }
@@ -887,6 +909,10 @@ impl PacketNumberFilter {
         rng: &mut (impl Rng + ?Sized),
         space: &mut PacketSpace,
     ) -> u64 {
+        if self.go_period.is_some() {
+            self.maybe_skip(rng, space);
+            return space.get_tx_number();
+        }
         let n = space.get_tx_number();
         // A shared sequence can pass the planned skip in a handshake
         // space. In that case skip the next application packet instead.
@@ -896,7 +922,8 @@ impl PacketNumberFilter {
 
         trace!("skipping pn {n}");
         // Skip this packet number, and choose the next one to skip
-        self.prev_skipped_packet_number = Some(n);
+        self.skipped.clear();
+        self.skipped.push(n);
         let next_exponent = self.exponent.saturating_add(1);
         self.next_skipped_packet_number = rng
             .random_range(2u64.saturating_pow(self.exponent)..2u64.saturating_pow(next_exponent));
@@ -905,16 +932,36 @@ impl PacketNumberFilter {
         space.get_tx_number()
     }
 
+    fn skip(&mut self, space: &mut PacketSpace) {
+        if self.skipped.is_full() {
+            self.skipped.remove(0);
+        }
+        self.skipped.push(space.next_packet_number);
+        space.next_packet_number += 1;
+    }
+
+    fn maybe_skip(&mut self, rng: &mut (impl Rng + ?Sized), space: &mut PacketSpace) {
+        if self.next_skipped_packet_number != 0 {
+            self.next_skipped_packet_number -= 1;
+            return;
+        }
+        self.skip(space);
+        let period = self.go_period.unwrap();
+        self.next_skipped_packet_number = 3 + rng.random_range(0..2 * u64::from(period));
+        self.go_period = Some((2 * period).min(128 * 1024));
+    }
+
+    pub(super) fn skip_pto(&mut self, rng: &mut (impl Rng + ?Sized), space: &mut PacketSpace) {
+        self.maybe_skip(rng, space);
+        self.skip(space);
+    }
+
     pub(super) fn check_ack(
         &self,
         space_id: SpaceId,
         range: std::ops::RangeInclusive<u64>,
     ) -> Result<(), TransportError> {
-        if space_id == SpaceId::Data
-            && self
-                .prev_skipped_packet_number
-                .is_some_and(|x| range.contains(&x))
-        {
+        if space_id == SpaceId::Data && self.skipped.iter().any(|x| range.contains(x)) {
             return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
         }
         Ok(())

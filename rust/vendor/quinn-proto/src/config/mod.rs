@@ -229,6 +229,7 @@ pub struct ServerConfig {
     /// Improves behavior for clients that move between different internet connections or suffer NAT
     /// rebinding. Enabled by default.
     pub(crate) migration: bool,
+    pub(crate) direct_rebinding: bool,
 
     pub(crate) preferred_address_v4: Option<SocketAddrV4>,
     pub(crate) preferred_address_v6: Option<SocketAddrV6>,
@@ -254,6 +255,7 @@ impl ServerConfig {
             retry_token_lifetime: Duration::from_secs(15),
 
             migration: true,
+            direct_rebinding: false,
 
             validation_token: ValidationTokenConfig::default(),
 
@@ -303,6 +305,14 @@ impl ServerConfig {
     /// rebinding. Enabled by default.
     pub fn migration(&mut self, value: bool) -> &mut Self {
         self.migration = value;
+        self
+    }
+
+    /// With migration enabled, follow authenticated 1-RTT packets directly
+    /// instead of probing the new path. For Hysteria's UDP port hopping.
+    /// This skips return-routability validation; disabled by default.
+    pub fn direct_rebinding(&mut self, value: bool) -> &mut Self {
+        self.direct_rebinding = value;
         self
     }
 
@@ -430,6 +440,7 @@ impl fmt::Debug for ServerConfig {
             .field("retry_token_lifetime", &self.retry_token_lifetime)
             .field("validation_token", &self.validation_token)
             .field("migration", &self.migration)
+            .field("direct_rebinding", &self.direct_rebinding)
             .field("preferred_address_v4", &self.preferred_address_v4)
             .field("preferred_address_v6", &self.preferred_address_v6)
             .field("max_incoming", &self.max_incoming)

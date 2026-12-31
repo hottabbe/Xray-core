@@ -10,7 +10,7 @@ use std::{
 use bytes::{Buf, Bytes, BytesMut};
 use quinn_proto::{
     Connection, ConnectionHandle, ConnectionId, DatagramEvent, Dir, Endpoint, ServerConfig, Side,
-    TransportConfig, VarInt, coding::Codec, crypto::rustls::QuicClientConfig,
+    TransportConfig, VarInt, coding::Codec,
 };
 
 use super::{Profile, QuicParams, Rate, Settings};
@@ -28,7 +28,6 @@ fn client(
     roots: rustls::RootCertStore,
     rate: &Arc<Rate>,
     now: Instant,
-    large: bool,
 ) -> Peer {
     #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
@@ -37,12 +36,10 @@ fn client(
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    if large {
-        // Force a multi-Initial ClientHello without depending on a PQ provider.
-        tls.alpn_protocols = vec![vec![b'x'; 200]; 8];
+    if settings.chrome(false) {
+        tls.alpn_protocols = vec![b"h3".to_vec()];
     }
-    let crypto = QuicClientConfig::try_from(tls).unwrap();
-    let config = settings.client_config(Arc::new(crypto), rate);
+    let config = settings.client_config(Arc::new(tls), rate).unwrap();
     let mut endpoint = Endpoint::new(
         Arc::new(settings.endpoint(false).unwrap()),
         None,
@@ -75,14 +72,13 @@ impl Peer {
     }
 
     fn receive(&mut self, now: Instant, packet: &[u8]) {
-        let event = self.endpoint.handle(
-            now,
-            self.conn.remote_address(),
-            None,
-            None,
-            packet.into(),
-            &mut Vec::new(),
-        );
+        self.receive_from(now, self.conn.remote_address(), packet);
+    }
+
+    fn receive_from(&mut self, now: Instant, from: SocketAddr, packet: &[u8]) {
+        let event = self
+            .endpoint
+            .handle(now, from, None, None, packet.into(), &mut Vec::new());
         let Some(DatagramEvent::ConnectionEvent(handle, event)) = event else {
             panic!("expected QUIC packet on existing connection");
         };
@@ -103,14 +99,43 @@ impl Peer {
 }
 
 fn pair(server_transport: TransportConfig) -> (Peer, Peer, Instant, Arc<Rate>) {
+    handshake(server_transport, false)
+}
+
+fn handshake(
+    server_transport: TransportConfig,
+    chrome_retry: bool,
+) -> (Peer, Peer, Instant, Arc<Rate>) {
     let cert = rcgen::generate_simple_self_signed(vec!["loop.test".into()]).unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.cert.der().clone()).unwrap();
-    let mut config = ServerConfig::with_single_cert(
-        vec![cert.cert.der().clone()],
-        rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
-    )
-    .unwrap();
+    #[allow(deprecated)]
+    let mut provider = rustls::crypto::ring::default_provider();
+    if chrome_retry {
+        // Isolate QUIC Retry from the P-384 TLS HelloRetryRequest path.
+        provider.kx_groups = vec![rustls::crypto::ring::kx_group::X25519];
+    }
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+    if chrome_retry {
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+    }
+    let crypto = Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap());
+    // A stock Quinn server would advertise grease_quic_bit. Use the
+    // Hysteria parameters when checking the Chrome flight on the wire.
+    let mut config = ServerConfig::with_crypto(if chrome_retry {
+        Arc::new(super::parameters::Server::new(crypto))
+    } else {
+        crypto
+    });
+    config.direct_rebinding(chrome_retry);
     config.transport_config(Arc::new(server_transport));
     let mut endpoint = Endpoint::new(
         Default::default(),
@@ -121,7 +146,7 @@ fn pair(server_transport: TransportConfig) -> (Peer, Peer, Instant, Arc<Rate>) {
     let rate = Arc::new(Rate::default());
     let settings = Settings::new(
         QuicParams {
-            disable_chrome_parrot: true,
+            disable_chrome_parrot: !chrome_retry,
             disable_path_mtu_discovery: true,
             ..Default::default()
         },
@@ -129,7 +154,7 @@ fn pair(server_transport: TransportConfig) -> (Peer, Peer, Instant, Arc<Rate>) {
     )
     .unwrap();
     let mut now = Instant::now();
-    let mut client = client(&settings, roots, &rate, now, false);
+    let mut client = client(&settings, roots, &rate, now);
     let initial = client.transmit(now, 1).unwrap();
     now += HALF_RTT;
     let addr = "127.0.0.1:1234".parse().unwrap();
@@ -137,6 +162,28 @@ fn pair(server_transport: TransportConfig) -> (Peer, Peer, Instant, Arc<Rate>) {
         endpoint.handle(now, addr, None, None, initial[..].into(), &mut Vec::new())
     else {
         panic!("missing Initial")
+    };
+    let incoming = if chrome_retry {
+        let mut retry = Vec::new();
+        let tx = endpoint.retry(incoming, &mut retry).unwrap();
+        assert_eq!(tx.destination, addr);
+        assert_eq!(tx.size, retry.len());
+        // The second packet of the original flight was already in transit.
+        client.transmit(now - HALF_RTT, 1).unwrap();
+        now += HALF_RTT;
+        client.receive(now, &retry);
+        assert_eq!(client.conn.min_rtt(), HALF_RTT * 2);
+        let retried = client.transmit(now, 1).unwrap();
+        now += HALF_RTT;
+        let Some(DatagramEvent::NewConnection(incoming)) =
+            endpoint.handle(now, addr, None, None, retried[..].into(), &mut Vec::new())
+        else {
+            panic!("missing retried Initial")
+        };
+        assert!(incoming.remote_address_validated());
+        incoming
+    } else {
+        incoming
     };
     let (handle, conn) = endpoint
         .accept(incoming, now, &mut Vec::new(), None)
@@ -146,15 +193,168 @@ fn pair(server_transport: TransportConfig) -> (Peer, Peer, Instant, Arc<Rate>) {
         handle,
         conn,
     };
-    for _ in 0..6 {
+    if chrome_retry {
+        client.deliver(now - HALF_RTT, &mut server);
+    }
+    for round in 0..6 {
         server.deliver(now, &mut client);
         now += HALF_RTT;
+        if chrome_retry && round == 0 {
+            // Go's Chrome client sends Initial ACK, Handshake ACK and
+            // Finished as three separate datagrams, even with GSO.
+            let before = client.conn.stats().frame_tx;
+            for (index, ty) in [0xc0, 0xe0, 0xe0].into_iter().enumerate() {
+                let packet = client.transmit(now, 8).unwrap();
+                assert_eq!(packet[0] & 0xf0, ty);
+                if index == 0 {
+                    assert_eq!(packet.len(), 1250);
+                }
+                let after = client.conn.stats().frame_tx;
+                assert_eq!(after.acks - before.acks, (index + 1).min(2) as u64);
+                assert_eq!(after.crypto - before.crypto, u64::from(index == 2));
+                server.receive(now + HALF_RTT, &packet);
+            }
+        }
         client.deliver(now, &mut server);
         now += HALF_RTT;
     }
     assert!(!client.conn.is_handshaking() && !server.conn.is_handshaking());
     assert_eq!(client.conn.min_rtt(), 2 * HALF_RTT);
     (client, server, now + HALF_RTT, rate)
+}
+
+#[test]
+fn chrome_retry_and_direct_rebinding_only_after_authentication() {
+    let (mut client, mut server, now, _) = handshake(TransportConfig::default(), true);
+    let original = server.conn.remote_address();
+    let changed = "127.0.0.1:6789".parse().unwrap();
+    assert!(!client.conn.has_0rtt());
+    client.conn.force_key_update();
+    let id = client.conn.streams().open(Dir::Bi).unwrap();
+    client.conn.send_stream(id).write(b"data").unwrap();
+    let packet = client.transmit(now, 1).unwrap();
+    let mut invalid = packet.clone();
+    *invalid.last_mut().unwrap() ^= 1;
+    server.receive_from(now + HALF_RTT, changed, &invalid);
+    assert_eq!(server.conn.remote_address(), original);
+    server.receive_from(now + HALF_RTT, changed, &packet);
+    assert_eq!(server.conn.remote_address(), changed);
+    // Neither a replay from the old address nor forged ciphertext can move it back.
+    server.receive_from(now + HALF_RTT, original, &packet);
+    assert_eq!(server.conn.remote_address(), changed);
+    server.deliver(now + HALF_RTT * 2, &mut client);
+    assert_eq!(server.conn.stats().frame_tx.path_challenge, 0);
+}
+
+#[test]
+fn initial_pto_starts_at_two_initial_rtts_and_backs_off() {
+    for chrome in [true, false] {
+        let settings = Settings::new(
+            QuicParams {
+                disable_chrome_parrot: !chrome,
+                ..Default::default()
+            },
+            Profile::Hysteria,
+        )
+        .unwrap();
+        let now = Instant::now();
+        let mut client = client(
+            &settings,
+            rustls::RootCertStore::empty(),
+            &Default::default(),
+            now,
+        );
+        let mtu = if chrome { 1250 } else { 1280 };
+        for _ in 0..if chrome { 2 } else { 1 } {
+            assert_eq!(client.transmit(now, 1).unwrap().len(), mtu);
+        }
+        assert!(client.transmit(now, 1).is_none());
+        let first = now + Duration::from_millis(200);
+        assert_eq!(client.conn.poll_timeout(), Some(first));
+        assert!(
+            client
+                .transmit(first - Duration::from_nanos(1), 1)
+                .is_none()
+        );
+        for _ in 0..2 {
+            let before = client.conn.stats().frame_tx;
+            assert_eq!(client.transmit(first, 1).unwrap().len(), mtu);
+            if chrome {
+                let after = client.conn.stats().frame_tx;
+                assert!(after.crypto - before.crypto >= 2);
+                assert!((2..=10).contains(&(after.ping - before.ping)));
+            }
+        }
+        assert!(client.transmit(first, 1).is_none());
+        assert_eq!(
+            client.conn.poll_timeout(),
+            Some(first + Duration::from_millis(400))
+        );
+        client.conn.handle_timeout(now + Duration::from_secs(5));
+        assert!(client.conn.is_closed());
+    }
+}
+
+#[test]
+fn first_application_probe_repairs_a_lost_stream_tail() {
+    let (mut client, mut server, now, _) = pair(TransportConfig::default());
+    let id = client.conn.streams().open(Dir::Bi).unwrap();
+    client.conn.send_stream(id).write(b"tail").unwrap();
+    client.conn.send_stream(id).finish().unwrap();
+    let _lost = client.transmit(now, 1).unwrap();
+    let before = client.conn.stats();
+    let deadline = client.conn.poll_timeout().unwrap();
+    let probe = client.transmit(deadline, 1).unwrap();
+    assert_eq!(probe[0] & 0x20, 0); // no spin bit
+    let after = client.conn.stats();
+    assert_eq!(after.frame_tx.stream, before.frame_tx.stream + 1);
+    assert_eq!(after.path.congestion_events, before.path.congestion_events);
+    server.receive(deadline + HALF_RTT, &probe);
+    assert_eq!(server.conn.streams().accept(Dir::Bi), Some(id));
+    let mut rx = server.conn.recv_stream(id);
+    let mut chunks = rx.read(true).unwrap();
+    assert_eq!(chunks.next(32).unwrap().unwrap().bytes, &b"tail"[..]);
+    assert!(chunks.next(32).unwrap().is_none());
+    let _ = chunks.finalize();
+}
+
+#[test]
+fn spurious_ack_restores_reno_and_disables_packet_threshold() {
+    let (mut client, mut server, now, _) = pair(TransportConfig::default());
+    let window = client.conn.congestion_state().window();
+    for round in 0..2 {
+        let time = now + Duration::from_secs(round);
+        let mut held = Vec::new();
+        for i in 0..5 {
+            client
+                .conn
+                .datagrams()
+                .send(Bytes::from_static(b"short"), false)
+                .unwrap();
+            let packet = client.transmit(time, 1).unwrap();
+            if i == 0 {
+                held = packet;
+            } else {
+                server.receive(time + HALF_RTT, &packet);
+            }
+        }
+        server.deliver(time + HALF_RTT, &mut client);
+        assert_eq!(client.conn.stats().path.lost_packets, 1);
+        if round == 0 {
+            assert!(client.conn.congestion_state().window() < window);
+            server.receive(time + HALF_RTT * 3, &held);
+            server.deliver(time + HALF_RTT * 3, &mut client);
+            assert_eq!(client.conn.congestion_state().window(), window);
+        } else {
+            // Delayed by two RTTs in round one: time threshold doubles
+            // from 1/8 extra to 2/8, even with no new outstanding ACKs.
+            let rtt = client.conn.rtt().max(2 * HALF_RTT);
+            client.conn.handle_timeout(time + rtt * 9 / 8);
+            assert_eq!(client.conn.stats().path.lost_packets, 1);
+            client.conn.handle_timeout(time + rtt * 10 / 8);
+            assert_eq!(client.conn.stats().path.lost_packets, 2);
+        }
+    }
 }
 
 #[test]
@@ -400,29 +600,48 @@ fn only_enabled_hysteria_servers_send_stateless_resets() {
     }
 }
 
-fn client_hello_params(mut hello: &[u8]) -> Vec<(u64, Vec<u8>)> {
-    assert_eq!(hello.get_u8(), 1);
-    assert_eq!(hello.get_uint(3) as usize, hello.len());
-    hello.advance(2 + 32); // legacy_version, random
-    for width in [1, 2, 1] {
-        let len = hello.get_uint(width) as usize; // session ID, ciphers, compression
-        hello.advance(len);
-    }
-    assert_eq!(hello.get_u16() as usize, hello.len());
-    while hello.has_remaining() {
-        let ty = hello.get_u16();
-        let len = hello.get_u16() as usize;
-        if ty == 0x39 {
-            return super::parameters::decode_tlvs(&hello[..len]).unwrap();
-        }
-        hello.advance(len);
-    }
-    panic!("missing QUIC transport parameters")
+fn check_chrome(hello: &xrustcore_utls::ClientHello<'_>) {
+    // apernet/quic-go internal/handshake/chrome_client_hello.go, not
+    // uTLS's TCP Chrome presets: no GREASE suite, curve or TLS version.
+    assert!(hello.session_id.is_empty());
+    assert_eq!(hello.server_name, Some("loop.test"));
+    assert_eq!(hello.cipher_suites, [19, 1, 19, 2, 19, 3]);
+    assert_eq!(hello.supported_versions, [0x0304]);
+    let mut ids = hello.extensions.iter().map(|e| e.0).collect::<Vec<_>>();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        [0, 10, 13, 16, 27, 43, 45, 51, 57, 17613, 0xca34, 0xfe0d]
+    );
+    let ext = |id| hello.extension(id).unwrap();
+    assert_eq!(ext(10), [0, 8, 0x11, 0xec, 0, 29, 0, 23, 0, 24]);
+    assert_eq!(
+        ext(13),
+        [0, 18, 4, 3, 8, 4, 4, 1, 5, 3, 8, 5, 5, 1, 8, 6, 6, 1, 2, 1]
+    );
+    assert_eq!(ext(16), b"\0\x03\x02h3");
+    assert_eq!(ext(17613), ext(16));
+    assert_eq!(ext(27), [2, 0, 2]);
+    assert_eq!(ext(45), [1, 1]);
+    assert_eq!(
+        hello
+            .key_shares
+            .iter()
+            .map(|k| (k.group, k.data.len()))
+            .collect::<Vec<_>>(),
+        [(0x11ec, 1216), (29, 32)]
+    );
+    assert_eq!(ext(0xca34).len(), 186);
+    let ech = ext(0xfe0d);
+    assert_eq!(&ech[..5], [0, 0, 1, 0, 1]);
+    assert_eq!(&ech[6..8], [0, 32]);
+    assert!(matches!(ech[41], 144 | 176 | 208 | 240));
+    assert_eq!(ech.len(), 42 + usize::from(ech[41]));
 }
 
 #[test]
 fn initial_wire_headers_and_chrome_crypto_frames() {
-    for (chrome, large) in [(false, false), (true, false), (true, true)] {
+    for chrome in [false, true] {
         let settings = Settings::new(
             QuicParams {
                 disable_chrome_parrot: !chrome,
@@ -435,10 +654,10 @@ fn initial_wire_headers_and_chrome_crypto_frames() {
         let cert = rcgen::generate_simple_self_signed(vec!["loop.test".into()]).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.cert.der().clone()).unwrap();
-        let mut client = client(&settings, roots, &Default::default(), now, large);
+        let mut client = client(&settings, roots, &Default::default(), now);
         let mut hello = Vec::new();
         let mut covered = Vec::new();
-        for index in 0..if large { 2 } else { 1 } {
+        for index in 0..if chrome { 2 } else { 1 } {
             let mut packet = client.transmit(now, 1).unwrap();
             assert_eq!(packet.len(), if chrome { 1250 } else { 1280 });
             let len = packet[5] as usize;
@@ -491,7 +710,7 @@ fn initial_wire_headers_and_chrome_crypto_frames() {
             }
             if chrome {
                 assert!(crypto >= 2 && (2..=10).contains(&pings) && padding > 0);
-                if large && index == 0 {
+                if index == 0 {
                     let head = covered.iter().position(|&b| !b).unwrap();
                     assert!((55..87).contains(&head));
                     assert!(covered[0] && covered[covered.len() - 1]);
@@ -499,8 +718,10 @@ fn initial_wire_headers_and_chrome_crypto_frames() {
             }
         }
         assert!(covered.iter().all(|&b| b));
-        let mut params = client_hello_params(&hello);
+        let hello = xrustcore_utls::parse_client_hello(&hello).unwrap();
+        let mut params = super::parameters::decode_tlvs(hello.extension(57).unwrap()).unwrap();
         if chrome {
+            check_chrome(&hello);
             params.sort_unstable_by_key(|p| p.0);
             let (id, value) = params.pop().unwrap();
             assert!(id >= 1 << 30 && id % 31 == 27 && value.len() < 16);
@@ -513,6 +734,8 @@ fn initial_wire_headers_and_chrome_crypto_frames() {
             assert_eq!(&params[9].1[..4], &1u32.to_be_bytes());
             assert_eq!(params[11].1, b"ORIG");
         } else {
+            assert!(hello.extension(0xca34).is_none());
+            assert!(hello.extension(0xfe0d).is_none());
             assert!(!params.iter().any(|(id, _)| matches!(id, 17 | 32 | 0x3128)));
         }
     }

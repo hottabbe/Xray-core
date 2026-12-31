@@ -467,11 +467,16 @@ impl PacketController for Switchable {
         prior: u64,
         rtt: Option<&RttEstimator>,
         lost: &[PacketInfo],
+        spurious: &[u64],
         acked: &[PacketInfo],
     ) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.sync_rate(&mut state, now);
-        state.inner.on_feedback(now, prior, rtt, lost, acked);
+        if !acked.is_empty() || !lost.is_empty() || state.mode == Mode::Reno {
+            state
+                .inner
+                .on_feedback(now, prior, rtt, lost, spurious, acked);
+        }
     }
 }
 

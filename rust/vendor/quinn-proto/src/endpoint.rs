@@ -1266,6 +1266,9 @@ impl Drop for IncomingImproperDropWarner {
 /// These arise before any I/O has been performed.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ConnectError {
+    /// Local TLS initialization failed before sending a ClientHello.
+    #[error("TLS session setup failed: {0}")]
+    TlsSession(String),
     /// The endpoint can no longer create new connections
     ///
     /// Indicates that a necessary component of the endpoint has been dropped or otherwise disabled.

@@ -130,7 +130,7 @@ async fn echo(client: BoxStream, mut server: BoxStream, n: usize) {
 }
 
 #[tokio::test]
-async fn explicit_h3_curve_replaces_the_default_first_flight_groups() {
+async fn chrome_quic_handles_p384_hello_retry_request() {
     timeout(LIMIT, async {
         let (mut server, mut client) = pair(settings("secret"));
         for memory in [&mut server, &mut client] {
@@ -152,6 +152,48 @@ async fn explicit_h3_curve_replaces_the_default_first_flight_groups() {
             .unwrap();
         assert_eq!(stream.tls_info().unwrap().version, TlsVersion::Tls13);
         echo(stream, listener.accept().await.unwrap(), 32).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn udp_hop_rotates_the_client_port_on_an_authenticated_stream() {
+    use xrustcore_proto::xray::transport::internet::finalmask::udphop;
+    timeout(LIMIT, async {
+        let (server, mut client) = pair(settings("secret"));
+        let registry = TransportRegistry::new();
+        let mut listener = registry.listen(bind(server)).await.unwrap();
+        let addr = ip(listener.local_addr());
+        client
+            .finalmask
+            .udp
+            .push(TypedMessage::pack(&udphop::Config {
+                local: true,
+                remote: true,
+                remote_ports: vec![addr.port().into()],
+                interval_min: 5,
+                interval_max: 5,
+                ..Default::default()
+            }));
+        client.validate_hysteria_settings().unwrap();
+        // The configured remote overrides even the first destination.
+        let mut stream = registry
+            .dial(dial(SocketAddr::new(addr.ip(), 1), client))
+            .await
+            .unwrap();
+        let mut peer = listener.accept().await.unwrap();
+        let original = ip(&peer.peer_addr().unwrap().unwrap());
+        sleep(Duration::from_millis(5100)).await;
+        stream.write_all(b"hop").await.unwrap();
+        let mut data = [0; 3];
+        peer.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"hop");
+        assert_ne!(
+            original.port(),
+            ip(&peer.peer_addr().unwrap().unwrap()).port()
+        );
+        echo(stream, peer, 8192).await;
     })
     .await
     .unwrap();

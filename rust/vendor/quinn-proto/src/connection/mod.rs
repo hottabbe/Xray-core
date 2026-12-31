@@ -48,6 +48,7 @@ pub use assembler::Chunk;
 
 mod chrome;
 mod cid_state;
+mod go_recovery;
 use cid_state::CidState;
 
 mod datagrams;
@@ -192,6 +193,8 @@ pub struct Connection {
     accepted_0rtt: bool,
     /// Whether the idle timer should be reset the next time an ack-eliciting packet is transmitted.
     permit_idle_reset: bool,
+    /// quic-go also caps the total handshake duration at twice the idle budget.
+    handshake_deadline: Instant,
     /// Negotiated idle timeout
     idle_timeout: Option<Duration>,
     /// The time we send next bundled ACK
@@ -227,6 +230,7 @@ pub struct Connection {
     //
     /// The number of times a PTO has been sent without receiving an ack.
     pto_count: u32,
+    go_recovery: go_recovery::Recovery,
 
     //
     // Congestion Control
@@ -326,6 +330,7 @@ impl Connection {
             next_crypto: None,
             accepted_0rtt: false,
             permit_idle_reset: true,
+            handshake_deadline: now + Duration::from_secs(10),
             idle_timeout: match config.max_idle_timeout {
                 None | Some(VarInt(0)) => None,
                 Some(dur) => Some(Duration::from_millis(dur.0)),
@@ -335,11 +340,11 @@ impl Connection {
             error: None,
             #[cfg(test)]
             packet_number_filter: match config.deterministic_packet_numbers {
-                false => PacketNumberFilter::new(&mut rng),
+                false => PacketNumberFilter::new(&mut rng, config.quic_go_packetization),
                 true => PacketNumberFilter::disabled(),
             },
             #[cfg(not(test))]
-            packet_number_filter: PacketNumberFilter::new(&mut rng),
+            packet_number_filter: PacketNumberFilter::new(&mut rng, config.quic_go_packetization),
             last_datagram_padding: 0,
 
             path_responses: PathResponses::default(),
@@ -351,6 +356,7 @@ impl Connection {
             next_bundled_ack_time: None,
 
             pto_count: 0,
+            go_recovery: go_recovery::Recovery::default(),
 
             app_limited: false,
             receiving_ecn: false,
@@ -490,6 +496,10 @@ impl Connection {
 
         // If we need to send a probe, make sure we have something to send.
         for space in SpaceId::iter() {
+            if self.config.quic_go_packetization && self.spaces[space].loss_probes != 0 {
+                self.queue_go_probe(space);
+                continue;
+            }
             let request_immediate_ack =
                 space == SpaceId::Data && self.peer_supports_ack_frequency();
             self.spaces[space].maybe_queue_probe(request_immediate_ack, &self.streams);
@@ -567,6 +577,16 @@ impl Connection {
                 || self.spaces[space_id].immediate_ack_pending;
             if space_id == SpaceId::Data {
                 ack_eliciting |= self.can_send_1rtt(frame_space_1rtt);
+            } else if self.config.chrome_parrot
+                && space_id == SpaceId::Handshake
+                && can_send.acks
+                && self.spaces[space_id].loss_probes == 0
+                && !self.spaces[space_id].pending.crypto.is_empty()
+            {
+                // Chrome sends the ACK of the server flight separately
+                // from its Finished. Leave CRYPTO queued for the next poll.
+                ack_only = true;
+                ack_eliciting = false;
             }
 
             pad_datagram_to_mtu |= space_id == SpaceId::Data && self.config.pad_to_mtu;
@@ -749,10 +769,12 @@ impl Connection {
                     0 => segment_size,
                     _ => {
                         self.spaces[space_id].loss_probes -= 1;
-                        // Clamp the datagram to at most the minimum MTU to ensure that loss probes
-                        // can get through and enable recovery even if the path MTU has shrank
-                        // unexpectedly.
-                        std::cmp::min(segment_size, usize::from(min_mtu))
+                        // quic-go packs probes against maxPacketSize too.
+                        if self.config.quic_go_packetization {
+                            segment_size
+                        } else {
+                            std::cmp::min(segment_size, usize::from(min_mtu))
+                        }
                     }
                 };
                 buf_capacity += next_datagram_size_limit;
@@ -957,6 +979,11 @@ impl Connection {
 
             // Keep information about the packet around until it gets finalized
             sent_frames = Some(sent);
+            if self.config.chrome_parrot && space_id != SpaceId::Data {
+                // Each Chrome handshake datagram carries one encryption
+                // level. In particular, pad an isolated Initial ACK.
+                break;
+            }
 
             // Don't increment space_idx.
             // We stay in the current space and check if there is more data to send.
@@ -1570,7 +1597,8 @@ impl Connection {
             }
         }
 
-        if newly_acked.is_empty() {
+        let go_data = self.config.quic_go_packetization && space == SpaceId::Data;
+        if newly_acked.is_empty() && !go_data {
             return Ok(());
         }
 
@@ -1580,6 +1608,10 @@ impl Connection {
         let mut ack_eliciting_acked = false;
         for packet in newly_acked.elts() {
             if let Some(info) = self.spaces[space].take(packet) {
+                if self.config.quic_go_packetization {
+                    let largest = &mut self.spaces[space].largest_acked_ordinal;
+                    *largest = (*largest).max(info.ordinal);
+                }
                 if let Some(acked) = info.largest_acked {
                     // Assume ACKs for all packets below the largest acknowledged in `packet` have
                     // been received. This can cause the peer to spuriously retransmit if some of
@@ -1613,7 +1645,7 @@ impl Connection {
             }
         }
 
-        if !packet_control {
+        if !packet_control && !newly_acked.is_empty() {
             self.path.congestion.on_end_acks(
                 now,
                 self.path.in_flight.bytes,
@@ -1622,7 +1654,15 @@ impl Connection {
             );
         }
 
-        let rtt_updated = new_largest && ack_eliciting_acked;
+        let sent = self.spaces[space].largest_acked_packet_sent;
+        let rtt_updated = new_largest
+            && ack_eliciting_acked
+            && (!self.config.quic_go_packetization
+                || (newly_acked.max() == Some(ack.largest)
+                    && self
+                        .go_recovery
+                        .last_rtt_sent
+                        .is_none_or(|last| sent >= last)));
         if rtt_updated {
             let ack_delay = if space != SpaceId::Data {
                 Duration::from_micros(0)
@@ -1632,20 +1672,56 @@ impl Connection {
                     Duration::from_micros(ack.delay << self.peer_params.ack_delay_exponent.0),
                 )
             };
-            let rtt = now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent);
-            self.path.rtt.update(ack_delay, rtt);
+            let rtt = now.saturating_duration_since(sent);
+            if self.config.quic_go_packetization {
+                self.go_recovery.last_rtt_sent = Some(sent);
+                self.path.rtt.update_quic_go(ack_delay, rtt);
+            } else {
+                self.path.rtt.update(ack_delay, rtt);
+            }
             if self.path.first_packet_after_rtt_sample.is_none() {
                 self.path.first_packet_after_rtt_sample =
                     Some((space, self.spaces[space].next_packet_number));
             }
         }
 
+        let (spurious, relaxed) = if go_data {
+            let delay = Duration::from_micros(ack.delay << self.peer_params.ack_delay_exponent.0);
+            self.go_recovery.detect(
+                &ack,
+                now,
+                delay.min(self.ack_frequency.peer_max_ack_delay),
+                self.path.rtt.conservative(),
+                self.pto(SpaceId::Handshake),
+                self.next_number(space),
+            )
+        } else {
+            Default::default()
+        };
+        if newly_acked.is_empty() && !relaxed && spurious.is_empty() {
+            return Ok(());
+        }
         // Must be called before crypto/pto_count are clobbered
-        let lost = self.detect_lost_packets(now, space, true);
-        if !acked.is_empty() || !lost.is_empty() {
+        let lost = if !newly_acked.is_empty() || relaxed {
+            self.detect_lost_packets(now, space, true)
+        } else {
+            Feedback::new()
+        };
+        if !acked.is_empty() || !lost.is_empty() || !spurious.is_empty() {
             if let Some(cc) = self.path.congestion.packet_controller() {
                 let rtt = rtt_updated.then_some(&self.path.rtt);
-                cc.on_feedback(now, prior_in_flight, rtt, &lost, &acked);
+                cc.on_feedback(now, prior_in_flight, rtt, &lost, &spurious, &acked);
+            }
+        }
+        if newly_acked.is_empty() {
+            if relaxed {
+                self.set_loss_detection_timer(now);
+            }
+            return Ok(());
+        }
+        if self.config.quic_go_packetization {
+            for packets in &mut self.spaces {
+                packets.loss_probes = 0;
             }
         }
 
@@ -1749,6 +1825,32 @@ impl Connection {
             .set(Timer::KeyDiscard, start + self.pto(space) * 3);
     }
 
+    // quic-go QueueProbePacket takes the oldest outstanding packet out
+    // of flight without a congestion event. Requeue STREAM as well as
+    // control frames, so that a lost tail is repaired on the first PTO.
+    fn queue_go_probe(&mut self, space: SpaceId) {
+        let mtu_probe = self.path.mtud.in_flight_mtu_probe();
+        loop {
+            let oldest = self.spaces[space]
+                .sent_packets
+                .iter()
+                .find_map(|(&pn, p)| (p.ack_eliciting && Some(pn) != mtu_probe).then_some(pn));
+            let Some(pn) = oldest else { break };
+            let packet = self.spaces[space].take(pn).unwrap();
+            self.remove_in_flight(&packet);
+            for frame in packet.stream_frames {
+                self.streams.retransmit(frame);
+            }
+            self.spaces[space].pending |= packet.retransmits;
+            if !self.spaces[space].pending.is_empty(&self.streams)
+                || (space == SpaceId::Data && self.streams.can_send_stream_data())
+            {
+                return;
+            }
+        }
+        self.spaces[space].ping_pending = true;
+    }
+
     fn on_loss_detection_timeout(&mut self, now: Instant) {
         if let Some((_, pn_space)) = self.loss_time_and_space() {
             // Time threshold loss Detection
@@ -1756,7 +1858,7 @@ impl Connection {
             let lost = self.detect_lost_packets(now, pn_space, false);
             if !lost.is_empty() {
                 if let Some(cc) = self.path.congestion.packet_controller() {
-                    cc.on_feedback(now, prior_in_flight, None, &lost, &[]);
+                    cc.on_feedback(now, prior_in_flight, None, &lost, &[], &[]);
                 }
             }
             self.set_loss_detection_timer(now);
@@ -1787,6 +1889,12 @@ impl Connection {
             // Conventional loss probe
             _ => 2,
         };
+        if self.config.quic_go_packetization && space == SpaceId::Data {
+            // Elicit an immediate ACK by leaving a gap before the probe.
+            self.spaces[space].next_packet_number = self.next_number(space);
+            self.packet_number_filter
+                .skip_pto(&mut self.rng, &mut self.spaces[space]);
+        }
         self.spaces[space].loss_probes = self.spaces[space].loss_probes.saturating_add(count);
         self.pto_count = self.pto_count.saturating_add(1);
         self.set_loss_detection_timer(now);
@@ -1804,7 +1912,12 @@ impl Connection {
         let mut lost_mtu_probe = None;
         let in_flight_mtu_probe = self.path.mtud.in_flight_mtu_probe();
         let rtt = self.path.rtt.conservative();
-        let loss_delay = cmp::max(rtt.mul_f32(self.config.time_threshold), TIMER_GRANULARITY);
+        let go_data = self.config.quic_go_packetization && pn_space == SpaceId::Data;
+        let loss_delay = if go_data {
+            self.go_recovery.loss_delay(rtt)
+        } else {
+            cmp::max(rtt.mul_f32(self.config.time_threshold), TIMER_GRANULARITY)
+        };
 
         let largest_acked_packet = self.spaces[pn_space].largest_acked_packet.unwrap();
         let packet_threshold = self.config.packet_threshold as u64;
@@ -1832,7 +1945,18 @@ impl Connection {
             // However, we avoid this subtraction as it can panic and there's no
             // saturating equivalent of this substraction operation with a Duration.
             let packet_too_old = now.saturating_duration_since(info.time_sent) >= loss_delay;
-            if packet_too_old || largest_acked_packet >= packet + packet_threshold {
+            let distance = if self.config.quic_go_packetization {
+                space.largest_acked_ordinal.saturating_sub(info.ordinal)
+            } else {
+                largest_acked_packet - packet
+            };
+            if packet_too_old
+                || (distance >= packet_threshold
+                    && !(go_data && self.go_recovery.packet_threshold_disabled))
+            {
+                if go_data && info.ack_eliciting && Some(packet) != in_flight_mtu_probe {
+                    self.go_recovery.record(packet, info.time_sent);
+                }
                 if packet_control && info.ack_eliciting {
                     lost.push(PacketInfo {
                         number: packet,
@@ -1950,15 +2074,34 @@ impl Connection {
 
     fn pto_time_and_space(&self, now: Instant) -> Option<(Instant, SpaceId)> {
         let backoff = 2u32.pow(self.pto_count.min(MAX_BACKOFF_EXPONENT));
-        let mut duration = self.path.rtt.pto_base() * backoff;
+        let scaled = |space| {
+            let delay = self.pto(space).saturating_mul(backoff);
+            if self.config.quic_go_packetization {
+                delay.min(Duration::from_secs(60))
+            } else {
+                delay
+            }
+        };
 
+        if self.config.quic_go_packetization
+            && !self.peer_completed_address_validation()
+            && !self.spaces[SpaceId::Initial].has_in_flight()
+            && !self.spaces[SpaceId::Handshake].has_in_flight()
+        {
+            let space = if self.spaces[SpaceId::Initial].crypto.is_some() {
+                SpaceId::Initial
+            } else {
+                SpaceId::Handshake
+            };
+            return Some((now + scaled(space), space));
+        }
         if self.path.in_flight.ack_eliciting == 0 {
             debug_assert!(!self.peer_completed_address_validation());
             let space = match self.highest_space {
                 SpaceId::Handshake => SpaceId::Handshake,
                 _ => SpaceId::Initial,
             };
-            return Some((now + duration, space));
+            return Some((now + scaled(space), space));
         }
 
         let mut result = None;
@@ -1968,17 +2111,18 @@ impl Connection {
             }
             if space == SpaceId::Data {
                 // Skip ApplicationData until handshake completes.
-                if self.is_handshaking() {
+                if self.is_handshaking()
+                    || (self.config.quic_go_packetization
+                        && self.spaces[SpaceId::Handshake].crypto.is_some())
+                {
                     return result;
                 }
-                // Include max_ack_delay and backoff for ApplicationData.
-                duration += self.ack_frequency.max_ack_delay_for_pto() * backoff;
             }
             let last_ack_eliciting = match self.spaces[space].time_of_last_ack_eliciting_packet {
                 Some(time) => time,
                 None => continue,
             };
-            let pto = last_ack_eliciting + duration;
+            let pto = last_ack_eliciting + scaled(space);
             if result.is_none_or(|(earliest_pto, _)| pto < earliest_pto) {
                 result = Some((pto, space));
             }
@@ -2038,6 +2182,9 @@ impl Connection {
 
     /// Probe Timeout
     fn pto(&self, space: SpaceId) -> Duration {
+        if self.config.quic_go_packetization && self.path.rtt.smoothed().is_none() {
+            return 2 * self.config.initial_rtt;
+        }
         let max_ack_delay = match space {
             SpaceId::Initial | SpaceId::Handshake => Duration::ZERO,
             SpaceId::Data => self.ack_frequency.max_ack_delay_for_pto(),
@@ -2108,15 +2255,27 @@ impl Connection {
             self.timers.stop(Timer::Idle);
             return;
         }
+        if self.config.quic_go_packetization && self.is_handshaking() {
+            let idle = now + Duration::from_secs(5);
+            self.timers
+                .set(Timer::Idle, idle.min(self.handshake_deadline));
+            return;
+        }
         let dt = cmp::max(timeout, 3 * self.pto(space));
         self.timers.set(Timer::Idle, now + dt);
     }
 
     fn reset_keep_alive(&mut self, now: Instant) {
-        let interval = match self.config.keep_alive_interval {
+        let mut interval = match self.config.keep_alive_interval {
             Some(x) if self.state.is_established() => x,
             _ => return,
         };
+        if self.config.quic_go_packetization {
+            if let Some(idle) = self.idle_timeout {
+                interval = interval.min(idle / 2);
+            }
+            interval = interval.max(3 * self.pto(SpaceId::Data) / 2);
+        }
         self.timers.set(Timer::KeepAlive, now + interval);
     }
 
@@ -2329,6 +2488,12 @@ impl Connection {
 
     fn discard_space(&mut self, now: Instant, space_id: SpaceId) {
         debug_assert!(space_id != SpaceId::Data);
+        if self.config.quic_go_packetization {
+            self.pto_count = 0;
+            for packets in &mut self.spaces {
+                packets.loss_probes = 0;
+            }
+        }
         trace!("discarding {:?} keys", space_id);
         if space_id == SpaceId::Initial {
             // No longer needed
@@ -2626,6 +2791,12 @@ impl Connection {
 
                 let space = &mut self.spaces[SpaceId::Initial];
                 if let Some(info) = space.take(u64::from(self.config.chrome_parrot)) {
+                    if self.config.quic_go_packetization && self.pto_count == 0 {
+                        let rtt = now.saturating_duration_since(info.time_sent);
+                        self.path
+                            .rtt
+                            .update_quic_go(Duration::ZERO, rtt.max(Duration::from_millis(5)));
+                    }
                     self.on_packet_acked(now, info);
                 };
 
@@ -2734,6 +2905,10 @@ impl Connection {
 
                 self.events.push_back(Event::Connected);
                 self.state = State::Established;
+                if self.config.quic_go_packetization {
+                    self.reset_idle_timeout(now, SpaceId::Data);
+                    self.reset_keep_alive(now);
+                }
                 trace!("established");
                 Ok(())
             }
@@ -2943,6 +3118,10 @@ impl Connection {
                     close = Some(reason);
                 }
                 Frame::PathChallenge(token) => {
+                    if matches!(&self.side, ConnectionSide::Server { server_config } if server_config.direct_rebinding)
+                    {
+                        continue;
+                    }
                     self.path_responses.push(number, token, remote);
                     if remote == self.path.remote {
                         // PATH_CHALLENGE on active path, possible off-path packet forwarding
@@ -3164,7 +3343,15 @@ impl Connection {
             self.close = true;
         }
 
-        if remote != self.path.remote
+        // apernet/quic-go DisablePathManager: follow even ACK-only or
+        // reordered short packets, but only after AEAD, dedup and frame
+        // validation. Preserve the existing CID, RTT, congestion and MTU.
+        if matches!(&self.side, ConnectionSide::Server { server_config } if server_config.direct_rebinding)
+        {
+            if packet.header.is_1rtt() {
+                self.path.remote = remote;
+            }
+        } else if remote != self.path.remote
             && !is_probing_packet
             && number == self.spaces[SpaceId::Data].rx_packet
         {
@@ -3651,8 +3838,12 @@ impl Connection {
 
     fn set_peer_params(&mut self, params: TransportParameters) {
         self.streams.set_params(&params);
+        let mut remote_idle = params.max_idle_timeout;
+        if self.config.quic_go_packetization && remote_idle.0 > 0 {
+            remote_idle = remote_idle.max(VarInt(5000));
+        }
         self.idle_timeout =
-            negotiate_max_idle_timeout(self.config.max_idle_timeout, Some(params.max_idle_timeout));
+            negotiate_max_idle_timeout(self.config.max_idle_timeout, Some(remote_idle));
         trace!("negotiated max idle timeout {:?}", self.idle_timeout);
         if let Some(ref info) = params.preferred_address {
             self.rem_cids.insert(frame::NewConnectionId {

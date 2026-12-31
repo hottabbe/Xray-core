@@ -43,6 +43,7 @@ enum Stage {
 }
 
 /// A stateful mask chain for one UDP socket, including any per-peer state.
+#[derive(Default)]
 pub struct UdpChain {
     stages: Vec<Stage>,
     hop: Option<Hop>,
@@ -290,10 +291,14 @@ impl UdpChain {
     }
 
     pub(crate) fn validate_quic(&self) -> Result<(), TransportError> {
+        self.validate_quic_masks(false)
+    }
+
+    pub(crate) fn validate_quic_masks(&self, allow_hop: bool) -> Result<(), TransportError> {
         if self.standalone.is_some() {
             return Err(UnsupportedSetting("QUIC standalone custom UDP"));
         }
-        if self.hop.is_some()
+        if (self.hop.is_some() && !allow_hop)
             || self
                 .stages
                 .iter()
@@ -777,6 +782,66 @@ impl Inbox {
 }
 
 impl PacketIo {
+    /// Quinn requires synchronous try_send, but rebinding (including a
+    /// tagged proxy dial) is asynchronous. Use the existing bounded carrier
+    /// for UDPHop only. Both physical sockets share a single logical peer:
+    /// replies on the previous port must still reach a zero-CID endpoint.
+    pub(crate) fn into_quic(mut self) -> io::Result<Self> {
+        let Some(hop) = self.masks.hop.take() else {
+            return Ok(self);
+        };
+        let peer = self.peer_addr()?;
+        // This driver owns the timer instead of PacketIo's lazy write-side
+        // update, so the previous port expires even on an idle connection.
+        let mut next = self.write.get_mut().take();
+        let carrier = Tunnel::spawn(
+            self.local_addr()?,
+            Some(peer),
+            1..=UDP_SIZE,
+            move |mut rx, tx| async move {
+                let send = async {
+                    loop {
+                        let packet = match next {
+                            None => rx.recv().await,
+                            Some(deadline) => tokio::select! {
+                                biased;
+                                _ = tokio::time::sleep_until(deadline) => {
+                                    if let Err(error) = hop.update(&self.socket, &mut next).await {
+                                        tracing::warn!(%error, "UDP hop failed; retaining previous socket");
+                                        next = hop.deadline();
+                                    }
+                                    continue;
+                                }
+                                packet = rx.recv() => packet,
+                            },
+                        };
+                        let Some((data, _)) = packet else { break };
+                        if self.send(&data).await.is_err() {
+                            break;
+                        }
+                    }
+                };
+                let receive = async {
+                    let mut buf = self.wire_buffer();
+                    while let Ok((n, _)) = self.recv_from(&mut buf).await {
+                        if tx
+                            .send((Bytes::copy_from_slice(&buf[..n]), peer))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                };
+                tokio::select! {
+                    _ = send => (),
+                    _ = receive => (),
+                }
+            },
+        );
+        Ok(UdpChain::default().attach_stages(Socket::Tunnel(carrier), Some(peer)))
+    }
+
     pub(super) fn endpoints(&self, remote: SocketAddr) -> Endpoints {
         Endpoints {
             local: self.local_addr().ok(),
@@ -807,8 +872,7 @@ impl PacketIo {
         }
     }
 
-    // Quinn polls synchronously. validate_quic() excludes delayed stages
-    // and rotating sockets, so both carriers can share the same plans.
+    // Quinn polls synchronously. into_quic wraps rotating sockets first.
     pub(crate) fn try_send(&self, peer: SocketAddr, mut data: Vec<u8>) -> io::Result<()> {
         let extra = self.masks.encode(
             self.peer.is_some(),

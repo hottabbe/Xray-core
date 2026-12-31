@@ -116,6 +116,26 @@ pub(super) fn groups(
 #[derive(Debug)]
 struct Hybrid;
 
+pub(crate) fn chrome_quic(client: &mut rustls::ClientConfig) -> Result<(), TransportError> {
+    let (anchors, grease) = xrustcore_utls::chrome_quic_extensions()
+        .map_err(|_| TransportError::InvalidConfig("cannot generate QUIC ECH GREASE"))?;
+    // rustls' PostQuantumAndClassical starts the first two independently,
+    // retaining P-256 and P-384 for a possible HelloRetryRequest.
+    client.cert_decompressors = vec![&xrustcore_tls::Brotli];
+    client
+        .enable_chrome_quic(
+            vec![
+                &Hybrid,
+                kx_group::X25519,
+                kx_group::SECP256R1,
+                kx_group::SECP384R1,
+            ],
+            anchors,
+            &grease,
+        )
+        .map_err(|_| TransportError::InvalidConfig("invalid Chrome QUIC offer"))
+}
+
 struct Offer {
     keys: ClientKeys,
     public: Vec<u8>,

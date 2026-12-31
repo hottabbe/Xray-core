@@ -31,11 +31,11 @@ pub(super) fn write_initial(
     buf: &mut Vec<u8>,
     max_size: usize,
 ) -> u16 {
-    // Leave coalesced retransmission ranges and tight packets to Quinn.
     let available = max_size.saturating_sub(buf.len());
-    if pending.len() != 1 || available <= Crypto::SIZE_BOUND {
+    if pending.is_empty() || available <= Crypto::SIZE_BOUND {
         return 0;
     }
+    let single = pending.len() == 1;
     let frame = &mut pending[0];
     let n = frame.data.len();
     if n == 0 {
@@ -44,7 +44,7 @@ pub(super) fn write_initial(
     let end = frame.offset + n as u64;
     let overhead = header(end - 1, n);
     let mut frames = Vec::with_capacity(12);
-    if n + 2 * overhead > available && frame.offset == 0 {
+    if single && n + 2 * overhead > available && frame.offset == 0 {
         // A multi-Initial ClientHello starts with its head and tail. Balance
         // the remaining middle across subsequent packets.
         let packets = (n + overhead).div_ceil(available - overhead);
@@ -63,8 +63,15 @@ pub(super) fn write_initial(
             data: frame.data.split_off(tail - head),
         });
         frame.offset = head as u64;
-    } else if n + overhead <= available {
-        frames.push(pending.pop_front().unwrap());
+    } else if pending
+        .iter()
+        .map(|f| f.data.len() + header(f.offset, f.data.len()))
+        .sum::<usize>()
+        <= available
+    {
+        // A probe can retransmit both ends of a split ClientHello. Shred
+        // those ranges again, retaining their original stream offsets.
+        frames.extend(pending.drain(..));
     } else {
         return 0;
     }
@@ -79,8 +86,15 @@ pub(super) fn write_initial(
         .crypto
         .extend(frames.iter().cloned());
     let mut budget = padding;
+    let lo = frames.iter().map(|f| f.offset).min().unwrap();
+    let hi = frames
+        .iter()
+        .map(|f| f.offset + f.data.len() as u64)
+        .max()
+        .unwrap();
+    let max_overhead = header(hi, (hi - lo) as usize);
     for _ in 0..rng.random_range(2..=10) {
-        if budget < header(end, n) {
+        if budget < max_overhead {
             break;
         }
         let idx = rng.random_range(0..frames.len());

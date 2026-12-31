@@ -232,7 +232,13 @@ impl Settings {
             (0, _) => return None,
             (n, _) => Duration::from_secs(n as u64),
         };
-        Some(period.min(Duration::from_secs(u64::from(self.idle(server) / 2))))
+        let idle = u64::from(self.idle(server));
+        let half_idle = if matches!(self.profile, Profile::Hysteria) {
+            Duration::from_secs(idle) / 2
+        } else {
+            Duration::from_secs(idle / 2)
+        };
+        Some(period.min(half_idle))
     }
 
     fn transport(&self, server: bool, rate: &Arc<Rate>) -> Arc<TransportConfig> {
@@ -253,6 +259,7 @@ impl Settings {
         match self.profile {
             Profile::Hysteria => {
                 t.quic_go_packetization(self.chrome(server))
+                    .initial_rtt(Duration::from_millis(100))
                     .receive_window_limits(
                         self.max_stream_window
                             .max(self.stream_receive_window_for(server)),
@@ -320,8 +327,20 @@ impl Settings {
         Arc::new(t)
     }
 
-    fn client_config(&self, crypto: Arc<QuicClientConfig>, rate: &Arc<Rate>) -> ClientConfig {
+    fn client_config(
+        &self,
+        mut tls: Arc<rustls::ClientConfig>,
+        rate: &Arc<Rate>,
+    ) -> Result<ClientConfig, TransportError> {
         let chrome = self.chrome(false);
+        if chrome && matches!(self.profile, Profile::Hysteria) {
+            // The shared TLS cache must never retain per-connection GREASE.
+            tls::chrome_quic(Arc::make_mut(&mut tls))?;
+        }
+        let crypto = Arc::new(
+            QuicClientConfig::try_from(tls)
+                .map_err(|_| InvalidConfig("invalid QUIC client TLS"))?,
+        );
         let mut config = ClientConfig::new(match self.profile {
             Profile::Hysteria => Arc::new(parameters::Client::new(crypto, chrome)),
             Profile::Xhttp { .. } | Profile::Masque { .. } => crypto,
@@ -333,7 +352,7 @@ impl Settings {
             }));
         }
         config.transport_config(self.transport(false, rate));
-        config
+        Ok(config)
     }
 
     fn endpoint(&self, server: bool) -> Result<EndpointConfig, TransportError> {
@@ -345,7 +364,9 @@ impl Settings {
         }
         if matches!(self.profile, Profile::Hysteria) {
             // Go's client never sets a reset key. On the server it is optional.
-            endpoint.send_stateless_resets(server && !self.params.disable_stateless_reset);
+            endpoint
+                .grease_quic_bit(false)
+                .send_stateless_resets(server && !self.params.disable_stateless_reset);
         }
         let len = match (self.profile, server) {
             (
@@ -444,7 +465,7 @@ impl Setup {
         raw::validate_security(memory)?;
         memory.finalmask.tcp_chain()?;
         let masks = memory.finalmask.udp_chain_for(1452)?;
-        masks.validate_quic()?;
+        masks.validate_quic_masks(matches!(profile, Profile::Hysteria))?;
         let tls = tls::h3_settings(memory)?;
         let mut params = memory.quic_params.clone().unwrap_or_default();
         params.disable_gso |= !masks.is_empty();
@@ -529,14 +550,10 @@ impl Setup {
         Fut: Future<Output = Result<PacketIo, TransportError>>,
     {
         let dest = udp(&ctx.destination)?;
-        let crypto = Arc::new(
-            QuicClientConfig::try_from(tls)
-                .map_err(|_| InvalidConfig("invalid QUIC client TLS"))?,
-        );
         let rate = Arc::new(Rate::default());
-        let config = self.settings.client_config(crypto, &rate);
+        let config = self.settings.client_config(tls, &rate)?;
         let endpoint_config = self.settings.endpoint(false)?;
-        let socket = open(self.masks, dest).await?;
+        let socket = open(self.masks, dest).await?.into_quic()?;
         let peer = socket.peer_addr()?;
         let local = socket.local_addr()?;
         let endpoint = Endpoint::new_with_abstract_socket(
@@ -570,7 +587,11 @@ impl Setup {
             Profile::Hysteria => Arc::new(parameters::Server::new(crypto)),
             Profile::Xhttp { .. } | Profile::Masque { .. } => crypto,
         });
-        config.migration(false).max_incoming(64);
+        let hysteria = matches!(self.settings.profile, Profile::Hysteria);
+        config
+            .migration(hysteria)
+            .direct_rebinding(hysteria)
+            .max_incoming(64);
         let endpoint_config = self.settings.endpoint(true)?;
         let socket = self.masks.listen(&options, &bind).await?;
         let local = socket.local_addr()?;
@@ -809,7 +830,7 @@ mod tests {
                 congestion: "bbr".into(),
                 bbr_profile: "aggressive".into(),
                 disable_chrome_parrot: true,
-                max_idle_timeout: 8,
+                max_idle_timeout: 9,
                 keep_alive_period: 6,
                 init_conn_receive_window: 16384,
                 max_conn_receive_window: 32768,
@@ -822,8 +843,11 @@ mod tests {
             Profile::Hysteria,
         )
         .unwrap();
-        assert_eq!(explicit.idle(false), 8);
-        assert_eq!(explicit.keep_alive(false), Some(Duration::from_secs(4)));
+        assert_eq!(explicit.idle(false), 9);
+        assert_eq!(
+            explicit.keep_alive(false),
+            Some(Duration::from_millis(4500))
+        );
         assert_eq!(explicit.initial_receive_window(false).into_inner(), 16384);
         assert_eq!(explicit.max_receive_window(false).into_inner(), 32768);
         assert_eq!(

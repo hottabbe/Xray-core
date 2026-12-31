@@ -391,7 +391,7 @@ impl QuicClientConfig {
                         .to_owned(),
                     params,
                 )
-                .unwrap(),
+                .map_err(|err| ConnectError::TlsSession(err.to_string()))?,
             ),
             suite: self.initial,
         }))
@@ -526,11 +526,13 @@ impl TryFrom<Arc<rustls::ServerConfig>> for QuicServerConfig {
     }
 }
 
-impl crypto::ServerConfig for QuicServerConfig {
-    fn start_session(
+impl QuicServerConfig {
+    /// Like `ServerConfig::start_session`, preserving already encoded TLVs.
+    /// Call only after `initial_keys` has accepted this version.
+    pub fn start_session_with_params(
         self: Arc<Self>,
         version: u32,
-        params: &TransportParameters,
+        params: Vec<u8>,
     ) -> Box<dyn crypto::Session> {
         // Safe: `start_session()` is never called if `initial_keys()` rejected `version`
         let version = interpret_version(version).unwrap();
@@ -539,11 +541,20 @@ impl crypto::ServerConfig for QuicServerConfig {
             got_handshake_data: false,
             next_secrets: None,
             inner: rustls::quic::Connection::Server(
-                rustls::quic::ServerConnection::new(self.inner.clone(), version, to_vec(params))
-                    .unwrap(),
+                rustls::quic::ServerConnection::new(self.inner.clone(), version, params).unwrap(),
             ),
             suite: self.initial,
         })
+    }
+}
+
+impl crypto::ServerConfig for QuicServerConfig {
+    fn start_session(
+        self: Arc<Self>,
+        version: u32,
+        params: &TransportParameters,
+    ) -> Box<dyn crypto::Session> {
+        self.start_session_with_params(version, to_vec(params))
     }
 
     fn initial_keys(

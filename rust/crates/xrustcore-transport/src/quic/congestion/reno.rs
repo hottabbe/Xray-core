@@ -187,7 +187,17 @@ impl RenoPacer {
 }
 
 #[derive(Clone, Debug)]
+struct Undo {
+    window: ByteCount,
+    threshold: ByteCount,
+    acked: u64,
+    previous_cutback: PacketNumber,
+    events: u64,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct Reno {
+    undo: Option<Undo>,
     rtt_stats: RttStats,
     largest_sent_packet_number: PacketNumber,
     largest_acked_packet_number: PacketNumber,
@@ -206,6 +216,7 @@ impl Reno {
         let max_ds = max_datagram_size.max(1);
         let initial_congestion_window = INITIAL_CONGESTION_WINDOW_PACKETS * max_ds;
         Self {
+            undo: None,
             rtt_stats: RttStats::default(),
             largest_sent_packet_number: INVALID_PACKET_NUMBER,
             largest_acked_packet_number: INVALID_PACKET_NUMBER,
@@ -361,8 +372,20 @@ impl Reno {
         _prior_in_flight: ByteCount,
     ) {
         if packet_number <= self.largest_sent_at_last_cutback {
+            if let Some(undo) = self.undo.as_mut()
+                && packet_number > undo.previous_cutback
+            {
+                undo.events += 1;
+            }
             return;
         }
+        self.undo = Some(Undo {
+            window: self.congestion_window,
+            threshold: self.slow_start_threshold,
+            acked: self.num_acked_packets,
+            previous_cutback: self.largest_sent_at_last_cutback,
+            events: 1,
+        });
         self.congestion_window = ((self.congestion_window as f64) * RENO_BETA) as ByteCount;
         let min = self.min_congestion_window();
         if self.congestion_window < min {
@@ -373,8 +396,29 @@ impl Reno {
         self.num_acked_packets = 0;
     }
 
+    // quic-go cubicSender.OnSpuriousLoss: undo only the newest reduction,
+    // and only once all the losses in that recovery epoch have been ACKed.
+    fn on_spurious_loss(&mut self, pn: PacketNumber) {
+        let Some(undo) = &mut self.undo else { return };
+        if pn <= undo.previous_cutback || pn > self.largest_sent_at_last_cutback {
+            return;
+        }
+        undo.events -= 1;
+        if undo.events != 0 {
+            return;
+        }
+        if self.congestion_window <= undo.window {
+            self.congestion_window = undo.window;
+            self.slow_start_threshold = undo.threshold;
+            self.num_acked_packets = undo.acked;
+            self.largest_sent_at_last_cutback = undo.previous_cutback;
+        }
+        self.undo = None;
+    }
+
     #[allow(dead_code)]
     pub(super) fn on_retransmission_timeout(&mut self, packets_retransmitted: bool) {
+        self.undo = None;
         self.largest_sent_at_last_cutback = INVALID_PACKET_NUMBER;
         if !packets_retransmitted {
             return;
@@ -488,7 +532,11 @@ impl RenoController {
 
 impl PacketController for RenoController {
     fn send_status(&mut self, now: Instant, in_flight: u64, rtt: &RttEstimator) -> SendStatus {
-        self.reno.rtt_stats_mut().sample(rtt);
+        if rtt.smoothed().is_none() {
+            self.reno.rtt_stats_mut().smoothed_rtt = rtt.get();
+        } else {
+            self.reno.rtt_stats_mut().sample(rtt);
+        }
         let elapsed = self.now(now);
         super::send_status(
             now,
@@ -521,6 +569,7 @@ impl PacketController for RenoController {
         prior: u64,
         rtt: Option<&RttEstimator>,
         lost: &[PacketInfo],
+        spurious: &[u64],
         acked: &[PacketInfo],
     ) {
         if let Some(rtt) = rtt {
@@ -532,6 +581,9 @@ impl PacketController for RenoController {
         for packet in lost.iter().filter(|p| !p.is_mtu_probe) {
             self.reno
                 .on_congestion_event(packet.number as i64, packet.bytes.into(), prior as i64);
+        }
+        for &pn in spurious {
+            self.reno.on_spurious_loss(pn as i64);
         }
         let time = self.now(now);
         for packet in acked {

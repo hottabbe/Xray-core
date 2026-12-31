@@ -1201,6 +1201,7 @@ impl PacketController for BbrController {
         prior: u64,
         rtt: Option<&RttEstimator>,
         lost: &[PacketInfo],
+        _spurious: &[u64],
         acked: &[PacketInfo],
     ) {
         let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());

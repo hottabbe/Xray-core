@@ -319,7 +319,7 @@ impl RttEstimator {
         self.smoothed
     }
 
-    /// Latest RTT sample, before ACK delay compensation.
+    /// Latest RTT sample (after ACK delay compensation in quic-go mode).
     pub fn latest(&self) -> Duration {
         self.latest
     }
@@ -340,6 +340,31 @@ impl RttEstimator {
     // PTO computed as described in RFC9002#6.2.1
     pub(crate) fn pto_base(&self) -> Duration {
         self.get() + cmp::max(4 * self.var, TIMER_GRANULARITY)
+    }
+
+    // quic-go internal/utils.RTTStats.UpdateRTT. Only min keeps the raw
+    // sample. The moving averages operate in whole microseconds.
+    pub(super) fn update_quic_go(&mut self, ack_delay: Duration, rtt: Duration) {
+        if rtt.is_zero() {
+            return;
+        }
+        let Some(smoothed) = self.smoothed else {
+            self.update(ack_delay, rtt);
+            return;
+        };
+        self.min = self.min.min(rtt);
+        self.latest = if rtt - self.min >= ack_delay {
+            rtt - ack_delay
+        } else {
+            rtt
+        };
+        let us = |d: Duration| d.as_micros() as f32;
+        self.var = Duration::from_micros(
+            (0.75 * us(self.var) + 0.25 * us(smoothed.abs_diff(self.latest))) as u64,
+        );
+        self.smoothed = Some(Duration::from_micros(
+            (0.875 * us(smoothed) + 0.125 * us(self.latest)) as u64,
+        ));
     }
 
     pub(crate) fn update(&mut self, ack_delay: Duration, rtt: Duration) {

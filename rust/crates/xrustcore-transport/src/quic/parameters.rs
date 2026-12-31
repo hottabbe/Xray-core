@@ -113,6 +113,21 @@ fn chrome_grease_param() -> (u64, Vec<u8>) {
     (id, value)
 }
 
+// quic-go internal/wire.TransportParameters.Marshal (non-Chrome).
+// The server still includes a token when reset responses are disabled:
+// quic-go's nil-key statelessResetter also generates a private random key.
+fn standard_order(tlvs: &mut Vec<(u64, Vec<u8>)>) {
+    const ORDER: [u64; 16] = [5, 6, 7, 4, 8, 9, 1, 3, 11, 10, 2, 0, 14, 15, 16, 32];
+    tlvs.retain(|(id, _)| *id % 31 != 27 && *id != ID_ACK_DELAY_EXPONENT);
+    // MaxAckDelay (25ms) plus TimerGranularity; default exponent 3 omitted.
+    upsert(tlvs, ID_MAX_ACK_DELAY, varint_value(26));
+    upsert(tlvs, ID_ACTIVE_CONNECTION_ID_LIMIT, varint_value(4));
+    tlvs.sort_by_key(|(id, _)| ORDER.iter().position(|v| v == id).unwrap_or(ORDER.len()));
+    let mut grease = vec![0; fastrand::usize(0..16)];
+    fastrand::fill(&mut grease);
+    tlvs.insert(0, (27 + 31 * u64::from(fastrand::u8(..)), grease));
+}
+
 fn rewrite_client_local(params_bytes: &[u8], chrome: bool) -> Option<Vec<u8>> {
     let mut tlvs = decode_tlvs(params_bytes)?;
     // Neither Go Hysteria client sends quinn's min_ack_delay extension or the
@@ -158,6 +173,7 @@ fn rewrite_client_local(params_bytes: &[u8], chrome: bool) -> Option<Vec<u8>> {
         tlvs.retain(|(id, _)| {
             *id != ID_MAX_DATAGRAM_FRAME_SIZE && *id != ID_DISABLE_ACTIVE_MIGRATION
         });
+        standard_order(&mut tlvs);
     }
     encode_tlvs(&tlvs)
 }
@@ -180,6 +196,7 @@ fn rewrite_server_local(params_bytes: &[u8]) -> Option<Vec<u8>> {
         ID_MAX_UDP_PAYLOAD_SIZE,
         varint_value(HYSTERIA_MAX_UDP_PAYLOAD_SIZE),
     );
+    standard_order(&mut tlvs);
     encode_tlvs(&tlvs)
 }
 
@@ -244,15 +261,9 @@ impl crypto::ServerConfig for Server {
     ) -> Box<dyn crypto::Session> {
         let mut encoded = Vec::new();
         params.write(&mut encoded);
-        let rewritten = rewrite_server_local(&encoded);
-        // Receiver side is the client for server-sent parameters.
-        let local = rewritten
-            .as_deref()
-            .and_then(|b| parse_local(b, Side::Client));
+        let local = rewrite_server_local(&encoded).unwrap_or(encoded);
         Box::new(Session(
-            self.inner
-                .clone()
-                .start_session(version, local.as_ref().unwrap_or(params)),
+            self.inner.clone().start_session_with_params(version, local),
         ))
     }
 
@@ -368,8 +379,7 @@ mod tests {
         assert!(find(&out, ID_MAX_DATAGRAM_FRAME_SIZE).is_none());
         assert!(find(&out, ID_MIN_ACK_DELAY_DRAFT07).is_none());
         assert!(find(&out, ID_GREASE_QUIC_BIT).is_none());
-        // Quinn's reserved GREASE parameter and the regular parameters remain.
-        assert!(find(&out, 0x1B).is_some());
+        assert_eq!(tlvs(&out)[0].0 % 31, 27);
         assert_eq!(
             find(&out, ID_MAX_IDLE_TIMEOUT).unwrap(),
             varint_value(30_000)
@@ -477,6 +487,9 @@ mod tests {
     #[test]
     fn server_advertises_1200_and_strips_quinn_parameters() {
         let params = vec![
+            (0x02, vec![1; 16]),
+            (0x00, vec![2; 8]),
+            (0x10, vec![3; 4]),
             (ID_MAX_IDLE_TIMEOUT, varint_value(30_000)),
             (ID_MAX_UDP_PAYLOAD_SIZE, varint_value(1472)),
             (0x04, varint_value(20 * 1024 * 1024)),
@@ -493,6 +506,14 @@ mod tests {
         ];
         let encoded = encode_tlvs(&params).unwrap();
         let rewritten = rewrite_server_local(&encoded).unwrap();
+        let list = tlvs(&rewritten);
+        assert_eq!(list[0].0 % 31, 27);
+        assert_eq!(
+            list[1..].iter().map(|e| e.0).collect::<Vec<_>>(),
+            [5, 6, 7, 4, 8, 9, 1, 3, 11, 2, 0, 14, 15, 16, 32]
+        );
+        assert_eq!(find(&rewritten, 11), Some(vec![26]));
+        assert_eq!(find(&rewritten, 14), Some(vec![4]));
         assert_eq!(
             decode_varint_value(&find(&rewritten, ID_MAX_DATAGRAM_FRAME_SIZE).unwrap()),
             1200

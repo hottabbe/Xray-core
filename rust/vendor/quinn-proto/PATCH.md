@@ -24,8 +24,14 @@ dependencies are not pulled into XRustCore's dependency graph.
 - `src/config/transport.rs`, `src/connection/{mod,packet_builder,spaces,chrome}.rs`:
   `quic_go_packetization(chrome)` shares outgoing packet numbers while
   retaining per-space recovery and protection. Chrome mode selects short
-  numbers and randomizes client Initial CRYPTO, PING and padding frames.
-- `src/crypto/rustls.rs`: `QuicClientConfig::start_session_with_params`
+  numbers and randomizes client Initial CRYPTO, PING and padding frames,
+  including retransmission of split ranges. The client sends the Initial
+  ACK, Handshake ACK and Finished in separate datagrams. The application
+  packet number filter tracks four random/PTO skips for ACK checks,
+  with quic-go's 256 to 131072 packet period. Per-space send ordinals
+  exclude skips and other encryption levels from loss distance. This
+  profile keeps the fixed bit set and the spin bit clear.
+- `src/crypto/rustls.rs`: client and server `start_session_with_params`
   passes already encoded transport parameters to rustls, preserving unknown
   TLVs and order. Local deprecation annotations cover two upstream rustls APIs.
 - `src/connection/streams/{mod,recv,state}.rs`, `src/connection/datagrams.rs`
@@ -33,9 +39,16 @@ dependencies are not pulled into XRustCore's dependency graph.
   credit growth and `datagram_send_queue_limit` for frame-count backpressure.
 - `src/config/mod.rs`, `src/endpoint.rs`: `send_stateless_resets(false)`
   disables responses to unknown connections. Peer resets are still accepted.
+- `src/config/mod.rs`, `src/connection/mod.rs`: opt-in `direct_rebinding`
+  follows authenticated short packets without a path probe or CID change.
+- `src/connection/{mod,paths,go_recovery}.rs`, `src/congestion.rs`: quic-go
+  RTT samples, handshake idle and total deadlines, receive-driven keepalive,
+  initial PTO, capped backoff, 1-RTT probe PN gap, STREAM and CRYPTO probe
+  retransmission, adaptive loss thresholds and late loss reports for Reno
+  undo. `src/endpoint.rs` reports TLS
+  initialization errors instead of unwrapping in the client adapter.
 
-Only the Hysteria transport opts in. QUIC recovery, TLS ClientHello generation,
-and system scheduling still belong to Quinn, rustls and the runtime respectively.
+Only the Hysteria transport opts in. See also `../rustls/PATCH.md`.
 For upgrades compare `src/` and `Cargo.toml` against the pinned archive, reapply
 these changes and check `cargo tree -i quinn-proto` for a single resolved copy.
 From `rust/`, run `cargo test -p xrustcore-transport --lib quic::` and
