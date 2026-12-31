@@ -1,8 +1,6 @@
 //! HTTP/3 framing only. SplitHTTP request construction, routing, queues and
 //! the lifetime of a GET binding are shared with the Hyper transports.
 
-mod accept;
-
 use std::{
     future::poll_fn,
     io,
@@ -26,7 +24,11 @@ use super::{
     server::{HEADER_TIMEOUT, Server},
     stream::{Incoming, Outgoing},
 };
-use crate::{TransportError, http_common::Metadata, quic};
+use crate::{
+    TransportError,
+    http_common::Metadata,
+    quic::{self, http3 as accept},
+};
 
 type Sender = client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 type ClientRecv = client::RequestStream<h3_quinn::RecvStream, Bytes>;

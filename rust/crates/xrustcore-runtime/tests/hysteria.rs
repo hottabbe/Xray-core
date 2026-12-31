@@ -304,6 +304,50 @@ async fn inbound_users_quic_reuse_early_data_and_route() {
 }
 
 #[tokio::test]
+async fn hysteria_proxy_masquerade_logs_rejected_origin_upgrade_at_error_level() {
+    timeout(LIMIT, async {
+        let key = key();
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("error.log");
+        let mut config = server(&key, json!([{"auth":TOKEN}]), "");
+        config["log"] = json!({"loglevel":"error", "error":log});
+        config["inbounds"][0]["streamSettings"]["hysteriaSettings"]["masquerade"] =
+            json!({"type":"proxy","url":format!("http://{}", origin.local_addr().unwrap())});
+        let runtime = runtime(config);
+        runtime.start().await.unwrap();
+        let addr = runtime.local_addrs()[0].addr;
+        let registry = TransportRegistry::new();
+        let dial = registry.dial(context(addr, outbound(addr, &key, "wrong token")));
+        let respond = async {
+            let (socket, _) = origin.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "POST /auth HTTP/1.1\r\n");
+            while line != "\r\n" {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+            }
+            socket
+                .write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+                .await
+                .unwrap();
+            assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+        };
+        let (result, ()) = tokio::join!(dial, respond);
+        assert!(matches!(result, Err(TransportError::HttpStatus(502))));
+        runtime.shutdown().await.unwrap();
+        let log = std::fs::read_to_string(log).unwrap();
+        assert!(log.contains(
+            "[Error] transport/internet/hysteria: HTTP reverse proxy error > backend tried to switch protocol \"websocket\" when \"\" was requested"
+        ), "{log}");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn outbound_accepts_tcp_from_existing_inbounds() {
     timeout(LIMIT, async {
         let key = key();

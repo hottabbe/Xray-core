@@ -1,8 +1,15 @@
-use std::{io, sync::Arc, time::Duration};
+use std::{future::poll_fn, io, sync::Arc, time::Duration};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use http::{HeaderValue, Method, Request, Response};
+use h3::{
+    error::{Code, StreamError},
+    ext::Protocol,
+    proto::frame::Frame,
+    qpack,
+    server::RequestResolver,
+};
+use http::{HeaderName, HeaderValue, Method, Request, Response};
 use quinn::{RecvStream, SendStream};
 use quinn_proto::{VarInt, coding::Codec};
 use subtle::ConstantTimeEq;
@@ -14,16 +21,17 @@ use xrustcore_core::async_trait;
 use xrustcore_session::CancellationToken;
 
 use super::{
-    AUTH, AUTH_OK, Hysteria, MAX_HEADERS, PADDING, RX, Settings, TCP_REQUEST, UDP,
-    datagram::Sessions, padding, remote_rx, stream::Link, token,
+    AUTH, AUTH_OK, H3_CONNECTION_FIELDS, Hysteria, MAX_HEADERS, PADDING, RX, Settings, TCP_REQUEST,
+    UDP, datagram::Sessions, masquerade::Masquerade, padding, remote_rx, stream::Link, token,
 };
 use crate::{
     HysteriaIdentity, HysteriaValidator, ListenContext, Listener, StreamListener, TransportError,
-    http_common::Accepted, quic,
+    http_common::Accepted,
+    quic::{self, http3},
 };
 
-pub(super) type RequestStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
-type Http3 = h3::server::Connection<h3_quinn::Connection, Bytes>;
+pub(super) type RequestStream = h3::server::RequestStream<http3::Bidi, Bytes>;
+type Http3 = h3::server::Connection<http3::Connection, Bytes>;
 
 struct Server {
     settings: Settings,
@@ -77,7 +85,10 @@ impl Server {
                 "Hysteria server requires nonempty auth or users",
             ));
         }
-        settings.masq.prepare().await?;
+        settings
+            .masq
+            .prepare(ctx.hysteria_masquerade_error.take())
+            .await?;
         let bound = setup.bind(&ctx).await?;
         let (out, incoming) = mpsc::channel(32);
         let server = Arc::new(Self {
@@ -101,12 +112,14 @@ impl Server {
     ) -> Result<(), TransportError> {
         let (link, h3) = timeout_at(deadline, async {
             let mut link = Link::new(quic, None);
+            let (transport, mut stops) = http3::observe(link.quic.conn.clone());
             let mut http = h3::server::builder()
                 .max_field_section_size(MAX_HEADERS)
+                .enable_extended_connect(true)
                 .send_grease(false)
-                .build(h3_quinn::Connection::new(link.quic.conn.clone()))
+                .build(transport)
                 .await?;
-            link.identity = self.authenticate(&link, &mut http).await?;
+            link.identity = self.authenticate(&link, &mut http, &mut stops).await?;
             Ok::<_, TransportError>((Arc::new(link), http))
         })
         .await
@@ -157,14 +170,27 @@ impl Server {
         &self,
         link: &Link,
         http: &mut Http3,
+        stops: &mut mpsc::Receiver<http3::Stopped>,
     ) -> Result<Option<HysteriaIdentity>, TransportError> {
         let mut pending = FuturesUnordered::new();
         loop {
             tokio::select! {
                 next = http.accept(), if pending.len() < 16 => {
                     let Some(resolver) = next? else { return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()) };
-                    pending.push(async {
-                        let (req, mut stream) = resolver.resolve_request().await?;
+                    let stopped = stops.try_recv().map_err(io::Error::other)?;
+                    let request = async {
+                        let (req, mut stream) = if matches!(&self.settings.masq, Masquerade::Proxy(_)) {
+                            resolve_proxy_request(resolver).await?
+                        } else {
+                            resolver.resolve_request().await?
+                        };
+                        // quic-go rejects these fields before auth or masquerade
+                        // can interpret them as an HTTP/1.1 Upgrade.
+                        if H3_CONNECTION_FIELDS.iter().any(|name| req.headers().contains_key(name)) {
+                            stream.stop_sending(Code::H3_MESSAGE_ERROR);
+                            stream.stop_stream(Code::H3_MESSAGE_ERROR);
+                            return Ok(None);
+                        }
                         if let Some(identity) = self.authorize(&req) {
                             // Switch congestion control/rate before 233 goes
                             // out, matching Go's AuthHTTP before WriteHeader.
@@ -182,6 +208,12 @@ impl Server {
                                 self.settings.masq.serve(req, stream, link.quic.conn.remote_address().ip()).await?;
                             }
                             Ok(None)
+                        }
+                    };
+                    pending.push(async {
+                        tokio::select! {
+                            () = stopped => Ok(None),
+                            result = request => result,
                         }
                     });
                 }
@@ -214,6 +246,53 @@ impl Server {
             }
         }
     }
+}
+
+async fn resolve_proxy_request(
+    mut resolver: RequestResolver<http3::Connection, Bytes>,
+) -> Result<(Request<()>, RequestStream), StreamError> {
+    let mut first = poll_fn(|cx| resolver.frame_stream.poll_next(cx)).await;
+    if let Ok(Some(Frame::Headers(block))) = &mut first
+        && let Some(normalized) = normalize_connect_protocol(block.clone())
+    {
+        *block = normalized;
+    }
+    resolver.accept_with_frame(first)?.resolve().await
+}
+
+fn normalize_connect_protocol(mut block: Bytes) -> Option<Bytes> {
+    let mut fields = qpack::decode_stateless(&mut block, MAX_HEADERS)
+        .ok()?
+        .fields;
+    let field = |name: &[u8]| fields.iter().find(|field| field.name.as_ref() == name);
+    if field(b":method")?.value.as_ref() != b"CONNECT"
+        || [b":authority".as_slice(), b":scheme", b":path"]
+            .iter()
+            .any(|name| field(name).is_none_or(|field| field.value.is_empty()))
+    {
+        return None;
+    }
+    let mut protocols = fields
+        .iter_mut()
+        .filter(|field| field.name.as_ref() == b":protocol");
+    let protocol = protocols.next()?;
+    if protocols.next().is_some()
+        || HeaderName::from_bytes(&protocol.value).is_err()
+        || str::from_utf8(&protocol.value)
+            .ok()?
+            .parse::<Protocol>()
+            .is_ok()
+    {
+        return None;
+    }
+
+    // quic-go accepts any token, but h3 models a fixed set of protocols.
+    // The proxy rejects every CONNECT regardless of protocol, so use a known
+    // marker for otherwise valid extended CONNECT requests.
+    protocol.value = b"websocket".as_slice().into();
+    let mut normalized = BytesMut::new();
+    qpack::encode_stateless(&mut normalized, fields).ok()?;
+    Some(normalized.freeze())
 }
 
 async fn dispatch(mut tx: SendStream, mut rx: RecvStream) -> Option<(SendStream, RecvStream)> {

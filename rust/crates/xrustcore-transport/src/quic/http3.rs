@@ -1,7 +1,8 @@
 //! h3-quinn doesn't expose `SendStream::stopped()`. A GET can be idle
 //! indefinitely while other requests keep the connection alive. Observe
 //! STOP_SENDING even then, without polling or sending periodic DATA frames.
-//! Only accepted bidi streams need an adapter; h3-quinn owns the control streams.
+//! Keep accepted receive streams directly accessible too, so stopping uploads
+//! works even while a read is pending. h3-quinn owns the control streams.
 
 use std::{
     pin::{Pin, pin},
@@ -21,17 +22,17 @@ use h3::{
 use quinn::{RecvStream, SendStream, VarInt};
 use tokio::sync::mpsc;
 
-type Stopped = BoxFuture<'static, ()>;
+pub(crate) type Stopped = BoxFuture<'static, ()>;
 type Accepted = Result<(SendStream, RecvStream), quinn::ConnectionError>;
 
-pub(super) struct Connection {
+pub(crate) struct Connection {
     conn: quinn::Connection,
     control: h3_quinn::Connection,
     incoming: stream::BoxStream<'static, Accepted>,
     stops: mpsc::Sender<Stopped>,
 }
 
-pub(super) fn observe(conn: quinn::Connection) -> (Connection, mpsc::Receiver<Stopped>) {
+pub(crate) fn observe(conn: quinn::Connection) -> (Connection, mpsc::Receiver<Stopped>) {
     // Each successful http.accept() consumes exactly one bidirectional
     // stream. Pass its cancellation future alongside the opaque resolver.
     let (tx, rx) = mpsc::channel(1);
@@ -91,7 +92,7 @@ impl quic::Connection<Bytes> for Connection {
 }
 
 impl OpenStreams<Bytes> for Connection {
-    type BidiStream = Stream<SendStream, RecvStream>;
+    type BidiStream = Bidi;
     type SendStream = h3_quinn::SendStream<Bytes>;
 
     fn poll_open_bidi(&mut self, _: &mut Context<'_>) -> Poll<Result<Self::BidiStream, Error>> {
@@ -110,13 +111,14 @@ impl OpenStreams<Bytes> for Connection {
     }
 }
 
-pub(super) struct Stream<T, R> {
+pub(crate) struct Stream<T, R> {
     tx: T,
     rx: R,
     pending: Option<WriteBuf<Bytes>>,
 }
 
-pub(super) type Read = Stream<(), RecvStream>;
+pub(crate) type Bidi = Stream<SendStream, RecvStream>;
+pub(crate) type Read = Stream<(), RecvStream>;
 
 impl quic::BidiStream<Bytes> for Stream<SendStream, RecvStream> {
     type SendStream = Stream<SendStream, ()>;

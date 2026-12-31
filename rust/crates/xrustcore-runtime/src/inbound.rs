@@ -533,6 +533,17 @@ impl InboundConfig {
                 if matches!(protocol.as_ref(), Protocol::Hysteria(_)) {
                     inbound.configure_hysteria(&mut ctx)?;
                 }
+                if inbound.stream.protocol_name == "hysteria" {
+                    let logger = logger.clone();
+                    ctx.hysteria_masquerade_error = Some(Arc::new(move |error| {
+                        let _ = logger.log(
+                            Level::Error,
+                            format_args!(
+                                "transport/internet/hysteria: HTTP reverse proxy error > {error}"
+                            ),
+                        );
+                    }));
+                }
                 let listener = dispatcher.transports.listen(ctx).await.map_err(|error| {
                     format!(
                         "inbound {:?}: could not bind {endpoint}: {error}",

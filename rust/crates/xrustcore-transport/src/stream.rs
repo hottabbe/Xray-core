@@ -20,8 +20,8 @@ use xrustcore_proto::xray::transport::internet::AddressPortStrategy;
 use xrustcore_session::CancellationToken;
 
 use crate::{
-    HysteriaDatagram, HysteriaIdentity, HysteriaValidator, MemoryStreamConfig, TransportError,
-    tls::TlsInfo,
+    HysteriaDatagram, HysteriaIdentity, HysteriaMasqueradeErrorHandler, HysteriaValidator,
+    MemoryStreamConfig, TransportError, tls::TlsInfo,
 };
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -326,6 +326,8 @@ pub struct ListenContext {
     pub hysteria_users: Option<Vec<String>>,
     /// If supplied, supersedes both the token list and shared auth and enables DATAGRAM.
     pub hysteria_validator: Option<HysteriaValidator>,
+    /// Error log for Hysteria's HTTP/3 reverse proxy.
+    pub hysteria_masquerade_error: Option<HysteriaMasqueradeErrorHandler>,
 }
 
 impl ListenContext {
@@ -341,6 +343,7 @@ impl ListenContext {
             handshake_timeout: DialOptions::default().connect_timeout,
             hysteria_users: None,
             hysteria_validator: None,
+            hysteria_masquerade_error: None,
         }
     }
 }

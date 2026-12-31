@@ -5,7 +5,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
+use h3::{
+    error::Code,
+    proto::{coding::Encode, frame::Frame, headers::Header},
+};
 use http::{Request, Response};
 use rcgen::generate_simple_self_signed;
 use tokio::{
@@ -1318,8 +1322,6 @@ async fn proxy_masquerade_forwards_put_to_fixed_origin() {
         let req = Request::put("https://example.test//page?x=y")
             .header("x-forwarded-for", "fake")
             .header("content-length", "7")
-            .header("connection", "x-hop")
-            .header("x-hop", "remove me")
             .body(Bytes::from_static(b"content"))
             .unwrap();
         let serve = async {
@@ -1334,7 +1336,6 @@ async fn proxy_masquerade_forwards_put_to_fixed_origin() {
             assert!(req.contains("x-forwarded-host: example.test\r\n"));
             assert!(req.contains("x-forwarded-for: 127.0.0.1\r\n"));
             assert!(!req.contains("fake"));
-            assert!(!req.contains("x-hop"));
             socket
                 .write_all(
                     b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\nConnection: close, x-hop\r\nX-Hop: no\r\n\r\nok",
@@ -1347,6 +1348,313 @@ async fn proxy_masquerade_forwards_put_to_fixed_origin() {
         assert_eq!(resp.body(), b"ok");
         assert!(!resp.headers().contains_key("connection"));
         assert!(!resp.headers().contains_key("x-hop"));
+    })
+    .await
+    .unwrap();
+}
+
+// Keep the request half open so the test can inspect the STOP_SENDING code.
+async fn raw_h3_request(
+    conn: &quinn::Connection,
+    request: Request<&'static [u8]>,
+) -> (quinn::SendStream, quinn::RecvStream) {
+    let (parts, body) = request.into_parts();
+    let headers =
+        Header::request(parts.method, parts.uri, parts.headers, parts.extensions).unwrap();
+    raw_h3_headers(conn, headers, body).await
+}
+
+async fn raw_h3_headers(
+    conn: &quinn::Connection,
+    headers: impl IntoIterator<Item = h3::qpack::HeaderField>,
+    body: &'static [u8],
+) -> (quinn::SendStream, quinn::RecvStream) {
+    let mut block = BytesMut::new();
+    h3::qpack::encode_stateless(&mut block, headers).unwrap();
+    let mut wire = BytesMut::new();
+    let block = block.freeze();
+    Frame::<Bytes>::Headers(block.clone()).encode(&mut wire);
+    wire.extend_from_slice(&block);
+    if !body.is_empty() {
+        Frame::Data(Bytes::from_static(body)).encode(&mut wire);
+        wire.extend_from_slice(body);
+    }
+    let (mut tx, rx) = conn.open_bi().await.unwrap();
+    tx.write_all(&wire).await.unwrap();
+    (tx, rx)
+}
+
+async fn expect_bad_gateway(mut rx: quinn::RecvStream) {
+    // EOF after one HEADERS frame: no 101 headers, DATA or reset.
+    let mut wire = Bytes::from(rx.read_to_end(1024).await.unwrap());
+    let Frame::Headers(mut block) = Frame::decode(&mut wire).unwrap() else {
+        panic!("expected response headers");
+    };
+    assert!(wire.is_empty());
+    let fields = h3::qpack::decode_stateless(&mut block, 1024)
+        .unwrap()
+        .fields;
+    let (status, headers) = Header::try_from(fields)
+        .unwrap()
+        .into_response_parts()
+        .unwrap();
+    assert_eq!(status, 502);
+    assert_eq!(headers.len(), 2);
+    assert_eq!(headers["content-length"], "0");
+    assert!(httpdate::parse_http_date(headers["date"].to_str().unwrap()).is_ok());
+}
+
+#[tokio::test]
+async fn proxy_masquerade_rejects_connect_without_reading_or_dialing() {
+    timeout(LIMIT, async {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (server, client) = pair(Config {
+            masq_type: "proxy".into(),
+            masq_url: format!("http://{}", origin.local_addr().unwrap()),
+            ..settings("secret")
+        });
+        let mut ctx = bind(server);
+        let (errors, mut logged) = tokio::sync::mpsc::unbounded_channel();
+        ctx.hysteria_masquerade_error = Some(Arc::new(move |error| {
+            errors.send(error.to_string()).unwrap()
+        }));
+        let listener = TransportRegistry::new().listen(ctx).await.unwrap();
+        let (_endpoint, conn) = quic(ip(listener.local_addr()), &client).await;
+        let (_driver, _sender) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
+            .await
+            .unwrap();
+        for (length, code) in [
+            (None, Code::H3_REQUEST_CANCELLED),
+            (Some("0"), Code::H3_NO_ERROR),
+            (Some("4"), Code::H3_REQUEST_CANCELLED),
+        ] {
+            let mut request = Request::connect("example.test:443");
+            let mut data = &b""[..];
+            if let Some(length) = length {
+                request = request.header("content-length", length);
+                if length == "4" {
+                    data = b"test";
+                }
+            }
+            let (tx, rx) = raw_h3_request(&conn, request.body(data).unwrap()).await;
+            expect_bad_gateway(rx).await;
+            assert_eq!(
+                tx.stopped().await.unwrap().unwrap().into_inner(),
+                code.value()
+            );
+            assert_eq!(
+                logged.try_recv().unwrap(),
+                "client sent unsupported CONNECT request"
+            );
+        }
+        let request = Request::connect("https://example.test/websocket")
+            .extension(h3::ext::Protocol::WEBSOCKET)
+            .body(&b""[..])
+            .unwrap();
+        let (tx, rx) = raw_h3_request(&conn, request).await;
+        expect_bad_gateway(rx).await;
+        assert_eq!(
+            tx.stopped().await.unwrap().unwrap().into_inner(),
+            Code::H3_REQUEST_CANCELLED.value()
+        );
+        assert_eq!(
+            logged.try_recv().unwrap(),
+            "client sent unsupported CONNECT request"
+        );
+        let fields = [
+            (":method", "CONNECT"),
+            (":scheme", "https"),
+            (":authority", "example.test"),
+            (":path", "/custom"),
+            (":protocol", "example-protocol"),
+        ]
+        .map(h3::qpack::HeaderField::from);
+        let (tx, rx) = raw_h3_headers(&conn, fields, b"").await;
+        expect_bad_gateway(rx).await;
+        assert_eq!(
+            tx.stopped().await.unwrap().unwrap().into_inner(),
+            Code::H3_REQUEST_CANCELLED.value()
+        );
+        assert_eq!(
+            logged.try_recv().unwrap(),
+            "client sent unsupported CONNECT request"
+        );
+        assert!(
+            timeout(Duration::from_millis(50), origin.accept())
+                .await
+                .is_err()
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn proxy_masquerade_rejects_http1_upgrade_fields_on_h3() {
+    timeout(LIMIT, async {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (server, client) = pair(Config {
+            masq_type: "proxy".into(),
+            masq_url: format!("http://{}", origin.local_addr().unwrap()),
+            ..settings("secret")
+        });
+        let listener = TransportRegistry::new().listen(bind(server)).await.unwrap();
+        let (_endpoint, conn) = quic(ip(listener.local_addr()), &client).await;
+        let (_driver, _sender) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
+            .await
+            .unwrap();
+        let message_error = quinn::VarInt::from_u64(Code::H3_MESSAGE_ERROR.value()).unwrap();
+        for fields in [
+            &[("connection", "Upgrade"), ("upgrade", "websocket")][..],
+            &[("upgrade", "websocket")],
+            &[("connection", "x-cover")],
+        ] {
+            let mut request = Request::post("https://example.test/upgrade")
+                .header("content-length", "4")
+                .header("x-cover", "yes");
+            for &(name, value) in fields {
+                request = request.header(name, value);
+            }
+            let (tx, mut rx) = raw_h3_request(&conn, request.body(&b"test"[..]).unwrap()).await;
+            assert!(matches!(
+                rx.read_to_end(1024).await,
+                Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(code))) if code == message_error
+            ));
+            assert_eq!(tx.stopped().await.unwrap(), Some(message_error));
+        }
+        assert!(timeout(Duration::from_millis(50), origin.accept()).await.is_err());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn proxy_masquerade_rejects_origin_101_and_forwards_normal_response() {
+    timeout(LIMIT, async {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (server, client) = pair(Config {
+            masq_type: "proxy".into(),
+            masq_url: format!("http://{}", origin.local_addr().unwrap()),
+            ..settings("secret")
+        });
+        let listener = TransportRegistry::new().listen(bind(server)).await.unwrap();
+        let (_endpoint, conn) = quic(ip(listener.local_addr()), &client).await;
+        let (_driver, mut sender) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
+            .await
+            .unwrap();
+        let exchange = async {
+            for (length, data, stop) in [
+                ("4", &b"a"[..], Code::H3_REQUEST_CANCELLED),
+                ("0", &b""[..], Code::H3_NO_ERROR),
+            ] {
+                let request = Request::post("https://example.test/switch")
+                    .header("x-cover", "yes")
+                    .header("content-length", length)
+                    .body(data)
+                    .unwrap();
+                let (tx, rx) = raw_h3_request(&conn, request).await;
+                expect_bad_gateway(rx).await;
+                assert_eq!(
+                    timeout(Duration::from_secs(2), tx.stopped())
+                        .await
+                        .expect("101 did not stop the open upload")
+                        .unwrap()
+                        .unwrap()
+                        .into_inner(),
+                    stop.value()
+                );
+            }
+
+            let mut stream = sender
+                .send_request(Request::get("https://example.test/normal").body(()).unwrap())
+                .await
+                .unwrap();
+            stream.finish().await.unwrap();
+            let response = stream.recv_response().await.unwrap();
+            assert_eq!(response.status(), 201);
+            assert_eq!(response.headers()["x-cover"], "normal");
+            let mut body = Vec::new();
+            while let Some(mut data) = stream.recv_data().await.unwrap() {
+                body.extend(data.copy_to_bytes(data.remaining()));
+            }
+            assert_eq!(body, b"ok");
+        };
+        let serve = async {
+            for length in ["4", "0"] {
+                let (mut socket, _) = origin.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                let request = String::from_utf8(request).unwrap();
+                assert!(request.starts_with("POST /switch HTTP/1.1\r\n"));
+                assert!(request.contains("\r\nx-cover: yes\r\n"));
+                assert!(request.contains(&format!("\r\ncontent-length: {length}\r\n")));
+                assert!(!request.contains("\r\nupgrade:"));
+                if length == "4" {
+                    assert_eq!(socket.read_u8().await.unwrap(), b'a');
+                }
+                socket
+                    .write_all(
+                        b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nX-Cover: hidden\r\n\r\nupgraded",
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    timeout(Duration::from_secs(2), socket.read(&mut [0]))
+                        .await
+                        .expect("origin connection remained open after rejecting 101")
+                        .unwrap(),
+                    0
+                );
+            }
+
+            let (mut socket, _) = origin.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            assert!(request.starts_with(b"GET /normal HTTP/1.1\r\n"));
+            socket
+                .write_all(b"HTTP/1.1 201 Created\r\nX-Cover: normal\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+        };
+        tokio::join!(exchange, serve);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn proxy_masquerade_cancels_origin_when_client_abandons_response() {
+    timeout(LIMIT, async {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (server, client) = pair(Config {
+            masq_type: "proxy".into(),
+            masq_url: format!("http://{}", origin.local_addr().unwrap()),
+            ..settings("secret")
+        });
+        let listener = TransportRegistry::new().listen(bind(server)).await.unwrap();
+        let (_endpoint, conn) = quic(ip(listener.local_addr()), &client).await;
+        let (_driver, _sender) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
+            .await
+            .unwrap();
+        let request = Request::post("https://example.test/stream")
+            .header("content-length", "4")
+            .body(&b"a"[..])
+            .unwrap();
+        let (tx, mut rx) = raw_h3_request(&conn, request).await;
+        let (mut socket, _) = origin.accept().await.unwrap();
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") {
+            headers.push(socket.read_u8().await.unwrap());
+        }
+        assert_eq!(socket.read_u8().await.unwrap(), b'a');
+        let cancelled = quinn::VarInt::from_u64(Code::H3_REQUEST_CANCELLED.value()).unwrap();
+        rx.stop(cancelled).unwrap();
+        assert_eq!(tx.stopped().await.unwrap(), Some(cancelled));
+        assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
     })
     .await
     .unwrap();

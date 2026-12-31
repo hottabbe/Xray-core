@@ -298,6 +298,7 @@ async fn bind_h2(
         handshake_timeout: ctx.handshake_timeout,
         hysteria_users: None,
         hysteria_validator: None,
+        hysteria_masquerade_error: None,
     };
     let acceptor = Arc::new(H2Acceptor {
         settings: settings.clone(),

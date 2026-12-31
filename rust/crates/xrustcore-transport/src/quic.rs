@@ -2,6 +2,7 @@
 //! uses the DATAGRAM parameter adapter and negotiates the rate after auth.
 
 mod congestion;
+pub(crate) mod http3;
 #[cfg(test)]
 mod packet_tests;
 mod parameters;

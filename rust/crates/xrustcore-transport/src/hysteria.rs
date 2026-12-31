@@ -8,9 +8,9 @@ mod masquerade;
 mod server;
 mod stream;
 
-use std::{sync::Arc, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 
-use http::{HeaderMap, HeaderValue};
+use http::{HeaderMap, HeaderName, HeaderValue, header};
 use quinn::VarInt;
 use xrustcore_proto::xray::transport::internet::hysteria::Config;
 
@@ -29,12 +29,22 @@ pub struct HysteriaIdentity {
 /// Authorize an incoming token without retaining it in stream metadata.
 pub type HysteriaValidator = Arc<dyn Fn(&str) -> Option<HysteriaIdentity> + Send + Sync>;
 
+/// Send a Hysteria HTTP reverse proxy error to the application's error log.
+pub type HysteriaMasqueradeErrorHandler = Arc<dyn Fn(&io::Error) + Send + Sync>;
+
 const AUTH: &str = "hysteria-auth";
 const UDP: &str = "hysteria-udp";
 const RX: &str = "hysteria-cc-rx";
 const PADDING: &str = "hysteria-padding";
 const AUTH_OK: u16 = 233;
 const MAX_HEADERS: u64 = 16 * 1024;
+const H3_CONNECTION_FIELDS: [HeaderName; 5] = [
+    header::CONNECTION,
+    HeaderName::from_static("keep-alive"),
+    HeaderName::from_static("proxy-connection"),
+    header::TRANSFER_ENCODING,
+    header::UPGRADE,
+];
 const TCP_REQUEST: u64 = 0x401;
 const CLOSE_ERROR: VarInt = VarInt::from_u32(0x101);
 

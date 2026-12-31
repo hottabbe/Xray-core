@@ -5,17 +5,18 @@
 use std::{
     borrow::Cow,
     fs::File,
-    future::Future,
+    future::{Future, poll_fn},
     io::{self, Read},
     net::IpAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
     time::{Duration, SystemTime},
 };
 
 use bytes::{Buf, Bytes};
 use futures_util::stream;
+use h3::error::Code;
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, header,
 };
@@ -39,10 +40,12 @@ use xrustcore_proto::{
 };
 use xrustcore_session::CancellationToken;
 
-use super::{AUTH, AUTH_OK, server::RequestStream};
+use super::{AUTH, AUTH_OK, H3_CONNECTION_FIELDS, server::RequestStream};
 use crate::{
-    BoxStream, DialContext, MemoryStreamConfig, SecurityType, TransportError,
+    BoxStream, DialContext, HysteriaMasqueradeErrorHandler, MemoryStreamConfig, SecurityType,
+    TransportError,
     chimera::site,
+    quic::http3,
     tls::{Client, PeerVerification},
 };
 
@@ -124,14 +127,7 @@ impl Masquerade {
                 }
                 // Go's writer serializes even connection-specific fields. They
                 // are malformed in HTTP/3 (RFC 9114 §4.2), so omit them here.
-                for name in [
-                    "connection",
-                    "keep-alive",
-                    "proxy-connection",
-                    "transfer-encoding",
-                    "upgrade",
-                    "te",
-                ] {
+                for name in H3_CONNECTION_FIELDS.into_iter().chain([header::TE]) {
                     response.headers_mut().remove(name);
                 }
                 Ok(Self::Fixed(response))
@@ -152,7 +148,13 @@ impl Masquerade {
         }
     }
 
-    pub(super) async fn prepare(&mut self) -> Result<(), TransportError> {
+    pub(super) async fn prepare(
+        &mut self,
+        on_error: Option<HysteriaMasqueradeErrorHandler>,
+    ) -> Result<(), TransportError> {
+        if let Self::Proxy(proxy) = self {
+            proxy.on_error = on_error;
+        }
         #[cfg(unix)]
         if let Self::Files { dir, root } = self {
             let path = std::mem::take(dir);
@@ -271,10 +273,11 @@ pub(super) struct Proxy {
     client: HttpClient<Origin, ProxyBody>,
     rewrite: bool,
     forwarded: bool,
+    on_error: Option<HysteriaMasqueradeErrorHandler>,
 }
 
 type ProxyBody = UnsyncBoxBody<Bytes, io::Error>;
-type RecvStream = h3::server::RequestStream<h3_quinn::RecvStream, Bytes>;
+type RecvStream = h3::server::RequestStream<http3::Read, Bytes>;
 
 #[derive(Clone)]
 enum Origin {
@@ -326,6 +329,7 @@ impl Proxy {
             client,
             rewrite: c.masq_url_rewrite_host,
             forwarded: c.masq_url_x_forwarded,
+            on_error: None,
         })
     }
 
@@ -365,11 +369,42 @@ impl Proxy {
         peer: IpAddr,
     ) -> Result<(), TransportError> {
         let head = req.method() == Method::HEAD;
-        let (mut send, recv) = stream.split();
-        let mut response = match self.forward(req, recv, peer).await {
+        let (mut send, mut recv) = stream.split();
+        let length = request_length(req.headers());
+        // ReverseProxy closes the unread request body unless Content-Length
+        // was explicitly zero; then quic-go stops reads after the handler.
+        let stop = if matches!(length, Ok(Some(0))) {
+            Code::H3_NO_ERROR
+        } else {
+            Code::H3_REQUEST_CANCELLED
+        };
+        let (result, upload) = match length {
+            _ if req.method() == Method::CONNECT => {
+                recv.stop_sending(stop);
+                (
+                    Err(io::Error::other("client sent unsupported CONNECT request")),
+                    None,
+                )
+            }
+            Ok(length) => {
+                let upload = RequestUpload {
+                    recv: Arc::new(Mutex::new(recv)),
+                    cancel: CancellationToken::new(),
+                    stop,
+                };
+                (self.forward(req, &upload, length, peer).await, Some(upload))
+            }
+            Err(error) => (Err(error), None),
+        };
+        let mut response = match result {
             Ok(response) => response,
             Err(error) => {
-                tracing::debug!(%error, "Hysteria masquerade reverse proxy error");
+                drop(upload);
+                if let Some(on_error) = &self.on_error {
+                    on_error(&error);
+                } else {
+                    tracing::error!(%error, "HTTP reverse proxy error");
+                }
                 let mut response = Response::new(());
                 *response.status_mut() = StatusCode::BAD_GATEWAY;
                 let headers = response.headers_mut();
@@ -397,7 +432,7 @@ impl Proxy {
                 let frame = match frame {
                     Ok(frame) => frame,
                     Err(error) => {
-                        send.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+                        send.stop_stream(Code::H3_INTERNAL_ERROR);
                         return Err(io::Error::other(error).into());
                     }
                 };
@@ -422,7 +457,8 @@ impl Proxy {
     async fn forward(
         &self,
         req: Request<()>,
-        recv: RecvStream,
+        upload: &RequestUpload,
+        length: Option<u64>,
         peer: IpAddr,
     ) -> io::Result<Response<Incoming>> {
         let (base, incoming) = (self.uri.path(), req.uri().path());
@@ -471,9 +507,7 @@ impl Proxy {
         let (mut parts, ()) = req.into_parts();
         parts.uri = uri;
         parts.version = http::Version::HTTP_11;
-        let connect = parts.method == Method::CONNECT;
         let headers = &mut parts.headers;
-        let length = request_length(headers)?;
         strip_hop(headers);
         for key in [
             "forwarded",
@@ -504,7 +538,7 @@ impl Proxy {
                 HeaderValue::from_str(&peer.to_string()).map_err(io::Error::other)?,
             );
         }
-        let body = request_body(recv, length).await?;
+        let body = request_body(upload, length).await?;
         if length.is_none() && !hyper::body::Body::is_end_stream(&body) {
             // In particular, Hyper does not infer chunked encoding for GET/HEAD.
             headers.insert(
@@ -517,13 +551,45 @@ impl Proxy {
             .request(Request::from_parts(parts, body))
             .await
             .map_err(io::Error::other)?;
-        if response.status().as_u16() == AUTH_OK
-            || response.status().is_informational()
-            || connect && response.status().is_success()
-        {
+        if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+            return Err(switching_protocols_error(response.headers()));
+        }
+        if response.status().as_u16() == AUTH_OK || response.status().is_informational() {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(response)
+    }
+}
+
+fn switching_protocols_error(headers: &HeaderMap) -> io::Error {
+    // No HTTP/3 request here can ask for an HTTP/1.1 Upgrade. Go compares
+    // the backend's protocol against the empty requested protocol before
+    // trying to hijack the HTTP/3 response writer.
+    let has_upgrade = headers.get_all(header::CONNECTION).iter().any(|value| {
+        value
+            .as_bytes()
+            .split(|&b| b == b',')
+            .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"upgrade"))
+    });
+    let Some(protocol) = headers
+        .get(header::UPGRADE)
+        .filter(|v| has_upgrade && !v.is_empty())
+    else {
+        return io::Error::other(
+            "internal error: 101 switching protocols response with non-writable body",
+        );
+    };
+    match protocol.to_str() {
+        Ok(protocol) if !protocol.contains('\t') => io::Error::other(format!(
+            "backend tried to switch protocol {protocol:?} when \"\" was requested"
+        )),
+        _ => {
+            let quoted = std::str::from_utf8(protocol.as_bytes())
+                .map_or_else(|_| format!("{protocol:?}"), |value| format!("{value:?}"));
+            io::Error::other(format!(
+                "backend tried to switch to invalid protocol {quoted}"
+            ))
+        }
     }
 }
 
@@ -630,22 +696,42 @@ fn request_length(headers: &HeaderMap) -> io::Result<Option<u64>> {
         .ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
-async fn request_body(mut recv: RecvStream, length: Option<u64>) -> io::Result<ProxyBody> {
-    let first = if length.is_none() || length == Some(0) {
-        match request_data(&mut recv).await? {
+struct RequestUpload {
+    recv: Arc<Mutex<RecvStream>>,
+    cancel: CancellationToken,
+    stop: Code,
+}
+
+impl Drop for RequestUpload {
+    fn drop(&mut self) {
+        // Quic-go closes the request body at handler exit. Keep control of
+        // STOP_SENDING even if Hyper holds the upload while writing to TCP.
+        self.cancel.cancel();
+        self.recv
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .stop_sending(self.stop);
+    }
+}
+
+async fn request_body(upload: &RequestUpload, length: Option<u64>) -> io::Result<ProxyBody> {
+    if length == Some(0) {
+        return Ok(Empty::new().map_err(io::Error::other).boxed_unsync());
+    }
+    let first = if length.is_none() {
+        match request_data(&upload.recv, &upload.cancel).await? {
             None => return Ok(Empty::new().map_err(io::Error::other).boxed_unsync()),
-            Some(_) if length == Some(0) => return Err(io::ErrorKind::InvalidData.into()),
             data => data,
         }
     } else {
         None
     };
     let frames = stream::try_unfold(
-        (recv, first, length),
-        |(mut recv, first, left)| async move {
+        (upload.recv.clone(), first, length, upload.cancel.clone()),
+        |(recv, first, left, cancel)| async move {
             let data = match first {
                 Some(data) => data,
-                None => match request_data(&mut recv).await? {
+                None => match request_data(&recv, &cancel).await? {
                     Some(data) => data,
                     None if left.unwrap_or(0) == 0 => return Ok(None),
                     None => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
@@ -658,19 +744,32 @@ async fn request_body(mut recv: RecvStream, length: Option<u64>) -> io::Result<P
                 ),
                 None => None,
             };
-            Ok(Some((Frame::data(data), (recv, None, left))))
+            Ok(Some((Frame::data(data), (recv, None, left, cancel))))
         },
     );
     Ok(StreamBody::new(Box::pin(frames)).boxed_unsync())
 }
 
-async fn request_data(recv: &mut RecvStream) -> io::Result<Option<Bytes>> {
-    while let Some(mut data) = recv.recv_data().await.map_err(io::Error::other)? {
-        if data.has_remaining() {
-            return Ok(Some(data.copy_to_bytes(data.remaining())));
+async fn request_data(
+    recv: &Mutex<RecvStream>,
+    cancel: &CancellationToken,
+) -> io::Result<Option<Bytes>> {
+    loop {
+        let data = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(io::ErrorKind::Interrupted.into()),
+            data = poll_fn(|cx| {
+                recv.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .poll_recv_data(cx)
+                    .map_ok(|data| data.map(|mut data| data.copy_to_bytes(data.remaining())))
+            }) => data.map_err(io::Error::other)?,
+        };
+        match data {
+            Some(data) if data.is_empty() => (),
+            _ => return Ok(data),
         }
     }
-    Ok(None)
 }
 
 impl Service<Uri> for Origin {
