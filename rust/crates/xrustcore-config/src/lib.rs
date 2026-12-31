@@ -6,7 +6,7 @@
 //! - JSON/JSONC, single-document YAML, single-document TOML, and raw protobuf
 //!   loading into [`ConfigValue`];
 //! - extension detection, `-format` selection, `-confdir` scanning, default
-//!   config discovery, and stdin/reader/file sources;
+//!   config discovery, and stdin/reader/file/HTTP(S)/Unix-socket sources;
 //! - Go `Config.Override` semantics for merging multiple raw configuration
 //!   trees.
 //!
@@ -21,6 +21,7 @@ mod load;
 mod merge;
 mod parse;
 mod platform;
+mod remote;
 mod schema;
 mod source;
 mod value;

@@ -95,13 +95,13 @@ pub enum ConfigError {
         error: std::io::Error,
     },
 
-    /// The configuration source kind is not supported by this library layer.
-    #[error("unsupported config source {origin}: {reason}")]
-    UnsupportedSource {
-        /// Source path or URL.
+    /// Failed to fetch a remote HTTP(S) or Unix-socket configuration source.
+    #[error("failed to fetch config from {origin}: {message}")]
+    Remote {
+        /// Original source spelling (URL or Unix-socket target).
         origin: String,
-        /// Human-readable explanation.
-        reason: String,
+        /// Go-like remote loader error chain.
+        message: String,
     },
 
     /// A regular configuration file has an extension Xray does not recognize.
@@ -236,7 +236,7 @@ impl ConfigError {
     pub fn origin(&self) -> Option<&str> {
         match self {
             Self::Read { path, .. } => Some(path),
-            Self::UnsupportedSource { origin, .. }
+            Self::Remote { origin, .. }
             | Self::UnknownFormat { origin }
             | Self::UnsupportedFormatForMerging { origin, .. }
             | Self::JsonComments { origin, .. }

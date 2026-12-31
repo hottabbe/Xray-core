@@ -18,7 +18,8 @@ pub const DEFAULT_CONFIG_FILENAMES: [&str; 5] = [
 /// A resolved configuration source and its selected loader format.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConfigSource {
-    /// Source path or `stdin:`. Kept as a string to match Go's `ConfigSource.Name`.
+    /// Source path, URL, Unix-socket target, or `stdin:`. Kept as a string to
+    /// match Go's `ConfigSource.Name`.
     pub name: String,
     /// Concrete format chosen by `-format` or extension detection.
     pub format: ConfigFormat,

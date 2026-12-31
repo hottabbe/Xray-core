@@ -152,6 +152,9 @@ pub(super) fn config_message(err: ConfigError, sources: &[ConfigSource], dump: b
                 format!("infra/conf/serial: failed to read config: {file} > {reason}")
             }
         }
+        ConfigError::Remote { message, .. } => {
+            format!("infra/conf/serial: failed to read config: {file} > main/confloader: {message}")
+        }
         ConfigError::UnsupportedFileExtension { .. } => {
             format!("infra/conf/serial: failed to read config: {file} > main/confloader: {err}")
         }

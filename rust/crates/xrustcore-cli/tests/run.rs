@@ -1,8 +1,11 @@
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
+    net::TcpListener,
     path::Path,
     process::{Command, Output, Stdio},
+    thread,
+    time::Duration,
 };
 
 use serde_json::{Value, json};
@@ -273,4 +276,116 @@ fn run_usage_and_flag_errors() {
     let help = cli(dir.path()).args(["help", "run"]).output().unwrap();
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains("-confdir"));
+}
+
+fn serve_http_once(status: u16, body: &'static str) -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback HTTP server");
+    let address = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept config request");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => request.extend_from_slice(&chunk[..read]),
+            }
+        }
+        let reason = match status {
+            200 => "OK",
+            404 => "Not Found",
+            _ => "Status",
+        };
+        let reply = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream
+            .write_all(reply.as_bytes())
+            .expect("write config response");
+        stream.flush().unwrap();
+    });
+    (format!("http://{address}/config.json"), handle)
+}
+
+#[test]
+fn run_fetches_remote_http_config_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, server) = serve_http_once(200, r#"{"stats":{}}"#);
+    let output = cli(dir.path())
+        .args(["run", "-test", "-c", &url])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(output.stdout, b"Configuration OK.\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+
+    let (url, server) = serve_http_once(200, r#"{"stats":{}}"#);
+    let output = cli(dir.path())
+        .args(["run", "-dump", "-c", &url])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(dump(output), json!({"stats": {}}));
+
+    let (url, server) = serve_http_once(404, "missing");
+    let output = cli(dir.path())
+        .args(["run", "-test", "-c", &url])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(output.status.code(), Some(23), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("main/confloader: unexpected HTTP status code: 404"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("&{{Name:{url} Format:json}}")),
+        "{stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn run_fetches_unix_socket_config_sources() {
+    use std::os::unix::net::UnixListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("config.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let source = format!("{}:/config.json", socket.display());
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept config request");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => request.extend_from_slice(&chunk[..read]),
+            }
+        }
+        let body = r#"{"stats":{}}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream
+            .write_all(reply.as_bytes())
+            .expect("write config response");
+        stream.flush().unwrap();
+    });
+    let output = cli(dir.path())
+        .args(["run", "-dump", "-c", &source])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(dump(output), json!({"stats": {}}));
 }

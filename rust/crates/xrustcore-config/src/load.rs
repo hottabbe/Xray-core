@@ -87,10 +87,8 @@ pub fn load_stdin<R: Read + ?Sized>(
     decode_bytes(&bytes, format, STDIN_SOURCE, options)
 }
 
-/// Loads a named source: `stdin:` reads `stdin`, other names are file paths.
-///
-/// Remote HTTP(S)/Unix-socket sources are recognized and rejected with
-/// [`ConfigError::UnsupportedSource`] for now.
+/// Loads a named source: `stdin:` reads `stdin`, remote HTTP(S) and
+/// Unix-socket forms are fetched, and other names are local file paths.
 pub fn load_source(
     source: &str,
     selection: FormatArg,
@@ -101,9 +99,6 @@ pub fn load_source(
         let format = selection.resolve(source)?;
         let bytes = read_all(stdin, STDIN_SOURCE)?;
         return decode_bytes(&bytes, format, source, options);
-    }
-    if is_remote_source(source) {
-        return Err(remote_source_error(source));
     }
     let format = selection.resolve(source)?;
     let bytes = read_source_bytes(source, stdin)?;
@@ -248,26 +243,12 @@ fn read_all<R: Read + ?Sized>(reader: &mut R, origin: &str) -> Result<Vec<u8>, C
     })
 }
 
-fn is_remote_source(source: &str) -> bool {
-    source.starts_with("http://")
-        || source.starts_with("https://")
-        || source.starts_with("http+unix://")
-        || source.starts_with('@')
-}
-
-fn remote_source_error(source: &str) -> ConfigError {
-    ConfigError::UnsupportedSource {
-        origin: source.to_string(),
-        reason: "remote HTTP(S) and Unix-socket config sources are not implemented yet".to_string(),
-    }
-}
-
 fn read_source_bytes(source: &str, stdin: &mut dyn Read) -> Result<Vec<u8>, ConfigError> {
     if source == STDIN_SOURCE {
         return read_all(stdin, STDIN_SOURCE);
     }
-    if is_remote_source(source) {
-        return Err(remote_source_error(source));
+    if let Some(target) = crate::remote::remote_target(source) {
+        return crate::remote::fetch(source, &target);
     }
     read_limited_file(source, CONFIG_LIMIT).map_err(|error| ConfigError::Read {
         path: source.to_string(),

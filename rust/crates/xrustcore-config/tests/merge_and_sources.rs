@@ -574,17 +574,6 @@ fn stdin_reader_and_source_loading() {
     )
     .expect("stdin source");
     assert!(loaded.as_json().is_some());
-
-    let mut stdin = Cursor::new(Vec::<u8>::new());
-    let error = load_source(
-        "https://example.test/config.json",
-        FormatArg::Auto,
-        &LoadOptions::default(),
-        &mut stdin,
-    )
-    .expect_err("remote sources are deferred");
-    assert!(matches!(error, ConfigError::UnsupportedSource { .. }));
-    assert!(error.to_string().contains("not implemented"), "{error}");
 }
 
 #[test]
