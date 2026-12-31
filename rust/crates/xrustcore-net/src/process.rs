@@ -107,6 +107,7 @@ pub fn find_process(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn find_process_inner(
     base: &Path,
     finder: Option<&dyn ProcessFinder>,
