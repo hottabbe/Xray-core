@@ -13,8 +13,9 @@ struct SiteEntry {
 
 /// Membership in a union of domain patterns. Attribute-filtered views are
 /// built with [`Self::filtered`] for `geosite:code@attr1@attr2` rules.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct GeoSiteMatcher {
+    pub(super) live: Option<crate::registry::LiveSite>,
     full: HashSet<String>,
     suffixes: HashSet<String>,
     substrings: Vec<String>,
@@ -61,6 +62,9 @@ impl GeoSiteMatcher {
     /// `@`-separated attribute in `attrs`, matching Go
     /// `geodat_loader.newSiteDecoder` (attributes are ANDed).
     pub fn filtered(&self, attrs: &str) -> Result<Self, MatcherError> {
+        if let Some(live) = &self.live {
+            return live.filtered(attrs);
+        }
         if attrs.is_empty() {
             return Self::build(self.entries.clone());
         }
@@ -80,6 +84,7 @@ impl GeoSiteMatcher {
 
     fn build(entries: Vec<SiteEntry>) -> Result<Self, MatcherError> {
         let mut matcher = Self {
+            live: None,
             full: HashSet::new(),
             suffixes: HashSet::new(),
             substrings: Vec::new(),
@@ -113,6 +118,9 @@ impl GeoSiteMatcher {
 
     /// Optionally invert membership, without matching invalid or empty names.
     pub fn contains_with_inversion(&self, domain: &str, invert: bool) -> bool {
+        if let Some(live) = &self.live {
+            return live.current().contains_with_inversion(domain, invert);
+        }
         if !is_domain(domain) {
             return false;
         }

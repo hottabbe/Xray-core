@@ -11,6 +11,7 @@ mod dokodemo;
 mod fakedns;
 mod freedom;
 mod geo;
+mod geodata;
 mod hray;
 mod inbound;
 mod log;
@@ -126,7 +127,8 @@ impl Runtime {
         config: &xray::core::Config,
         env: &PlatformEnv,
     ) -> Result<Self, RuntimeError> {
-        let config = config::RuntimeConfig::parse(config, env)?;
+        let mut config = config::RuntimeConfig::parse(config, env)?;
+        let geodata = config.geodata.take();
         let instance = Instance::new();
         let stats = config.stats.clone();
         let dispatcher = config.dispatcher.clone();
@@ -150,6 +152,17 @@ impl Runtime {
             }),
         )?;
         instance.register_component("proxy listeners", listeners.clone())?;
+        if let Some(plan) = geodata {
+            instance.register_component(
+                "geodata",
+                Arc::new(geodata::Service::new(
+                    plan,
+                    dispatcher.clone(),
+                    logger.clone(),
+                    instance.child_token(),
+                )),
+            )?;
+        }
         let mut observatories = Vec::new();
         for probe in probes {
             let observations = probe.observations.clone();

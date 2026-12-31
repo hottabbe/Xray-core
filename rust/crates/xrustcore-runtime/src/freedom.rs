@@ -402,6 +402,7 @@ fn parse_ip_matcher(rules: Vec<IpRule>, geo: &mut GeoAssets<'_>) -> SettingsResu
     let mut neg_custom = Vec::new();
     let mut pos_geo = Vec::new();
     let mut neg_geo = Vec::new();
+    let mut live = [Vec::new(), Vec::new()];
     for rule in rules {
         match rule
             .value
@@ -420,6 +421,11 @@ fn parse_ip_matcher(rules: Vec<IpRule>, geo: &mut GeoAssets<'_>) -> SettingsResu
                 }
             }
             ip_rule::Value::Geoip(rule) => {
+                if geo.registry.is_some() {
+                    live[usize::from(rule.reverse_match)]
+                        .push((crate::geo::ip_file(&rule).to_owned(), rule.code));
+                    continue;
+                }
                 let cidrs = geo.firewall_ip_cidrs(&rule)?;
                 let target = if rule.reverse_match {
                     &mut neg_geo
@@ -431,6 +437,13 @@ fn parse_ip_matcher(rules: Vec<IpRule>, geo: &mut GeoAssets<'_>) -> SettingsResu
         }
     }
     let mut groups = Vec::new();
+    if let Some(registry) = &geo.registry {
+        for (index, entries) in live.into_iter().enumerate() {
+            if !entries.is_empty() {
+                groups.push(Arc::new(registry.union(entries, index == 1, true)?));
+            }
+        }
+    }
     for (cidrs, reverse) in [
         (pos_custom, false),
         (neg_custom, true),

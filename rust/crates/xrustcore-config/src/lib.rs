@@ -39,7 +39,9 @@ pub use platform::{
     CONFDIR_LOCATION, CONFIG_LOCATION, USE_STRICT_JSON, configuration_path, env_conf_dir_path,
     env_flag_value, executable_dir, normalize_env_name, strict_json_from_env,
 };
-pub use schema::{BuiltConfig, CoreDecoder, build_config, build_config_with_env, dump_config};
+pub use schema::{
+    BuiltConfig, CoreDecoder, build_config, build_config_with_env, dump_config, geodata,
+};
 pub use source::{
     ConfigSource, DEFAULT_CONFIG_FILENAMES, Discovery, confdir_sources, config_sources,
     discover_sources, validate_run_file_extension,

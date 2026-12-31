@@ -10,7 +10,7 @@ use xrustcore_util::PlatformEnv;
 
 use super::{
     Context, Result, TextConfig, TypedMessage,
-    common::{Duration, duration_ns, with_default},
+    common::{Duration, with_default},
     dns::FakeDns,
     invalid, removed,
 };
@@ -346,71 +346,17 @@ struct Asset {
     file: String,
 }
 
-// Standard five-field cron (robfig/cron.ParseStandard) and its descriptors.
-fn standard_cron(text: &str) -> bool {
-    if let Some(duration) = text.strip_prefix("@every ") {
-        return duration_ns(duration).is_some();
-    }
-    if matches!(
-        text,
-        "@yearly" | "@annually" | "@monthly" | "@weekly" | "@daily" | "@midnight" | "@hourly"
-    ) {
-        return true;
-    }
-    let mut fields = text.split_whitespace();
-    for (low, high, names) in [
-        (0, 59, ""),
-        (0, 23, ""),
-        (1, 31, ""),
-        (1, 12, "jan feb mar apr may jun jul aug sep oct nov dec"),
-        (0, 6, "sun mon tue wed thu fri sat"),
-    ] {
-        let Some(field) = fields.next() else {
-            return false;
-        };
-        let parse = |s: &str| {
-            s.parse::<usize>()
-                .ok()
-                .or_else(|| {
-                    names
-                        .split_whitespace()
-                        .position(|k| k.eq_ignore_ascii_case(s))
-                        .map(|n| n + low)
-                })
-                .filter(|&n| (low..=high).contains(&n))
-        };
-        for item in field.split(',') {
-            let (range, step) = item.split_once('/').unwrap_or((item, "1"));
-            if !step.parse::<u32>().is_ok_and(|s| s > 0) {
-                return false;
-            }
-            if matches!(range, "*" | "?") {
-                continue;
-            }
-            let (left, right) = range.split_once('-').unwrap_or((range, range));
-            if !matches!((parse(left),parse(right)), (Some(a),Some(b)) if a<=b) {
-                return false;
-            }
-        }
-    }
-    fields.next().is_none()
-}
-
 impl Geodata {
     fn build(self) -> Result<geodata::Config> {
         if let Some(cron) = &self.cron
-            && !standard_cron(cron)
+            && super::geodata::Schedule::parse(cron).is_none()
         {
             return Err(invalid("invalid geodata cron"));
         }
         let mut assets = Vec::new();
         for Asset { mut url, file } in self.assets.unwrap_or_default() {
             let lower = url.to_ascii_lowercase();
-            if !lower
-                .strip_prefix("https://")
-                .is_some_and(|s| !s.is_empty() && !s.starts_with(['/', '?', '#']))
-                || url.contains(char::is_whitespace)
-            {
+            if super::geodata::https_url(&url).is_none() {
                 return Err(invalid(format!("invalid geodata asset url: {url}")));
             }
             if lower.ends_with(".dat")

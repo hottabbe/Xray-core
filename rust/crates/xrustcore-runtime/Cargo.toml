@@ -9,18 +9,25 @@ publish.workspace = true
 [dependencies]
 blake3.workspace = true
 data-encoding.workspace = true
+flate2.workspace = true
 futures-util.workspace = true
 http.workspace = true
 http-body-util = "0.1"
-hyper = { workspace = true, features = ["client", "http1", "server"] }
+hyper = { workspace = true, features = ["client", "http1", "http2", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 ring.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
 serde_json.workspace = true
 socket2 = { workspace = true, features = ["all"] }
+tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls.workspace = true
 tokio-stream = { workspace = true, features = ["net"] }
-tokio-util.workspace = true
+tokio-util = { workspace = true, features = ["io-util"] }
+url.workspace = true
+webpki-roots.workspace = true
 xrustcore-api.workspace = true
 xrustcore-apps.workspace = true
 xrustcore-buf.workspace = true
@@ -50,8 +57,6 @@ h3-quinn.workspace = true
 prost.workspace = true
 quinn.workspace = true
 rcgen.workspace = true
-rustls.workspace = true
-tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "process", "rt-multi-thread", "test-util"] }
 tonic-reflection.workspace = true
 xrustcore-tls.workspace = true

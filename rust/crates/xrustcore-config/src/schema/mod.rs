@@ -6,6 +6,7 @@ mod apps;
 mod common;
 mod decode;
 mod dns;
+pub mod geodata;
 mod handlers;
 mod proxy;
 mod routing;

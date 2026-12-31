@@ -336,10 +336,11 @@ impl DnsScriptEngine {
         env: &xrustcore_util::PlatformEnv,
         core: Arc<DnsCore>,
         logger: Arc<RuntimeLogger>,
+        registry: Option<xrustcore_geodata::GeoRegistry>,
     ) -> Result<Arc<Self>, String> {
         let program = Program::compile(script, env)
             .map_err(|error| format!("failed to prepare DNS script: {error}"))?;
-        let geodata = Arc::new(GeodataService::new(env));
+        let geodata = Arc::new(GeodataService::new(env).with_registry(registry));
         let setup = StateSetup::new()
             .module(xrustcore_lua::geodata::module(geodata))
             .module(xrustcore_lua::log::module(Arc::new(RuntimeLuaLogger(
@@ -565,7 +566,8 @@ pub(crate) fn build(
         dispatcher,
     )?;
     if !script.is_empty() {
-        let engine = DnsScriptEngine::new(&script, env, client.core(), logger)?;
+        let engine =
+            DnsScriptEngine::new(&script, env, client.core(), logger, geo.registry.clone())?;
         client.set_script(engine);
     }
     Ok(client)

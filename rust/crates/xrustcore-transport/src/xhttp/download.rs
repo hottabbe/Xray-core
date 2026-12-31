@@ -103,6 +103,7 @@ impl Download {
         browser: bool,
     ) -> Result<Self, TransportError> {
         memory.finalmask.platform_env = parent.finalmask.platform_env.clone();
+        memory.finalmask.geo_registry = parent.finalmask.geo_registry.clone();
         if parent.sockopt.as_ref().is_some_and(|s| s.penetrate) {
             memory.sockopt.clone_from(&parent.sockopt);
         }

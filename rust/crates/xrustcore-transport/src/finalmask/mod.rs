@@ -94,7 +94,11 @@ impl FinalMask {
         for m in self.tcp.iter().rev() {
             let name = &m.r#type;
             masks.push(if name == &proto::filter::Config::full_name() {
-                TcpMask::Filter(filter::Filter::new(unpack(m)?, env)?)
+                TcpMask::Filter(filter::Filter::with_registry(
+                    unpack(m)?,
+                    env,
+                    self.geo_registry.as_ref(),
+                )?)
             } else if name == &proto::fragment::Config::full_name() {
                 TcpMask::Fragment(Arc::new(fragment::Plan::new(unpack(m)?)?))
             } else if name == &proto::proxyprotocol::Config::full_name() {

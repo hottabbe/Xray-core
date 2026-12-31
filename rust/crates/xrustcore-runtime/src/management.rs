@@ -379,6 +379,7 @@ pub(crate) struct HandlerSettings {
     pub(crate) policy: Option<app::policy::Config>,
     pub(crate) system: app::policy::system_policy::Stats,
     pub(crate) env: xrustcore_util::PlatformEnv,
+    pub(crate) registry: Option<xrustcore_geodata::GeoRegistry>,
     pub(crate) dns_may_use_system_resolver: bool,
     pub(crate) observations: Vec<Arc<ObservationStore>>,
 }
@@ -439,7 +440,7 @@ impl Handlers {
                 settings.policy.as_ref(),
                 None,
                 &settings.system,
-                &mut GeoAssets::new(&settings.env),
+                &mut GeoAssets::new(&settings.env).with_registry(settings.registry.clone()),
                 &settings.env,
                 settings.dns_may_use_system_resolver,
             )
@@ -733,7 +734,8 @@ impl HandlerBackend for Handlers {
                             settings.policy.as_ref(),
                             None,
                             &settings.system,
-                            &mut GeoAssets::new(&settings.env),
+                            &mut GeoAssets::new(&settings.env)
+                                .with_registry(settings.registry.clone()),
                             &settings.env,
                         )
                         .map_err(|error| Status::invalid_argument(error.to_string()))

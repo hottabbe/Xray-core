@@ -3,7 +3,7 @@ use std::{
     sync::Arc,
 };
 
-use xrustcore_geodata::{Cidr, GeoData, GeoIpDb, GeoIpMatcher, GeoSiteMatcher};
+use xrustcore_geodata::{Cidr, GeoData, GeoIpDb, GeoIpMatcher, GeoRegistry, GeoSiteMatcher};
 use xrustcore_proto::xray::common::geodata::{GeoIpRule, GeoSiteRule};
 use xrustcore_util::{PlatformEnv, platform::executable_dir};
 
@@ -13,6 +13,7 @@ pub(crate) struct GeoAssets<'a> {
     env: &'a PlatformEnv,
     executable_dir: PathBuf,
     pub(crate) data: GeoData,
+    pub(crate) registry: Option<GeoRegistry>,
 }
 
 impl<'a> GeoAssets<'a> {
@@ -21,11 +22,22 @@ impl<'a> GeoAssets<'a> {
             env,
             executable_dir: executable_dir(),
             data: GeoData::default(),
+            registry: None,
         }
+    }
+
+    pub(crate) fn with_registry(mut self, registry: Option<GeoRegistry>) -> Self {
+        self.registry = registry;
+        self
     }
 
     pub(crate) fn ip(&mut self, rule: &GeoIpRule) -> SettingsResult<Arc<GeoIpMatcher>> {
         let file = ip_file(rule);
+        if let Some(registry) = &self.registry {
+            let matcher = Arc::new(registry.ip(file, &rule.code)?);
+            self.data.bind_ip(file, &rule.code, matcher.clone());
+            return Ok(matcher);
+        }
         let path = self.env.asset_path(&self.executable_dir, Path::new(file))?;
         self.data
             .load_geoip(file, &path)
@@ -51,20 +63,25 @@ impl<'a> GeoAssets<'a> {
         let file = site_file(rule);
         let code = rule.code.trim_start_matches('!');
         let reversed = (rule.code.len() - code.len()) % 2 == 1;
-        let path = self.env.asset_path(&self.executable_dir, Path::new(file))?;
-        self.data
-            .load_geosite(file, &path)
-            .map_err(|error| format!("{path:?}: {error}"))?;
-        let matcher = self
-            .data
-            .shared_geosite_in(file, code)
-            .ok_or_else(|| format!("{path:?}: unknown GeoSite code {code:?}"))?;
+        let matcher = if let Some(registry) = &self.registry {
+            let matcher = Arc::new(registry.site(file, code)?);
+            self.data.bind_site(file, code, matcher.clone());
+            matcher
+        } else {
+            let path = self.env.asset_path(&self.executable_dir, Path::new(file))?;
+            self.data
+                .load_geosite(file, &path)
+                .map_err(|error| format!("{path:?}: {error}"))?;
+            self.data
+                .shared_geosite_in(file, code)
+                .ok_or_else(|| format!("{path:?}: unknown GeoSite code {code:?}"))?
+        };
         let matcher =
             if rule.attrs.is_empty() {
                 matcher
             } else {
                 Arc::new(matcher.filtered(&rule.attrs).map_err(|error| {
-                    format!("{path:?}: invalid GeoSite entry {code:?}: {error}")
+                    format!("{file:?}: invalid GeoSite entry {code:?}: {error}")
                 })?)
             };
         Ok((matcher, reversed))

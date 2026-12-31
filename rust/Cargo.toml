@@ -94,6 +94,8 @@ httparse = "1"
 hyper = { version = "1", default-features = false }
 hyper-util = { version = "0.1", default-features = false }
 idna = "1"
+# Local and IANA time zones (including DST) for geodata cron schedules.
+jiff = { version = "0.2", default-features = false, features = ["tz-system", "tzdb-zoneinfo", "tzdb-concatenated"] }
 md-5 = { version = "0.11", default-features = false }
 mlua = { version = "0.11", features = ["lua51", "send", "vendored"] }
 ml-dsa = { version = "=0.1.3", default-features = false, features = ["alloc", "zeroize"] }

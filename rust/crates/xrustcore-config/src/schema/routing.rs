@@ -10,11 +10,7 @@ use xrustcore_proto::xray::{
     app::router::{self, config::DomainStrategy, routing_rule::TargetTag},
     common::geodata::{self, DomainRule, IpRule, domain::Type, domain_rule, ip_rule},
 };
-use xrustcore_util::{
-    PlatformEnv,
-    input::{GEODATA_LIMIT, open_limited_file},
-    platform::executable_dir,
-};
+use xrustcore_util::{PlatformEnv, input::open_geodata_file, platform::executable_dir};
 
 use super::{
     Context, Result, TypedMessage,
@@ -29,8 +25,7 @@ fn check_asset(platform: &PlatformEnv, file: &str, code: &str) -> Result<()> {
     let path = platform
         .asset_path(&executable_dir(), Path::new(file))
         .map_err(invalid)?;
-    let (asset, meta) =
-        open_limited_file(&path, GEODATA_LIMIT).context(format_args!("failed to open {file}"))?;
+    let (asset, meta) = open_geodata_file(&path).context(format_args!("failed to open {file}"))?;
     let mut reader = BufReader::new(asset);
     let mut header = [0u8; 257];
     while reader.stream_position().map_err(invalid)? < meta.len() {

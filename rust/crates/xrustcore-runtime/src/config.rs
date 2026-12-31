@@ -87,6 +87,7 @@ use crate::{
 };
 
 pub(crate) struct RuntimeConfig {
+    pub(crate) geodata: Option<crate::geodata::Plan>,
     pub(crate) inbounds: Vec<(InboundHandlerConfig, Arc<InboundConfig>)>,
     pub(crate) active_inbounds: Arc<crate::inbound::InboundManager>,
     pub(crate) dispatcher: Arc<Dispatcher>,
@@ -100,6 +101,10 @@ pub(crate) struct RuntimeConfig {
 impl RuntimeConfig {
     pub(crate) fn parse(config: &Config, env: &PlatformEnv) -> Result<Self, RuntimeError> {
         let apps = Apps::parse(&config.app)?;
+        let geodata = scoped("application", "xray.app.geodata.Config", || {
+            crate::geodata::Plan::parse(apps.geodata, env)
+        })?;
+        let registry = geodata.as_ref().map(|plan| plan.registry.clone());
         let dns_may_use_system_resolver =
             crate::tun_platform::dns_may_use_system_resolver(apps.dns.as_ref());
         let log = Arc::new(scoped("application", "xray.app.log.Config", || {
@@ -112,7 +117,7 @@ impl RuntimeConfig {
             .and_then(|policy| policy.system.as_ref())
             .and_then(|system| system.stats)
             .unwrap_or_default();
-        let mut geo = GeoAssets::new(env);
+        let mut geo = GeoAssets::new(env).with_registry(registry.clone());
         let mut portals: HashMap<String, ReversePortal> = HashMap::new();
         let mut inbounds = Vec::new();
         let mut inbound_tags = HashSet::new();
@@ -234,6 +239,7 @@ impl RuntimeConfig {
             env,
             dns.clone(),
             log.clone(),
+            registry.clone(),
         )?);
         let observations = observatories.first().map(|app| app.observations.clone());
         let xudp_base_key = crate::vless_udp::xudp_base_key(env)
@@ -261,6 +267,7 @@ impl RuntimeConfig {
                         policy: apps.policy.clone(),
                         system,
                         env: env.clone(),
+                        registry: registry.clone(),
                         dns_may_use_system_resolver,
                         observations: observatories
                             .iter()
@@ -274,7 +281,11 @@ impl RuntimeConfig {
             })
             .transpose()?;
         let metrics = metrics.map(|metrics| metrics.build(stats.clone(), observations));
+        if let Some(registry) = registry {
+            registry.clear_cache();
+        }
         Ok(Self {
+            geodata,
             dispatcher,
             inbounds,
             active_inbounds,
@@ -289,6 +300,7 @@ impl RuntimeConfig {
 
 #[derive(Default)]
 struct Apps {
+    geodata: app::geodata::Config,
     log: Option<app::log::Config>,
     commander: Option<CommanderConfig>,
     metrics: Option<MetricsConfig>,
@@ -338,12 +350,7 @@ impl Apps {
                         };
                         result.fake_dns = Some(Arc::new(FakeDnsHolder::from_proto(&pools)?));
                     }
-                    "xray.app.geodata.Config" => {
-                        let config = message.unpack::<app::geodata::Config>()?;
-                        if !config.cron.is_empty() {
-                            return Err("unsupported geodata scheduled reload or download".into());
-                        }
-                    }
+                    "xray.app.geodata.Config" => result.geodata = message.unpack()?,
                     "xray.app.policy.Config" => result.policy = Some(message.unpack()?),
                     "xray.app.stats.Config" => {
                         message.unpack::<app::stats::Config>()?;
@@ -700,7 +707,7 @@ pub(crate) fn parse_inbound(
         Protocol::Hysteria(_) => HysteriaMode::Proxy,
         _ => HysteriaMode::Transport,
     };
-    let mut stream = parse_stream(receiver.stream_settings, true, hysteria, env)?;
+    let mut stream = parse_stream(receiver.stream_settings, true, hysteria, env, geo)?;
     let wireguard = matches!(protocol, Protocol::WireGuard(_));
     let tun_protocol = matches!(protocol, Protocol::Tun(_));
     if wireguard {
@@ -1040,7 +1047,7 @@ pub(crate) fn parse_outbound(
     } else {
         HysteriaMode::Transport
     };
-    let stream = parse_stream(stream, false, hysteria, env)?;
+    let stream = parse_stream(stream, false, hysteria, env, geo)?;
     if stream.protocol_name == "xdrive" && settings.r#type != vless::outbound::Config::full_name() {
         return Err("the xdrive transport can only be used by VLESS".into());
     }
@@ -1723,6 +1730,7 @@ fn parse_stream(
     inbound: bool,
     hysteria: HysteriaMode,
     env: &PlatformEnv,
+    geo: &GeoAssets<'_>,
 ) -> SettingsResult<MemoryStreamConfig> {
     let config = config.unwrap_or_default();
     let protocol = unified_protocol_name(&config.protocol_name);
@@ -1746,6 +1754,7 @@ fn parse_stream(
     }
     let mut stream = MemoryStreamConfig::try_from(config)?;
     stream.finalmask.platform_env = Some(env.clone());
+    stream.finalmask.geo_registry = geo.registry.clone();
     let tls = match stream.security_type {
         SecurityType::None => None,
         SecurityType::Tls => Some(

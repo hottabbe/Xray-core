@@ -434,6 +434,7 @@ mod tests {
             env,
             dns.clone(),
             logger,
+            None,
         )
         .unwrap();
         Dispatcher::new(

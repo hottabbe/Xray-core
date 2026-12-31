@@ -8,7 +8,9 @@ use std::{
 };
 
 use mlua::{AnyUserData, Lua, MetaMethod, Table, UserData, UserDataMethods, Value, Variadic};
-use xrustcore_geodata::{Cidr, Domain, GeoData, GeoIpMatcher, GeoSiteMatcher, domain::Type};
+use xrustcore_geodata::{
+    Cidr, Domain, GeoData, GeoIpMatcher, GeoRegistry, GeoSiteMatcher, domain::Type,
+};
 use xrustcore_util::PlatformEnv;
 use xrustcore_util::platform::executable_dir;
 
@@ -51,6 +53,7 @@ pub struct GeodataService {
     env: PlatformEnv,
     executable_dir: std::path::PathBuf,
     data: Mutex<GeoData>,
+    registry: Option<GeoRegistry>,
 }
 
 impl GeodataService {
@@ -59,7 +62,14 @@ impl GeodataService {
             env: env.clone(),
             executable_dir: executable_dir(),
             data: Mutex::new(GeoData::default()),
+            registry: None,
         }
+    }
+
+    /// Keep matchers held by pooled Lua states live across scheduled reloads.
+    pub fn with_registry(mut self, registry: Option<GeoRegistry>) -> Self {
+        self.registry = registry;
+        self
     }
 
     fn load_geoip(&self, file: &str, code: &str) -> Result<Arc<GeoIpMatcher>, String> {
@@ -68,6 +78,12 @@ impl GeodataService {
         }
         if code.is_empty() {
             return Err("geoip code is empty".into());
+        }
+        if let Some(registry) = &self.registry {
+            return registry
+                .ip(file, code)
+                .map(Arc::new)
+                .map_err(|e| e.to_string());
         }
         let path = self
             .env
@@ -92,11 +108,13 @@ impl GeodataService {
         if code.is_empty() {
             return Err("geosite code is empty".into());
         }
-        let path = self
-            .env
-            .asset_path(&self.executable_dir, Path::new(file))
-            .map_err(|error| format!("{error}"))?;
-        let matcher = {
+        let matcher = if let Some(registry) = &self.registry {
+            Arc::new(registry.site(file, code).map_err(|e| e.to_string())?)
+        } else {
+            let path = self
+                .env
+                .asset_path(&self.executable_dir, Path::new(file))
+                .map_err(|error| format!("{error}"))?;
             let mut data = self.data.lock().unwrap_or_else(|e| e.into_inner());
             data.load_geosite(file, &path)
                 .map_err(|error| format!("{path:?}: {error}"))?;
@@ -109,7 +127,7 @@ impl GeodataService {
             matcher
                 .filtered(&attrs.to_ascii_lowercase())
                 .map(Arc::new)
-                .map_err(|error| format!("{path:?}: invalid GeoSite entry {code:?}: {error}"))
+                .map_err(|error| format!("{file:?}: invalid GeoSite entry {code:?}: {error}"))
         }
     }
 

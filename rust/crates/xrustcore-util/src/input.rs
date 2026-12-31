@@ -10,6 +10,9 @@ use std::{
 pub const CONFIG_LIMIT: usize = 32 * 1024 * 1024;
 /// Per-file geodata limit, allowing large combined GeoIP/geosite databases.
 pub const GEODATA_LIMIT: usize = 256 * 1024 * 1024;
+/// Unknown protobuf field, rejected by Lua. Generated locally; the download
+/// limit applies to the body before this guard is added.
+pub const GEODATA_LUA_GUARD: &[u8; 3] = b"\x12\x01\x00";
 /// Per-file TLS certificate chain or private key limit.
 pub const TLS_MATERIAL_LIMIT: usize = 4 * 1024 * 1024;
 
@@ -74,9 +77,39 @@ pub fn read_limited_file(path: impl AsRef<Path>, limit: usize) -> io::Result<Vec
     read_limited(file, limit)
 }
 
+/// Permit the guard in addition to the size limit only when actually present.
+/// For a full-size guarded asset, position the reader just after the guard.
+pub fn open_geodata_file(path: impl AsRef<Path>) -> io::Result<(File, Metadata)> {
+    let (mut file, meta) = open_limited_file(path, GEODATA_LIMIT + GEODATA_LUA_GUARD.len())?;
+    if meta.len() > GEODATA_LIMIT as u64 {
+        let mut prefix = [0; GEODATA_LUA_GUARD.len()];
+        file.read_exact(&mut prefix)?;
+        if &prefix != GEODATA_LUA_GUARD {
+            return Err(oversized(GEODATA_LIMIT));
+        }
+    }
+    Ok((file, meta))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maximum_geodata_body_excludes_only_the_lua_guard() {
+        use std::io::{Seek, Write};
+        let mut asset = tempfile::NamedTempFile::new().unwrap();
+        asset.write_all(GEODATA_LUA_GUARD).unwrap();
+        let size = (GEODATA_LIMIT + GEODATA_LUA_GUARD.len()) as u64;
+        asset.as_file().set_len(size).unwrap();
+        let (mut file, meta) = open_geodata_file(asset.path()).unwrap();
+        assert_eq!(
+            meta.len() - file.stream_position().unwrap(),
+            GEODATA_LIMIT as u64
+        );
+        asset.as_file().set_len(size + 1).unwrap();
+        assert!(open_geodata_file(asset.path()).is_err());
+    }
 
     #[test]
     fn limits_size_on_disk_and_when_reading() {

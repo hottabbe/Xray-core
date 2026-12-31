@@ -72,6 +72,7 @@ use crate::{
 
 #[derive(Clone)]
 pub(crate) struct RouteTable {
+    registry: Option<xrustcore_geodata::GeoRegistry>,
     pub(crate) config: Option<router::Config>,
     pub(crate) compiled: Option<(Router, DomainStrategy)>,
     pub(crate) script: Option<Arc<RouterScriptEngine>>,
@@ -130,7 +131,12 @@ impl RouteTable {
         env: &PlatformEnv,
     ) -> Result<(), RuntimeError> {
         self.compiled = match &self.config {
-            Some(config) => compile(config.clone(), tags, deferred, GeoAssets::new(env))?,
+            Some(config) => compile(
+                config.clone(),
+                tags,
+                deferred,
+                GeoAssets::new(env).with_registry(self.registry.clone()),
+            )?,
             None => None,
         };
         self.apply_overrides();
@@ -147,6 +153,7 @@ impl RouteTable {
 
     fn edit(&self) -> Self {
         Self {
+            registry: self.registry.clone(),
             config: self.config.clone(),
             outbounds: self.outbounds.clone(),
             script: self.script.clone(),
@@ -195,15 +202,21 @@ impl RoutingState {
         env: &PlatformEnv,
         dns: Arc<DnsClient>,
         logger: Arc<RuntimeLogger>,
+        registry: Option<xrustcore_geodata::GeoRegistry>,
     ) -> Result<Self, RuntimeError> {
         let script = match config.as_ref() {
-            Some(config) if !config.script.is_empty() => {
-                Some(RouterScriptEngine::new(&config.script, env, dns, logger)?)
-            }
+            Some(config) if !config.script.is_empty() => Some(RouterScriptEngine::new(
+                &config.script,
+                env,
+                dns,
+                logger,
+                registry.clone(),
+            )?),
             _ => None,
         };
         let outbounds: Vec<_> = outbounds.into_iter().map(Arc::new).collect();
         let mut table = RouteTable {
+            registry,
             config,
             default: outbounds.first().cloned(),
             outbounds,
@@ -1579,13 +1592,14 @@ impl RouterScriptEngine {
         env: &PlatformEnv,
         dns: Arc<DnsClient>,
         logger: Arc<RuntimeLogger>,
+        registry: Option<xrustcore_geodata::GeoRegistry>,
     ) -> Result<Arc<Self>, RuntimeError> {
         let program = Program::compile(script, env).map_err(|error| {
             RuntimeError::Config(format!(
                 "routing: failed to prepare routing script: {error}"
             ))
         })?;
-        let geodata = Arc::new(GeodataService::new(env));
+        let geodata = Arc::new(GeodataService::new(env).with_registry(registry));
         let setup = StateSetup::new()
             .module(xrustcore_lua::geodata::module(geodata))
             .module(xrustcore_lua::log::module(crate::dns::lua_logger(logger)))

@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use xrustcore_geodata::{Cidr, GeoIpDb, GeoIpMatcher};
+use xrustcore_geodata::{Cidr, GeoIpDb, GeoIpMatcher, GeoRegistry};
 use xrustcore_proto::xray::common::geodata::{GeoIpRule, IpRule, ip_rule::Value};
 use xrustcore_util::{PlatformEnv, platform::executable_dir};
 
@@ -15,10 +15,19 @@ pub(super) struct Filter {
 }
 
 impl Filter {
-    pub(super) fn new(config: Config, env: &PlatformEnv) -> Result<Self, TransportError> {
+    #[cfg(test)]
+    fn new(config: Config, env: &PlatformEnv) -> Result<Self, TransportError> {
+        Self::with_registry(config, env, None)
+    }
+
+    pub(super) fn with_registry(
+        config: Config,
+        env: &PlatformEnv,
+        registry: Option<&GeoRegistry>,
+    ) -> Result<Self, TransportError> {
         Ok(Self {
-            blocked: compile(config.blocked_source_ips, env)?,
-            allowed: compile(config.allowed_source_ips, env)?,
+            blocked: compile(config.blocked_source_ips, env, registry)?,
+            allowed: compile(config.allowed_source_ips, env, registry)?,
         })
     }
 
@@ -37,8 +46,13 @@ impl Filter {
 // ORing two inverted sets is not the same as inverting their union. A group
 // that only matched empty inputs still exists and therefore preserves an
 // allowlist's "present but matches nothing" behavior.
-fn compile(rules: Vec<IpRule>, env: &PlatformEnv) -> Result<Vec<GeoIpMatcher>, TransportError> {
+fn compile(
+    rules: Vec<IpRule>,
+    env: &PlatformEnv,
+    registry: Option<&GeoRegistry>,
+) -> Result<Vec<GeoIpMatcher>, TransportError> {
     let mut groups: [Option<Vec<Cidr>>; 4] = [None, None, None, None];
+    let mut live = [Vec::new(), Vec::new()];
     let executable_dir = executable_dir();
     for rule in rules {
         match rule.value {
@@ -49,6 +63,10 @@ fn compile(rules: Vec<IpRule>, env: &PlatformEnv) -> Result<Vec<GeoIpMatcher>, T
                     .push(cidr);
             }
             Some(Value::Geoip(g)) => {
+                if registry.is_some() && !g.file.is_empty() && !g.code.is_empty() {
+                    live[usize::from(g.reverse_match)].push((g.file, g.code));
+                    continue;
+                }
                 let cidrs = load_geoip(&g, env, &executable_dir)?;
                 groups[2 + usize::from(g.reverse_match)]
                     .get_or_insert_with(Vec::new)
@@ -64,6 +82,17 @@ fn compile(rules: Vec<IpRule>, env: &PlatformEnv) -> Result<Vec<GeoIpMatcher>, T
                 GeoIpMatcher::new(cidrs, index % 2 == 1)
                     .map_err(|_| InvalidMask("invalid filter CIDR"))?,
             );
+        }
+    }
+    if let Some(registry) = registry {
+        for (index, entries) in live.into_iter().enumerate() {
+            if !entries.is_empty() {
+                matchers.push(
+                    registry
+                        .union(entries, index == 1, false)
+                        .map_err(|error| TransportError::GeoIpAsset(error.to_string()))?,
+                );
+            }
         }
     }
     Ok(matchers)
@@ -151,6 +180,29 @@ mod tests {
     }
 
     #[test]
+    fn existing_filter_tracks_reloaded_union() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |ip| write_geoip(dir.path(), "a.dat", vec![entry("A", &[(ip, 32)], true)]);
+        write("192.0.2.1");
+        let env = asset_env(dir.path());
+        let registry = GeoRegistry::new(env.clone());
+        let filter = Filter::with_registry(
+            Config {
+                blocked_source_ips: vec![geoip_rule("a.dat", "A", false)],
+                ..Default::default()
+            },
+            &env,
+            Some(&registry),
+        )
+        .unwrap();
+        assert!(!allows(&filter, "192.0.2.1"));
+        write("192.0.2.2");
+        registry.reload().unwrap();
+        assert!(allows(&filter, "192.0.2.1"));
+        assert!(!allows(&filter, "192.0.2.2"));
+    }
+
+    #[test]
     fn block_precedes_allow_mapped_and_unknown_sources() {
         let filter = Filter::new(
             Config {
@@ -202,7 +254,7 @@ mod tests {
             rule("127.0.0.1", 33, false),
             rule("::", 129, true),
         ] {
-            assert!(compile(vec![r], &env).is_err());
+            assert!(compile(vec![r], &env, None).is_err());
         }
     }
 

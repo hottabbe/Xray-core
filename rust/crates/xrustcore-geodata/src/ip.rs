@@ -3,8 +3,9 @@ use std::net::{IpAddr, Ipv6Addr};
 use crate::{Cidr, MatcherError};
 
 /// Membership in a union of IPv4 and IPv6 CIDRs.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct GeoIpMatcher {
+    pub(super) live: Option<crate::registry::LiveIp>,
     ipv4: Vec<IpRange>,
     ipv6: Vec<IpRange>,
     reverse_match: bool,
@@ -51,6 +52,7 @@ impl GeoIpMatcher {
         merge_ranges(&mut ipv4);
         merge_ranges(&mut ipv6);
         Ok(Self {
+            live: None,
             ipv4,
             ipv6,
             reverse_match,
@@ -65,6 +67,9 @@ impl GeoIpMatcher {
     /// Toggle the configured inversion for this query. An absent family
     /// still never matches.
     pub fn contains_with_inversion(&self, ip: IpAddr, invert: bool) -> bool {
+        if let Some(live) = &self.live {
+            return live.current().contains_with_inversion(ip, invert);
+        }
         let (ranges, address) = match ip.to_canonical() {
             IpAddr::V4(ip) => (&self.ipv4, u128::from(ip.to_bits())),
             IpAddr::V6(ip) => (&self.ipv6, ip.to_bits()),

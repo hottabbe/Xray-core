@@ -12,6 +12,7 @@ flate2.workspace = true
 getrandom = { workspace = true, features = ["sys_rng"] }
 httparse.workspace = true
 idna.workspace = true
+jiff.workspace = true
 percent-encoding.workspace = true
 ring.workspace = true
 rsa.workspace = true

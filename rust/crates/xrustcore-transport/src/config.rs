@@ -40,6 +40,8 @@ pub struct FinalMask {
     /// Environment for resolving GeoIP assets referenced by `filter` masks.
     /// `None` falls back to the current process environment when compiled.
     pub platform_env: Option<PlatformEnv>,
+    /// Runtime-local, when scheduled GeoIP reload is enabled.
+    pub geo_registry: Option<xrustcore_geodata::GeoRegistry>,
 }
 
 /// Effective settings for one transport. An explicit dial or bind endpoint is
@@ -143,6 +145,7 @@ impl TryFrom<StreamConfig> for MemoryStreamConfig {
                 tcp: config.tcpmasks,
                 udp: config.udpmasks,
                 platform_env: None,
+                geo_registry: None,
             },
             quic_params: config.quic_params,
         })

@@ -102,7 +102,11 @@ impl FinalMask {
                 continue;
             }
             if name == &proto::filter::Config::full_name() {
-                stages.push(Stage::Filter(Filter::new(unpack(m)?, env)?));
+                stages.push(Stage::Filter(Filter::with_registry(
+                    unpack(m)?,
+                    env,
+                    self.geo_registry.as_ref(),
+                )?));
             } else if name == &proto::sudoku::Config::full_name() {
                 let plan = Sudoku::new(unpack(m)?)?;
                 size = plan.wire_bound(size);

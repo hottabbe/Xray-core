@@ -1,6 +1,7 @@
-//! Load GeoIP and GeoSite protobuf assets into immutable matchers.
+//! Load GeoIP and GeoSite protobuf assets into static or reloadable matchers.
 
 mod ip;
+mod registry;
 mod site;
 
 use std::collections::{HashMap, hash_map::Entry};
@@ -13,6 +14,7 @@ use prost::Message;
 use thiserror::Error;
 
 pub use ip::GeoIpMatcher;
+pub use registry::{GeoRegistry, Reload};
 pub use site::GeoSiteMatcher;
 pub use xrustcore_proto::xray::common::geodata::{
     Cidr, Domain, GeoIp, GeoIpList, GeoSite, GeoSiteList, domain,
@@ -184,6 +186,23 @@ pub struct GeoData {
 }
 
 impl GeoData {
+    /// Bind a live entry for consumers (e.g. the router) that look it up by name.
+    pub fn bind_ip(&mut self, file: &str, code: &str, matcher: Arc<GeoIpMatcher>) {
+        self.external_ip
+            .entry(file.into())
+            .or_default()
+            .matchers
+            .insert(code.to_ascii_lowercase(), matcher);
+    }
+
+    pub fn bind_site(&mut self, file: &str, code: &str, matcher: Arc<GeoSiteMatcher>) {
+        self.external_site
+            .entry(file.into())
+            .or_default()
+            .matchers
+            .insert(code.to_ascii_lowercase(), matcher);
+    }
+
     pub fn new(ip: GeoIpDb, site: GeoSiteDb) -> Self {
         Self {
             ip,
@@ -274,13 +293,14 @@ impl GeoData {
 }
 
 fn read(dataset: &'static str, path: &Path) -> Result<Vec<u8>, GeoDataError> {
-    xrustcore_util::input::read_limited_file(path, xrustcore_util::input::GEODATA_LIMIT).map_err(
-        |source| GeoDataError::Read {
+    use xrustcore_util::input::{GEODATA_LIMIT, open_geodata_file, read_limited};
+    open_geodata_file(path)
+        .and_then(|(file, _)| read_limited(file, GEODATA_LIMIT))
+        .map_err(|source| GeoDataError::Read {
             dataset,
             path: path.to_owned(),
             source,
-        },
-    )
+        })
 }
 
 fn decode<T: Message + Default>(dataset: &'static str, bytes: &[u8]) -> Result<T, GeoDataError> {
