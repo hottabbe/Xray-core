@@ -66,8 +66,8 @@ use xrustcore_proxy::{
 use xrustcore_router::{HealthSnapshot, OutboundHealth, RouteContext, RouteResult, Router};
 use xrustcore_session::{Content, Inbound, Outbound as SessionOutbound};
 use xrustcore_transport::{
-    DialContext, MemoryStreamConfig, StreamAddr, TransportRegistry, TransportSettings,
-    finalmask::PacketIo,
+    DialContext, DialerProxy, MemoryStreamConfig, StreamAddr, TransportError, TransportRegistry,
+    TransportSettings, finalmask::PacketIo,
 };
 
 use crate::{
@@ -1172,6 +1172,79 @@ impl Outbound {
     }
 }
 
+tokio::task_local! {
+    static DIALER_PROXY_CHAIN: StdMutex<Vec<String>>;
+}
+
+struct DispatcherDialerProxy {
+    dispatcher: Arc<Dispatcher>,
+}
+
+struct DialerProxyGuard(String);
+
+impl Drop for DialerProxyGuard {
+    fn drop(&mut self) {
+        let _ = DIALER_PROXY_CHAIN.try_with(|chain| {
+            let mut chain = chain.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(index) = chain.iter().rposition(|tag| tag == &self.0) {
+                chain.remove(index);
+            }
+        });
+    }
+}
+
+#[async_trait]
+impl DialerProxy for DispatcherDialerProxy {
+    async fn dial_proxy(
+        &self,
+        tag: &str,
+        destination: Destination,
+        cancel: CancellationToken,
+    ) -> Result<BoxStream, TransportError> {
+        let cycle = DIALER_PROXY_CHAIN
+            .try_with(|chain| {
+                let mut chain = chain.lock().unwrap_or_else(|error| error.into_inner());
+                if chain.iter().any(|active| active == tag) {
+                    true
+                } else {
+                    chain.push(tag.to_owned());
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if cycle {
+            return Err(TransportError::Io(io::Error::other(format!(
+                "dialerProxy cycle detected at outbound {tag:?}"
+            ))));
+        }
+        let _guard = DialerProxyGuard(tag.to_owned());
+        let table = self.dispatcher.routing.snapshot();
+        let outbound = table.tagged(tag).cloned().ok_or_else(|| {
+            TransportError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("there is no outbound handler for dialerProxy {tag:?}"),
+            ))
+        })?;
+        let connector = RoutedConnector {
+            dispatcher: self.dispatcher.clone(),
+            sniffing: Arc::new(Sniffing::default()),
+            inbound: Inbound {
+                name: "dialerProxy".into(),
+                ..Inbound::default()
+            },
+            original_destination: None,
+            user: Arc::default(),
+            inbound_traffic: Traffic::disabled(),
+            logger: Arc::new(RuntimeLogger::default()),
+            cancel,
+        };
+        connector
+            .connect_tagged(destination, outbound.as_ref())
+            .await
+            .map_err(|error| TransportError::Io(io::Error::other(error)))
+    }
+}
+
 pub(crate) struct Dispatcher {
     pub(crate) routing: Arc<RoutingState>,
     pub(crate) events: broadcast::Sender<RoutingContext>,
@@ -1358,7 +1431,27 @@ impl Dispatcher {
         mut ctx: DialContext,
     ) -> Result<BoxStream, ProxyError> {
         ctx.timeout = self.dial_timeout;
-        Ok(self.open_transport(ctx).await?)
+        if !ctx
+            .dialer_proxy
+            .as_deref()
+            .is_some_and(|tag| !tag.is_empty())
+            && ctx.stream_config.dialer_proxy().is_none()
+        {
+            return Ok(self.open_transport(ctx).await?);
+        }
+        ctx.proxy_dialer = Some(Arc::new(DispatcherDialerProxy {
+            dispatcher: self.clone(),
+        }));
+        let scoped = DIALER_PROXY_CHAIN.try_with(|_| ()).is_ok();
+        let future = self.open_transport(ctx);
+        let stream = if scoped {
+            future.await
+        } else {
+            DIALER_PROXY_CHAIN
+                .scope(StdMutex::new(Vec::new()), future)
+                .await
+        };
+        Ok(stream?)
     }
 
     /// Dial a target through exactly the named outbound, bypassing routing

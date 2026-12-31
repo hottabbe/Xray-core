@@ -594,19 +594,22 @@ impl StreamDialer for Xhttp {
 
 impl Xhttp {
     async fn open(&self, mut ctx: DialContext) -> Result<BoxStream, TransportError> {
-        if let Some(tag) = ctx
+        let dialer_proxy = ctx
             .dialer_proxy
             .as_deref()
             .filter(|s| !s.is_empty())
             .or_else(|| ctx.stream_config.dialer_proxy())
-        {
-            return Err(TransportError::UnsupportedDialerProxy(tag.to_owned()));
-        }
+            .map(str::to_owned);
         let mut cfg = Settings::parse(&ctx.stream_config)?;
         if cfg.download.is_some() {
             cfg.validate_client(&ctx.stream_config)?;
         } else if !cfg.h3 {
             raw::validate_base(&ctx.stream_config)?;
+        }
+        if cfg.h3
+            && let Some(tag) = dialer_proxy
+        {
+            return Err(TransportError::UnsupportedDialerProxy(tag));
         }
         if cfg.h3 {
             ctx.destination = quic::udp(&ctx.destination)?;

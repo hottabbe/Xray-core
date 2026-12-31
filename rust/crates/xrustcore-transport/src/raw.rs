@@ -159,13 +159,16 @@ pub(crate) async fn dial_tuned(
     sockopt: Option<&SocketConfig>,
     tune: impl FnOnce(&tokio::net::TcpStream),
 ) -> Result<BoxStream, TransportError> {
-    if let Some(tag) = ctx
+    let proxy_tag = ctx
         .dialer_proxy
         .as_deref()
         .filter(|tag| !tag.is_empty())
         .or_else(|| ctx.stream_config.dialer_proxy())
+        .map(str::to_owned);
+    if let Some(tag) = &proxy_tag
+        && ctx.proxy_dialer.is_none()
     {
-        return Err(TransportError::UnsupportedDialerProxy(tag.to_owned()));
+        return Err(TransportError::UnsupportedDialerProxy(tag.clone()));
     }
     let dest = &ctx.destination;
     let dial_socket = dial_socket_options(sockopt)?;
@@ -192,19 +195,33 @@ pub(crate) async fn dial_tuned(
 
     let stream: BoxStream = match dest.network {
         Network::Tcp => {
-            let options = DialOptions {
-                connect_timeout: ctx.timeout,
-                address_family: ctx.address_family,
-                domain_strategy: ctx.resolve_strategy,
-                socket: dial_socket,
-                ..DialOptions::default()
-            };
-            let tcp = options.dial_tcp(dest).await?;
-            tune(&tcp);
-            Box::new(tcp)
+            if let Some(tag) = &proxy_tag {
+                match &ctx.proxy_dialer {
+                    Some(proxy) => {
+                        proxy
+                            .dial_proxy(tag, dest.clone(), ctx.cancel.clone())
+                            .await?
+                    }
+                    None => return Err(TransportError::UnsupportedDialerProxy(tag.clone())),
+                }
+            } else {
+                let options = DialOptions {
+                    connect_timeout: ctx.timeout,
+                    address_family: ctx.address_family,
+                    domain_strategy: ctx.resolve_strategy,
+                    socket: dial_socket,
+                    ..DialOptions::default()
+                };
+                let tcp = options.dial_tcp(dest).await?;
+                tune(&tcp);
+                Box::new(tcp)
+            }
         }
         #[cfg(unix)]
         Network::Unix => {
+            if let Some(tag) = &proxy_tag {
+                return Err(TransportError::UnsupportedDialerProxy(tag.clone()));
+            }
             let path = unix_path(dest)?;
             let timeout = ctx.timeout.min(DialOptions::default().connect_timeout);
             let stream = tokio::time::timeout(timeout, xrustcore_net::dial_unix(path))

@@ -66,9 +66,6 @@ impl Chimera {
     }
 
     async fn client(&self, ctx: &DialContext) -> Result<Arc<HttpClient<TlsDial>>, TransportError> {
-        if let Some(tag) = ctx.dialer_proxy.as_ref().filter(|s| !s.is_empty()) {
-            return Err(TransportError::UnsupportedDialerProxy(tag.clone()));
-        }
         let slot = self.pools.slot(ctx).await;
         let mut entry = slot.lock().await;
         if let Some(pool) = &*entry {

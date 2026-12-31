@@ -32,9 +32,6 @@ impl StreamDialer for Grpc {
     async fn dial(&self, ctx: DialContext) -> Result<BoxStream, TransportError> {
         with_budget(&ctx.cancel, ctx.timeout, async {
             raw::validate_base(&ctx.stream_config)?;
-            if let Some(tag) = ctx.dialer_proxy.as_ref().filter(|s| !s.is_empty()) {
-                return Err(TransportError::UnsupportedDialerProxy(tag.clone()));
-            }
             // Serialize only setup and stream creation for this endpoint.
             let slot = self.clients.slot(&ctx).await;
             let mut slot = slot.lock().await;

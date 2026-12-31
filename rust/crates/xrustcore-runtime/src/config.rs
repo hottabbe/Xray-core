@@ -1812,7 +1812,13 @@ fn parse_stream(
             socket.happy_eyeballs = None;
         }
         let mut unsupported = SocketConfig {
-            dialer_proxy: socket.dialer_proxy.clone(),
+            // Outbound dialerProxy is implemented by the runtime proxy hook.
+            // An inbound listener has no physical outbound dial to redirect.
+            dialer_proxy: if inbound {
+                socket.dialer_proxy.clone()
+            } else {
+                String::new()
+            },
             address_port_strategy: socket.address_port_strategy,
             happy_eyeballs: socket.happy_eyeballs,
             ..SocketConfig::default()

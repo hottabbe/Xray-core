@@ -99,6 +99,20 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
     }
 }
 
+/// Redirects the physical TCP connection of a transport through a named
+/// outbound, matching Go `sockopt.dialerProxy` / `internet.DialSystem`.
+#[async_trait]
+pub trait DialerProxy: Send + Sync {
+    /// Dials `destination` through the outbound named `tag` and returns the
+    /// stream the outer transport wraps with its TLS/upgrade layer.
+    async fn dial_proxy(
+        &self,
+        tag: &str,
+        destination: Destination,
+        cancel: CancellationToken,
+    ) -> Result<BoxStream, TransportError>;
+}
+
 #[derive(Clone)]
 pub struct DialContext {
     /// Logical remote endpoint, retained for consumers such as TLS name verification.
@@ -109,6 +123,9 @@ pub struct DialContext {
     pub timeout: Duration,
     /// Optional outbound tag, in addition to the tag stored in sockopt.
     pub dialer_proxy: Option<String>,
+    /// Embedder hook implementing `sockopt.dialerProxy`. Without it, transports
+    /// return [`TransportError::UnsupportedDialerProxy`].
+    pub proxy_dialer: Option<Arc<dyn DialerProxy>>,
     /// Use this IP instead of resolving a domain in the system resolver.
     pub resolved_addr: Option<IpAddr>,
     /// Original inbound address for the PROXY protocol mask. Defaults to
@@ -133,6 +150,7 @@ impl DialContext {
             cancel,
             timeout: DialOptions::default().connect_timeout,
             dialer_proxy: None,
+            proxy_dialer: None,
             resolved_addr: None,
             proxy_source: None,
             resolve_strategy: DomainStrategy::AsIs,

@@ -211,6 +211,74 @@ async fn freedom_dials_socks_and_http_inbounds_over_xhttp() {
 }
 
 #[tokio::test]
+async fn xhttp_dialer_proxy_routes_server_connection_through_socks() {
+    timeout(LIMIT, async {
+        let stream = stream_json("stream-one");
+        let mut remote_socks = inbound("xhttp-socks", "socks");
+        remote_socks["streamSettings"] = stream.clone();
+        let remote = runtime(json!({
+            "inbounds": [remote_socks],
+            "outbounds": [{"protocol": "freedom"}]
+        }));
+        remote.start().await.unwrap();
+        let remote_addr = remote.local_addrs()[0].addr;
+
+        let gateway = runtime(json!({
+            "inbounds": [inbound("gateway", "socks")],
+            "outbounds": [{"protocol": "freedom"}]
+        }));
+        gateway.start().await.unwrap();
+        let gateway_addr = gateway.local_addrs()[0].addr;
+
+        let mut local_stream = stream;
+        local_stream["sockopt"] = json!({"dialerProxy": "chain"});
+        let forward = json!({
+            "listen": "127.0.0.1",
+            "port": 0,
+            "protocol": "dokodemo-door",
+            "settings": {
+                "network": "tcp",
+                "address": remote_addr.ip().to_string(),
+                "port": remote_addr.port()
+            }
+        });
+        let local = runtime(json!({
+            "inbounds": [forward],
+            "outbounds": [
+                {"protocol": "freedom", "streamSettings": local_stream},
+                {
+                    "tag": "chain",
+                    "protocol": "socks",
+                    "settings": {
+                        "address": gateway_addr.ip().to_string(),
+                        "port": gateway_addr.port()
+                    }
+                }
+            ]
+        }));
+        local.start().await.unwrap();
+        let local_addr = local.local_addrs()[0].addr;
+
+        let origin = listener().await;
+        let target: Destination = origin.local_addr().unwrap().to_string().parse().unwrap();
+        let (client, reply) = socks_dial(local_addr, target).await;
+        assert_eq!(reply, Socks5ReplyCode::Success);
+        tokio::join!(
+            echo(origin, 1),
+            round_trip(client, b"xhttp via dialerProxy")
+        );
+
+        local.shutdown().await.unwrap();
+        remote.shutdown().await.unwrap();
+        gateway.shutdown().await.unwrap();
+        TcpListener::bind(remote_addr).await.unwrap();
+        TcpListener::bind(gateway_addr).await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn xhttp_survives_bad_handshakes_and_cancels_active_requests() {
     timeout(LIMIT, async {
         let key = identity();
