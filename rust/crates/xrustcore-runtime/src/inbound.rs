@@ -19,7 +19,7 @@ use xrustcore_proxy::{
     Connector, DirectConnector, ProxyError,
     http::server::{HttpServerConfig, handle_http},
     hysteria::{HysteriaServerConfig, handle_hysteria, handle_hysteria_udp},
-    masque::{MasqueAuthenticator, MasqueProxyConfig, auth_request_filter},
+    masque::{MasqueProxyConfig, MasqueProxyServer},
     shadowsocks::{ShadowsocksServerConfig, handle_shadowsocks, udp::serve_shadowsocks_udp_live},
     shadowsocks_2022::{
         Shadowsocks2022RelayConfig, Shadowsocks2022ServerConfig, handle_shadowsocks_2022,
@@ -41,7 +41,7 @@ use xrustcore_proxy::{
 use xrustcore_session::Inbound;
 use xrustcore_transport::{
     BoxStream, ListenContext, Listener, MemoryStreamConfig, StreamAddr, TransportError,
-    finalmask::PacketIo, masque::MasqueServer, tls::TlsVersion,
+    finalmask::PacketIo, tls::TlsVersion,
 };
 
 use crate::{
@@ -201,7 +201,7 @@ enum BoundListener {
         _path: Option<crate::management::SocketPath>,
     },
     Datagram(PacketIo),
-    Masque(MasqueServer),
+    Masque(MasqueProxyServer),
     Tun(crate::tun::TunBinding),
 }
 
@@ -474,39 +474,53 @@ impl InboundConfig {
             listeners.push(BoundListener::Tun(binding));
             return Ok(());
         }
-        if matches!(protocol.as_ref(), Protocol::Masque(_)) {
-            let auth: Arc<dyn MasqueAuthenticator> =
-                Arc::new(InboundMasqueAuth::new(inbound.clone(), logger.clone()));
-            let filter = auth_request_filter(auth);
-            for endpoint in &inbound.endpoints {
-                let mut ctx =
-                    ListenContext::new(endpoint.clone(), inbound.stream.clone(), cancel.clone());
-                ctx.handshake_timeout = protocol.handshake_timeout();
-                let listener = MasqueServer::listen_with_filter(&ctx, Some(filter.clone()))
-                    .await
-                    .map_err(|error| {
-                        format!(
-                            "inbound {:?}: could not bind {endpoint}: {error}",
-                            inbound.tag
-                        )
-                    })?;
-                let Some((addr, network)) =
-                    masque_bound_addr(&inbound.stream, listener.local_addrs())
-                else {
-                    listener.close().await;
-                    return Err(format!(
-                        "inbound {:?}: MASQUE listener has no bound address",
+        if let Protocol::Masque(config) = protocol.as_ref() {
+            let auth = Arc::new(InboundMasqueAuth::new(inbound.clone(), logger.clone()));
+            let endpoints: Vec<_> = inbound
+                .endpoints
+                .iter()
+                .map(|endpoint| {
+                    let mut ctx = ListenContext::new(
+                        endpoint.clone(),
+                        inbound.stream.clone(),
+                        cancel.clone(),
+                    );
+                    ctx.handshake_timeout = protocol.handshake_timeout();
+                    ctx
+                })
+                .collect();
+            if endpoints.is_empty() {
+                return Ok(());
+            }
+            let listener = MasqueProxyServer::bind(&endpoints, config.clone(), auth)
+                .await
+                .map_err(|(index, error)| {
+                    let endpoint = &endpoints[index].bind;
+                    format!(
+                        "inbound {:?}: could not bind {endpoint}: {error}",
                         inbound.tag
                     )
-                    .into());
-                };
+                })?;
+            let bound_addrs: Option<Vec<_>> = listener
+                .endpoint_addrs()
+                .map(|addrs| masque_bound_addr(&inbound.stream, addrs))
+                .collect();
+            let Some(bound_addrs) = bound_addrs else {
+                listener.close().await;
+                return Err(format!(
+                    "inbound {:?}: MASQUE listener has no bound address",
+                    inbound.tag
+                )
+                .into());
+            };
+            for (addr, network) in bound_addrs {
                 addresses.push(BoundInbound {
                     tag: inbound.tag.clone(),
                     addr,
                     network,
                 });
-                listeners.push(BoundListener::Masque(listener));
             }
+            listeners.push(BoundListener::Masque(listener));
             return Ok(());
         }
         let (stream_enabled, datagram_enabled) = protocol.listen_networks();

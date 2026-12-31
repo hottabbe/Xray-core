@@ -16,6 +16,7 @@ mod client;
 mod server;
 
 use std::{
+    any::Any,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
 };
@@ -123,11 +124,30 @@ impl MasqueReject {
     }
 }
 
+/// A pre-accept decision with optional application data owned by the tunnel.
+/// Use a drop guard as the data to roll back a reservation if acceptance fails.
+#[derive(Default)]
+pub struct MasqueAccept(Option<Box<dyn Any + Send + Sync>>);
+
+impl std::fmt::Debug for MasqueAccept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MasqueAccept")
+            .field("has_data", &self.0.is_some())
+            .finish()
+    }
+}
+
+impl MasqueAccept {
+    pub fn with_data<T: Any + Send + Sync>(data: T) -> Self {
+        Self(Some(Box::new(data)))
+    }
+}
+
 /// Called after request validation and before accepting a CONNECT-IP tunnel.
 /// Returning a rejection lets the server answer with a non-2xx status (for
 /// example Basic-auth 401) without creating a tunnel.
 pub type MasqueRequestFilter =
-    Arc<dyn Fn(&MasqueRequest) -> Result<(), MasqueReject> + Send + Sync>;
+    Arc<dyn Fn(&MasqueRequest) -> Result<MasqueAccept, MasqueReject> + Send + Sync>;
 
 pub(super) enum TransportShutdown {
     H2 {
@@ -172,6 +192,7 @@ pub struct MasqueConn {
     remote: Option<SocketAddr>,
     local_addrs: std::sync::Mutex<Vec<IpAddr>>,
     request: Option<MasqueRequest>,
+    accept: MasqueAccept,
     shutdown: Mutex<Option<TransportShutdown>>,
 }
 
@@ -189,8 +210,14 @@ impl MasqueConn {
             remote,
             local_addrs: std::sync::Mutex::new(local_addrs),
             request,
+            accept: MasqueAccept::default(),
             shutdown: Mutex::new(None),
         }
+    }
+
+    pub(super) fn with_accept(mut self, accept: MasqueAccept) -> Self {
+        self.accept = accept;
+        self
     }
 
     pub(super) fn set_shutdown(&self, shutdown: TransportShutdown) {
@@ -226,6 +253,17 @@ impl MasqueConn {
     /// Request metadata associated with this tunnel.
     pub fn request(&self) -> Option<&MasqueRequest> {
         self.request.as_ref()
+    }
+
+    /// Take the filter's application data exactly once. A type mismatch leaves
+    /// the data attached to the tunnel.
+    pub fn take_accept_data<T: Any + Send + Sync>(&mut self) -> Option<T> {
+        self.accept
+            .0
+            .take_if(|data| data.is::<T>())?
+            .downcast::<T>()
+            .ok()
+            .map(|data| *data)
     }
 
     pub async fn read_packet(&self, buf: &mut [u8]) -> Result<usize, ConnectIpError> {

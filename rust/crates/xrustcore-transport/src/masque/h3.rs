@@ -25,6 +25,7 @@ use xrustcore_session::CancellationToken;
 use super::{
     MasqueConn, MasqueReject, MasqueRequest, MasqueRequestFilter,
     config::{self, Settings},
+    server::PendingTunnel,
 };
 use crate::{
     TransportError,
@@ -942,11 +943,11 @@ pub(crate) async fn client_connect(
 
 // --- Server -----------------------------------------------------------------
 
-pub(crate) async fn serve_connection(
+pub(super) async fn serve_connection(
     conn: Connection,
     local: Option<std::net::SocketAddr>,
     settings: Arc<Settings>,
-    out: mpsc::Sender<MasqueConn>,
+    out: mpsc::Sender<PendingTunnel>,
     cancel: CancellationToken,
     filter: Option<MasqueRequestFilter>,
 ) {
@@ -977,9 +978,13 @@ pub(crate) async fn serve_connection(
         let out = out.clone();
         let router = router.clone();
         let conn = conn.clone();
+        let cancel = cancel.clone();
         let filter = filter.clone();
         tokio::spawn(async move {
-            let _ = handle_bidi(send, recv, conn, local, settings, out, router, filter).await;
+            let _ = handle_bidi(
+                send, recv, conn, local, settings, out, router, cancel, filter,
+            )
+            .await;
         });
     }
     drop(uni_guard);
@@ -1029,8 +1034,9 @@ async fn handle_bidi(
     conn: Connection,
     local: Option<std::net::SocketAddr>,
     settings: Arc<Settings>,
-    out: mpsc::Sender<MasqueConn>,
+    out: mpsc::Sender<PendingTunnel>,
     router: Arc<Router>,
+    cancel: CancellationToken,
     filter: Option<MasqueRequestFilter>,
 ) -> Result<(), TransportError> {
     let (frame_type, len) = match read_frame_header_opt(&mut recv).await {
@@ -1106,15 +1112,20 @@ async fn handle_bidi(
         headers: parsed.headers,
         warp: validated.warp,
     };
-    if let Some(filter) = &filter
-        && let Err(reject) = filter(&request)
-    {
-        let _ = send_reject(&mut send, &reject).await;
+    if cancel.is_cancelled() {
         return Ok(());
     }
+    let accept = match filter.map(|filter| filter(&request)).transpose() {
+        Ok(accept) => accept.unwrap_or_default(),
+        Err(reject) => {
+            let _ = send_reject(&mut send, &reject).await;
+            return Ok(());
+        }
+    };
     let permit = match out.try_reserve() {
         Ok(permit) => permit,
         Err(_) => {
+            drop(accept);
             let _ = send_status(&mut send, StatusCode::SERVICE_UNAVAILABLE).await;
             return Ok(());
         }
@@ -1125,11 +1136,10 @@ async fn handle_bidi(
         ("capsule-protocol", b"?1".to_vec()),
     ];
     let response_block = encode_header_block(&response_fields)?;
-    if write_frame(&mut send, FRAME_HEADERS, &response_block)
-        .await
-        .is_err()
-    {
-        return Err(invalid("failed to send HTTP/3 response"));
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Ok(()),
+        result = write_frame(&mut send, FRAME_HEADERS, &response_block) => result?,
     }
     let datagrams = router.register_with_receiver(quarter);
     let ip = ConnectIpConn::new(
@@ -1153,7 +1163,8 @@ async fn handle_bidi(
             Vec::new()
         },
         Some(request),
-    );
-    permit.send(conn);
+    )
+    .with_accept(accept);
+    PendingTunnel::publish(permit, conn, cancel).await;
     Ok(())
 }

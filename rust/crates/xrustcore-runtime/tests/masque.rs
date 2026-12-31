@@ -45,7 +45,9 @@ use xrustcore_proxy::socks::{
 use xrustcore_runtime::Runtime;
 use xrustcore_session::CancellationToken;
 use xrustcore_transport::{
-    DialContext, MemoryStreamConfig, StreamConfig, connectip::WriteResult, masque::MasqueClient,
+    DialContext, MemoryStreamConfig, StreamConfig, TransportError,
+    connectip::WriteResult,
+    masque::{MasqueClient, MasqueConn},
 };
 use xrustcore_util::base64;
 
@@ -348,6 +350,15 @@ async fn wait_udp_port(child: &mut Child, addr: SocketAddr, log: &Path) {
 }
 
 fn raw_masque_memory(path: &str, key: &CertifiedKey<KeyPair>, alpn: &[&str]) -> MemoryStreamConfig {
+    raw_masque_memory_with_credentials(path, key, alpn, "u@example.com:secret")
+}
+
+fn raw_masque_memory_with_credentials(
+    path: &str,
+    key: &CertifiedKey<KeyPair>,
+    alpn: &[&str],
+    credentials: &str,
+) -> MemoryStreamConfig {
     let tls = tls_proto::Config {
         server_name: NAME.into(),
         disable_system_root: true,
@@ -362,7 +373,7 @@ fn raw_masque_memory(path: &str, key: &CertifiedKey<KeyPair>, alpn: &[&str]) -> 
     let mut headers = std::collections::HashMap::new();
     headers.insert(
         "Authorization".into(),
-        format!("Basic {}", base64::STANDARD.encode(b"u@example.com:secret")),
+        format!("Basic {}", base64::STANDARD.encode(credentials.as_bytes())),
     );
     let masque = transport_masque::Config {
         path: path.into(),
@@ -384,17 +395,18 @@ fn raw_masque_memory(path: &str, key: &CertifiedKey<KeyPair>, alpn: &[&str]) -> 
     .unwrap()
 }
 
-async fn raw_masque_connect(
-    addr: SocketAddr,
-    memory: MemoryStreamConfig,
-) -> xrustcore_transport::masque::MasqueConn {
-    MasqueClient::connect(&DialContext::new(
+fn raw_masque_dial(addr: SocketAddr, memory: MemoryStreamConfig) -> DialContext {
+    DialContext::new(
         addr.to_string().parse().unwrap(),
         Arc::new(memory),
         CancellationToken::new(),
-    ))
-    .await
-    .unwrap()
+    )
+}
+
+async fn raw_masque_connect(addr: SocketAddr, memory: MemoryStreamConfig) -> MasqueConn {
+    MasqueClient::connect(&raw_masque_dial(addr, memory))
+        .await
+        .unwrap()
 }
 
 async fn spawn_udp_echo_counted(
@@ -629,6 +641,170 @@ async fn address_pool_releases_on_tunnel_close() {
         server.shutdown().await.unwrap();
         tcp_echo.abort();
         udp_echo.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn masque_pool_exhaustion_preserves_partial_family_assignments() {
+    timeout(LIMIT, async {
+        for alpn in [&["h2"][..], &["h3"][..]] {
+            let key = key();
+            let mut config = server_config(&key, alpn, "127.0.0.1:9".parse().unwrap());
+            config["inbounds"][0]["settings"]["address"] = json!(["10.13.0.1/30", "fd13::1/126"]);
+            let server = start(config).await;
+            let dial = raw_masque_dial(
+                address_of(&server, "masque"),
+                raw_masque_memory("/connect-ip", &key, alpn),
+            );
+            let first = MasqueClient::connect(&dial).await.unwrap();
+            assert_eq!(
+                first.local_addrs(),
+                [
+                    "10.13.0.2".parse::<IpAddr>().unwrap(),
+                    "fd13::2".parse().unwrap()
+                ]
+            );
+            let second = MasqueClient::connect(&dial).await.unwrap();
+            assert_eq!(second.local_addrs(), ["fd13::3".parse::<IpAddr>().unwrap()]);
+            assert!(matches!(
+                MasqueClient::connect(&dial).await,
+                Err(TransportError::HttpStatus(503))
+            ));
+            drop((first, second));
+            server.shutdown().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn masque_pool_exhaustion_rejects_before_accept_and_reuses_addresses() {
+    timeout(LIMIT, async {
+        for alpn in [&["h2"][..], &["h3"][..]] {
+            let key = key();
+            let mut config = server_config(&key, alpn, "127.0.0.1:9".parse().unwrap());
+            config["inbounds"][0]["settings"]["address"] = json!(["10.13.0.1/30"]);
+            config["inbounds"][0]["settings"]["users"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"email": "bob@example.com", "pass": "password"}));
+            config["api"] = json!({
+                "tag": "api",
+                "listen": "127.0.0.1:0",
+                "services": ["HandlerService"]
+            });
+            let port = if alpn == ["h2"] {
+                TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .unwrap()
+                    .local_addr()
+                    .unwrap()
+                    .port()
+            } else {
+                free_udp_port().await
+            };
+            config["inbounds"][0]["port"] = json!(format!("{port},0"));
+            let server = start(config).await;
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            let other_addr = server
+                .local_addrs()
+                .into_iter()
+                .find(|bound| bound.tag == "masque" && bound.addr != addr)
+                .unwrap()
+                .addr;
+            let dial = raw_masque_dial(addr, raw_masque_memory("/connect-ip", &key, alpn));
+            let mut requests = JoinSet::new();
+            for _ in 0..4 {
+                let dial = dial.clone();
+                requests.spawn(async move { MasqueClient::connect(&dial).await });
+            }
+            let mut winner = None;
+            while let Some(result) = requests.join_next().await {
+                match result.unwrap() {
+                    Ok(conn) => {
+                        assert!(winner.replace(conn).is_none(), "{alpn:?}: oversubscribed");
+                    }
+                    Err(TransportError::HttpStatus(503)) => {}
+                    Err(error) => panic!("{alpn:?}: unexpected rejection: {error}"),
+                }
+            }
+            let first = winner.unwrap();
+            let assigned = first.local_addrs();
+            assert_eq!(assigned, ["10.13.0.2".parse::<IpAddr>().unwrap()]);
+
+            let for_credentials = |credentials| {
+                raw_masque_dial(
+                    other_addr,
+                    raw_masque_memory_with_credentials("/connect-ip", &key, alpn, credentials),
+                )
+            };
+            let bob = for_credentials("bob@example.com:password");
+            let exhausted = MasqueClient::connect(&bob).await.err();
+            assert!(
+                matches!(exhausted, Some(TransportError::HttpStatus(503))),
+                "{alpn:?}: unexpected response with full pool: {exhausted:?}"
+            );
+            let unauthorized = MasqueClient::connect(&for_credentials("bob@example.com:wrong"))
+                .await
+                .err();
+            assert!(
+                matches!(unauthorized, Some(TransportError::HttpStatus(401))),
+                "{alpn:?}: unexpected response with wrong credentials: {unauthorized:?}"
+            );
+
+            let mut api = ApiClient::connect(&server.api_addrs()[0].to_string(), LIMIT)
+                .await
+                .unwrap();
+            api.handler
+                .alter_inbound(AlterInboundRequest {
+                    tag: "masque".into(),
+                    operation: Some(TypedMessage::pack(&RemoveUserOperation {
+                        email: "u@example.com".into(),
+                    })),
+                })
+                .await
+                .unwrap();
+            assert!(
+                first
+                    .read_packet(&mut [0; 1280])
+                    .await
+                    .unwrap_err()
+                    .is_closed()
+            );
+            assert!(matches!(
+                MasqueClient::connect(&dial).await,
+                Err(TransportError::HttpStatus(401))
+            ));
+
+            // Peer disconnect and RemoveUser release the address asynchronously.
+            let reconnect = || async {
+                loop {
+                    match MasqueClient::connect(&bob).await {
+                        Ok(conn) => break conn,
+                        Err(TransportError::HttpStatus(503)) => {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        Err(error) => panic!("{alpn:?}: reconnect failed: {error}"),
+                    }
+                }
+            };
+            let second = reconnect().await;
+            assert_eq!(second.local_addrs(), assigned);
+            drop(second);
+            let third = reconnect().await;
+            assert_eq!(third.local_addrs(), assigned);
+            server.shutdown().await.unwrap();
+            assert!(
+                third
+                    .read_packet(&mut [0; 1280])
+                    .await
+                    .unwrap_err()
+                    .is_closed()
+            );
+        }
     })
     .await
     .unwrap();
@@ -1821,6 +1997,57 @@ fn start_go_xray(dir: &std::path::Path, config: &Value) -> (Child, PathBuf) {
         .spawn()
         .unwrap();
     (child, log_path)
+}
+
+#[tokio::test]
+#[ignore = "requires XRUSTCORE_GO_XRAY=/root/tmp/xray-hray"]
+async fn go_interop_go_masque_pool_exhaustion_status() {
+    timeout(LIMIT, async {
+        let key = key();
+        for alpn in [&["h2"][..], &["h3"][..]] {
+            let port = if alpn == ["h2"] {
+                free_tcp_port().await
+            } else {
+                free_udp_port().await
+            };
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            let mut config = server_config(&key, alpn, "127.0.0.1:9".parse().unwrap());
+            config["inbounds"][0]["port"] = json!(port);
+            config["inbounds"][0]["settings"]["address"] = json!(["10.13.0.1/30"]);
+            config["outbounds"] = json!([{"protocol": "freedom"}]);
+            let dir = tempfile::tempdir().unwrap();
+            let (mut child, log) = start_go_xray(dir.path(), &config);
+            if alpn == ["h2"] {
+                wait_port(&mut child, addr, &log).await;
+            } else {
+                wait_udp_port(&mut child, addr, &log).await;
+            }
+            let dial = raw_masque_dial(addr, raw_masque_memory("/connect-ip", &key, alpn));
+            let wrong = raw_masque_dial(
+                addr,
+                raw_masque_memory_with_credentials(
+                    "/connect-ip",
+                    &key,
+                    alpn,
+                    "u@example.com:wrong",
+                ),
+            );
+            let result = async {
+                let _first = MasqueClient::connect(&dial).await?;
+                let exhausted = MasqueClient::connect(&dial).await;
+                let unauthorized = MasqueClient::connect(&wrong).await;
+                Ok::<_, TransportError>((exhausted, unauthorized))
+            }
+            .await;
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let (exhausted, unauthorized) = result.unwrap();
+            assert!(matches!(exhausted, Err(TransportError::HttpStatus(503))));
+            assert!(matches!(unauthorized, Err(TransportError::HttpStatus(401))));
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

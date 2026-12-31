@@ -5,7 +5,7 @@ use std::{collections::HashMap, sync::Arc};
 use base64::Engine as _;
 use http::HeaderMap;
 use subtle::ConstantTimeEq;
-use xrustcore_transport::masque::{MasqueReject, MasqueRequest, MasqueRequestFilter};
+use xrustcore_transport::masque::{MasqueAccept, MasqueReject, MasqueRequest, MasqueRequestFilter};
 
 use super::MasqueError;
 
@@ -56,28 +56,52 @@ impl MasqueUser {
 /// lowercased emails and passwords are compared in constant time.
 #[derive(Clone, Debug, Default)]
 pub struct MasqueUsers {
-    users: HashMap<String, MasqueUser>,
+    users: HashMap<String, Arc<MasqueUser>>,
 }
 
 impl MasqueUsers {
     pub fn new(users: Vec<MasqueUser>) -> Result<Self, MasqueError> {
-        let mut table = HashMap::with_capacity(users.len());
+        let mut table = Self {
+            users: HashMap::with_capacity(users.len()),
+        };
         for user in users {
-            // Re-validate users constructed directly through the public fields.
-            MasqueUser::new(user.email.clone(), user.password.clone(), user.level)?;
-            let key = user.email.to_ascii_lowercase();
-            if table.contains_key(&key) {
-                return Err(MasqueError::InvalidConfig(format!(
-                    "MASQUE: duplicate \"email\" {}",
-                    user.email
-                )));
-            }
-            table.insert(key, user);
+            table.add(user)?;
         }
-        Ok(Self { users: table })
+        Ok(table)
+    }
+
+    pub fn add(&mut self, user: MasqueUser) -> Result<(), MasqueError> {
+        // Re-validate users constructed directly through the public fields.
+        MasqueUser::new(user.email.clone(), user.password.clone(), user.level)?;
+        let key = user.email.to_ascii_lowercase();
+        if self.users.contains_key(&key) {
+            return Err(MasqueError::InvalidConfig(format!(
+                "MASQUE: duplicate \"email\" {}",
+                user.email
+            )));
+        }
+        self.users.insert(key, Arc::new(user));
+        Ok(())
+    }
+
+    pub fn remove(&mut self, email: &str) {
+        self.users.remove(&email.to_ascii_lowercase());
+    }
+
+    /// Check account identity so removing and re-adding the same credentials
+    /// invalidates requests authenticated against the old account.
+    pub fn contains_account(&self, user: &Arc<MasqueUser>) -> bool {
+        self.users
+            .get(&user.email.to_ascii_lowercase())
+            .is_some_and(|current| Arc::ptr_eq(current, user))
     }
 
     pub fn authenticate(&self, email: &str, password: &str) -> Option<MasqueUser> {
+        self.authenticate_account(email, password)
+            .map(|user| (*user).clone())
+    }
+
+    fn authenticate_account(&self, email: &str, password: &str) -> Option<Arc<MasqueUser>> {
         let user = self.users.get(&email.to_ascii_lowercase())?;
         let expected = user.password.as_bytes();
         let actual = password.as_bytes();
@@ -88,12 +112,17 @@ impl MasqueUsers {
     }
 
     pub fn authenticate_headers(&self, headers: &HeaderMap) -> Option<MasqueUser> {
+        self.authenticate_account_headers(headers)
+            .map(|user| (*user).clone())
+    }
+
+    pub fn authenticate_account_headers(&self, headers: &HeaderMap) -> Option<Arc<MasqueUser>> {
         let (email, password) = parse_basic_authorization(headers)?;
-        self.authenticate(&email, &password)
+        self.authenticate_account(&email, &password)
     }
 
     pub fn get(&self, email: &str) -> Option<&MasqueUser> {
-        self.users.get(&email.to_ascii_lowercase())
+        self.users.get(&email.to_ascii_lowercase()).map(Arc::as_ref)
     }
 
     pub fn len(&self) -> usize {
@@ -105,7 +134,7 @@ impl MasqueUsers {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &MasqueUser> {
-        self.users.values()
+        self.users.values().map(Arc::as_ref)
     }
 }
 
@@ -135,12 +164,12 @@ pub fn unauthorized_reject() -> MasqueReject {
 
 /// Authenticates an incoming CONNECT-IP request.
 pub trait MasqueAuthenticator: Send + Sync {
-    fn authenticate(&self, request: &MasqueRequest) -> Option<MasqueUser>;
+    fn authenticate(&self, request: &MasqueRequest) -> Option<Arc<MasqueUser>>;
 
     /// Re-check that a just-authenticated user is still present after the
     /// tunnel is registered, closing the RemoveUser race like Go's
     /// `validator.contains` check.
-    fn contains_user(&self, _user: &MasqueUser) -> bool {
+    fn contains_user(&self, _user: &Arc<MasqueUser>) -> bool {
         true
     }
 }
@@ -164,14 +193,12 @@ impl StaticMasqueAuth {
 }
 
 impl MasqueAuthenticator for StaticMasqueAuth {
-    fn authenticate(&self, request: &MasqueRequest) -> Option<MasqueUser> {
-        self.users.authenticate_headers(&request.headers)
+    fn authenticate(&self, request: &MasqueRequest) -> Option<Arc<MasqueUser>> {
+        self.users.authenticate_account_headers(&request.headers)
     }
 
-    fn contains_user(&self, user: &MasqueUser) -> bool {
-        self.users
-            .get(&user.email)
-            .is_some_and(|current| current.password == user.password && current.level == user.level)
+    fn contains_user(&self, user: &Arc<MasqueUser>) -> bool {
+        self.users.contains_account(user)
     }
 }
 
@@ -180,7 +207,7 @@ impl MasqueAuthenticator for StaticMasqueAuth {
 pub fn auth_request_filter(auth: Arc<dyn MasqueAuthenticator>) -> MasqueRequestFilter {
     Arc::new(
         move |request: &MasqueRequest| match auth.authenticate(request) {
-            Some(_) => Ok(()),
+            Some(_) => Ok(MasqueAccept::default()),
             None => Err(unauthorized_reject()),
         },
     )
@@ -229,6 +256,18 @@ mod tests {
         let a = MasqueUser::new("A@example.com".into(), "p".into(), 0).unwrap();
         let b = MasqueUser::new("a@example.com".into(), "q".into(), 0).unwrap();
         assert!(MasqueUsers::new(vec![a, b]).is_err());
+    }
+
+    #[test]
+    fn replacing_an_account_invalidates_preexisting_authentication() {
+        let user = MasqueUser::new("user".into(), "pass".into(), 0).unwrap();
+        let mut users = MasqueUsers::new(vec![user.clone()]).unwrap();
+        let old = users.authenticate_account("user", "pass").unwrap();
+        assert!(users.contains_account(&old));
+        users.remove("user");
+        users.add(user).unwrap();
+        assert!(!users.contains_account(&old));
+        assert!(users.contains_account(&users.authenticate_account("user", "pass").unwrap()));
     }
 
     #[test]

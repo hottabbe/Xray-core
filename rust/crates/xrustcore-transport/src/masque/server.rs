@@ -1,8 +1,16 @@
 //! MASQUE server listener over HTTP/2 (TCP+TLS) and HTTP/3 (QUIC).
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    ops::Range,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
 use xrustcore_core::async_trait;
 use xrustcore_net::Address;
 use xrustcore_proto::TypedMessage;
@@ -17,21 +25,63 @@ use crate::{
 
 /// Listening MASQUE server: accepts CONNECT-IP requests as packet tunnels.
 pub struct MasqueServer {
-    #[allow(dead_code)]
-    settings: Arc<Settings>,
     local_addrs: Vec<SocketAddr>,
-    incoming: mpsc::Receiver<MasqueConn>,
+    endpoint_ranges: Vec<Range<usize>>,
+    incoming: mpsc::Receiver<PendingTunnel>,
     cancel: CancellationToken,
     tasks: Vec<JoinHandle<()>>,
-    h3_listener: Option<Box<dyn Listener>>,
+    h3_listeners: Vec<Box<dyn Listener>>,
 }
 
 struct H2Acceptor {
     settings: Arc<Settings>,
-    out: mpsc::Sender<MasqueConn>,
+    out: mpsc::Sender<PendingTunnel>,
     cancel: CancellationToken,
     budget: Duration,
     filter: Option<MasqueRequestFilter>,
+}
+
+/// A tunnel queued for the application may still disconnect before `accept`.
+pub(super) struct PendingTunnel {
+    conn: Arc<Mutex<Option<MasqueConn>>>,
+    _received: oneshot::Sender<()>,
+}
+
+impl PendingTunnel {
+    pub(super) async fn publish(
+        permit: mpsc::Permit<'_, Self>,
+        conn: MasqueConn,
+        cancel: CancellationToken,
+    ) {
+        let ip = conn.connectip().clone();
+        let conn = Arc::new(Mutex::new(Some(conn)));
+        let (received, done) = oneshot::channel();
+        permit.send(Self {
+            conn: conn.clone(),
+            _received: received,
+        });
+        tokio::select! {
+            biased;
+            _ = done => return,
+            () = cancel.cancelled() => {}
+            () = ip.closed() => {}
+        }
+        conn.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+
+    fn take(self) -> Option<MasqueConn> {
+        self.conn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .filter(|conn| !conn.connectip().is_closed())
+    }
+}
+
+impl Drop for PendingTunnel {
+    fn drop(&mut self) {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
 }
 
 #[async_trait]
@@ -69,6 +119,50 @@ impl MasqueServer {
         ctx: &ListenContext,
         filter: Option<MasqueRequestFilter>,
     ) -> Result<Self, TransportError> {
+        Self::listen_many_with_filter(std::slice::from_ref(ctx), filter)
+            .await
+            .map_err(|(_, error)| error)
+    }
+
+    /// Bind listeners with a shared accept queue and request filter. The first
+    /// endpoint's cancellation token governs the group. A bind error identifies
+    /// the index of the failed endpoint.
+    pub async fn listen_many_with_filter(
+        endpoints: &[ListenContext],
+        filter: Option<MasqueRequestFilter>,
+    ) -> Result<Self, (usize, TransportError)> {
+        let Some(first) = endpoints.first() else {
+            return Err((
+                0,
+                TransportError::InvalidConfig("no MASQUE listener endpoints"),
+            ));
+        };
+        let (out, incoming) = mpsc::channel(128);
+        let mut server = Self {
+            local_addrs: Vec::new(),
+            endpoint_ranges: Vec::new(),
+            incoming,
+            cancel: first.cancel.child_token(),
+            tasks: Vec::new(),
+            h3_listeners: Vec::new(),
+        };
+        for (index, ctx) in endpoints.iter().enumerate() {
+            let start = server.local_addrs.len();
+            if let Err(error) = server.bind_endpoint(ctx, &out, filter.clone()).await {
+                server.close().await;
+                return Err((index, error));
+            }
+            server.endpoint_ranges.push(start..server.local_addrs.len());
+        }
+        Ok(server)
+    }
+
+    async fn bind_endpoint(
+        &mut self,
+        ctx: &ListenContext,
+        out: &mpsc::Sender<PendingTunnel>,
+        filter: Option<MasqueRequestFilter>,
+    ) -> Result<(), TransportError> {
         let settings = Arc::new(Settings::parse(&ctx.stream_config)?);
         if matches!(ctx.bind.address, Address::Domain(_)) {
             return Err(TransportError::InvalidConfig(
@@ -76,11 +170,7 @@ impl MasqueServer {
             ));
         }
         let (h2_enabled, h3_enabled) = config::server_versions(&settings.tls);
-        let cancel = ctx.cancel.child_token();
-        let (out_tx, incoming) = mpsc::channel(128);
-        let mut local_addrs = Vec::new();
-        let mut tasks = Vec::new();
-        let mut h3_listener: Option<Box<dyn Listener>> = None;
+        let cancel = self.cancel.clone();
 
         if h3_enabled {
             let h3_tls = tls::masque_h3_settings(&ctx.stream_config)?;
@@ -93,7 +183,7 @@ impl MasqueServer {
             let (_incoming_tx, incoming_rx) = mpsc::channel(1);
             let listener_cancel = cancel.clone();
             let serve_settings = settings.clone();
-            let serve_out = out_tx.clone();
+            let serve_out = out.clone();
             let serve_filter = filter.clone();
             let listener = bound.listen(cancel.clone(), incoming_rx, move |link, _deadline| {
                 let conn = link.conn.clone();
@@ -108,42 +198,24 @@ impl MasqueServer {
                 }
             });
             if let StreamAddr::Ip(addr) = listener.local_addr().clone() {
-                local_addrs.push(addr);
+                self.local_addrs.push(addr);
             }
-            h3_listener = Some(listener);
+            self.h3_listeners.push(listener);
         }
 
         if h2_enabled {
-            let result = bind_h2(
+            let task = bind_h2(
                 &settings,
                 ctx,
-                cancel.clone(),
-                out_tx.clone(),
-                &mut local_addrs,
+                cancel,
+                out.clone(),
+                &mut self.local_addrs,
                 filter,
             )
-            .await;
-            match result {
-                Ok(task) => tasks.push(task),
-                Err(error) => {
-                    cancel.cancel();
-                    if let Some(listener) = h3_listener.take() {
-                        listener.close().await;
-                    }
-                    return Err(error);
-                }
-            }
+            .await?;
+            self.tasks.push(task);
         }
-        drop(out_tx);
-
-        Ok(Self {
-            settings,
-            local_addrs,
-            incoming,
-            cancel,
-            tasks,
-            h3_listener,
-        })
+        Ok(())
     }
 
     pub async fn bind(ctx: &ListenContext) -> Result<Self, TransportError> {
@@ -162,23 +234,37 @@ impl MasqueServer {
         &self.local_addrs
     }
 
+    /// Local addresses grouped by configured listening endpoint.
+    pub fn endpoint_addrs(&self) -> impl Iterator<Item = &[SocketAddr]> {
+        self.endpoint_ranges
+            .iter()
+            .map(|range| &self.local_addrs[range.clone()])
+    }
+
     pub fn local_addr(&self) -> Option<SocketAddr> {
         self.local_addrs.first().copied()
     }
 
     /// Wait for the next valid CONNECT-IP tunnel.
     pub async fn accept(&mut self) -> Result<MasqueConn, TransportError> {
-        tokio::select! {
-            biased;
-            () = self.cancel.cancelled() => Err(TransportError::Cancelled),
-            item = self.incoming.recv() => item.ok_or(TransportError::Cancelled),
+        loop {
+            let item = tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => return Err(TransportError::Cancelled),
+                item = self.incoming.recv() => item.ok_or(TransportError::Cancelled)?,
+            };
+            if let Some(conn) = item.take() {
+                return Ok(conn);
+            }
         }
     }
 
     /// Stop listeners and wait for their tasks to release sockets.
     pub async fn close(mut self) {
         self.cancel.cancel();
-        if let Some(listener) = self.h3_listener.take() {
+        self.incoming.close();
+        while self.incoming.try_recv().is_ok() {}
+        for listener in self.h3_listeners.drain(..) {
             listener.close().await;
         }
         for task in self.tasks.drain(..) {
@@ -187,11 +273,17 @@ impl MasqueServer {
     }
 }
 
+impl Drop for MasqueServer {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 async fn bind_h2(
     settings: &Arc<Settings>,
     ctx: &ListenContext,
     cancel: CancellationToken,
-    out: mpsc::Sender<MasqueConn>,
+    out: mpsc::Sender<PendingTunnel>,
     local_addrs: &mut Vec<SocketAddr>,
     filter: Option<MasqueRequestFilter>,
 ) -> Result<JoinHandle<()>, TransportError> {

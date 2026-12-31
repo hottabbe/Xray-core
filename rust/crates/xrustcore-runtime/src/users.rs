@@ -11,13 +11,15 @@ use xrustcore_proto::{
 };
 use xrustcore_proxy::{
     hysteria::HysteriaUser,
-    masque::{MasqueTunnelRegistry, MasqueUser},
+    masque::{MasqueTunnelRegistry, MasqueUser, MasqueUsers},
     shadowsocks::ShadowsocksServerConfig,
     trojan::TrojanServerConfig,
     vless::reverse::PublicPortal,
     vmess::VmessServerConfig,
 };
-use xrustcore_transport::{HysteriaIdentity, ListenContext, TransportSettings};
+use xrustcore_transport::{
+    HysteriaIdentity, ListenContext, TransportSettings, masque::MasqueRequest,
+};
 
 use crate::{
     SettingsResult,
@@ -34,12 +36,17 @@ pub(crate) struct LiveProtocol {
 struct Snapshot {
     protocol: Arc<Protocol>,
     users: Option<Vec<User>>,
+    masque_users: Option<MasqueUsers>,
 }
 
 impl LiveProtocol {
     pub(crate) fn new(protocol: Protocol, settings: &TypedMessage) -> SettingsResult<Self> {
         let masque_tunnels =
             matches!(&protocol, Protocol::Masque(_)).then(|| Arc::new(MasqueTunnelRegistry::new()));
+        let masque_users = match &protocol {
+            Protocol::Masque(config) => Some(config.users().clone()),
+            _ => None,
+        };
         let users = match &protocol {
             Protocol::Vless { .. } => Some(settings.unpack::<vless::inbound::Config>()?.users),
             Protocol::Vmess(_) => Some(settings.unpack::<vmess::inbound::Config>()?.user),
@@ -58,6 +65,7 @@ impl LiveProtocol {
             current: RwLock::new(Snapshot {
                 protocol: Arc::new(protocol),
                 users,
+                masque_users,
             }),
             masque_tunnels,
         })
@@ -108,19 +116,22 @@ impl LiveProtocol {
             .collect())
     }
 
-    /// Current MASQUE users converted for request authentication.
-    pub(crate) fn masque_users(&self) -> Vec<MasqueUser> {
-        let active = self.current.read().unwrap_or_else(|e| e.into_inner());
-        let Some(users) = active.users.as_ref() else {
-            return Vec::new();
-        };
-        users
-            .iter()
-            .filter_map(|user| {
-                let account = user.account.as_ref()?.unpack::<masque::Account>().ok()?;
-                MasqueUser::new(user.email.clone(), account.password, user.level).ok()
-            })
-            .collect()
+    pub(crate) fn authenticate_masque(&self, request: &MasqueRequest) -> Option<Arc<MasqueUser>> {
+        self.current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .masque_users
+            .as_ref()?
+            .authenticate_account_headers(&request.headers)
+    }
+
+    pub(crate) fn contains_masque_user(&self, user: &Arc<MasqueUser>) -> bool {
+        self.current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .masque_users
+            .as_ref()
+            .is_some_and(|users| users.contains_account(user))
     }
 
     pub(crate) fn count(&self) -> Result<i64, Status> {
@@ -163,8 +174,13 @@ impl InboundConfig {
             .current
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        let mut next = active.protocol.as_ref().clone();
-        let users = active.users.as_mut().ok_or_else(unsupported)?;
+        let Snapshot {
+            protocol,
+            users,
+            masque_users,
+        } = &mut *active;
+        let mut next = protocol.as_ref().clone();
+        let users = users.as_mut().ok_or_else(unsupported)?;
         if !matches!(next, Protocol::Shadowsocks(_) | Protocol::Hysteria(_))
             && !user.email.is_empty()
             && users
@@ -199,6 +215,21 @@ impl InboundConfig {
             }
             server.users.push(parsed);
             None
+        } else if let Some(masque_users) = masque_users {
+            let account = user
+                .account
+                .as_ref()
+                .ok_or_else(|| Status::invalid_argument("MASQUE user has no account"))?
+                .unpack::<masque::Account>()
+                .map_err(|error| invalid(error.into()))?;
+            masque_users
+                .add(MasqueUser {
+                    email: user.email.clone(),
+                    password: account.password,
+                    level: user.level,
+                })
+                .map_err(|error| invalid(error.into()))?;
+            None
         } else {
             self.insert_user(&mut next, &user).map_err(invalid)?
         };
@@ -207,7 +238,7 @@ impl InboundConfig {
         } else {
             users.push(user);
         }
-        active.protocol = Arc::new(next);
+        *protocol = Arc::new(next);
         Ok(())
     }
 
@@ -245,14 +276,6 @@ impl InboundConfig {
                 }
                 server.users.push(parsed);
             }
-            Protocol::Masque(_) => {
-                let account = user
-                    .account
-                    .as_ref()
-                    .ok_or("MASQUE user has no account")?
-                    .unpack::<masque::Account>()?;
-                MasqueUser::new(user.email.clone(), account.password, user.level)?;
-            }
             _ => return Err("proxy is not a UserManager".into()),
         }
         Ok(None)
@@ -272,8 +295,13 @@ impl InboundConfig {
             .current
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        let mut next = active.protocol.as_ref().clone();
-        let users = active.users.as_mut().ok_or_else(unsupported)?;
+        let Snapshot {
+            protocol,
+            users,
+            masque_users,
+        } = &mut *active;
+        let mut next = protocol.as_ref().clone();
+        let users = users.as_mut().ok_or_else(unsupported)?;
         let Some(index) = users.iter().position(|user| same_email(&next, user, email)) else {
             return if matches!(next, Protocol::Hysteria(_)) {
                 Ok(())
@@ -308,11 +336,13 @@ impl InboundConfig {
             Protocol::Masque(_) => {}
             _ => return Err(unsupported()),
         }
-        users.remove(index);
-        active.protocol = Arc::new(next);
-        drop(active);
-        if let Some(registry) = masque_tunnels {
-            let _ = registry.remove_user(email);
+        let removed = users.remove(index);
+        *protocol = Arc::new(next);
+        if let Some(users) = masque_users {
+            users.remove(&removed.email);
+            if let Some(registry) = masque_tunnels {
+                let _ = registry.remove_user(&removed.email);
+            }
         }
         Ok(())
     }

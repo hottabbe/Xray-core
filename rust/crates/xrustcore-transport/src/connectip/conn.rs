@@ -327,6 +327,10 @@ impl ConnectIpConn {
         self.close_error().is_some()
     }
 
+    pub(crate) async fn closed(&self) {
+        wait_for_close(self.shared()).await;
+    }
+
     fn try_queue(&self, capsule: &Capsule) -> Result<(), ConnectIpError> {
         if let Some(err) = self.close_error() {
             return Err(err);

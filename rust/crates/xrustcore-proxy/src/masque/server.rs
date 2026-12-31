@@ -3,10 +3,7 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
-    sync::{
-        Arc, Mutex as StdMutex, RwLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex as StdMutex, RwLock},
     time::Duration,
 };
 
@@ -18,15 +15,18 @@ use tokio::{
 };
 use xrustcore_mux::CancellationToken;
 use xrustcore_transport::{
-    TransportError,
+    ListenContext, TransportError,
     connectip::{AddressPool, IpHeader, IpPrefix, MIN_PACKET_SIZE, WriteResult},
-    masque::{MasqueConn, MasqueServer},
+    masque::{MasqueAccept, MasqueConn, MasqueReject, MasqueRequestFilter, MasqueServer},
 };
 use xrustcore_tun::{
     Config as TunConfig, DeviceError, IpDevice, Reject443Event, Stack, TcpStream, UdpFlow,
 };
 
-use super::{MasqueAuthenticator, MasqueError, MasqueProxyConfig, MasqueUser, config::full_routes};
+use super::{
+    MasqueAuthenticator, MasqueError, MasqueProxyConfig, MasqueUser, auth::unauthorized_reject,
+    config::full_routes,
+};
 
 const TUNNEL_QUEUE_SIZE: usize = 512;
 const STACK_QUEUE_SIZE: usize = 1024;
@@ -182,7 +182,7 @@ impl Drop for MasqueTunnelRegistration {
 }
 
 struct ServerTunnel {
-    user: MasqueUser,
+    user: Arc<MasqueUser>,
     addrs: Vec<IpAddr>,
     conn: Arc<MasqueConn>,
     queue: mpsc::Sender<Vec<u8>>,
@@ -201,11 +201,10 @@ struct ServerShared {
     pool_prefixes: Vec<IpPrefix>,
     local_addrs: Vec<IpAddr>,
     tunnels: Arc<RwLock<HashMap<IpAddr, Arc<ServerTunnel>>>>,
-    closed: AtomicBool,
 }
 
 impl ServerShared {
-    fn allocate(&self) -> Vec<IpAddr> {
+    fn reserve(self: &Arc<Self>) -> Result<AddressReservation, MasqueReject> {
         let mut pools = self
             .pools
             .lock()
@@ -216,21 +215,23 @@ impl ServerShared {
                 addrs.push(addr.to_canonical());
             }
         }
-        addrs
+        if addrs.is_empty() {
+            return Err(MasqueReject::new(503));
+        }
+        Ok(AddressReservation {
+            shared: self.clone(),
+            addrs,
+        })
     }
 
-    fn register(&self, tunnel: &Arc<ServerTunnel>) -> bool {
+    fn register(&self, tunnel: &Arc<ServerTunnel>) {
         let mut tunnels = self
             .tunnels
             .write()
             .unwrap_or_else(|poison| poison.into_inner());
-        if self.closed.load(Ordering::Acquire) {
-            return false;
-        }
         for addr in &tunnel.addrs {
             tunnels.insert(*addr, tunnel.clone());
         }
-        true
     }
 
     fn lookup(&self, addr: IpAddr) -> Option<Arc<ServerTunnel>> {
@@ -249,39 +250,48 @@ impl ServerShared {
     }
 }
 
-struct ReleaseGuard {
-    shared: Arc<ServerShared>,
-    tunnel: Arc<ServerTunnel>,
+struct TunnelReservation {
+    user: Arc<MasqueUser>,
+    addresses: AddressReservation,
 }
 
-impl Drop for ReleaseGuard {
+/// Held from admission until the tunnel is removed from the routing map.
+struct AddressReservation {
+    shared: Arc<ServerShared>,
+    addrs: Vec<IpAddr>,
+}
+
+impl Drop for AddressReservation {
     fn drop(&mut self) {
-        {
-            let mut tunnels = self
-                .shared
-                .tunnels
-                .write()
-                .unwrap_or_else(|poison| poison.into_inner());
-            for addr in &self.tunnel.addrs {
-                if tunnels
-                    .get(addr)
-                    .is_some_and(|current| Arc::ptr_eq(current, &self.tunnel))
-                {
-                    tunnels.remove(addr);
-                }
-            }
-        }
         let mut pools = self
             .shared
             .pools
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        for addr in &self.tunnel.addrs {
+        for addr in &self.addrs {
             for pool in pools.iter_mut() {
                 if pool.prefix().contains(*addr) {
                     pool.release(*addr);
                 }
             }
+        }
+    }
+}
+
+struct ReleaseGuard {
+    addresses: AddressReservation,
+}
+
+impl Drop for ReleaseGuard {
+    fn drop(&mut self) {
+        let mut tunnels = self
+            .addresses
+            .shared
+            .tunnels
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for addr in &self.addresses.addrs {
+            tunnels.remove(addr);
         }
     }
 }
@@ -361,30 +371,63 @@ impl IpDevice for ServerDevice {
     }
 }
 
-/// Runs a bound [`MasqueServer`] with the proxy tunnel layer until
-/// cancellation: authenticates requests, allocates addresses, serves
-/// CONNECT-IP capsules, and dispatches stack flows to `handler`.
+/// Bound MASQUE proxy. It authenticates and reserves addresses before accepting
+/// CONNECT-IP, then serves tunnels and dispatches their stack flows.
 pub struct MasqueProxyServer {
+    listener: MasqueServer,
     config: Arc<MasqueProxyConfig>,
     auth: Arc<dyn MasqueAuthenticator>,
-    handler: Arc<dyn MasqueServerHandler>,
+    shared: Arc<ServerShared>,
     registry: Option<Arc<MasqueTunnelRegistry>>,
     reject_event: Option<Reject443Event>,
 }
 
 impl MasqueProxyServer {
-    pub fn new(
+    /// Bind one inbound's endpoints with a shared pool and stack. A bind error
+    /// identifies the index of the failed endpoint.
+    pub async fn bind(
+        endpoints: &[ListenContext],
         config: Arc<MasqueProxyConfig>,
         auth: Arc<dyn MasqueAuthenticator>,
-        handler: Arc<dyn MasqueServerHandler>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, (usize, MasqueError)> {
+        let pools = config.build_pools().map_err(|error| (0, error))?;
+        let shared = Arc::new(ServerShared {
+            pool_prefixes: pools.iter().map(AddressPool::prefix).collect(),
+            pools: StdMutex::new(pools),
+            local_addrs: config.local_addrs.clone(),
+            tunnels: Arc::default(),
+        });
+        let filter: MasqueRequestFilter = Arc::new({
+            let auth = auth.clone();
+            let shared = shared.clone();
+            move |request| {
+                let user = auth.authenticate(request).ok_or_else(unauthorized_reject)?;
+                let addresses = shared.reserve()?;
+                Ok(MasqueAccept::with_data(TunnelReservation {
+                    user,
+                    addresses,
+                }))
+            }
+        });
+        let listener = MasqueServer::listen_many_with_filter(endpoints, Some(filter))
+            .await
+            .map_err(|(index, error)| (index, error.into()))?;
+        Ok(Self {
+            listener,
             config,
             auth,
-            handler,
+            shared,
             registry: None,
             reject_event: None,
-        }
+        })
+    }
+
+    pub fn endpoint_addrs(&self) -> impl Iterator<Item = &[SocketAddr]> {
+        self.listener.endpoint_addrs()
+    }
+
+    pub async fn close(self) {
+        self.listener.close().await;
     }
 
     /// Attach the per-inbound active tunnel registry used by `RemoveUser`.
@@ -400,31 +443,21 @@ impl MasqueProxyServer {
     }
 
     pub async fn run(
-        self,
-        mut listener: MasqueServer,
+        mut self,
+        handler: Arc<dyn MasqueServerHandler>,
         cancel: CancellationToken,
     ) -> Result<(), MasqueError> {
         let server_cancel = cancel.child_token();
-        let pools = self.config.build_pools()?;
-        let pool_prefixes: Vec<IpPrefix> = pools.iter().map(AddressPool::prefix).collect();
-        let local_addrs = self.config.local_addrs.clone();
+        let shared = self.shared.clone();
         let (incoming_tx, incoming_rx) = mpsc::channel(STACK_QUEUE_SIZE);
         let (closed_tx, closed_rx) = watch::channel(false);
-        let tunnels = Arc::new(RwLock::new(HashMap::new()));
         let device = ServerDevice {
             incoming_tx,
             incoming_rx: Arc::new(AsyncMutex::new(incoming_rx)),
             closed_tx,
             closed_rx,
-            tunnels: tunnels.clone(),
+            tunnels: shared.tunnels.clone(),
         };
-        let shared = Arc::new(ServerShared {
-            pools: StdMutex::new(pools),
-            pool_prefixes,
-            local_addrs,
-            tunnels,
-            closed: AtomicBool::new(false),
-        });
 
         let mut tun = TunConfig::remote()
             .accept_incoming(true)
@@ -436,13 +469,19 @@ impl MasqueProxyServer {
         for addr in &self.config.local_addrs {
             tun = tun.address(*addr);
         }
-        let stack = Stack::start(tun, device.clone())?;
+        let stack = match Stack::start(tun, device.clone()) {
+            Ok(stack) => stack,
+            Err(error) => {
+                self.close().await;
+                return Err(error.into());
+            }
+        };
 
         let mut stack_tasks = JoinSet::new();
         for is_tcp in [true, false] {
             let stack = stack.clone();
             let shared = shared.clone();
-            let handler = self.handler.clone();
+            let handler = handler.clone();
             let cancel = server_cancel.clone();
             stack_tasks.spawn(async move {
                 if is_tcp {
@@ -459,42 +498,29 @@ impl MasqueProxyServer {
                 biased;
                 () = server_cancel.cancelled() => break Ok(()),
                 Some(_result) = tunnel_tasks.join_next(), if !tunnel_tasks.is_empty() => {}
-                accepted = listener.accept() => match accepted {
-                    Ok(conn) => {
-                        let Some(request) = conn.request().cloned() else {
+                accepted = self.listener.accept() => match accepted {
+                    Ok(mut conn) => {
+                        let Some(TunnelReservation { user, addresses }) =
+                            conn.take_accept_data()
+                        else {
                             conn.close().await;
                             continue;
                         };
-                        let Some(user) = self.auth.authenticate(&request) else {
-                            conn.close().await;
-                            continue;
-                        };
-                        if conn.max_packet_size() < MIN_PACKET_SIZE {
-                            conn.close().await;
-                            continue;
-                        }
-                        let addrs = shared.allocate();
-                        if addrs.is_empty() {
+                        if server_cancel.is_cancelled() || conn.max_packet_size() < MIN_PACKET_SIZE {
+                            drop(addresses);
                             conn.close().await;
                             continue;
                         }
                         let (queue, queue_rx) = mpsc::channel(TUNNEL_QUEUE_SIZE);
                         let tunnel = Arc::new(ServerTunnel {
                             user,
-                            addrs,
+                            addrs: addresses.addrs.clone(),
                             conn: Arc::new(conn),
                             queue,
                             cancel: server_cancel.child_token(),
                         });
-                        if !shared.register(&tunnel) {
-                            shared.release_addrs_for(&tunnel.addrs);
-                            tunnel.conn.close().await;
-                            continue;
-                        }
-                        let guard = ReleaseGuard {
-                            shared: shared.clone(),
-                            tunnel: tunnel.clone(),
-                        };
+                        shared.register(&tunnel);
+                        let guard = ReleaseGuard { addresses };
                         let registration = self
                             .registry
                             .as_ref()
@@ -518,9 +544,8 @@ impl MasqueProxyServer {
             }
         };
 
-        listener.close().await;
         server_cancel.cancel();
-        shared.closed.store(true, Ordering::Release);
+        self.listener.close().await;
 
         let drain_tunnels = async { while tunnel_tasks.join_next().await.is_some() {} };
         if timeout(SHUTDOWN_TIMEOUT, drain_tunnels).await.is_err() {
@@ -535,22 +560,6 @@ impl MasqueProxyServer {
         device.close();
         stack.close().await;
         outcome
-    }
-}
-
-impl ServerShared {
-    fn release_addrs_for(&self, addrs: &[IpAddr]) {
-        let mut pools = self
-            .pools
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        for addr in addrs {
-            for pool in pools.iter_mut() {
-                if pool.prefix().contains(*addr) {
-                    pool.release(*addr);
-                }
-            }
-        }
     }
 }
 
@@ -577,7 +586,7 @@ async fn accept_tcp_loop(
                 match result {
                     Ok(incoming) => {
                         if let Some(tunnel) = shared.lookup(incoming.source.ip()) {
-                            let user = tunnel.user.clone();
+                            let user = (*tunnel.user).clone();
                             let task_cancel = tunnel.cancel.clone();
                             let handler = handler.clone();
                             tasks.spawn(async move {
@@ -622,7 +631,7 @@ async fn accept_udp_loop(
                 match result {
                     Ok(incoming) => {
                         if let Some(tunnel) = shared.lookup(incoming.source.ip()) {
-                            let user = tunnel.user.clone();
+                            let user = (*tunnel.user).clone();
                             let task_cancel = tunnel.cancel.clone();
                             let handler = handler.clone();
                             tasks.spawn(async move {

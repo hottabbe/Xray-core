@@ -8,7 +8,10 @@ use std::{
 };
 
 use rcgen::generate_simple_self_signed;
-use tokio::time::timeout;
+use tokio::{
+    sync::{Notify, OwnedSemaphorePermit, Semaphore},
+    time::timeout,
+};
 use xrustcore_proto::{
     TypedMessage,
     xray::transport::internet::{TransportConfig, masque, tls},
@@ -17,7 +20,7 @@ use xrustcore_session::CancellationToken;
 use xrustcore_transport::{
     DialContext, ListenContext, MemoryStreamConfig, StreamConfig, TransportError,
     connectip::{IpPrefix, IpRoute, WriteResult},
-    masque::{MasqueClient, MasqueReject, MasqueRequestFilter, MasqueServer},
+    masque::{MasqueAccept, MasqueClient, MasqueReject, MasqueRequestFilter, MasqueServer},
 };
 
 const LIMIT: Duration = Duration::from_secs(15);
@@ -371,7 +374,7 @@ async fn masque_server_filter_rejects_requests_on_h2_and_h3() {
                     .get("authorization")
                     .is_some_and(|value| value == "Basic dTpw")
                 {
-                    Ok(())
+                    Ok(MasqueAccept::default())
                 } else {
                     Err(MasqueReject::new(401).with_header("www-authenticate", "Basic realm=x"))
                 }
@@ -389,6 +392,115 @@ async fn masque_server_filter_rejects_requests_on_h2_and_h3() {
                 "{error:?}"
             );
             server.close().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn masque_server_filter_reservation_follows_tunnel_on_h2_and_h3() {
+    timeout(LIMIT, async {
+        for alpn in [&["h2"][..], &["h3"][..]] {
+            let server_memory = memory(config("/"), warp_server_tls(alpn));
+            let client_memory = memory(
+                warp_proto(None, "/"),
+                tls::Config {
+                    server_name: "loop.test".into(),
+                    disable_system_root: true,
+                    next_protocol: alpn.iter().map(|value| (*value).to_owned()).collect(),
+                    ..Default::default()
+                },
+            );
+            let slots = Arc::new(Semaphore::new(1));
+            let filter: MasqueRequestFilter = Arc::new({
+                let slots = slots.clone();
+                move |_| {
+                    slots
+                        .clone()
+                        .try_acquire_owned()
+                        .map(MasqueAccept::with_data)
+                        .map_err(|_| MasqueReject::new(503))
+                }
+            });
+            let mut server = MasqueServer::listen_with_filter(&listen(server_memory), Some(filter))
+                .await
+                .unwrap();
+            let dial = dial(server.local_addr().unwrap(), client_memory);
+
+            // WARP skips the address capsule handshake, so the client sees
+            // 200 while the tunnel is still queued in the listener.
+            let client = MasqueClient::connect(&dial).await.unwrap();
+            assert!(matches!(
+                MasqueClient::connect(&dial).await,
+                Err(TransportError::HttpStatus(503))
+            ));
+            let mut tunnel = server.accept().await.unwrap();
+            assert!(tunnel.take_accept_data::<u8>().is_none());
+            let permit = tunnel.take_accept_data::<OwnedSemaphorePermit>().unwrap();
+            assert!(tunnel.take_accept_data::<OwnedSemaphorePermit>().is_none());
+            drop(tunnel);
+            assert_eq!(slots.available_permits(), 0);
+            drop(permit);
+            drop(client);
+
+            let disconnected = MasqueClient::connect(&dial).await.unwrap();
+            drop(disconnected);
+            // Wait for the peer close to release the pending reservation,
+            // without calling accept to discard the dead tunnel.
+            drop(slots.acquire().await.unwrap());
+            let client = MasqueClient::connect(&dial).await.unwrap();
+            let mut tunnel = server.accept().await.unwrap();
+            assert!(tunnel.take_accept_data::<OwnedSemaphorePermit>().is_some());
+            drop(tunnel);
+            drop(client);
+
+            let pending = MasqueClient::connect(&dial).await.unwrap();
+            assert_eq!(slots.available_permits(), 0);
+            server.close().await;
+            assert_eq!(slots.available_permits(), 1);
+            drop(pending);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn masque_server_filter_reservation_rolls_back_before_reply_on_shutdown() {
+    timeout(LIMIT, async {
+        for alpn in [&["h2"][..], &["h3"][..]] {
+            let (server_tls, cert) = tls_server(alpn);
+            let ctx = listen(memory(config("/connect-ip"), server_tls));
+            let slots = Arc::new(Semaphore::new(1));
+            let reserved = Arc::new(Notify::new());
+            let filter: MasqueRequestFilter = Arc::new({
+                let slots = slots.clone();
+                let reserved = reserved.clone();
+                let cancel = ctx.cancel.clone();
+                move |_| {
+                    let permit = slots.clone().try_acquire_owned().unwrap();
+                    cancel.cancel();
+                    reserved.notify_one();
+                    Ok(MasqueAccept::with_data(permit))
+                }
+            });
+            let mut server = MasqueServer::listen_with_filter(&ctx, Some(filter))
+                .await
+                .unwrap();
+            let dial = dial(
+                server.local_addr().unwrap(),
+                memory(config("/connect-ip"), tls_client(&cert, alpn)),
+            );
+            let client = tokio::spawn(async move { MasqueClient::connect(&dial).await });
+            reserved.notified().await;
+            assert!(matches!(
+                server.accept().await,
+                Err(TransportError::Cancelled)
+            ));
+            drop(slots.acquire().await.unwrap());
+            server.close().await;
+            assert!(client.await.unwrap().is_err());
         }
     })
     .await

@@ -20,6 +20,7 @@ use super::{
         self, H2_CONNECTION_WINDOW, H2_MAX_CONCURRENT_STREAMS, H2_MAX_HEADER_LIST_SIZE,
         H2_STREAM_WINDOW, Settings,
     },
+    server::PendingTunnel,
 };
 use crate::{
     BoxStream, TransportError,
@@ -275,10 +276,10 @@ fn socket_addr(addr: Option<StreamAddr>) -> Option<SocketAddr> {
 }
 
 /// Serve one HTTP/2 connection, spawning a handler for each request.
-pub(crate) async fn serve_connection(
+pub(super) async fn serve_connection(
     stream: BoxStream,
     settings: Arc<Settings>,
-    out: mpsc::Sender<MasqueConn>,
+    out: mpsc::Sender<PendingTunnel>,
     cancel: CancellationToken,
     budget: Duration,
     filter: Option<MasqueRequestFilter>,
@@ -325,10 +326,10 @@ async fn handle_request(
     request: Request<RecvStream>,
     mut respond: SendResponse<Bytes>,
     settings: Arc<Settings>,
-    out: mpsc::Sender<MasqueConn>,
+    out: mpsc::Sender<PendingTunnel>,
     local: Option<SocketAddr>,
     remote: Option<SocketAddr>,
-    _cancel: CancellationToken,
+    cancel: CancellationToken,
     filter: Option<MasqueRequestFilter>,
 ) {
     let method = request.method().clone();
@@ -377,12 +378,16 @@ async fn handle_request(
         headers,
         warp: validated.warp,
     };
-    if let Some(filter) = &filter
-        && let Err(reject) = filter(&request_meta)
-    {
-        reject_response(&mut respond, &reject).await;
+    if cancel.is_cancelled() {
         return;
     }
+    let accept = match filter.map(|filter| filter(&request_meta)).transpose() {
+        Ok(accept) => accept.unwrap_or_default(),
+        Err(reject) => {
+            reject_response(&mut respond, &reject).await;
+            return;
+        }
+    };
     let permit = match out.try_reserve() {
         Ok(permit) => permit,
         Err(_) => {
@@ -390,6 +395,9 @@ async fn handle_request(
             return;
         }
     };
+    if cancel.is_cancelled() {
+        return;
+    }
     let response = Response::builder()
         .status(StatusCode::OK)
         .header("capsule-protocol", "?1")
@@ -411,8 +419,9 @@ async fn handle_request(
         None,
         request_meta.warp,
     );
-    let conn = MasqueConn::new(ip, local, remote, Vec::new(), Some(request_meta));
-    permit.send(conn);
+    let conn =
+        MasqueConn::new(ip, local, remote, Vec::new(), Some(request_meta)).with_accept(accept);
+    PendingTunnel::publish(permit, conn, cancel).await;
 }
 
 async fn reject_status(respond: &mut SendResponse<Bytes>, status: StatusCode) {
