@@ -64,6 +64,7 @@ struct Negotiated {
     alpn: Option<Vec<u8>>,
     server_name: Option<String>,
     resumed: bool,
+    cipher_suite: Option<u16>,
 }
 
 impl Metadata {
@@ -76,6 +77,7 @@ impl Metadata {
                 alpn: Some(b"h3".to_vec()),
                 server_name: link.sni.clone(),
                 resumed: false, // not reported by Quinn
+                cipher_suite: None,
             }),
         }
     }
@@ -89,6 +91,7 @@ impl Metadata {
                 alpn: info.alpn.map(<[u8]>::to_vec),
                 server_name: info.server_name.map(str::to_owned),
                 resumed: info.resumed,
+                cipher_suite: info.cipher_suite,
             }),
         }
     }
@@ -100,6 +103,7 @@ impl Metadata {
             alpn: tls.alpn.as_deref(),
             server_name: tls.server_name.as_deref(),
             resumed: tls.resumed,
+            cipher_suite: tls.cipher_suite,
         })
     }
 }

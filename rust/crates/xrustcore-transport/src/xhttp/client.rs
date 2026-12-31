@@ -24,6 +24,7 @@ use super::{
     Data, InvalidConfig, Mode, Settings, TransportError, Xhttp, Xmux, download, http3,
     stream::{Incoming, Outgoing, Source, Stream, Write},
     wire::RequestKind,
+    write_timeout,
 };
 use crate::{
     BoxStream, DialContext, SecurityType, StreamDialer,
@@ -225,24 +226,41 @@ impl Pool {
             // xmux counts logical streams, HTTP/2 counts requests. With a
             // limit of one, the POST will check out another connection.
             let requests = if self.paired { 2 } else { 1 };
-            let candidates: Vec<_> = self
-                .channels
-                .iter_mut()
-                .filter(|c| {
-                    let active = Arc::strong_count(&c.metadata) - 1;
-                    active < concurrency && active < (c.sender.streams() / requests).max(1)
-                })
-                .collect();
-            if let Some(channel) = fastrand::choice(candidates)
-                && channel.budget.take()
-            {
-                channel.uses -= 1;
-                channel.idle = false;
-                let client = Client {
-                    sender: Sender::Shared(channel.sender.clone()),
-                    budget: channel.budget.clone(),
-                };
-                return Ok((client, channel.metadata.clone()));
+            let strict = settings.h2.strict_max_concurrent_requests;
+            let mut candidates = Vec::new();
+            let mut saturated = Vec::new();
+            for (index, channel) in self.channels.iter().enumerate() {
+                let active = Arc::strong_count(&channel.metadata) - 1;
+                if active >= concurrency {
+                    continue;
+                }
+                if active < (channel.sender.streams() / requests).max(1) {
+                    candidates.push(index);
+                } else if strict && channel.budget.available() {
+                    // Go's StrictMaxConcurrentRequests returns the same
+                    // connection from the pool and blocks in RoundTrip until
+                    // a stream slot opens instead of dialing another socket.
+                    saturated.push(index);
+                }
+            }
+            let chosen = fastrand::choice(&candidates).copied().or_else(|| {
+                if strict {
+                    fastrand::choice(&saturated).copied()
+                } else {
+                    None
+                }
+            });
+            if let Some(index) = chosen {
+                let channel = &mut self.channels[index];
+                if channel.budget.take() {
+                    channel.uses -= 1;
+                    channel.idle = false;
+                    let client = Client {
+                        sender: Sender::Shared(channel.sender.clone()),
+                        budget: channel.budget.clone(),
+                    };
+                    return Ok((client, channel.metadata.clone()));
+                }
             }
         }
         let (client, metadata) = Client::connect(ctx, settings, packet).await?;
@@ -322,6 +340,7 @@ impl Client {
                     .keep_alive_interval(ping)
                     .keep_alive_timeout(params.ping_timeout.unwrap_or(Duration::from_secs(15)))
                     .keep_alive_while_idle(ping.is_some());
+                let socket = write_timeout::wrap(socket, params.write_byte_timeout);
                 let (sender, mut driver) = builder.handshake(TokioIo::new(socket)).await?;
                 // Only the driver exposes the peer's SETTINGS. Sample them
                 // after the first response headers, before assigning the POST.

@@ -109,6 +109,7 @@ impl AsyncStream for Stream {
             server_name: self.link.quic.sni.as_deref(),
             // Quinn's HandshakeData does not report resumption.
             resumed: false,
+            cipher_suite: None,
         })
     }
     fn hysteria_datagram(&self) -> Option<HysteriaDatagram> {

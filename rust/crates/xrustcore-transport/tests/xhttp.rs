@@ -22,6 +22,8 @@ use xrustcore_transport::{
 
 #[path = "xhttp/download.rs"]
 mod download;
+#[path = "xhttp/h2_params.rs"]
+mod h2_params;
 #[path = "xhttp/http3.rs"]
 mod http3;
 #[path = "common/quic.rs"]

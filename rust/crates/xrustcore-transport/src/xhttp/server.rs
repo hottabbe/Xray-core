@@ -1,26 +1,40 @@
-use std::{convert::Infallible, future::poll_fn, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    future::{Future, poll_fn},
+    io,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use bytes::Bytes;
 use http::{HeaderValue, Request, Response, StatusCode, header};
-use hyper::service::service_fn;
-use hyper_util::{
-    rt::{TokioExecutor, TokioIo, TokioTimer},
-    server::conn::auto,
+use hyper::{
+    server::conn::{http1, http2},
+    service::service_fn,
 };
-use tokio::sync::{Notify, Semaphore, mpsc};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
+    sync::{Notify, Semaphore, mpsc},
+};
 use xrustcore_core::async_trait;
 use xrustcore_session::CancellationToken;
 
 use super::{
-    Data, Download, Padding, Settings, Xhttp,
+    Data, Download, Padding, Settings, Xhttp, ciphers,
     session::{Binding, Packet, Sessions, Upload},
     stream::{Incoming, Outgoing, Source, Stream},
     wire::Route,
+    write_timeout,
 };
 use crate::{
-    BoxStream, ListenContext, Listener, SecurityType, StreamListener, TransportError,
+    AsyncStream, BoxStream, ListenContext, Listener, SecurityType, StreamAddr, StreamListener,
+    TransportError,
     http_common::{Accepted, Metadata, forwarded, multiplex, take_xff},
     raw,
+    tls::TlsInfo,
 };
 
 pub(super) const HEADER_TIMEOUT: Duration = Duration::from_secs(4);
@@ -92,39 +106,66 @@ impl StreamListener for Xhttp {
 
 #[async_trait]
 impl raw::Acceptor for Server {
-    async fn accept(&self, socket: BoxStream) -> Result<Option<BoxStream>, TransportError> {
+    async fn accept(&self, mut socket: BoxStream) -> Result<Option<BoxStream>, TransportError> {
         let metadata = Arc::new(Metadata::from_socket(&*socket));
-        let mut builder = auto::Builder::new(TokioExecutor::new());
-        builder
-            .http1()
-            .timer(TokioTimer::new())
-            .header_read_timeout(HEADER_TIMEOUT)
-            .max_buf_size(self.settings.max_headers.max(8192))
-            .max_headers(256);
-        let params = &self.settings.h2;
-        builder
-            .http2()
-            .timer(TokioTimer::new())
-            .max_concurrent_streams(params.streams.unwrap_or(128).min(128))
-            .initial_stream_window_size(params.stream_window)
-            .initial_connection_window_size(params.connection_window)
-            .max_frame_size(params.frame)
-            .keep_alive_interval(params.send_ping)
-            .keep_alive_timeout(params.ping_timeout.unwrap_or(Duration::from_secs(15)))
-            .max_header_list_size(self.settings.max_headers as u32);
-        if let Some(tls) = metadata.tls_info() {
-            builder = match tls.alpn {
-                Some(b"h2") => builder.http2_only(),
-                // Xray's REALITY listener accepts both HTTP/1.1 and the h2
-                // prior-knowledge preface when no ALPN was negotiated.
-                None if self.reality => builder,
-                Some(b"http/1.1") | None => builder.http1_only(),
-                _ => return Err(TransportError::UnsupportedSetting("XHTTP ALPN")),
-            };
+        let alpn = metadata
+            .tls_info()
+            .and_then(|tls| tls.alpn.map(<[u8]>::to_vec));
+        if let Some(tls) = metadata.tls_info()
+            && !matches!(tls.alpn, Some(b"h2") | Some(b"http/1.1") | None)
+        {
+            return Err(TransportError::UnsupportedSetting("XHTTP ALPN"));
         }
-        // Cleartext listeners also accept the h2c prior-knowledge preface.
-        // Keep the first request (including preface) under RAW's handshake
-        // semaphore and deadline, then detach the HTTP connection driver.
+        // Decide HTTP/2 vs HTTP/1.1 before constructing the connection so
+        // the server can configure h2's decoder header table size, which
+        // hyper-util's auto builder does not expose. With no ALPN (h2c or
+        // REALITY) both protocols share the socket; sniff the h2 client
+        // preface and replay it to the selected server.
+        let (h2, prefix) = match alpn.as_deref() {
+            Some(b"h2") => (true, None),
+            Some(b"http/1.1") => (false, None),
+            None if metadata.tls_info().is_some() && !self.reality => (false, None),
+            None => {
+                const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+                let mut prefix = vec![0u8; 3];
+                if socket.read_exact(&mut prefix).await.is_err() {
+                    return Ok(None);
+                }
+                if prefix == b"PRI" {
+                    let mut rest = [0u8; 21];
+                    if socket.read_exact(&mut rest).await.is_err() {
+                        return Ok(None);
+                    }
+                    prefix.extend_from_slice(&rest);
+                }
+                (prefix == PREFACE, Some(prefix))
+            }
+            _ => unreachable!(),
+        };
+        let params = &self.settings.h2;
+        if h2
+            && !params.permit_prohibited_cipher_suites
+            && metadata
+                .tls_info()
+                .and_then(|tls| tls.cipher_suite)
+                .is_some_and(ciphers::is_bad_cipher)
+        {
+            // Go sends GOAWAY(INADEQUATE_SECURITY) and closes the connection;
+            // we terminate it before serving requests.
+            return Ok(None);
+        }
+        let socket: BoxStream = match prefix {
+            Some(prefix) => Box::new(PrefixStream {
+                prefix,
+                offset: 0,
+                inner: socket,
+            }),
+            None => socket,
+        };
+        let timeout = if h2 { params.write_byte_timeout } else { None };
+        let socket = write_timeout::wrap(socket, timeout);
+        // Keep the first request (including preface/handshake) under RAW's
+        // handshake semaphore and deadline, then detach the connection driver.
         let started = Arc::new(Notify::new());
         let signal = started.clone();
         let server = self.clone();
@@ -137,23 +178,102 @@ impl raw::Acceptor for Server {
                 Ok::<_, Infallible>(reply)
             }
         });
-        let mut connection = Box::pin(
+        let connection: Pin<Box<dyn Future<Output = ()> + Send>> = if h2 {
+            let mut builder = http2::Builder::new(TokioExecutor::new());
             builder
-                .serve_connection(TokioIo::new(socket), service)
-                .into_owned(),
-        );
+                .timer(TokioTimer::new())
+                .max_concurrent_streams(params.streams.unwrap_or(128).min(128))
+                .initial_stream_window_size(params.stream_window)
+                .initial_connection_window_size(params.connection_window)
+                .max_frame_size(params.frame)
+                .header_table_size(params.decoder_table)
+                .keep_alive_interval(params.send_ping)
+                .keep_alive_timeout(params.ping_timeout.unwrap_or(Duration::from_secs(15)))
+                .max_header_list_size(self.settings.max_headers as u32);
+            let connection = builder.serve_connection(TokioIo::new(socket), service);
+            Box::pin(async move {
+                let _ = connection.await;
+            })
+        } else {
+            let mut builder = http1::Builder::new();
+            builder
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_TIMEOUT)
+                .max_buf_size(self.settings.max_headers.max(8192))
+                .max_headers(256);
+            let connection = builder.serve_connection(TokioIo::new(socket), service);
+            Box::pin(async move {
+                let _ = connection.await;
+            })
+        };
+        let mut connection = connection;
         tokio::select! {
-            _ = &mut connection => return Ok(None),
+            () = &mut connection => return Ok(None),
             () = started.notified() => {}
         }
         let cancel = self.cancel.clone();
         tokio::spawn(async move {
             tokio::select! {
                 () = cancel.cancelled() => (),
-                _ = connection => (),
+                () = connection => (),
             }
         });
         Ok(None)
+    }
+}
+
+struct PrefixStream {
+    prefix: Vec<u8>,
+    offset: usize,
+    inner: BoxStream,
+}
+
+impl AsyncRead for PrefixStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.offset < this.prefix.len() {
+            let n = (this.prefix.len() - this.offset).min(buf.remaining());
+            buf.put_slice(&this.prefix[this.offset..this.offset + n]);
+            this.offset += n;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PrefixStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+impl AsyncStream for PrefixStream {
+    fn peer_addr(&self) -> io::Result<Option<StreamAddr>> {
+        self.inner.peer_addr()
+    }
+
+    fn local_addr(&self) -> io::Result<Option<StreamAddr>> {
+        self.inner.local_addr()
+    }
+
+    fn tls_info(&self) -> Option<TlsInfo<'_>> {
+        self.inner.tls_info()
     }
 }
 

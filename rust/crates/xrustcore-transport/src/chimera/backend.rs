@@ -49,6 +49,7 @@ impl AsyncStream for Socket {
             alpn: state.alpn.as_deref(),
             server_name: state.server_name.as_deref(),
             resumed: state.resumed,
+            cipher_suite: None,
         })
     }
 }

@@ -157,6 +157,8 @@ pub struct TlsInfo<'a> {
     /// SNI received on the server side, also available on REALITY clients.
     pub server_name: Option<&'a str>,
     pub resumed: bool,
+    /// Negotiated TLS cipher suite identifier, when known.
+    pub cipher_suite: Option<u16>,
 }
 
 impl AsyncStream for TlsStream<BoxStream> {
@@ -191,6 +193,9 @@ fn tls_info<S>(stream: &TlsStream<S>) -> Option<TlsInfo<'_>> {
             TlsStream::Client(_) => None,
         },
         resumed: state.handshake_kind() == Some(HandshakeKind::Resumed),
+        cipher_suite: state
+            .negotiated_cipher_suite()
+            .map(|suite| u16::from(suite.suite())),
     })
 }
 

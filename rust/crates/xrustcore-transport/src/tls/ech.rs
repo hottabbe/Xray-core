@@ -195,6 +195,7 @@ impl AsyncStream for ech::ServerStream<BoxStream> {
             alpn: self.negotiated().alpn.as_deref(),
             server_name: self.negotiated().server_name.as_deref(),
             resumed: false,
+            cipher_suite: None,
         })
     }
 }

@@ -337,6 +337,7 @@ impl AsyncStream for RealityStream<BoxStream> {
             alpn: self.alpn_protocol(),
             server_name: self.server_name(),
             resumed: false,
+            cipher_suite: Some(self.negotiated().suite as u16),
         })
     }
 }

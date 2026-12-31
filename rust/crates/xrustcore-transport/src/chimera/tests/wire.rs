@@ -227,6 +227,7 @@ fn verified_leaf_pins_ems_resumption_and_alpn() {
         alpn: Some(b"h2"),
         resumed: true,
         server_name: None,
+        cipher_suite: None,
     };
     let leaf = Some(&b"leaf"[..]);
     r.verify_handshake(t, true, leaf, false).unwrap();
