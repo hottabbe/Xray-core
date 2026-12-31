@@ -14,15 +14,22 @@
 //!
 //! Invalid protocol prefixes and unknown users can optionally be forwarded to
 //! a configured fallback table (SNI/ALPN/path selection, PROXY protocol v1/v2)
-//! matching Go Trojan fallback behavior. The UDP command is parsed and
-//! rejected explicitly; it is deferred to a later track.
+//! matching Go Trojan fallback behavior. The UDP command (`0x03`) relays
+//! framed datagrams over a routed [`UdpConnector`] when the caller provides
+//! one via [`handle_trojan_with_udp_and_fallback_connector`]; the legacy
+//! helpers without a UDP connector reject it explicitly.
 
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use super::config::{TrojanServerConfig, TrojanUser};
-use super::{PASSWORD_HASH_LEN, RequestHeader, TrojanCommand, TrojanError, decode_request_header};
+use super::udp::{UdpFrameReader, write_udp_frame};
+use super::{
+    MAX_UDP_PAYLOAD, PASSWORD_HASH_LEN, RequestHeader, TrojanCommand, TrojanError,
+    decode_request_header,
+};
 use crate::{
     Connector, ProxyError, timed,
+    udp::{UdpConnector, UdpSession},
     vless::fallback::{
         DirectFallbackConnector, FallbackConnector, FallbackMetadata, FallbackRequest,
         http_request_path_incomplete, relay_fallback,
@@ -30,6 +37,7 @@ use crate::{
 };
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, copy_bidirectional};
+use xrustcore_net::{Destination, Network};
 use xrustcore_transport::PrefixedStream;
 
 /// Maximum encoded size of a Trojan request header.
@@ -80,11 +88,56 @@ where
 /// Like [`handle_trojan_with_fallback`], but dials fallback targets through
 /// the supplied [`FallbackConnector`].
 pub async fn handle_trojan_with_fallback_connector<S, C>(
+    stream: S,
+    connector: Arc<C>,
+    config: &TrojanServerConfig,
+    fallback_connector: &dyn FallbackConnector,
+    meta: FallbackMetadata,
+) -> Result<(), ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    C: Connector + ?Sized + 'static,
+{
+    handle_trojan_inner(stream, connector, config, fallback_connector, meta, None).await
+}
+
+/// Handles one Trojan connection with both TCP and UDP support.
+///
+/// `udp_connector` is used for the UDP command (`0x03`); `udp_source` is the
+/// accepted TCP peer endpoint reported to the UDP dispatcher as the logical
+/// datagram source. The supplied TCP `connector` is still used for the TCP
+/// command and for routing metadata/authentication.
+pub async fn handle_trojan_with_udp_and_fallback_connector<S, C>(
+    stream: S,
+    connector: Arc<C>,
+    udp_connector: &dyn UdpConnector,
+    udp_source: SocketAddr,
+    config: &TrojanServerConfig,
+    fallback_connector: &dyn FallbackConnector,
+    meta: FallbackMetadata,
+) -> Result<(), ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    C: Connector + ?Sized + 'static,
+{
+    handle_trojan_inner(
+        stream,
+        connector,
+        config,
+        fallback_connector,
+        meta,
+        Some((udp_connector, udp_source)),
+    )
+    .await
+}
+
+async fn handle_trojan_inner<S, C>(
     mut stream: S,
     connector: Arc<C>,
     config: &TrojanServerConfig,
     fallback_connector: &dyn FallbackConnector,
     meta: FallbackMetadata,
+    udp: Option<(&dyn UdpConnector, SocketAddr)>,
 ) -> Result<(), ProxyError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -138,11 +191,24 @@ where
         .get(user_index)
         .ok_or(ProxyError::Authentication)?;
 
+    connector.authenticated(user.email.as_deref(), user.level, None);
+
     match header.command {
         TrojanCommand::Tcp => {}
-        TrojanCommand::Udp => return Err(ProxyError::Unsupported("Trojan UDP")),
+        TrojanCommand::Udp => {
+            let Some((udp_connector, udp_source)) = udp else {
+                return Err(ProxyError::Unsupported("Trojan UDP"));
+            };
+            return handle_udp_payload(
+                PrefixedStream::new(early_data, stream),
+                header.destination,
+                udp_connector,
+                udp_source,
+                config.relay_timeout,
+            )
+            .await;
+        }
     }
-    connector.authenticated(user.email.as_deref(), user.level, None);
 
     let mut target = timed(
         config.handshake_timeout,
@@ -155,6 +221,72 @@ where
     timed(config.relay_timeout, "relay", async {
         copy_bidirectional(&mut stream, &mut target).await?;
         Ok::<(), ProxyError>(())
+    })
+    .await
+}
+
+async fn handle_udp_payload<S>(
+    stream: S,
+    _initial_target: Destination,
+    udp_connector: &dyn UdpConnector,
+    source: SocketAddr,
+    relay_timeout: Duration,
+) -> Result<(), ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (read, mut write) = tokio::io::split(stream);
+    let mut reader = UdpFrameReader::new(read);
+
+    // Mirror Go's routing.UDPDispatcher: the first valid packet establishes
+    // the routed UDP session. A rejected/failed dispatch drops that packet
+    // without tearing down the Trojan stream; a later packet may establish a
+    // session. The initial destination is still validated by the caller's
+    // header codec.
+    let session: Arc<dyn UdpSession> = loop {
+        let Some((destination, payload)) = reader.read_packet().await? else {
+            return Ok(());
+        };
+        if destination.network != Network::Udp {
+            return Err(TrojanError::NetworkMismatch(destination.network).into());
+        }
+        match udp_connector
+            .connect_udp_with_payload(source, destination.clone(), &payload)
+            .await
+        {
+            Ok(Some(session)) => {
+                let session: Arc<dyn UdpSession> = Arc::from(session);
+                session.send_to(&destination, &payload).await?;
+                break session;
+            }
+            Ok(None) | Err(_) => continue,
+        }
+    };
+
+    timed(relay_timeout, "relay", async {
+        let request = async {
+            loop {
+                let Some((destination, payload)) = reader.read_packet().await? else {
+                    return Ok::<(), ProxyError>(());
+                };
+                if destination.network != Network::Udp {
+                    return Err(TrojanError::NetworkMismatch(destination.network).into());
+                }
+                session.send_to(&destination, &payload).await?;
+            }
+        };
+        let response = async {
+            let mut buffer = vec![0u8; MAX_UDP_PAYLOAD];
+            loop {
+                let (size, destination) = session.recv_from(&mut buffer).await?;
+                write_udp_frame(&mut write, &destination, &buffer[..size]).await?;
+            }
+        };
+        tokio::select! {
+            biased;
+            result = request => result,
+            result = response => result,
+        }
     })
     .await
 }

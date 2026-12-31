@@ -71,9 +71,11 @@ pub use socks::{
     connect_socks5_with_timeout,
 };
 pub use trojan::{
-    MAX_REQUEST_HEADER_LEN, TrojanClientConfig, TrojanConfigError, TrojanServerConfig, TrojanUser,
-    connect_trojan, connect_trojan_with_early_data, handle_trojan, handle_trojan_with_fallback,
-    handle_trojan_with_fallback_connector,
+    MAX_REQUEST_HEADER_LEN, MAX_UDP_FRAME_LEN, TrojanClientConfig, TrojanConfigError,
+    TrojanServerConfig, TrojanUdpStream, TrojanUser, UdpFrameReader, connect_trojan,
+    connect_trojan_udp, connect_trojan_with_early_data, handle_trojan, handle_trojan_with_fallback,
+    handle_trojan_with_fallback_connector, handle_trojan_with_udp_and_fallback_connector,
+    write_udp_frame,
 };
 pub use udp::{UdpConnector, UdpSession};
 pub use vless::{

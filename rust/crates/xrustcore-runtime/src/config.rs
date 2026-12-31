@@ -1134,11 +1134,13 @@ pub(crate) fn parse_outbound(
             if let Some(timeout) = handshake(policy, client.user.level) {
                 client.handshake_timeout = timeout;
             }
+            let timeouts = policy_timeouts(policy, client.user.level);
             OutboundHandler::Trojan(Box::new(TrojanOutbound {
                 server,
                 client,
                 strategy: DomainStrategy::try_from(socket_strategy.unwrap_or_default())?,
                 stream: Arc::new(stream),
+                policy: timeouts,
             }))
         }
         "xray.proxy.hysteria.ClientConfig" => {

@@ -25,14 +25,16 @@ use xrustcore_proto::xray::{
     proxy::trojan as proto,
 };
 use xrustcore_proxy::{
-    BoxStream, Connector, DirectConnector, FallbackConfig, FallbackMetadata, FallbackRequest,
-    FallbackTable, ProxyError,
+    BoxStream, Connector, DirectConnector, DirectFallbackConnector, FallbackConfig,
+    FallbackMetadata, FallbackRequest, FallbackTable, ProxyError,
     trojan::{
         MAX_REQUEST_HEADER_LEN, RequestHeader, TrojanClientConfig, TrojanCommand,
-        TrojanConfigError, TrojanError, TrojanServerConfig, TrojanUser, connect_trojan,
-        connect_trojan_with_early_data, encode_request_header, handle_trojan,
-        handle_trojan_with_fallback, hash_password,
+        TrojanConfigError, TrojanError, TrojanServerConfig, TrojanUser, UdpFrameReader,
+        connect_trojan, connect_trojan_udp, connect_trojan_with_early_data, encode_request_header,
+        handle_trojan, handle_trojan_with_fallback, handle_trojan_with_udp_and_fallback_connector,
+        hash_password,
     },
+    udp::DirectUdpConnector,
 };
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -687,6 +689,123 @@ async fn trojan_udp_command_rejected_before_dial() {
     assert!(matches!(
         result,
         Err(ProxyError::Unsupported("Trojan Unix destination"))
+    ));
+    let mut bytes = Vec::new();
+    timeout(WAIT, peer.read_to_end(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(bytes.is_empty());
+}
+
+#[tokio::test]
+async fn trojan_udp_roundtrip_frames_and_relay() {
+    let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo.local_addr().unwrap();
+    let echo_task = tokio::spawn(async move {
+        let mut buffer = [0u8; 2048];
+        loop {
+            let (size, peer) = echo.recv_from(&mut buffer).await.unwrap();
+            echo.send_to(&buffer[..size], peer).await.unwrap();
+            if &buffer[..size] == b"done" {
+                break;
+            }
+        }
+    });
+
+    let proxy = listener().await;
+    let proxy_addr = proxy.local_addr().unwrap();
+    let server_config = server_config();
+    let server_task = tokio::spawn(async move {
+        let (stream, peer) = proxy.accept().await.unwrap();
+        let tcp_connector = Arc::new(DirectConnector::default());
+        let fallback = DirectFallbackConnector::new(Arc::new(DirectConnector::default()));
+        handle_trojan_with_udp_and_fallback_connector(
+            stream,
+            tcp_connector,
+            &DirectUdpConnector::new(),
+            peer,
+            &server_config,
+            &fallback,
+            FallbackMetadata::new(),
+        )
+        .await
+    });
+
+    let stream = TcpStream::connect(proxy_addr).await.unwrap();
+    let target = udp_destination(echo_addr);
+    let client = connect_trojan_udp(stream, &client_config(), target.clone())
+        .await
+        .unwrap();
+    client.send_to(&target, b"hello udp").await.unwrap();
+    let mut buffer = vec![0u8; 64];
+    let (size, source) = timeout(WAIT, client.recv_from(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buffer[..size], b"hello udp");
+    assert_eq!(source, target);
+
+    // Multiple frames on one association, including an empty payload.
+    client.send_to(&target, b"").await.unwrap();
+    let (size, source) = timeout(WAIT, client.recv_from(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(size, 0);
+    assert_eq!(source, target);
+
+    client.send_to(&target, b"done").await.unwrap();
+    let (size, source) = timeout(WAIT, client.recv_from(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buffer[..size], b"done");
+    assert_eq!(source, target);
+    drop(client);
+    assert!(matches!(join(server_task).await, Ok(())));
+    join(echo_task).await;
+}
+
+#[tokio::test]
+async fn trojan_udp_frame_reader_keeps_partial_frames_across_cancel() {
+    use tokio::io::{AsyncWriteExt, duplex};
+
+    let (mut writer, reader) = duplex(64);
+    let mut frames = UdpFrameReader::new(reader);
+    let target = udp_destination("127.0.0.1:5353".parse().unwrap());
+    let mut wire = Vec::new();
+    xrustcore_proxy::trojan::encode_udp_packet(&target, b"partial", &mut wire).unwrap();
+    let split = wire.len() / 2;
+    writer.write_all(&wire[..split]).await.unwrap();
+    // Cancel the read after the first half was buffered.
+    assert!(
+        timeout(Duration::from_millis(30), frames.read_packet())
+            .await
+            .is_err()
+    );
+    writer.write_all(&wire[split..]).await.unwrap();
+    let (dest, payload) = timeout(WAIT, frames.read_packet())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(dest, target);
+    assert_eq!(payload, b"partial");
+}
+
+#[tokio::test]
+async fn trojan_udp_client_rejects_non_udp_before_write() {
+    let (client_stream, mut peer) = tokio::io::duplex(64);
+    let result = connect_trojan_udp(
+        client_stream,
+        &client_config(),
+        tcp_destination("127.0.0.1:53".parse().unwrap()),
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(ProxyError::Unsupported("Trojan TCP destination"))
     ));
     let mut bytes = Vec::new();
     timeout(WAIT, peer.read_to_end(&mut bytes))

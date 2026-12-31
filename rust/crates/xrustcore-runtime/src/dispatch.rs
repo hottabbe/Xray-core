@@ -45,7 +45,7 @@ use xrustcore_proxy::{
         connect_shadowsocks_2022_with_config,
     },
     socks::{Socks5ClientConfig, connect_socks5},
-    trojan::{TrojanClientConfig, connect_trojan},
+    trojan::{TrojanClientConfig, connect_trojan, connect_trojan_udp},
     udp::{UdpConnector, UdpSession},
     vless::{
         VlessClientConfig,
@@ -156,6 +156,7 @@ pub(crate) struct TrojanOutbound {
     pub(crate) client: TrojanClientConfig,
     pub(crate) strategy: DomainStrategy,
     pub(crate) stream: Arc<MemoryStreamConfig>,
+    pub(crate) policy: PolicyTimeouts,
 }
 
 pub(crate) struct HysteriaOutbound {
@@ -2119,6 +2120,7 @@ impl RoutedConnector {
                 OutboundHandler::Freedom { policy, .. } => Some(*policy),
                 OutboundHandler::Vless(vless) => Some(vless.policy),
                 OutboundHandler::Vmess(vmess) => Some(vmess.policy),
+                OutboundHandler::Trojan(trojan) => Some(trojan.policy),
                 _ => None,
             };
             let mut session = match &outbound.handler {
@@ -2324,7 +2326,46 @@ impl RoutedConnector {
                         }
                     }
                 }
-                OutboundHandler::Trojan(_) => Err(ProxyError::Unsupported("Trojan UDP")),
+                OutboundHandler::Trojan(trojan) => {
+                    let result = async {
+                        let stream = self
+                            .connect_stream(
+                                trojan.stream.clone(),
+                                trojan.server.clone(),
+                                trojan.strategy,
+                            )
+                            .await?;
+                        connect_trojan_udp(
+                            outbound.traffic.wrap(stream),
+                            &trojan.client,
+                            target.clone(),
+                        )
+                        .await
+                    }
+                    .await;
+                    match result {
+                        Ok(session) => {
+                            self.log_from(
+                                &inbound,
+                                &original,
+                                outbound,
+                                AccessStatus::Accepted,
+                                None,
+                            );
+                            Ok(Some(Box::new(session) as Box<dyn UdpSession>))
+                        }
+                        Err(error) => {
+                            self.log_from(
+                                &inbound,
+                                &original,
+                                outbound,
+                                AccessStatus::Rejected,
+                                Some(&error.to_string()),
+                            );
+                            Err(error)
+                        }
+                    }
+                }
                 OutboundHandler::Proxy(proxy) => {
                     Err(ProxyError::Unsupported(match &proxy.client {
                         ProxyClient::Socks(_) => "SOCKS5 outbound UDP ASSOCIATE",

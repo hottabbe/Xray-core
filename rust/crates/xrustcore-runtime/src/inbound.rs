@@ -29,7 +29,7 @@ use xrustcore_proxy::{
     socks::server::{
         SocksServerConfig, SocksUdpConfig, handle_socks_auto_stream, handle_socks_auto_with_udp,
     },
-    trojan::{TrojanServerConfig, handle_trojan_with_fallback_connector},
+    trojan::{TrojanServerConfig, handle_trojan_with_udp_and_fallback_connector},
     vless::{
         VlessServerConfig,
         encryption::Server,
@@ -1001,7 +1001,17 @@ async fn serve(
                     let direct = DirectFallbackConnector::new(Arc::new(DirectConnector {
                         connect_timeout: server.handshake_timeout,
                     }));
-                    handle_trojan_with_fallback_connector(stream, connector, server, &direct, metadata).await
+                    let udp_connector = connector.clone();
+                    handle_trojan_with_udp_and_fallback_connector(
+                        stream,
+                        connector,
+                        udp_connector.as_ref(),
+                        peer,
+                        server,
+                        &direct,
+                        metadata,
+                    )
+                    .await
                 }
                 Protocol::Vless { server, decryption, fallbacks, udp_idle } => {
                     let mut server = server.as_ref().clone();

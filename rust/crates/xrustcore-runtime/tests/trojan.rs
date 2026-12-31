@@ -15,7 +15,10 @@ use xrustcore_proto::{
     xray::{app::proxyman::SenderConfig, proxy::trojan},
 };
 use xrustcore_proxy::{
-    socks::{Socks5ReplyCode, SocksCommand, SocksRequest, decode_reply, encode_request},
+    socks::{
+        Socks5ReplyCode, SocksCommand, SocksReply, SocksRequest, decode_reply, decode_udp_packet,
+        encode_request, encode_udp_packet,
+    },
     trojan::{
         RequestHeader, TrojanClientConfig, TrojanCommand, connect_trojan,
         connect_trojan_with_early_data, encode_request_header,
@@ -376,6 +379,86 @@ async fn vless_to_trojan_chain() {
     .unwrap();
 }
 
+async fn socks_udp_associate(proxy: SocketAddr) -> (TcpStream, SocketAddr) {
+    let mut tcp = TcpStream::connect(proxy).await.unwrap();
+    tcp.write_all(&[5, 1, 0]).await.unwrap();
+    let mut method = [0; 2];
+    tcp.read_exact(&mut method).await.unwrap();
+    assert_eq!(method, [5, 0]);
+    let request = SocksRequest {
+        command: SocksCommand::UdpAssociate,
+        destination: "udp:0.0.0.0:0".parse().unwrap(),
+    };
+    let mut wire = Vec::new();
+    encode_request(&request, &mut wire).unwrap();
+    tcp.write_all(&wire).await.unwrap();
+    let mut reply = vec![0; 4];
+    tcp.read_exact(&mut reply).await.unwrap();
+    let address_size = match reply[3] {
+        1 => 4,
+        4 => 16,
+        other => panic!("unexpected ATYP {other}"),
+    };
+    reply.resize(4 + address_size + 2, 0);
+    tcp.read_exact(&mut reply[4..]).await.unwrap();
+    let (reply, _): (SocksReply, _) = decode_reply(&reply).unwrap();
+    assert_eq!(reply.code, Socks5ReplyCode::Success);
+    let relay = format!("{}:{}", reply.address, reply.port).parse().unwrap();
+    (tcp, relay)
+}
+
+#[tokio::test]
+async fn trojan_udp_roundtrip_through_runtime() {
+    timeout(LIMIT, async {
+        let remote = runtime(server(json!({})));
+        remote.start().await.unwrap();
+        let remote_addr = remote.local_addrs()[0].addr;
+
+        let mut socks = inbound("socks", "socks");
+        socks["settings"] = json!({"udp": true});
+        let local = runtime(json!({
+            "inbounds": [socks],
+            "outbounds": [outbound(remote_addr, json!({}))]
+        }));
+        local.start().await.unwrap();
+        let socks_addr = local.local_addrs()[0].addr;
+
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let target: Destination = format!("udp:{echo_addr}").parse().unwrap();
+        let (_control, relay) = socks_udp_associate(socks_addr).await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        for payload in [b"hello trojan udp".as_slice(), b"second packet".as_slice()] {
+            let mut frame = Vec::new();
+            encode_udp_packet(&target, payload, &mut frame).unwrap();
+            client.send_to(&frame, relay).await.unwrap();
+            let mut buffer = [0u8; 8192];
+            let (size, peer) = timeout(LIMIT, echo.recv_from(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buffer[..size], payload);
+            echo.send_to(&buffer[..size], peer).await.unwrap();
+            let (wire_size, sender) = timeout(LIMIT, client.recv_from(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(sender, relay);
+            let (source, decoded) = decode_udp_packet(&buffer[..wire_size]).unwrap();
+            assert_eq!(source, target);
+            assert_eq!(decoded, payload);
+        }
+
+        local.shutdown().await.unwrap();
+        remote.shutdown().await.unwrap();
+        assert!(local.local_addrs().is_empty());
+        assert!(remote.local_addrs().is_empty());
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn rejects_bad_password_and_udp_and_cancels_pending_connections() {
     timeout(LIMIT, async {
@@ -395,6 +478,8 @@ async fn rejects_bad_password_and_udp_and_cancels_pending_connections() {
         .unwrap();
         expect_closed(wrong).await;
 
+        // An empty Trojan UDP association (header then EOF, no frame) closes
+        // cleanly without touching the target.
         let mut udp = TcpStream::connect(proxy).await.unwrap();
         let mut wire = Vec::new();
         encode_request_header(
@@ -410,6 +495,7 @@ async fn rejects_bad_password_and_udp_and_cancels_pending_connections() {
         )
         .unwrap();
         udp.write_all(&wire).await.unwrap();
+        udp.shutdown().await.unwrap();
         expect_closed(udp).await;
         assert!(
             timeout(Duration::from_millis(50), origin.accept())

@@ -14,17 +14,23 @@
 //!
 //! [`server::handle_trojan`] and [`client::connect_trojan`] implement the
 //! asynchronous TCP handler and handshake helper on top of these codecs. TLS
-//! is layered outside the handler; UDP relay remains future work.
+//! is layered outside the handler. [`udp::connect_trojan_udp`] and
+//! [`server::handle_trojan_with_udp_and_fallback_connector`] implement the
+//! UDP command over framed datagrams on the same stream.
 
 mod client;
 mod config;
 mod server;
+mod udp;
 
 pub use client::{connect_trojan, connect_trojan_with_early_data};
 pub use config::{TrojanClientConfig, TrojanConfigError, TrojanServerConfig, TrojanUser};
 pub use server::{
     MAX_REQUEST_HEADER_LEN, handle_trojan, handle_trojan_with_fallback,
-    handle_trojan_with_fallback_connector,
+    handle_trojan_with_fallback_connector, handle_trojan_with_udp_and_fallback_connector,
+};
+pub use udp::{
+    MAX_UDP_FRAME_LEN, TrojanUdpStream, UdpFrameReader, connect_trojan_udp, write_udp_frame,
 };
 
 use sha2::{Digest, Sha224};
