@@ -8,7 +8,7 @@ use tokio::net::{TcpListener, UdpSocket};
 
 use crate::{
     Destination, Network, SocketError, SocketOptions, TcpKeepAliveConfig,
-    socket::{resolve, try_addresses},
+    socket::{resolve, try_addresses, with_tcp_socket},
 };
 
 const TCP_BACKLOG: i32 = 1024;
@@ -61,11 +61,10 @@ impl ListenOptions {
     ) -> Result<TcpListener, SocketError> {
         self.socket.validate(Network::Tcp, true, false)?;
         self.listen(bind, Network::Tcp, |address| async move {
-            let socket =
-                self.socket(address, Type::STREAM, Protocol::TCP, self.socket.tcp_mptcp)?;
-            #[cfg(unix)]
-            crate::controller::check_listener(socket.as_raw_fd(), Network::Tcp, address)?;
-            {
+            with_tcp_socket(address, self.socket.tcp_mptcp, |socket| async move {
+                self.configure(&socket, address)?;
+                #[cfg(unix)]
+                crate::controller::check_listener(socket.as_raw_fd(), Network::Tcp, address)?;
                 let reference = SockRef::from(&socket);
                 self.socket.apply_inbound(
                     &reference,
@@ -73,17 +72,18 @@ impl ListenOptions {
                     address.is_ipv6(),
                     keepalive,
                 )?;
-            }
-            // Windows SO_REUSEADDR may allow another listener to take over the port.
-            #[cfg(unix)]
-            socket.set_reuse_address(true)?;
-            #[cfg(all(unix, not(target_os = "solaris")))]
-            if self.socket.tproxy.is_enabled() || self.socket.receive_original_destination {
-                let _ = socket.set_reuse_port(true);
-            }
-            socket.bind(&address.into())?;
-            socket.listen(TCP_BACKLOG)?;
-            TcpListener::from_std(socket.into())
+                // Windows SO_REUSEADDR may allow another listener to take over the port.
+                #[cfg(unix)]
+                socket.set_reuse_address(true)?;
+                #[cfg(all(unix, not(target_os = "solaris")))]
+                if self.socket.tproxy.is_enabled() || self.socket.receive_original_destination {
+                    let _ = socket.set_reuse_port(true);
+                }
+                socket.bind(&address.into())?;
+                socket.listen(TCP_BACKLOG)?;
+                TcpListener::from_std(socket.into())
+            })
+            .await
         })
         .await
     }
@@ -92,7 +92,12 @@ impl ListenOptions {
     pub async fn listen_udp(&self, bind: &Destination) -> Result<UdpSocket, SocketError> {
         self.socket.validate(Network::Udp, true, false)?;
         self.listen(bind, Network::Udp, |address| async move {
-            let socket = self.socket(address, Type::DGRAM, Protocol::UDP, false)?;
+            let socket = Socket::new(
+                Domain::for_address(address),
+                Type::DGRAM,
+                Some(Protocol::UDP),
+            )?;
+            self.configure(&socket, address)?;
             #[cfg(unix)]
             crate::controller::check_listener(socket.as_raw_fd(), Network::Udp, address)?;
             {
@@ -114,44 +119,36 @@ impl ListenOptions {
         &self,
         bind: &Destination,
         network: Network,
-        attempt: impl FnMut(SocketAddr) -> F,
+        mut attempt: impl FnMut(SocketAddr) -> F,
     ) -> Result<T, SocketError> {
         let addresses = resolve(bind, network, false).await?;
         if addresses.is_empty() {
             return Err(SocketError::NoAddresses(bind.clone()));
         }
-        try_addresses(addresses, attempt)
-            .await
-            .map_err(|attempts| SocketError::AttemptsFailed {
-                operation: "bind",
-                destination: bind.clone(),
-                attempts,
-            })
+        if let [address] = addresses.as_slice() {
+            self.socket
+                .validate_custom_family(network, address.is_ipv6())?;
+        }
+        try_addresses(addresses, |address| {
+            let result = self
+                .socket
+                .validate_custom_family(network, address.is_ipv6());
+            let attempt = &mut attempt;
+            let operation = result.map(|()| attempt(address));
+            async move { operation.map_err(io::Error::other)?.await }
+        })
+        .await
+        .map_err(|attempts| SocketError::AttemptsFailed {
+            operation: "bind",
+            destination: bind.clone(),
+            attempts,
+        })
     }
 
-    fn socket(
-        &self,
-        address: SocketAddr,
-        kind: Type,
-        protocol: Protocol,
-        mptcp: bool,
-    ) -> io::Result<Socket> {
-        let protocol = mptcp_protocol(protocol, mptcp);
-        let socket = Socket::new(Domain::for_address(address), kind, Some(protocol))?;
+    fn configure(&self, socket: &Socket, address: SocketAddr) -> io::Result<()> {
         if address.is_ipv6() {
             socket.set_only_v6(self.ipv6_only)?;
         }
-        socket.set_nonblocking(true)?;
-        Ok(socket)
+        socket.set_nonblocking(true)
     }
-}
-
-#[cfg(target_os = "linux")]
-fn mptcp_protocol(protocol: Protocol, mptcp: bool) -> Protocol {
-    if mptcp { Protocol::MPTCP } else { protocol }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn mptcp_protocol(protocol: Protocol, _mptcp: bool) -> Protocol {
-    protocol
 }

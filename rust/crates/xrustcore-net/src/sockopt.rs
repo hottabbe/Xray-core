@@ -58,10 +58,14 @@ pub struct SocketOptions {
     pub tcp_keepalive_idle: i32,
     pub tcp_keepalive_interval: i32,
     pub tcp_congestion: Option<String>,
+    /// A positive TCP_WINDOW_CLAMP requires a safe setter, which the locked
+    /// socket2, nix, and rustix versions do not provide.
     pub tcp_window_clamp: i32,
     pub tcp_user_timeout: i32,
     pub tcp_max_seg: i32,
     pub tcp_mptcp: bool,
+    /// Arbitrary level/option pairs have no safe setter. Entries for other
+    /// systems or socket families are ignored.
     pub custom_sockopt: Vec<CustomSockopt>,
 }
 
@@ -76,28 +80,64 @@ impl SocketOptions {
         }
     }
 
-    fn custom_applies(&self, network: Network) -> bool {
-        let network = match network {
-            Network::Tcp => "tcp",
-            Network::Udp => "udp",
-            Network::Unix => "unix",
+    fn applicable_custom(&self, network: &str) -> Option<&CustomSockopt> {
+        // Go only interprets custom options in these system socket callbacks.
+        if !cfg!(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "windows"
+        )) || network == "unix"
+        {
+            return None;
+        }
+        let current = if cfg!(target_os = "macos") {
+            "darwin"
+        } else {
+            std::env::consts::OS
         };
-        let current = current_os();
-        self.custom_sockopt.iter().any(|custom| {
-            let system_matches = custom.system.is_empty()
-                || custom.system.eq_ignore_ascii_case(current)
-                || (current == "android" && custom.system.eq_ignore_ascii_case("linux"));
-            let network_matches = custom.network.is_empty()
-                || (network.starts_with(&custom.network)
-                    || (custom.network.starts_with("tcp") && network == "tcp")
-                    || (custom.network.starts_with("udp") && network == "udp"));
-            system_matches && network_matches
+        self.custom_sockopt.iter().find(|custom| {
+            (custom.system.is_empty() || custom.system == current)
+                && network.starts_with(&custom.network)
         })
     }
 
-    /// Whether any entry of `custom_sockopt` would be applied on this target.
+    /// Whether any family-independent custom option applies on this target.
     pub fn has_applicable_custom_sockopt(&self, network: Network) -> bool {
-        self.custom_applies(network)
+        self.applicable_custom(network.as_str()).is_some()
+    }
+
+    fn validate_custom(&self, network: &str) -> Result<(), SocketError> {
+        let Some(custom) = self.applicable_custom(network) else {
+            return Ok(());
+        };
+        let reason = match (custom.opt.as_str(), custom.kind.as_str()) {
+            ("", _) => "No opt!".into(),
+            (_, "int" | "str") => {
+                return Err(SocketError::UnsupportedOption {
+                    option: "customSockopt",
+                });
+            }
+            (_, kind) => format!("unknown CustomSockopt type: {kind}"),
+        };
+        Err(SocketError::InvalidOption {
+            option: "customSockopt",
+            reason,
+        })
+    }
+
+    pub(crate) fn validate_custom_family(
+        &self,
+        network: Network,
+        is_ipv6: bool,
+    ) -> Result<(), SocketError> {
+        self.validate_custom(match (network, is_ipv6) {
+            (Network::Tcp, false) => "tcp4",
+            (Network::Tcp, true) => "tcp6",
+            (Network::Udp, false) => "udp4",
+            (Network::Udp, true) => "udp6",
+            (Network::Unix, _) => "unix",
+        })
     }
 
     /// Validates options that cannot be applied on this target/role before
@@ -109,35 +149,13 @@ impl SocketOptions {
         outbound: bool,
     ) -> Result<(), SocketError> {
         let tcp = network == Network::Tcp;
-        if tcp && self.tcp_window_clamp > 0 {
+        if tcp && self.tcp_window_clamp > 0 && cfg!(any(target_os = "linux", target_os = "android"))
+        {
             return Err(SocketError::UnsupportedOption {
                 option: "tcpWindowClamp",
             });
         }
-        if self.custom_applies(network) {
-            for custom in &self.custom_sockopt {
-                if custom.system.is_empty()
-                    || custom.system.eq_ignore_ascii_case(current_os())
-                    || (current_os() == "android" && custom.system.eq_ignore_ascii_case("linux"))
-                {
-                    if custom.opt.trim().is_empty() {
-                        return Err(SocketError::InvalidOption {
-                            option: "customSockopt",
-                            reason: "No opt!".into(),
-                        });
-                    }
-                    if !matches!(custom.kind.as_str(), "int" | "str") {
-                        return Err(SocketError::InvalidOption {
-                            option: "customSockopt",
-                            reason: format!("unknown CustomSockopt type: {}", custom.kind),
-                        });
-                    }
-                }
-            }
-            return Err(SocketError::UnsupportedOption {
-                option: "customSockopt",
-            });
-        }
+        self.validate_custom(network.as_str())?;
 
         if tcp {
             let keepalive_ok =
@@ -157,15 +175,22 @@ impl SocketOptions {
         if self.tproxy.is_enabled() && !cfg!(any(target_os = "linux", target_os = "android")) {
             return Err(SocketError::UnsupportedOption { option: "tproxy" });
         }
-        if self.receive_original_destination
-            && !tcp
+        if listener
+            && self.receive_original_destination
+            && network == Network::Udp
             && !cfg!(any(target_os = "linux", target_os = "android"))
         {
             return Err(SocketError::UnsupportedOption {
                 option: "receiveOriginalDestAddress",
             });
         }
-        if self.mark != 0 && !cfg!(any(target_os = "linux", target_os = "android")) {
+        if self.mark != 0
+            && !cfg!(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd"
+            ))
+        {
             return Err(SocketError::UnsupportedOption { option: "mark" });
         }
         if outbound
@@ -176,7 +201,8 @@ impl SocketOptions {
             && !cfg!(any(
                 target_os = "linux",
                 target_os = "android",
-                target_os = "fuchsia"
+                target_os = "fuchsia",
+                target_os = "macos"
             ))
         {
             return Err(SocketError::UnsupportedOption {
@@ -185,8 +211,8 @@ impl SocketOptions {
         }
         if tcp && listener && self.tfo_value() > 0 {
             // TCP_FASTOPEN (accept queue) is not exposed by socket2/nix/rustix
-            // without an unsafe libc call. Outbound TCP_FASTOPEN_CONNECT is
-            // supported through nix.
+            // without an unsafe libc call. A negative value leaves the fresh
+            // listener's queue at the kernel default (normally disabled).
             return Err(SocketError::UnsupportedOption {
                 option: "tcpFastOpen",
             });
@@ -200,15 +226,16 @@ impl SocketOptions {
                 option: "tcpFastOpen",
             });
         }
-        if tcp && self.tcp_mptcp && !cfg!(target_os = "linux") {
-            return Err(SocketError::UnsupportedOption { option: "tcpMptcp" });
-        }
         if tcp
             && self
                 .tcp_congestion
                 .as_deref()
                 .is_some_and(|name| !name.is_empty())
-            && !cfg!(any(target_os = "linux", target_os = "freebsd"))
+            && !cfg!(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd"
+            ))
         {
             return Err(SocketError::UnsupportedOption {
                 option: "tcpCongestion",
@@ -219,7 +246,8 @@ impl SocketOptions {
             && !cfg!(any(
                 target_os = "linux",
                 target_os = "android",
-                target_os = "fuchsia"
+                target_os = "fuchsia",
+                target_os = "cygwin"
             ))
         {
             return Err(SocketError::UnsupportedOption {
@@ -292,7 +320,12 @@ impl SocketOptions {
             let _ = set_mark(socket, self.mark);
         }
         if let Some(interface) = self.interface.as_deref().filter(|name| !name.is_empty()) {
-            bind_interface(socket, interface)?;
+            bind_interface(socket, interface, is_ipv6).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("failed to bind to interface {interface:?}: {error}"),
+                )
+            })?;
         }
         if network == Network::Tcp {
             let tfo = self.tfo_value();
@@ -313,24 +346,6 @@ impl SocketOptions {
             let _ = set_transparent(socket, is_ipv6);
         }
         Ok(())
-    }
-}
-
-fn current_os() -> &'static str {
-    if cfg!(target_os = "linux") {
-        "linux"
-    } else if cfg!(target_os = "android") {
-        "android"
-    } else if cfg!(target_os = "macos") {
-        "darwin"
-    } else if cfg!(target_os = "freebsd") {
-        "freebsd"
-    } else if cfg!(target_os = "openbsd") {
-        "openbsd"
-    } else if cfg!(target_os = "windows") {
-        "windows"
-    } else {
-        "unknown"
     }
 }
 
@@ -356,6 +371,7 @@ fn apply_sockopt_keepalive(socket: &SockRef<'_>, idle: i32, interval: i32) -> io
         target_os = "linux",
         target_os = "macos",
         target_os = "netbsd",
+        target_os = "visionos",
         target_os = "tvos",
         target_os = "watchos",
         target_os = "windows",
@@ -375,7 +391,13 @@ fn set_mark(socket: &SockRef<'_>, mark: u32) -> io::Result<()> {
     socket.set_mark(mark)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(target_os = "freebsd")]
+fn set_mark(socket: &SockRef<'_>, mark: u32) -> io::Result<()> {
+    nix::sys::socket::setsockopt(&**socket, nix::sys::socket::sockopt::UserCookie, &mark)
+        .map_err(io::Error::from)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
 fn set_mark(_socket: &SockRef<'_>, _mark: u32) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -384,19 +406,28 @@ fn set_mark(_socket: &SockRef<'_>, _mark: u32) -> io::Result<()> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
-fn bind_interface(socket: &SockRef<'_>, interface: &str) -> io::Result<()> {
-    socket
-        .bind_device(Some(interface.as_bytes()))
-        .map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("failed to bind to interface: {error}"),
-            )
-        })
+fn bind_interface(socket: &SockRef<'_>, interface: &str, _is_ipv6: bool) -> io::Result<()> {
+    socket.bind_device(Some(interface.as_bytes()))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "fuchsia")))]
-fn bind_interface(_socket: &SockRef<'_>, interface: &str) -> io::Result<()> {
+#[cfg(target_os = "macos")]
+fn bind_interface(socket: &SockRef<'_>, interface: &str, is_ipv6: bool) -> io::Result<()> {
+    let index = nix::net::if_::if_nametoindex(interface)?;
+    let index = std::num::NonZeroU32::new(index);
+    if is_ipv6 {
+        socket.bind_device_by_index_v6(index)
+    } else {
+        socket.bind_device_by_index_v4(index)
+    }
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "fuchsia",
+    target_os = "macos"
+)))]
+fn bind_interface(_socket: &SockRef<'_>, interface: &str, _is_ipv6: bool) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         format!("binding to interface {interface:?} is not supported on this platform"),
@@ -426,7 +457,12 @@ fn set_congestion(socket: &SockRef<'_>, congestion: &str) -> io::Result<()> {
     socket.set_tcp_congestion(congestion.as_bytes())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+#[cfg(target_os = "android")]
+fn set_congestion(socket: &SockRef<'_>, congestion: &str) -> io::Result<()> {
+    rustix::net::sockopt::set_tcp_congestion(&**socket, congestion).map_err(io::Error::from)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
 fn set_congestion(_socket: &SockRef<'_>, _congestion: &str) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -487,19 +523,23 @@ fn set_transparent(_socket: &SockRef<'_>, _is_ipv6: bool) -> io::Result<()> {
     ))
 }
 
-#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn set_receive_original_destination(socket: &SockRef<'_>) -> io::Result<()> {
     let v4 =
         nix::sys::socket::setsockopt(&**socket, nix::sys::socket::sockopt::Ipv4OrigDstAddr, &true);
+    #[cfg(target_env = "uclibc")]
+    return v4.map_err(io::Error::from);
+    #[cfg(not(target_env = "uclibc"))]
     let v6 =
         nix::sys::socket::setsockopt(&**socket, nix::sys::socket::sockopt::Ipv6OrigDstAddr, &true);
+    #[cfg(not(target_env = "uclibc"))]
     match (v4, v6) {
         (Ok(()), _) | (_, Ok(())) => Ok(()),
         (Err(error), _) => Err(io::Error::from(error)),
     }
 }
 
-#[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn set_receive_original_destination(_socket: &SockRef<'_>) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -554,7 +594,7 @@ fn ip_destination(address: SocketAddr) -> Destination {
 }
 
 /// One UDP datagram with the original destination from a control message.
-#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub async fn recv_udp_with_original(
     socket: &tokio::net::UdpSocket,
     out: &mut [u8],
@@ -630,8 +670,8 @@ pub async fn recv_udp_with_original(
     }
 }
 
-/// Non-Linux/uclibc fallback without control messages.
-#[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
+/// Fallback without original-destination control messages.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub async fn recv_udp_with_original(
     socket: &tokio::net::UdpSocket,
     out: &mut [u8],

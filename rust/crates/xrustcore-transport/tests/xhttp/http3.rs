@@ -74,6 +74,52 @@ fn fail_closed_for_invalid_tls_and_quic_options() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn h3_applies_udp_sockopt_on_both_carriers() {
+    use xrustcore_proto::xray::transport::internet::CustomSockopt;
+
+    timeout(LIMIT, async {
+        let (mut server, mut client) = pair(config("stream-one"), "h3");
+        let config = SocketConfig {
+            tcp_window_clamp: 60000,
+            tfo: 256,
+            custom_sockopt: vec![CustomSockopt {
+                network: "tcp4".into(),
+                opt: "1".into(),
+                r#type: "int".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        server.sockopt = Some(config.clone());
+        Arc::make_mut(&mut client).sockopt = Some(config.clone());
+        let mut listener = listen(server.clone()).await;
+        let addr = tcp(listener.local_addr());
+        let registry = TransportRegistry::new();
+        let stream = registry.dial(dial(addr, client.clone())).await.unwrap();
+        echo(stream, listener.accept().await.unwrap(), 100, false).await;
+
+        server.sockopt.as_mut().unwrap().custom_sockopt[0].network = "udp4".into();
+        let error = registry.listen(bind(server)).await.err().unwrap();
+        assert!(error.to_string().contains("customSockopt"), "{error}");
+
+        Arc::make_mut(&mut client)
+            .sockopt
+            .as_mut()
+            .unwrap()
+            .interface = "nonexistent-device".into();
+        let error = registry.dial(dial(addr, client)).await.err().unwrap();
+        assert!(
+            error.to_string().contains("failed to bind to interface"),
+            "{error}"
+        );
+        listener.close().await;
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn mixed_alpn_selects_tcp_and_h3_selects_only_udp() {
     timeout(LIMIT, async {

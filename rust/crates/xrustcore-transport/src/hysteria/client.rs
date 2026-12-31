@@ -9,7 +9,7 @@ use super::{
     AUTH, AUTH_OK, CLOSE_ERROR, Hysteria, MAX_HEADERS, PADDING, RX, Settings, UDP,
     datagram::Sessions, padding, remote_rx, stream::Link,
 };
-use crate::{BoxStream, DialContext, StreamDialer, TransportError, quic, raw, stream::with_budget};
+use crate::{BoxStream, DialContext, StreamDialer, TransportError, quic, stream::with_budget};
 
 pub(super) struct Client {
     link: Arc<Link>,
@@ -59,7 +59,6 @@ impl StreamDialer for Hysteria {
 impl Client {
     async fn connect(ctx: &DialContext) -> Result<Self, TransportError> {
         let (settings, setup) = Settings::parse(&ctx.stream_config)?;
-        raw::socket_options(ctx.stream_config.sockopt.as_ref(), false)?;
         let quic = setup.connect(ctx).await?;
         let conn = quic.conn.clone();
         let stop = CancellationToken::new();

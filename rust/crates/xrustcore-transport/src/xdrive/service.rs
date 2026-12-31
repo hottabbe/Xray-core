@@ -246,6 +246,9 @@ pub(super) struct Client {
 #[derive(Clone, Default)]
 pub(super) struct Route {
     pub(super) front: Option<Destination>,
+    pub(super) front_prepared: bool,
+    pub(super) resolved_addr: Option<IpAddr>,
+    pub(super) tcp_candidates: Arc<[IpAddr]>,
     pub(super) tag: Option<String>,
     pub(super) dialer: Option<Arc<dyn crate::DialerProxy>>,
     pub(super) source_ip: Option<IpAddr>,
@@ -317,6 +320,9 @@ impl Client {
         let cached = pools.iter().filter_map(Weak::upgrade).find(|entry| {
             Arc::ptr_eq(&entry.identity, &shared.identity)
                 && entry.route.front == shared.route.front
+                && entry.route.front_prepared == shared.route.front_prepared
+                && entry.route.resolved_addr == shared.route.resolved_addr
+                && entry.route.tcp_candidates == shared.route.tcp_candidates
                 && entry.route.tag == shared.route.tag
                 && entry.route.source_ip == shared.route.source_ip
                 && entry.role == role
@@ -360,6 +366,11 @@ impl Shared {
             if front.port.get() != 0 {
                 ctx.destination.port = front.port;
             }
+            if self.route.front_prepared {
+                ctx.socket_endpoint = Some(crate::stream::SocketEndpoint::Original);
+            }
+            ctx.resolved_addr = self.route.resolved_addr;
+            ctx.tcp_candidates.clone_from(&self.route.tcp_candidates);
         }
     }
 

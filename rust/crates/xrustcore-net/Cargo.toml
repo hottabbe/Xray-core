@@ -14,8 +14,11 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
 xrustcore-util.workspace = true
 
-[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd"))'.dependencies]
 nix = { workspace = true, features = ["net", "uio"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+rustix = { workspace = true, features = ["net"] }
 
 [dev-dependencies]
 serde_json.workspace = true

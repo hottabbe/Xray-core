@@ -10,8 +10,6 @@ use std::{
 };
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
-#[cfg(target_os = "linux")]
-use socket2::Protocol as SockProtocol;
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 #[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd};
@@ -24,12 +22,21 @@ use xrustcore_util::PlatformEnv;
 use crate::{
     AddressAttempt, AddressAttempts, Destination, Network, SocketError, SocketOptions,
     TcpKeepAliveConfig,
-    socket::{DEFAULT_CONNECT_TIMEOUT, resolve, try_addresses},
+    socket::{DEFAULT_CONNECT_TIMEOUT, resolve, try_addresses, with_tcp_socket},
 };
 
 const FALLBACK_DELAY: Duration = Duration::from_millis(300);
 const MIN_ATTEMPT_BUDGET: Duration = Duration::from_secs(2);
 const MAX_PARALLEL_ATTEMPTS: usize = 2;
+
+/// Racing policy for a caller-provided DNS result.
+#[derive(Clone, Copy, Debug)]
+pub struct TcpRace {
+    pub prioritize_ipv6: bool,
+    pub interleave: u32,
+    pub delay: Duration,
+    pub concurrency: usize,
+}
 
 struct OutboundBinding {
     interface: Option<String>,
@@ -251,14 +258,28 @@ pub async fn dial_udp(dest: &Destination) -> Result<UdpSocket, SocketError> {
 impl DialOptions {
     /// Dials a TCP stream, returning the first successful attempt.
     pub async fn dial_tcp(&self, dest: &Destination) -> Result<TcpStream, SocketError> {
-        let keepalive =
-            self.socket
-                .dial_keepalive()
-                .map_err(|error| SocketError::InvalidOption {
-                    option: "TcpKeepAliveIdle",
-                    reason: error.to_string(),
-                })?;
-        self.dial_tcp_inner(dest, keepalive).await
+        self.dial_tcp_inner(dest, self.configured_keepalive()?, None)
+            .await
+    }
+
+    /// Race the supplied IPs without resolving the logical destination again.
+    pub async fn dial_tcp_candidates(
+        &self,
+        dest: &Destination,
+        candidates: &[IpAddr],
+        race: TcpRace,
+    ) -> Result<TcpStream, SocketError> {
+        self.dial_tcp_inner(dest, self.configured_keepalive()?, Some((candidates, race)))
+            .await
+    }
+
+    fn configured_keepalive(&self) -> Result<TcpKeepAliveConfig, SocketError> {
+        self.socket
+            .dial_keepalive()
+            .map_err(|error| SocketError::InvalidOption {
+                option: "tcpKeepAliveIdle",
+                reason: error.to_string(),
+            })
     }
 
     /// Dials a TCP stream with a caller-supplied keepalive policy.
@@ -267,32 +288,59 @@ impl DialOptions {
         dest: &Destination,
         keepalive: TcpKeepAliveConfig,
     ) -> Result<TcpStream, SocketError> {
-        self.dial_tcp_inner(dest, keepalive).await
+        self.dial_tcp_inner(dest, keepalive, None).await
     }
 
     async fn dial_tcp_inner(
         &self,
         dest: &Destination,
         keepalive: TcpKeepAliveConfig,
+        race: Option<(&[IpAddr], TcpRace)>,
     ) -> Result<TcpStream, SocketError> {
         self.with_deadline(dest, async {
             self.socket.validate(Network::Tcp, false, true)?;
             let started = Instant::now();
-            let mut addresses = self.addresses(dest, Network::Tcp).await?;
-            if self.happy_eyeballs {
-                addresses = interleave(addresses);
-            }
-            let budget = self.connect_timeout.saturating_sub(started.elapsed());
-            let concurrency = if self.happy_eyeballs {
-                MAX_PARALLEL_ATTEMPTS
+            let (addresses, concurrency, delay) = if let Some((candidates, race)) = race {
+                if dest.network != Network::Tcp || dest.port.get() == 0 {
+                    return Err(SocketError::InvalidEndpoint {
+                        destination: dest.clone(),
+                        reason: "TCP candidates require a TCP endpoint with a nonzero port",
+                    });
+                }
+                let addresses = candidates
+                    .iter()
+                    .map(|&ip| SocketAddr::new(ip.to_canonical(), dest.port.get()))
+                    .collect();
+                let addresses = self.filter_addresses(dest, Network::Tcp, addresses)?;
+                let addresses =
+                    interleave_families(addresses, race.prioritize_ipv6, race.interleave);
+                (addresses, race.concurrency.max(1), race.delay)
             } else {
-                1
+                let addresses = self.addresses(dest, Network::Tcp).await?;
+                let (addresses, concurrency) = if self.happy_eyeballs {
+                    (interleave(addresses), MAX_PARALLEL_ATTEMPTS)
+                } else {
+                    (addresses, 1)
+                };
+                (addresses, concurrency, FALLBACK_DELAY)
             };
+            let budget = self.connect_timeout.saturating_sub(started.elapsed());
             let socket_options = self.socket.clone();
             let source_ip = self.source_ip;
-            tcp_attempts(addresses, concurrency, budget, move |address| {
-                connect_with_keepalive_owned(address, keepalive, socket_options.clone(), source_ip)
-            })
+            tcp_attempts(
+                addresses,
+                concurrency,
+                race.is_none().then_some(budget),
+                delay.min(budget),
+                move |address| {
+                    connect_with_keepalive_owned(
+                        address,
+                        keepalive,
+                        socket_options.clone(),
+                        source_ip,
+                    )
+                },
+            )
             .await
             .map_err(|attempts| connect_error(dest, attempts))
         })
@@ -329,11 +377,20 @@ impl DialOptions {
         dest: &Destination,
         network: Network,
     ) -> Result<Vec<SocketAddr>, SocketError> {
-        let mut addresses = match self.domain_strategy {
+        let addresses = match self.domain_strategy {
             DomainStrategy::AsIs | DomainStrategy::IpIfNonMatch | DomainStrategy::IpOnDemand => {
                 resolve(dest, network, true).await?
             }
         };
+        self.filter_addresses(dest, network, addresses)
+    }
+
+    fn filter_addresses(
+        &self,
+        dest: &Destination,
+        network: Network,
+        mut addresses: Vec<SocketAddr>,
+    ) -> Result<Vec<SocketAddr>, SocketError> {
         match self.address_family {
             AddressFamilyPreference::System => {}
             AddressFamilyPreference::PreferIpv6 => addresses.sort_by_key(SocketAddr::is_ipv4),
@@ -341,6 +398,10 @@ impl DialOptions {
         }
         if addresses.is_empty() {
             return Err(SocketError::NoAddresses(dest.clone()));
+        }
+        if let [address] = addresses.as_slice() {
+            self.socket
+                .validate_custom_family(network, address.is_ipv6())?;
         }
         Ok(addresses)
     }
@@ -369,25 +430,28 @@ async fn connect_with_keepalive(
     socket_options: &SocketOptions,
     source_ip: Option<IpAddr>,
 ) -> io::Result<TcpStream> {
+    socket_options
+        .validate_custom_family(Network::Tcp, address.is_ipv6())
+        .map_err(io::Error::other)?;
     let local = local_addr(source_ip, address)?;
-    let protocol = tcp_protocol(socket_options.tcp_mptcp);
-    let socket = Socket::new(Domain::for_address(address), Type::STREAM, Some(protocol))?;
-    socket.set_nonblocking(true)?;
-    #[cfg(unix)]
-    crate::controller::check_dialer(socket.as_raw_fd(), Network::Tcp, address)?;
-    socket_options.apply_outbound(&SockRef::from(&socket), Network::Tcp, address.is_ipv6())?;
-    keepalive.apply(&SockRef::from(&socket))?;
-    apply_outbound_interface(&socket, address.ip())?;
-    if let Some(local) = local {
-        socket.bind(&local.into())?;
-    }
-    let std_stream: std::net::TcpStream = socket.into();
-    let socket = TcpSocket::from_std_stream(std_stream);
-    let stream = socket.connect(address).await?;
-    // Go's net package enables TCP_NODELAY on every TCP connection
-    // (net.newTCPConn); keep the same default for latency-sensitive proxies.
-    let _ = stream.set_nodelay(true);
-    Ok(stream)
+    with_tcp_socket(address, socket_options.tcp_mptcp, |socket| async move {
+        socket.set_nonblocking(true)?;
+        #[cfg(unix)]
+        crate::controller::check_dialer(socket.as_raw_fd(), Network::Tcp, address)?;
+        apply_outbound_interface(&socket, address.ip())?;
+        socket_options.apply_outbound(&SockRef::from(&socket), Network::Tcp, address.is_ipv6())?;
+        keepalive.apply(&SockRef::from(&socket))?;
+        if let Some(local) = local {
+            socket.bind(&local.into())?;
+        }
+        let std_stream: std::net::TcpStream = socket.into();
+        let socket = TcpSocket::from_std_stream(std_stream);
+        let stream = socket.connect(address).await?;
+        // Go's net package enables TCP_NODELAY on every TCP connection.
+        let _ = stream.set_nodelay(true);
+        Ok(stream)
+    })
+    .await
 }
 
 async fn connect_with_keepalive_owned(
@@ -414,6 +478,9 @@ fn bind_udp(
     socket_options: &SocketOptions,
     source_ip: Option<IpAddr>,
 ) -> io::Result<UdpSocket> {
+    socket_options
+        .validate_custom_family(Network::Udp, peer.is_ipv6())
+        .map_err(io::Error::other)?;
     let local = local_addr(source_ip, peer)?.unwrap_or_else(|| match peer {
         SocketAddr::V4(_) => SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0),
         SocketAddr::V6(_) => SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0),
@@ -450,20 +517,6 @@ fn local_addr(source: Option<IpAddr>, peer: SocketAddr) -> io::Result<Option<Soc
     Ok(None)
 }
 
-#[cfg(target_os = "linux")]
-fn tcp_protocol(mptcp: bool) -> Protocol {
-    if mptcp {
-        SockProtocol::MPTCP
-    } else {
-        Protocol::TCP
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn tcp_protocol(_mptcp: bool) -> Protocol {
-    Protocol::TCP
-}
-
 fn connect_error(dest: &Destination, attempts: AddressAttempts) -> SocketError {
     SocketError::AttemptsFailed {
         operation: "connect to",
@@ -473,26 +526,35 @@ fn connect_error(dest: &Destination, attempts: AddressAttempts) -> SocketError {
 }
 
 fn interleave(addresses: Vec<SocketAddr>) -> Vec<SocketAddr> {
-    let Some(first_is_v4) = addresses.first().map(SocketAddr::is_ipv4) else {
-        return addresses;
-    };
+    let v6_first = addresses.first().is_some_and(SocketAddr::is_ipv6);
+    interleave_families(addresses, v6_first, 1)
+}
+
+fn interleave_families(addresses: Vec<SocketAddr>, v6_first: bool, count: u32) -> Vec<SocketAddr> {
     let (primary, secondary): (Vec<_>, Vec<_>) = addresses
         .into_iter()
-        .partition(|addr| addr.is_ipv4() == first_is_v4);
+        .partition(|addr| addr.is_ipv6() == v6_first);
     let mut ordered = Vec::with_capacity(primary.len() + secondary.len());
+    // Go takes all of the preferred family first when interleave is zero.
+    let count = if count == 0 {
+        usize::MAX
+    } else {
+        count as usize
+    };
+    let mut primary = primary.into_iter();
     let mut secondary = secondary.into_iter();
-    for addr in primary {
-        ordered.push(addr);
-        ordered.extend(secondary.next());
+    while primary.len() != 0 || secondary.len() != 0 {
+        ordered.extend(primary.by_ref().take(count));
+        ordered.extend(secondary.by_ref().take(count));
     }
-    ordered.extend(secondary);
     ordered
 }
 
 async fn tcp_attempts<T>(
     addresses: Vec<SocketAddr>,
     concurrency: usize,
-    budget: Duration,
+    budget: Option<Duration>,
+    delay: Duration,
     connect: impl AsyncFn(SocketAddr) -> io::Result<T>,
 ) -> Result<T, AddressAttempts> {
     if addresses.len() == 1 && concurrency >= 1 {
@@ -519,16 +581,18 @@ async fn tcp_attempts<T>(
             }
             () = sleep_until(launch_at), if remaining.len() != 0 && active.len() < concurrency => {
                 if let Some(address) = remaining.next() {
-                    let left = budget.saturating_sub(started.elapsed());
                     // Like Go, share the remaining time among candidates, with a
-                    // floor when possible. The outer deadline still caps the dial.
-                    let share = u32::try_from(remaining.len() + 1)
-                        .ok()
-                        .and_then(|count| left.checked_div(count))
-                        .map_or(MIN_ATTEMPT_BUDGET, |share| share.max(MIN_ATTEMPT_BUDGET));
+                    // floor for the system resolver's serial fallback. In a
+                    // configured race only the outer deadline caps attempts.
+                    let share = budget.and_then(|budget| {
+                        let left = budget.saturating_sub(started.elapsed());
+                        let count = u32::try_from(remaining.len() + 1).unwrap_or(u32::MAX);
+                        let share = (left / count).max(MIN_ATTEMPT_BUDGET);
+                        (share < left).then_some(share)
+                    });
                     let connect = &connect;
                     active.push(async move {
-                        let result = if share < left {
+                        let result = if let Some(share) = share {
                             timeout(share, connect(address)).await.map_err(io::Error::from)
                                 .and_then(|result| result)
                         } else {
@@ -536,7 +600,7 @@ async fn tcp_attempts<T>(
                         };
                         result.map_err(|source| AddressAttempt { address, source })
                     });
-                    launch_at = Instant::now() + FALLBACK_DELAY;
+                    launch_at = Instant::now() + delay;
                 }
             }
         }
@@ -605,16 +669,22 @@ mod tests {
     async fn staggered_winner_drops_pending_loser() -> Result<(), AddressAttempts> {
         let start = Instant::now();
         let drops = Cell::new(0);
-        let result = tcp_attempts(vec![FIRST, FALLBACK], 2, BUDGET, async |address| {
-            if address == FIRST {
-                assert_eq!(start.elapsed(), Duration::ZERO);
-                let _guard = CountDrop(&drops);
-                pending().await
-            } else {
-                assert_eq!(start.elapsed(), FALLBACK_DELAY);
-                Ok(address)
-            }
-        })
+        let result = tcp_attempts(
+            vec![FIRST, FALLBACK],
+            2,
+            Some(BUDGET),
+            FALLBACK_DELAY,
+            async |address| {
+                if address == FIRST {
+                    assert_eq!(start.elapsed(), Duration::ZERO);
+                    let _guard = CountDrop(&drops);
+                    pending().await
+                } else {
+                    assert_eq!(start.elapsed(), FALLBACK_DELAY);
+                    Ok(address)
+                }
+            },
+        )
         .await?;
         assert_eq!(result, FALLBACK);
         assert_eq!(drops.get(), 1);
@@ -624,10 +694,16 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn immediate_failure_accelerates_and_errors_include_each_address() {
         let start = Instant::now();
-        let result = tcp_attempts(vec![FIRST, FALLBACK], 2, BUDGET, async |_| {
-            assert_eq!(start.elapsed(), Duration::ZERO);
-            Err::<(), _>(io::ErrorKind::ConnectionRefused.into())
-        })
+        let result = tcp_attempts(
+            vec![FIRST, FALLBACK],
+            2,
+            Some(BUDGET),
+            FALLBACK_DELAY,
+            async |_| {
+                assert_eq!(start.elapsed(), Duration::ZERO);
+                Err::<(), _>(io::ErrorKind::ConnectionRefused.into())
+            },
+        )
         .await;
         let errors = result.expect_err("both connections should be refused");
         assert_eq!(
@@ -645,14 +721,20 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn serial_dial_shares_timeout_with_later_addresses() -> Result<(), AddressAttempts> {
         let start = Instant::now();
-        let result = tcp_attempts(vec![FIRST, FALLBACK], 1, BUDGET, async |address| {
-            if address == FIRST {
-                pending().await
-            } else {
-                assert_eq!(start.elapsed(), BUDGET / 2);
-                Ok(address)
-            }
-        })
+        let result = tcp_attempts(
+            vec![FIRST, FALLBACK],
+            1,
+            Some(BUDGET),
+            FALLBACK_DELAY,
+            async |address| {
+                if address == FIRST {
+                    pending().await
+                } else {
+                    assert_eq!(start.elapsed(), BUDGET / 2);
+                    Ok(address)
+                }
+            },
+        )
         .await?;
         assert_eq!(result, FALLBACK);
         Ok(())
@@ -677,7 +759,8 @@ mod tests {
                 tcp_attempts(
                     vec![FIRST, FALLBACK, SocketAddr::new(FIRST.ip(), 81)],
                     MAX_PARALLEL_ATTEMPTS,
-                    deadline,
+                    Some(deadline),
+                    FALLBACK_DELAY,
                     async |_| {
                         let _guard = CountDrop(&drops);
                         pending::<io::Result<()>>().await
@@ -747,11 +830,17 @@ mod tests {
         let drops = Cell::new(0);
         let result = timeout(
             FALLBACK_DELAY / 2,
-            tcp_attempts(vec![FIRST, FALLBACK], 2, BUDGET, async |address| {
-                assert_eq!(address, FIRST);
-                let _guard = CountDrop(&drops);
-                pending::<io::Result<()>>().await
-            }),
+            tcp_attempts(
+                vec![FIRST, FALLBACK],
+                2,
+                Some(BUDGET),
+                FALLBACK_DELAY,
+                async |address| {
+                    assert_eq!(address, FIRST);
+                    let _guard = CountDrop(&drops);
+                    pending::<io::Result<()>>().await
+                },
+            ),
         )
         .await;
         assert!(result.is_err());

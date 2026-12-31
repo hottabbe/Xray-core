@@ -11,7 +11,7 @@ use xrustcore_proto::{
     xray::transport::internet::{DomainStrategy, finalmask::proxyprotocol},
 };
 
-use super::{InvalidConfig, Settings, UnsupportedSetting, Xhttp};
+use super::{InvalidConfig, Settings, Xhttp};
 use crate::{
     BoxStream, DialContext, MemoryStreamConfig, SecurityType, StreamConfig, TransportError,
     TransportRegistry, http_common::take_xff, quic, unified_protocol_name,
@@ -22,7 +22,7 @@ type Lookup = Box<
             Destination,
             DomainStrategy,
             Option<IpAddr>,
-        ) -> BoxFuture<'static, io::Result<Option<IpAddr>>>
+        ) -> BoxFuture<'static, io::Result<Vec<IpAddr>>>
         + Send
         + Sync,
 >;
@@ -61,6 +61,23 @@ impl TransportRegistry {
     where
         F: Fn(Destination, DomainStrategy, Option<IpAddr>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = io::Result<Option<IpAddr>>> + Send + 'static,
+    {
+        self.dial_with_xhttp_dns_candidates(ctx, move |d, s, source| {
+            let result = resolve(d, s, source);
+            async move { Ok(result.await?.into_iter().collect()) }
+        })
+        .await
+    }
+
+    /// Resolve all candidates for the download's own Happy Eyeballs policy.
+    pub async fn dial_with_xhttp_dns_candidates<F, Fut>(
+        &self,
+        ctx: DialContext,
+        resolve: F,
+    ) -> Result<BoxStream, TransportError>
+    where
+        F: Fn(Destination, DomainStrategy, Option<IpAddr>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = io::Result<Vec<IpAddr>>> + Send + 'static,
     {
         let lookup: Lookup = Box::new(move |d, s, source| Box::pin(resolve(d, s, source)));
         DOWNLOAD_DNS.scope(lookup, self.dial(ctx)).await
@@ -129,13 +146,6 @@ impl Download {
         }
         if !browser && let Some(opts) = &mut memory.sockopt {
             take_xff(opts);
-            if opts.happy_eyeballs.is_some_and(|h| {
-                h.try_delay_ms != 0 && h.max_concurrent_try != 0 && opts.dialer_proxy.is_empty()
-            }) || opts.address_port_strategy != 0
-                || opts.v6only
-            {
-                return Err(UnsupportedSetting("XHTTP downloadSettings sockopt"));
-            }
             DomainStrategy::try_from(opts.domain_strategy)
                 .map_err(|_| InvalidConfig("XHTTP downloadSettings domainStrategy"))?;
         }
@@ -176,17 +186,18 @@ impl Download {
         }
         ctx.proxy_source = parent.proxy_source;
         restrict_proxy_source(&mut ctx);
+        ctx.prepare_socket_endpoint().await?;
         if let Some(opts) = &self.memory.sockopt
             && opts.domain_strategy() != DomainStrategy::AsIs
             && let Ok(result) = DOWNLOAD_DNS.try_with(|lookup| {
                 lookup(
-                    self.destination.clone(),
+                    ctx.socket_endpoint().clone(),
                     opts.domain_strategy(),
                     ctx.source_ip,
                 )
             })
         {
-            ctx.resolved_addr = result.await?;
+            ctx.set_socket_ips(result.await?);
         }
         if self.settings.h3 {
             ctx.destination = quic::udp(&ctx.destination)?;

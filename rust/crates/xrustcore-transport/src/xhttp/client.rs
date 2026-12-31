@@ -299,18 +299,17 @@ impl Client {
         cfg: &Settings,
         packet: bool,
     ) -> Result<(Self, Arc<Metadata>), TransportError> {
-        let mut sockopt = ctx.stream_config.sockopt.clone();
-        if let Some(opts) = &mut sockopt {
-            take_xff(opts);
-        }
         let budget = Arc::new(Budget::new(&cfg.xmux));
         budget.take(); // first request owns the first slot
         if cfg.h3 {
-            raw::socket_options(sockopt.as_ref(), false)?;
             let link = cfg.quic(&ctx.stream_config)?.connect(ctx).await?;
             let metadata = Arc::new(Metadata::from_quic(&link));
             let sender = Sender::Shared(Multiplexed::H3(http3::Channel::open(link).await?));
             return Ok((Self { sender, budget }, metadata));
+        }
+        let mut sockopt = ctx.stream_config.sockopt.clone();
+        if let Some(opts) = &mut sockopt {
+            take_xff(opts);
         }
         let client = if let Some(settings) = &cfg.tcp_tls {
             let mut tcp = ctx.clone();

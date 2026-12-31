@@ -68,6 +68,7 @@ impl RecordType {
     pub const MX: Self = Self(15);
     pub const TXT: Self = Self(16);
     pub const AAAA: Self = Self(28);
+    pub const SRV: Self = Self(33);
     pub const OPT: Self = Self(41);
     pub const HTTPS: Self = Self(65);
 }
@@ -155,6 +156,12 @@ pub enum RecordData {
         preference: u16,
         exchange: Name,
     },
+    Srv {
+        priority: u16,
+        weight: u16,
+        port: u16,
+        target: Name,
+    },
     Soa {
         mname: Name,
         rname: Name,
@@ -185,6 +192,7 @@ impl RecordData {
             Self::Cname(_) => RecordType::CNAME,
             Self::Ptr(_) => RecordType::PTR,
             Self::Mx { .. } => RecordType::MX,
+            Self::Srv { .. } => RecordType::SRV,
             Self::Soa { .. } => RecordType::SOA,
             Self::Txt(_) => RecordType::TXT,
             Self::Https(_) => RecordType::HTTPS,
@@ -527,6 +535,12 @@ impl<'a> Reader<'a> {
                 preference: self.u16()?,
                 exchange: self.name()?,
             },
+            RecordType::SRV => RecordData::Srv {
+                priority: self.u16()?,
+                weight: self.u16()?,
+                port: self.u16()?,
+                target: self.name()?,
+            },
             RecordType::SOA => RecordData::Soa {
                 mname: self.name()?,
                 rname: self.name()?,
@@ -624,6 +638,17 @@ impl Writer {
                 self.u16(*preference)?;
                 self.name(exchange)
             }
+            RecordData::Srv {
+                priority,
+                weight,
+                port,
+                target,
+            } => {
+                self.u16(*priority)?;
+                self.u16(*weight)?;
+                self.u16(*port)?;
+                self.name(target)
+            }
             RecordData::Soa {
                 mname,
                 rname,
@@ -670,6 +695,7 @@ impl Writer {
                 | RecordType::CNAME
                 | RecordType::PTR
                 | RecordType::MX
+                | RecordType::SRV
                 | RecordType::SOA
                 | RecordType::TXT
                 | RecordType::OPT

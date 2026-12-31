@@ -12,7 +12,11 @@ use tokio::{
     net::TcpStream,
 };
 use xrustcore_core::async_trait;
-use xrustcore_net::{AddressFamilyPreference, Destination, DialOptions, DomainStrategy};
+use xrustcore_net::{
+    Address, AddressFamilyPreference, Destination, DialOptions, DomainStrategy, Network, Port,
+    TcpRace,
+};
+use xrustcore_proto::xray::transport::internet::AddressPortStrategy;
 use xrustcore_session::CancellationToken;
 
 use crate::{
@@ -141,6 +145,12 @@ pub trait DialerProxy: Send + Sync {
     }
 }
 
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) enum SocketEndpoint {
+    Original,
+    Rewritten(Destination),
+}
+
 #[derive(Clone)]
 pub struct DialContext {
     /// Logical remote endpoint, retained for consumers such as TLS name verification.
@@ -156,6 +166,10 @@ pub struct DialContext {
     pub proxy_dialer: Option<Arc<dyn DialerProxy>>,
     /// Use this IP instead of resolving a domain in the system resolver.
     pub resolved_addr: Option<IpAddr>,
+    /// Physical endpoint after SRV/TXT lookup; retain `destination` for SNI
+    /// and HTTP authority. `None` means no preflight lookup was performed.
+    pub(crate) socket_endpoint: Option<SocketEndpoint>,
+    pub(crate) tcp_candidates: Arc<[IpAddr]>,
     /// Local IP for system sockets opened by this dial.
     pub source_ip: Option<IpAddr>,
     /// Original inbound address for the PROXY protocol mask. Defaults to
@@ -178,6 +192,103 @@ impl DialContext {
             .or_else(|| self.stream_config.dialer_proxy())
     }
 
+    /// Prepare the physical endpoint before the runtime's domainStrategy DNS lookup.
+    pub async fn prepare_socket_endpoint(&mut self) -> Result<(), TransportError> {
+        if self.address_port_strategy() != AddressPortStrategy::None
+            && self.socket_endpoint.is_none()
+        {
+            self.socket_endpoint = Some(
+                self.lookup_socket_endpoint(&self.destination)
+                    .await?
+                    .map_or(SocketEndpoint::Original, SocketEndpoint::Rewritten),
+            );
+        }
+        Ok(())
+    }
+
+    fn address_port_strategy(&self) -> AddressPortStrategy {
+        self.stream_config
+            .sockopt
+            .as_ref()
+            .map_or(AddressPortStrategy::None, |opts| {
+                opts.address_port_strategy()
+            })
+    }
+
+    /// The endpoint to use for IP resolution, before any `resolved_addr` override.
+    pub fn socket_endpoint(&self) -> &Destination {
+        match &self.socket_endpoint {
+            Some(SocketEndpoint::Rewritten(endpoint)) => endpoint,
+            _ => &self.destination,
+        }
+    }
+
+    pub(crate) fn set_dial_port(&mut self, port: Port) {
+        self.destination.port = port;
+        if !crate::address_port::rewrites_port(self.address_port_strategy())
+            && let Some(SocketEndpoint::Rewritten(endpoint)) = &mut self.socket_endpoint
+        {
+            endpoint.port = port;
+        }
+    }
+
+    pub(crate) async fn socket_target(
+        &self,
+        destination: &Destination,
+    ) -> Result<Destination, TransportError> {
+        if destination.address == self.destination.address
+            && destination.port == self.destination.port
+            && self.socket_endpoint.is_some()
+        {
+            let mut endpoint = self.socket_endpoint().clone();
+            endpoint.network = destination.network;
+            return Ok(endpoint);
+        }
+        Ok(self
+            .lookup_socket_endpoint(destination)
+            .await?
+            .unwrap_or_else(|| destination.clone()))
+    }
+
+    async fn lookup_socket_endpoint(
+        &self,
+        destination: &Destination,
+    ) -> Result<Option<Destination>, TransportError> {
+        let strategy = self.address_port_strategy();
+        if strategy == AddressPortStrategy::None
+            || self.resolved_addr.is_some()
+            || !matches!(destination.address, Address::Domain(_))
+        {
+            return Ok(None);
+        }
+        with_budget(&self.cancel, self.timeout, async {
+            Ok(crate::address_port::lookup(destination, strategy).await)
+        })
+        .await
+    }
+
+    /// Use the runtime DNS result. Only a physical TCP dial may race the
+    /// candidates; UDP and dialerProxy continue to use a single address.
+    pub fn set_socket_ips(&mut self, ips: Vec<IpAddr>) {
+        self.resolved_addr = (!ips.is_empty()).then(|| ips[fastrand::usize(..ips.len())]);
+        if ips.len() > 1 && self.destination.network == Network::Tcp && self.tcp_race().is_some() {
+            self.tcp_candidates = ips.into();
+        } else {
+            self.tcp_candidates = Arc::default();
+        }
+    }
+
+    pub(crate) fn tcp_race(&self) -> Option<TcpRace> {
+        let happy = self.stream_config.sockopt.as_ref()?.happy_eyeballs?;
+        (self.proxy_tag().is_none() && happy.try_delay_ms != 0 && happy.max_concurrent_try != 0)
+            .then(|| TcpRace {
+                prioritize_ipv6: happy.prioritize_ipv6,
+                interleave: happy.interleave,
+                delay: Duration::from_millis(happy.try_delay_ms),
+                concurrency: happy.max_concurrent_try as usize,
+            })
+    }
+
     pub fn new(
         destination: Destination,
         stream_config: Arc<MemoryStreamConfig>,
@@ -191,6 +302,8 @@ impl DialContext {
             dialer_proxy: None,
             proxy_dialer: None,
             resolved_addr: None,
+            socket_endpoint: None,
+            tcp_candidates: Arc::default(),
             source_ip: None,
             proxy_source: None,
             mitm: Default::default(),

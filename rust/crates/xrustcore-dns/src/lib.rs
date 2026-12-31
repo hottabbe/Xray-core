@@ -17,7 +17,7 @@ use xrustcore_net::SocketError;
 
 pub use client::{
     DnsClient, DnsClientConfig, DnsCore, DnsScript, DomainStrategy, HostMapping, HostValue,
-    NameServer,
+    NameServer, lookup_system_records,
 };
 pub use fakedns::{FakeDnsEngine, FakeDnsError, FakeDnsHolder, FakeDnsPool, FakeDnsPoolConfig};
 pub use routes::check_routes;

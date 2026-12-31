@@ -1,5 +1,7 @@
 use std::{collections::HashSet, fmt, future::Future, io, net::SocketAddr, time::Duration};
 
+use socket2::{Domain, Protocol, Socket, Type};
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::{ffi::OsString, os::unix::ffi::OsStringExt};
 #[cfg(unix)]
@@ -11,6 +13,29 @@ use {
 use crate::{Address, Destination, Network, valid_domain};
 
 pub(super) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(16);
+
+pub(super) async fn with_tcp_socket<T, F: Future<Output = io::Result<T>>>(
+    address: SocketAddr,
+    mptcp: bool,
+    use_socket: impl Fn(Socket) -> F,
+) -> io::Result<T> {
+    let domain = Domain::for_address(address);
+    // Like net.Dialer/ListenConfig, fall back on any MPTCP error. Even when
+    // the kernel supports the protocol, a policy can prohibit its use.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if mptcp
+        && let Ok(socket) = Socket::new(
+            domain,
+            Type::STREAM,
+            Some(Protocol::from(nix::libc::IPPROTO_MPTCP)),
+        )
+        && let Ok(result) = use_socket(socket).await
+    {
+        return Ok(result);
+    }
+    let _ = mptcp;
+    use_socket(Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?).await
+}
 
 /// One unsuccessful attempt to connect or bind to a resolved address.
 #[derive(Debug, thiserror::Error)]

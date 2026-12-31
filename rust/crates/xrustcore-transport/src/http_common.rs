@@ -111,7 +111,9 @@ impl Metadata {
 struct Entry<T> {
     config: Weak<MemoryStreamConfig>,
     destination: Destination,
+    socket_endpoint: Option<crate::stream::SocketEndpoint>,
     resolved: Option<IpAddr>,
+    tcp_candidates: Arc<[IpAddr]>,
     source_ip: Option<IpAddr>,
     proxy_source: Option<SocketAddr>,
     proxy_tag: Option<String>,
@@ -140,7 +142,9 @@ impl<T: Default> Endpoints<T> {
             .position(|entry| {
                 entry.config.ptr_eq(&config)
                     && entry.destination == ctx.destination
+                    && entry.socket_endpoint == ctx.socket_endpoint
                     && entry.resolved == ctx.resolved_addr
+                    && entry.tcp_candidates == ctx.tcp_candidates
                     && entry.source_ip == ctx.source_ip
                     && entry.proxy_source == ctx.proxy_source
                     && entry.proxy_tag.as_deref() == ctx.proxy_tag()
@@ -154,7 +158,9 @@ impl<T: Default> Endpoints<T> {
         let entry = existing.unwrap_or_else(|| Entry {
             config,
             destination: ctx.destination.clone(),
+            socket_endpoint: ctx.socket_endpoint.clone(),
             resolved: ctx.resolved_addr,
+            tcp_candidates: ctx.tcp_candidates.clone(),
             source_ip: ctx.source_ip,
             proxy_source: ctx.proxy_source,
             proxy_tag: ctx.proxy_tag().map(str::to_owned),

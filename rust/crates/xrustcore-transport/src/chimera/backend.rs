@@ -158,7 +158,7 @@ impl TlsDial {
     ) -> io::Result<BoxStream> {
         let mut ctx = self.raw.clone();
         if let Some(port) = bootstrap {
-            ctx.destination.port = Port::new(port);
+            ctx.set_dial_port(Port::new(port));
         }
         raw::dial_tuned(&ctx, ctx.stream_config.sockopt.as_ref(), |tcp| {
             if purpose == Purpose::Data && bootstrap.is_none() {

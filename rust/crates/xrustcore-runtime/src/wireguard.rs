@@ -376,9 +376,9 @@ impl Client {
         ctx.source_ip = source_ip;
         ctx.timeout = self.handshake;
         connector.attach_proxy(&mut ctx);
-        ctx.resolved_addr = connector
+        connector
             .dispatcher
-            .resolve_endpoint(&ctx.destination, strategy, source_ip)
+            .resolve_socket_endpoint(&mut ctx, strategy)
             .await?;
         Ok(self
             .stream

@@ -207,6 +207,7 @@ async fn runtime_applies_inbound_and_outbound_sockopt() {
         let echo_addr = echo.local_addr().unwrap();
         let mut outbound_sockopt = json!({
             "tcpFastOpen": true,
+            "v6only": true,
             "tcpKeepAliveIdle": 20,
             "tcpKeepAliveInterval": 5,
             "tcpCongestion": "cubic",
@@ -226,6 +227,8 @@ async fn runtime_applies_inbound_and_outbound_sockopt() {
                 "streamSettings": {
                     "sockopt": {
                         "tcpFastOpen": false,
+                        "dialerProxy": "not-an-outbound",
+                        "trustedXForwardedFor": ["X-Real-IP"],
                         "tcpKeepAliveIdle": 30,
                         "tcpKeepAliveInterval": 7,
                         "tcpCongestion": "cubic",
@@ -273,7 +276,7 @@ async fn runtime_accept_proxy_protocol_reads_header_before_dokodemo() {
                 "protocol": "dokodemo-door",
                 "streamSettings": {
                     "network": "raw",
-                    "rawSettings": {"acceptProxyProtocol": true}
+                    "sockopt": {"acceptProxyProtocol": true}
                 },
                 "settings": {
                     "network": "tcp",
@@ -307,6 +310,41 @@ async fn runtime_accept_proxy_protocol_reads_header_before_dokodemo() {
     })
     .await
     .unwrap();
+}
+
+#[test]
+fn runtime_build_defers_socket_validation_and_ignores_dial_only_fields_on_listeners() {
+    let options = json!({
+        "mark": 7,
+        "interface": "nonexistent-device",
+        "tproxy": "redirect",
+        "acceptProxyProtocol": true,
+        "tcpFastOpen": true,
+        "tcpKeepAliveIdle": -1,
+        "tcpKeepAliveInterval": 7,
+        "tcpCongestion": "unknown-algorithm",
+        "tcpWindowClamp": 65535,
+        "tcpUserTimeout": 5000,
+        "tcpMaxSeg": 1200,
+        "tcpMptcp": true,
+        "customSockopt": [{"system": "linux", "network": "tcp4", "opt": "1", "type": "int"}],
+        "v6only": true,
+        "domainStrategy": "UseIPv4",
+        "dialerProxy": "unused-on-listener",
+        "addressPortStrategy": "SrvPortAndAddress",
+        "happyEyeballs": {"tryDelayMs": 11},
+        "penetrate": true,
+        "trustedXForwardedFor": ["X-Real-IP"]
+    });
+    runtime(json!({
+        "log": {"loglevel": "none"},
+        "inbounds": [{
+            "listen": "127.0.0.1", "port": 0, "protocol": "dokodemo-door",
+            "settings": {"network": "tcp,udp", "followRedirect": true},
+            "streamSettings": {"sockopt": options}
+        }],
+        "outbounds": [{"protocol": "freedom"}]
+    }));
 }
 
 struct IptablesRule {

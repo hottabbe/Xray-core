@@ -24,6 +24,47 @@ use xrustcore_transport::{
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[tokio::test]
+async fn happy_eyeballs_dials_pre_resolved_candidates_instead_of_resolving_again() {
+    use xrustcore_proto::xray::transport::internet::HappyEyeballsConfig;
+
+    timeout(TEST_TIMEOUT, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut ctx = DialContext::new(
+            format!("does-not-resolve.test:{}", addr.port())
+                .parse()
+                .unwrap(),
+            Arc::new(MemoryStreamConfig {
+                sockopt: Some(SocketConfig {
+                    happy_eyeballs: Some(HappyEyeballsConfig {
+                        prioritize_ipv6: true,
+                        interleave: 1,
+                        try_delay_ms: 10,
+                        max_concurrent_try: 2,
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            CancellationToken::new(),
+        );
+        ctx.set_socket_ips(vec![Ipv6Addr::LOCALHOST.into(), addr.ip()]);
+        // A single resolved address would fail; both addresses must reach
+        // the physical dialer with the same socket options.
+        ctx.resolved_addr = Some(Ipv6Addr::LOCALHOST.into());
+        let registry = TransportRegistry::new();
+        let (client, accepted) = tokio::join!(registry.dial(ctx), listener.accept());
+        assert!(matches!(
+            client.unwrap().peer_addr().unwrap(),
+            Some(StreamAddr::Ip(peer)) if peer == addr
+        ));
+        assert!(accepted.is_ok());
+    })
+    .await
+    .unwrap();
+}
+
 struct PendingProxy;
 
 #[xrustcore_core::async_trait]
@@ -526,16 +567,22 @@ async fn raw_rejects_proxy_and_invalid_endpoints() {
     ));
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn raw_listener_captures_original_destination_in_tproxy_and_redirect_modes() {
     use xrustcore_proto::xray::transport::internet::socket_config::TProxyMode as ProtoTproxy;
 
     timeout(TEST_TIMEOUT, async {
         let registry = TransportRegistry::new();
-        for (mode, expected) in [(ProtoTproxy::TProxy, true), (ProtoTproxy::Redirect, false)] {
+        for (mode, receive_original_dest_address, expected) in [
+            (ProtoTproxy::TProxy, true, true),
+            (ProtoTproxy::Redirect, true, false),
+            (ProtoTproxy::TProxy, false, false),
+        ] {
             let config = Arc::new(MemoryStreamConfig {
                 sockopt: Some(SocketConfig {
                     tproxy: mode.into(),
+                    receive_original_dest_address,
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -569,7 +616,7 @@ async fn raw_listener_captures_original_destination_in_tproxy_and_redirect_modes
                     })
                 );
             } else {
-                assert!(original.is_none(), "normal connection is not redirected");
+                assert!(original.is_none());
             }
             echo_test(client, server).await;
         }

@@ -219,8 +219,8 @@ impl HysteriaOutbound {
     ) -> Result<BoxStream, ProxyError> {
         let dispatcher = &connector.dispatcher;
         let mut ctx = connector.dial_context(self.server.clone(), self.stream.clone())?;
-        ctx.resolved_addr = dispatcher
-            .resolve_transport_endpoint(&ctx, self.strategy)
+        dispatcher
+            .resolve_transport_endpoint(&mut ctx, self.strategy)
             .await?;
         ctx.hysteria_datagram = datagram;
         connector.dial_transport(ctx).await
@@ -457,30 +457,25 @@ impl MasqueOutbound {
             if self.cancel.is_cancelled() || connector.cancel.is_cancelled() {
                 return Err(masque_cancelled());
             }
-            let resolved = match connector
-                .dispatcher
-                .resolve_endpoint(&self.server, self.strategy, source_ip)
-                .await
-            {
-                Ok(resolved) => resolved,
-                Err(error) => {
-                    last_error = Some(error.into());
-                    let delay: Duration =
-                        Duration::from_millis(u64::from(attempt) * MASQUE_ESTABLISH_DELAY_MS);
-                    if !self.sleep_cancel(connector, delay).await {
-                        return Err(masque_cancelled());
-                    }
-                    continue;
-                }
-            };
             let mut ctx = DialContext::new(
                 self.server.clone(),
                 self.stream.clone(),
                 self.cancel.clone(),
             );
-            ctx.resolved_addr = resolved;
             ctx.source_ip = source_ip;
             ctx.timeout = self.establish_timeout;
+            if let Err(error) = connector
+                .dispatcher
+                .resolve_socket_endpoint(&mut ctx, self.strategy)
+                .await
+            {
+                last_error = Some(error.into());
+                let delay = Duration::from_millis(u64::from(attempt) * MASQUE_ESTABLISH_DELAY_MS);
+                if !self.sleep_cancel(connector, delay).await {
+                    return Err(masque_cancelled());
+                }
+                continue;
+            }
             connector.attach_proxy(&mut ctx);
             let connect = MasqueClientTunnel::connect_with_reject(
                 &ctx,
@@ -1018,8 +1013,8 @@ impl VlessOutbound {
                     let gateway = via.gateway(&Inbound::default())?;
                     ctx.source_ip = source_ip(gateway.as_ref())?;
                 }
-                ctx.resolved_addr = dispatcher
-                    .resolve_transport_endpoint(&ctx, strategy)
+                dispatcher
+                    .resolve_transport_endpoint(&mut ctx, strategy)
                     .await?;
                 let cancel = ctx.cancel.clone().drop_guard();
                 let stream = dispatcher.open_transport(ctx, &logger, None).await?;
@@ -1588,28 +1583,28 @@ impl Dispatcher {
         Some(outbound.clone())
     }
 
-    pub(crate) async fn resolve_endpoint(
+    async fn lookup_endpoint_ips(
         &self,
         target: &Destination,
         strategy: DomainStrategy,
         source_ip: Option<IpAddr>,
-    ) -> io::Result<Option<IpAddr>> {
+    ) -> io::Result<Vec<IpAddr>> {
         if is_upstream_query() {
             // Dial the domain via the system resolver, even for ForceIP
             // strategies. Re-entering the DNS application would deadlock.
-            return Ok(None);
+            return Ok(Vec::new());
         }
         if strategy == DomainStrategy::AsIs {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         if let Address::Domain(name) = &target.address {
             match self.lookup_for_ip(name, strategy, source_ip).await {
-                Ok(ips) => return pick_ip(&ips).map(Some),
+                Ok(ips) => return Ok(ips),
                 Err(error) if force_ip(strategy) => return Err(error),
                 Err(_) => {} // UseIP strategies fall back to the system dialer.
             }
         }
-        Ok(None)
+        Ok(Vec::new())
     }
 
     /// Xray LookupForIP: query the preferred family, then the fallback only
@@ -1692,21 +1687,35 @@ impl Dispatcher {
 
     async fn resolve_transport_endpoint(
         &self,
-        ctx: &DialContext,
+        ctx: &mut DialContext,
         strategy: DomainStrategy,
-    ) -> io::Result<Option<IpAddr>> {
+    ) -> io::Result<()> {
         if self
             .transports
             .browser_dialer_applies(&ctx.stream_config)
             .await
         {
-            return Ok(None);
+            return Ok(());
         }
+        self.resolve_socket_endpoint(ctx, strategy).await
+    }
+
+    pub(crate) async fn resolve_socket_endpoint(
+        &self,
+        ctx: &mut DialContext,
+        strategy: DomainStrategy,
+    ) -> io::Result<()> {
+        ctx.prepare_socket_endpoint()
+            .await
+            .map_err(io::Error::other)?;
         let source = ctx
             .source_ip
             .filter(|_| ctx.stream_config.dialer_proxy().is_none());
-        self.resolve_endpoint(&ctx.destination, strategy, source)
-            .await
+        let ips = self
+            .lookup_endpoint_ips(ctx.socket_endpoint(), strategy, source)
+            .await?;
+        ctx.set_socket_ips(ips);
+        Ok(())
     }
 
     fn attach_proxy(
@@ -1745,11 +1754,11 @@ impl Dispatcher {
             let dispatcher = self.clone();
             return self
                 .transports
-                .dial_with_xhttp_dns_bound(ctx, move |dest, strategy, source_ip| {
+                .dial_with_xhttp_dns_candidates(ctx, move |dest, strategy, source_ip| {
                     let dispatcher = dispatcher.clone();
                     async move {
                         dispatcher
-                            .resolve_endpoint(&dest, strategy, source_ip)
+                            .lookup_endpoint_ips(&dest, strategy, source_ip)
                             .await
                     }
                 })
@@ -1963,9 +1972,8 @@ impl RoutedConnector {
         {
             ctx.source_ip = source_ip(self.outbound.gateway.as_ref())?;
         }
-        ctx.resolved_addr = self
-            .dispatcher
-            .resolve_transport_endpoint(&ctx, strategy)
+        self.dispatcher
+            .resolve_transport_endpoint(&mut ctx, strategy)
             .await?;
         // XHTTP can have a PROXY mask only on its nested download endpoint.
         // The transport removes the source from unmasked pool keys.
@@ -2006,11 +2014,10 @@ impl RoutedConnector {
         strategy: DomainStrategy,
     ) -> Result<PacketIo, ProxyError> {
         let mut ctx = self.dial_context(target, stream.clone())?;
-        ctx.resolved_addr = self
-            .dispatcher
-            .resolve_endpoint(&ctx.destination, strategy, ctx.source_ip)
-            .await?;
         ctx.timeout = self.dispatcher.dial_timeout;
+        self.dispatcher
+            .resolve_socket_endpoint(&mut ctx, strategy)
+            .await?;
         self.attach_proxy(&mut ctx);
         Ok(stream
             .finalmask

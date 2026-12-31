@@ -202,13 +202,11 @@ impl Backend {
         // for cloud services. Host, signing authority and TLS name stay put.
         let route = ctx
             .map(|ctx| service::Route {
-                front: matches!(backend, Self::S3(_) | Self::Drive(_)).then(|| {
-                    let mut front = ctx.destination.clone();
-                    if let Some(ip) = ctx.resolved_addr {
-                        front.address = ip.into();
-                    }
-                    front
-                }),
+                front: matches!(backend, Self::S3(_) | Self::Drive(_))
+                    .then(|| ctx.socket_endpoint().clone()),
+                front_prepared: ctx.socket_endpoint.is_some(),
+                resolved_addr: ctx.resolved_addr,
+                tcp_candidates: ctx.tcp_candidates.clone(),
                 tag: ctx.proxy_tag().map(str::to_owned),
                 dialer: ctx.proxy_dialer.clone(),
                 source_ip: ctx.source_ip.filter(|_| ctx.proxy_tag().is_none()),

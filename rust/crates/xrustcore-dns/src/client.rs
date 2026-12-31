@@ -857,6 +857,54 @@ struct ServerRuntime {
     doq: Option<Arc<QuicClient>>,
 }
 
+/// Query a system-configured recursive server for a DNS record type the IP
+/// resolver cannot return. Uses the system `resolv.conf` and rejects malformed
+/// replies using the same exchange path as ordinary DNS.
+pub async fn lookup_system_records(name: &str, qtype: RecordType) -> Result<Message, DnsError> {
+    let name = Name::new(name)?;
+    let config = tokio::task::spawn_blocking(|| std::fs::read_to_string("/etc/resolv.conf"))
+        .await
+        .map_err(io::Error::other)??;
+    let runtime = ServerRuntime {
+        upstream: Upstream::default(),
+        pool: TcpPool::new(TcpPoolConfig::default()),
+        dot: None,
+        doh: None,
+        doq: None,
+    };
+    let mut last_error = DnsError::NoNameServers;
+    let servers = config.lines().filter_map(|line| {
+        let mut words = line.split_whitespace();
+        if words.next()? != "nameserver" {
+            return None;
+        }
+        words.next()?.parse::<IpAddr>().ok()
+    });
+    for ip in servers.take(3) {
+        let mut server = NameServer::new(Destination {
+            network: Network::Udp,
+            address: ip.into(),
+            port: Port::new(53),
+        });
+        server.timeout = Duration::from_secs(2);
+        match time::timeout(
+            server.timeout,
+            server.exchange(name.clone(), qtype, &runtime),
+        )
+        .await
+        {
+            Ok(Ok(response)) if response.rcode() == RCode::NO_ERROR => return Ok(response),
+            Ok(Ok(response)) if response.rcode() == RCode::NX_DOMAIN => {
+                return Err(DnsError::ResponseCode(RCode::NX_DOMAIN));
+            }
+            Ok(Ok(response)) => last_error = DnsError::ResponseCode(response.rcode()),
+            Ok(Err(error)) => last_error = error,
+            Err(_) => last_error = DnsError::Timeout,
+        }
+    }
+    Err(last_error)
+}
+
 impl fmt::Debug for ServerRuntime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServerRuntime")

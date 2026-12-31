@@ -394,12 +394,13 @@ impl UdpChain {
     pub async fn dial(
         mut self,
         ctx: &DialContext,
-        mut dest: Destination,
+        dest: Destination,
     ) -> Result<PacketIo, TransportError> {
         if dest.network != Network::Udp {
             return Err(TransportError::UnsupportedNetwork(dest.network));
         }
         let options = BaseDialer::new(ctx)?;
+        let mut dest = ctx.socket_target(&dest).await?;
         if let Some(ip) = ctx.resolved_addr {
             if !matches!(dest.address, Address::Domain(_)) {
                 return Err(TransportError::InvalidConfig(

@@ -11,7 +11,7 @@ use tokio::{
 use xrustcore_core::async_trait;
 use xrustcore_net::{
     Address, CustomSockopt, Destination, DialOptions, ListenOptions, Network, SocketOptions,
-    TproxyMode, tcp_original_destination,
+    TcpKeepAliveConfig, TproxyMode, tcp_original_destination,
 };
 use xrustcore_proto::{
     Name,
@@ -165,9 +165,9 @@ pub(crate) async fn dial_tuned(
     {
         return Err(TransportError::UnsupportedDialerProxy(tag.clone()));
     }
-    let dest = &ctx.destination;
     let dial_socket = dial_socket_options(sockopt)?;
     let masks = ctx.stream_config.finalmask.tcp_chain()?;
+    let dest = ctx.socket_target(&ctx.destination).await?;
 
     let resolved;
     let dest = match ctx.resolved_addr {
@@ -185,7 +185,7 @@ pub(crate) async fn dial_tuned(
                 "resolved_addr requires a TCP domain destination",
             ));
         }
-        None => dest,
+        None => &dest,
     };
 
     let stream: BoxStream = match dest.network {
@@ -208,7 +208,15 @@ pub(crate) async fn dial_tuned(
                     socket: dial_socket,
                     ..DialOptions::default()
                 };
-                let tcp = options.dial_tcp(dest).await?;
+                let tcp = if let Some(race) = ctx.tcp_race()
+                    && !ctx.tcp_candidates.is_empty()
+                {
+                    options
+                        .dial_tcp_candidates(dest, &ctx.tcp_candidates, race)
+                        .await?
+                } else {
+                    options.dial_tcp(dest).await?
+                };
                 tune(&tcp);
                 Box::new(tcp)
             }
@@ -285,13 +293,18 @@ pub(crate) async fn listen(
     };
     let accept_proxy_protocol =
         options.accept_proxy_protocol || raw_accepts_proxy_protocol(&ctx.stream_config);
+    let original_destination = if options.socket.receive_original_destination {
+        options.socket.tproxy
+    } else {
+        TproxyMode::Off
+    };
     Ok(Box::new(RawListener::new(
         socket,
         masks,
         server,
         upgrade,
         ctx,
-        options.socket.tproxy,
+        original_destination,
         accept_proxy_protocol,
     )?))
 }
@@ -309,7 +322,17 @@ async fn bind_raw(ctx: &ListenContext) -> Result<(BoundSocket, ListenOptions), T
         ctx.bind.network == Network::Tcp,
     )?;
     let socket = match ctx.bind.network {
-        Network::Tcp => BoundSocket::Tcp(options.listen_tcp(&ctx.bind).await?),
+        Network::Tcp => {
+            let socket = &options.socket;
+            let listener = if socket.tcp_keepalive_idle == 0 && socket.tcp_keepalive_interval == 0 {
+                options
+                    .listen_tcp_with_keepalive(&ctx.bind, TcpKeepAliveConfig::Disabled)
+                    .await?
+            } else {
+                options.listen_tcp(&ctx.bind).await?
+            };
+            BoundSocket::Tcp(listener)
+        }
         #[cfg(unix)]
         Network::Unix => BoundSocket::Unix(xrustcore_net::listen_unix(unix_path(&ctx.bind)?)?),
         other => return Err(TransportError::UnsupportedNetwork(other)),

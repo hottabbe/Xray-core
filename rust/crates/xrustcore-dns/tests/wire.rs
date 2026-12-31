@@ -110,6 +110,20 @@ fn compressed_names_inside_and_outside_rdata() {
 }
 
 #[test]
+fn srv_priority_weight_port_and_target_roundtrip() {
+    let mut response = Message::query("_proxy._tcp.example.com", RecordType::SRV).unwrap();
+    response.header.flags |= Header::RESPONSE;
+    response.answers.push(record(RecordData::Srv {
+        priority: 10,
+        weight: 5,
+        port: 4321,
+        target: Name::new("backend.example.com").unwrap(),
+    }));
+    let bytes = response.to_bytes().unwrap();
+    assert_eq!(Message::parse(&bytes).unwrap(), response);
+}
+
+#[test]
 fn all_sections_and_unknown_codes_roundtrip() {
     let mut message = full_message();
     message.questions[0].qtype = RecordType(65123);

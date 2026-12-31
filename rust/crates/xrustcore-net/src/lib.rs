@@ -25,7 +25,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 pub use codec::AddressCodec;
 pub use controller::{SocketController, set_dialer_controller, set_listener_controller};
 pub use dial::{
-    AddressFamilyPreference, DialOptions, DomainStrategy, OutboundInterfaceGuard,
+    AddressFamilyPreference, DialOptions, DomainStrategy, OutboundInterfaceGuard, TcpRace,
     default_dial_timeout, default_dial_timeout_with_env, dial_tcp, dial_udp, hray_fast_dial,
     install_outbound_interface, outbound_interface,
 };
@@ -141,11 +141,17 @@ impl FromStr for Network {
 
 impl fmt::Display for Network {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Network {
+    const fn as_str(self) -> &'static str {
+        match self {
             Self::Tcp => "tcp",
             Self::Udp => "udp",
             Self::Unix => "unix",
-        })
+        }
     }
 }
 

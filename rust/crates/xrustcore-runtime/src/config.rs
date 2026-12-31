@@ -30,8 +30,8 @@ use xrustcore_proto::{
             shadowsocks, shadowsocks_2022, socks, trojan, vless, vmess,
         },
         transport::internet::{
-            DomainStrategy, HappyEyeballsConfig, SocketConfig, StreamConfig,
-            headers::noop::ConnectionConfig, hysteria, masque as masque_transport, tls, xdrive,
+            DomainStrategy, StreamConfig, headers::noop::ConnectionConfig, hysteria,
+            masque as masque_transport, tls, xdrive,
         },
     },
 };
@@ -1848,42 +1848,15 @@ fn parse_stream(
         }
         header.unpack::<ConnectionConfig>()?;
     }
-    if let Some(socket) = &mut stream.sockopt {
-        // Build emits this default whenever a text config has sockopt.
-        if (!inbound && !socket.dialer_proxy.is_empty())
-            || socket.happy_eyeballs
-                == Some(HappyEyeballsConfig {
-                    interleave: 1,
-                    max_concurrent_try: 4,
-                    ..HappyEyeballsConfig::default()
-                })
-        {
-            socket.happy_eyeballs = None;
-        }
-        let mut unsupported = SocketConfig {
-            // Outbound dialerProxy is implemented by the runtime proxy hook.
-            // An inbound listener has no physical outbound dial to redirect.
-            dialer_proxy: if inbound {
-                socket.dialer_proxy.clone()
-            } else {
-                String::new()
-            },
-            address_port_strategy: socket.address_port_strategy,
-            happy_eyeballs: socket.happy_eyeballs,
-            ..SocketConfig::default()
-        };
-        if !inbound {
-            unsupported.v6only = socket.v6only;
-        }
-        if !matches!(
-            stream.protocol_name.as_str(),
-            "websocket" | "httpupgrade" | "grpc" | "xhttp" | "chimera"
-        ) {
-            unsupported.trusted_x_forwarded_for = socket.trusted_x_forwarded_for.clone();
-        }
-        if unsupported != SocketConfig::default() {
-            return Err("unsupported stream sockopt".into());
-        }
+    // Listener-only fields and dial-only fields may coexist. Validate kernel
+    // options at the actual bind/dial, with its network and role.
+    if let Some(socket) = &mut stream.sockopt
+        && (socket
+            .happy_eyeballs
+            .is_some_and(|happy| happy.try_delay_ms == 0 || happy.max_concurrent_try == 0)
+            || !socket.dialer_proxy.is_empty())
+    {
+        socket.happy_eyeballs = None;
     }
     if stream.protocol_name == "xdrive" {
         stream.validate_xdrive_settings()?;

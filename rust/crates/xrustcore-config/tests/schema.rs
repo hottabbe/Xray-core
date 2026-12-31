@@ -1131,6 +1131,12 @@ fn sockopt_and_dokodemo_redirect_fields_survive_build() {
                     "v6only": true,
                     "interface": "lo",
                     "tcpMptcp": true,
+                    "domainStrategy": "ForceIPv6",
+                    "dialerProxy": "carrier",
+                    "addressPortStrategy": "SrvPortOnly",
+                    "happyEyeballs": {"prioritizeIPv6": true, "tryDelayMs": 20},
+                    "penetrate": true,
+                    "trustedXForwardedFor": ["X-Real-IP"],
                     "customSockopt": [{
                         "system": "linux", "network": "tcp", "level": "6",
                         "opt": "1", "value": "2", "type": "int"
@@ -1167,6 +1173,19 @@ fn sockopt_and_dokodemo_redirect_fields_survive_build() {
     assert!(socket.v6only);
     assert_eq!(socket.interface, "lo");
     assert!(socket.tcp_mptcp);
+    assert_eq!(socket.domain_strategy().as_str_name(), "FORCE_IP6");
+    assert_eq!(socket.dialer_proxy, "carrier");
+    assert_eq!(socket.address_port_strategy().as_str_name(), "SrvPortOnly");
+    let happy = socket.happy_eyeballs.unwrap();
+    assert!(happy.prioritize_ipv6);
+    assert_eq!(happy.try_delay_ms, 20);
+    assert_eq!(happy.interleave, 1);
+    assert_eq!(happy.max_concurrent_try, 4);
+    assert!(socket.penetrate);
+    assert_eq!(socket.trusted_x_forwarded_for, ["X-Real-IP"]);
+    // Go sets the protobuf original-destination flag when installing a
+    // followRedirect receiver, not when building the JSON socket settings.
+    assert!(!socket.receive_original_dest_address);
     assert_eq!(socket.custom_sockopt.len(), 1);
     assert_eq!(socket.custom_sockopt[0].value, "2");
     let dokodemo: xrustcore_proto::xray::proxy::dokodemo::Config = unpack(&inbound.proxy_settings);
