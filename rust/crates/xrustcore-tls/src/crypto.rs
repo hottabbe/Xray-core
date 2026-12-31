@@ -119,6 +119,20 @@ pub(crate) struct Handshake {
 }
 
 impl Handshake {
+    fn ech_confirmation(
+        suite: CipherSuite,
+        random: &[u8],
+        label: &[u8],
+        transcript_hash: &[u8],
+        out: &mut [u8; 8],
+    ) -> Result<()> {
+        Secret {
+            suite,
+            prk: hkdf::Salt::new(suite.kdf(), &[]).extract(random),
+        }
+        .expand(label, transcript_hash, out)
+    }
+
     /// RFC 9849 §7.2: hash the reconstructed ClientHelloInner and
     /// ServerHello with the last eight bytes of server_random zeroed.
     pub(crate) fn confirm_ech(
@@ -126,19 +140,55 @@ impl Handshake {
         hello: &xrustcore_utls::ClientHello<'_>,
         sh: &mut [u8],
     ) -> Result<()> {
+        Self::confirm_ech_with_prefix(suite, &[], hello, sh)
+    }
+
+    pub(crate) fn confirm_ech_with_prefix(
+        suite: CipherSuite,
+        prefix: &[u8],
+        hello: &xrustcore_utls::ClientHello<'_>,
+        sh: &mut [u8],
+    ) -> Result<()> {
         sh.get_mut(30..38).ok_or(CRYPTO)?.fill(0);
         let mut transcript = digest::Context::new(suite.hash());
+        transcript.update(prefix);
         transcript.update(hello.raw);
         transcript.update(sh);
-        Secret {
+        let mut confirmation = [0; 8];
+        Self::ech_confirmation(
             suite,
-            prk: hkdf::Salt::new(suite.kdf(), &[]).extract(hello.random),
-        }
-        .expand(
+            hello.random,
             b"ech accept confirmation",
             transcript.finish().as_ref(),
-            &mut sh[30..38],
-        )
+            &mut confirmation,
+        )?;
+        sh[30..38].copy_from_slice(&confirmation);
+        Ok(())
+    }
+
+    /// RFC 9849 §7.2.1: hash message_hash(ClientHelloInner1) and the
+    /// HelloRetryRequest with its encrypted_client_hello extension zeroed.
+    pub(crate) fn confirm_ech_hrr(
+        suite: CipherSuite,
+        hello: &xrustcore_utls::ClientHello<'_>,
+        hrr: &mut [u8],
+    ) -> Result<()> {
+        let start = hrr.len().checked_sub(8).ok_or(CRYPTO)?;
+        hrr[start..].fill(0);
+        let first_hash = digest::digest(suite.hash(), hello.raw);
+        let mut transcript = digest::Context::new(suite.hash());
+        transcript.update(&crate::messages::message(254, first_hash.as_ref())?);
+        transcript.update(hrr);
+        let mut confirmation = [0; 8];
+        Self::ech_confirmation(
+            suite,
+            hello.random,
+            b"hrr ech accept confirmation",
+            transcript.finish().as_ref(),
+            &mut confirmation,
+        )?;
+        hrr[start..].copy_from_slice(&confirmation);
+        Ok(())
     }
 
     pub(crate) fn new(
@@ -147,7 +197,18 @@ impl Handshake {
         client_hello: &[u8],
         server_hello: &[u8],
     ) -> Result<Self> {
+        Self::new_with_prefix(suite, shared, &[], client_hello, server_hello)
+    }
+
+    pub(crate) fn new_with_prefix(
+        suite: CipherSuite,
+        shared: &[u8],
+        prefix: &[u8],
+        client_hello: &[u8],
+        server_hello: &[u8],
+    ) -> Result<Self> {
         let mut transcript = digest::Context::new(suite.hash());
+        transcript.update(prefix);
         transcript.update(client_hello);
         transcript.update(server_hello);
         let hash = transcript.clone().finish();

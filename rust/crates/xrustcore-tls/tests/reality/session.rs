@@ -33,6 +33,7 @@ async fn all_suites_modern_fingerprints_and_key_shares() {
                         suites: vec![suite],
                         groups: vec![group],
                         alpn: vec![b"http/1.1".to_vec(), b"h2".to_vec()],
+                        client_cert_verifier: None,
                     },
                 )
                 .unwrap();

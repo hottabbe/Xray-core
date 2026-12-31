@@ -323,6 +323,9 @@ impl ServerKeys {
         if let Some(key) = self.match_name(name) {
             return Some(key);
         }
+        if !self.authorities.is_empty() {
+            return self.issue_or_cached(name.unwrap_or_default());
+        }
         if self.reject_unknown {
             return None;
         }

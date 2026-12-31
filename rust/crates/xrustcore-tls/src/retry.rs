@@ -12,10 +12,15 @@ use crate::{
     record::{DUMMY_CCS, plain_handshake},
 };
 
-fn transcript(suite: CipherSuite, first: &[u8], hrr: &[u8], second: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn transcript_prefix(suite: CipherSuite, first: &[u8], hrr: &[u8]) -> Result<Vec<u8>> {
     let hash = digest::digest(suite.hash(), first);
     let mut prefix = messages::message(254, hash.as_ref())?;
     prefix.extend_from_slice(hrr);
+    Ok(prefix)
+}
+
+fn transcript(suite: CipherSuite, first: &[u8], hrr: &[u8], second: &[u8]) -> Result<Vec<u8>> {
+    let mut prefix = transcript_prefix(suite, first, hrr)?;
     prefix.extend_from_slice(second);
     Ok(prefix)
 }

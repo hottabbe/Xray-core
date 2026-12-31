@@ -393,3 +393,76 @@ async fn xray_generated_keys_go_tls_both_directions() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn encrypted_ech_client_certificate_authentication_requires_explicit_ca() {
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().unwrap();
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::new(ca_params, ca_key);
+    let server_key = KeyPair::generate().unwrap();
+    let server_leaf = CertificateParams::new(vec![NAME.into()])
+        .unwrap()
+        .signed_by(&server_key, &issuer)
+        .unwrap();
+    let server_identity = Certificate {
+        certificate: (server_leaf.pem() + &ca.pem()).into_bytes(),
+        key: server_key.serialize_der(),
+        ..Default::default()
+    };
+    let client_key = KeyPair::generate().unwrap();
+    let client_leaf = CertificateParams::new(vec!["client.test".into()])
+        .unwrap()
+        .signed_by(&client_key, &issuer)
+        .unwrap();
+    let client_identity = Certificate {
+        certificate: (client_leaf.pem() + &ca.pem()).into_bytes(),
+        key: client_key.serialize_der(),
+        ..Default::default()
+    };
+    let ca_root = trust(ca.der());
+    let (mut client, mut server_cfg) = configs(1);
+    server_cfg.certificate = vec![server_identity, ca_root.clone()];
+    server_cfg.reject_unknown_sni = true;
+    let mut settings = memory(&server_cfg);
+    settings.tls.require_client_certificate = true;
+    let mut listener = TransportRegistry::new()
+        .listen(listen_ctx(settings))
+        .await
+        .unwrap();
+
+    client.certificate = vec![ca_root.clone()];
+    let (_, s) = pair(&mut *listener, Arc::new(memory(&client))).await;
+    assert!(s.is_err(), "missing client certificate must fail");
+
+    let (other, _) = issued("other.test");
+    client.certificate = vec![ca_root.clone(), other];
+    let (_, s) = pair(&mut *listener, Arc::new(memory(&client))).await;
+    assert!(s.is_err(), "client certificate from another CA must fail");
+
+    client.certificate = vec![ca_root, client_identity];
+    let (c, s) = handshake(&mut *listener, &client).await;
+    exchange(c, s).await;
+}
+
+#[tokio::test]
+async fn ech_server_keys_allow_ordinary_tls12_listener() {
+    let (mut keyed_client, keyed_server) = configs(1);
+    let (identity, root) = self_signed(NAME);
+    let mut server_cfg = server(identity);
+    server_cfg.ech_server_keys = keyed_server.ech_server_keys;
+    server_cfg.max_version = "1.2".into();
+    let mut listener = listen(&server_cfg).await;
+
+    let mut cfg = client(vec![root.clone()]);
+    cfg.max_version = "1.2".into();
+    let (c, s) = handshake(&mut *listener, &cfg).await;
+    assert_eq!(c.tls_info().unwrap().version, TlsVersion::Tls12);
+    exchange(c, s).await;
+
+    let mut ech = client(vec![root]);
+    ech.ech_config_list = std::mem::take(&mut keyed_client.ech_config_list);
+    let (_, s) = pair(&mut *listener, Arc::new(memory(&ech))).await;
+    assert!(s.is_err(), "ECH must still require TLS 1.3");
+}

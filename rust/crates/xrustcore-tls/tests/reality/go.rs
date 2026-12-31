@@ -86,6 +86,7 @@ async fn go_client_rust_server() {
                         suites: vec![suite],
                         groups: vec![group],
                         alpn: alpn.clone().into_iter().collect(),
+                        client_cert_verifier: None,
                     },
                 )
                 .unwrap();
@@ -128,6 +129,7 @@ async fn go_utls_application_settings_and_retry() {
                     suites: vec![CipherSuite::Aes128GcmSha256],
                     groups: vec![group],
                     alpn: vec![b"h2".to_vec()],
+                    client_cert_verifier: None,
                 },
             )
             .unwrap()

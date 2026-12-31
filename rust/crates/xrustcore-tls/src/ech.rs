@@ -48,20 +48,24 @@ impl ServerKeys {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let mut r = Reader(bytes);
         let mut keys = Vec::new();
+        let mut entries = 0usize;
         while !r.0.is_empty() {
-            if keys.len() == 16 {
+            if entries >= 16 {
                 return Err(INVALID);
             }
             let sk = r.vec16()?;
             let raw = r.vec16()?;
-            let mut list = Vec::new();
-            crate::messages::put16(&mut list, raw)?;
-            client_config(&list)?;
+            entries += 1;
             let EchConfigPayload::V18(config) =
                 EchConfigPayload::read_bytes(raw).map_err(|_| INVALID)?
             else {
-                return Err(INVALID);
+                // Unknown config versions are skipped by Go's server instead of
+                // rejecting the whole key set.
+                continue;
             };
+            let mut list = Vec::new();
+            crate::messages::put16(&mut list, raw)?;
+            client_config(&list)?;
             let key = config.key_config;
             let secret = StaticSecret::from(<[u8; 32]>::try_from(sk).map_err(|_| INVALID)?);
             if key.kem_id != HpkeKem::DHKEM_X25519_HKDF_SHA256
@@ -77,7 +81,7 @@ impl ServerKeys {
                 info: [b"tls ech\0".as_slice(), raw].concat(),
             });
         }
-        if keys.is_empty() {
+        if entries == 0 {
             return Err(INVALID);
         }
         Ok(Self(keys))

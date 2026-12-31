@@ -1,0 +1,262 @@
+use std::sync::Arc;
+
+use rustls::{
+    ClientConfig, HandshakeKind, RootCertStore,
+    crypto::{CryptoProvider, ring},
+    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName},
+    sign::CertifiedKey,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, duplex},
+    time::{Duration, timeout},
+};
+use tokio_rustls::TlsConnector;
+use xrustcore_tls::{CipherSuite, P256, RealityServerConfig, ServerOptions, ech};
+
+const OUTER: &str = "public.test";
+const NAME: &str = "inner.test";
+
+fn ring_provider() -> Arc<CryptoProvider> {
+    #[allow(deprecated)]
+    Arc::new(ring::default_provider())
+}
+
+fn vector(out: &mut Vec<u8>, value: &[u8]) {
+    out.extend((value.len() as u16).to_be_bytes());
+    out.extend(value);
+}
+
+struct Material {
+    list: Vec<u8>,
+    keys: Vec<u8>,
+}
+
+fn material(aead: u8) -> Material {
+    let mut sk = [0; 32];
+    getrandom::fill(&mut sk).unwrap();
+    let pk = RealityServerConfig::new(String::new(), vec![], sk, vec![]).public_key();
+    let mut body = vec![42, 0, 32];
+    vector(&mut body, &pk);
+    vector(&mut body, &[0, 1, 0, aead]);
+    body.extend([32, OUTER.len() as u8]);
+    body.extend(OUTER.as_bytes());
+    body.extend([0, 0]);
+    let mut config = vec![0xfe, 0x0d];
+    vector(&mut config, &body);
+    let mut list = Vec::new();
+    vector(&mut list, &config);
+    let mut keys = Vec::new();
+    vector(&mut keys, &sk);
+    vector(&mut keys, &config);
+    Material { list, keys }
+}
+
+fn self_signed(
+    name: &str,
+    provider: &Arc<CryptoProvider>,
+) -> (CertifiedKey, CertificateDer<'static>) {
+    let pair = rcgen::generate_simple_self_signed(vec![name.into()]).unwrap();
+    let leaf = pair.cert.der().clone();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pair.signing_key.serialize_der()));
+    (
+        CertifiedKey::from_der(vec![leaf.clone()], key, provider).unwrap(),
+        leaf,
+    )
+}
+
+async fn exchange<C, S>(client: &mut C, server: &mut S)
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    client.write_all(b"ping").await.unwrap();
+    client.flush().await.unwrap();
+    let mut data = [0; 4];
+    server.read_exact(&mut data).await.unwrap();
+    assert_eq!(&data, b"ping");
+    server.write_all(b"pong").await.unwrap();
+    server.flush().await.unwrap();
+    client.read_exact(&mut data).await.unwrap();
+    assert_eq!(&data, b"pong");
+}
+
+fn ech_client(provider: Arc<CryptoProvider>, list: &[u8], roots: RootCertStore) -> ClientConfig {
+    let ech = ech::client_config(list).unwrap();
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_ech(ech.into())
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    config
+}
+
+#[tokio::test]
+async fn ech_hello_retry_request_accepts_and_preserves_inner_transcript() {
+    timeout(Duration::from_secs(10), async {
+        let provider = ring_provider();
+        let (certified, leaf) = self_signed(NAME, &provider);
+        let mut roots = RootCertStore::empty();
+        roots.add(leaf).unwrap();
+        let material = material(1);
+        let keys = ech::ServerKeys::parse(&material.keys).unwrap();
+
+        #[allow(deprecated)]
+        let mut crypto = ring::default_provider();
+        crypto.kx_groups = vec![ring::kx_group::X25519, ring::kx_group::SECP256R1];
+        let client_config = ech_client(Arc::new(crypto), &material.list, roots);
+        let options = ServerOptions {
+            suites: CipherSuite::ALL.to_vec(),
+            groups: vec![P256],
+            alpn: vec![b"h2".to_vec()],
+            client_cert_verifier: None,
+        };
+
+        let (client_io, mut server_io) = duplex(1 << 16);
+        let connector = TlsConnector::from(Arc::new(client_config));
+        let dial = connector.connect(ServerName::try_from(NAME).unwrap(), client_io);
+        let accept = async move {
+            let (raw, _) = xrustcore_tls::browser::read_client_hello(&mut server_io)
+                .await
+                .unwrap();
+            let inner = keys.open(&raw).unwrap().unwrap();
+            assert_eq!(inner.server_name().unwrap(), Some(NAME));
+            inner.accept(server_io, &options, &certified).await.unwrap()
+        };
+        let (client, mut server) = tokio::join!(dial, accept);
+        let mut client = client.unwrap();
+        let state = client.get_ref().1;
+        assert_eq!(state.ech_status(), rustls::client::EchStatus::Accepted);
+        assert_eq!(
+            state.handshake_kind(),
+            Some(HandshakeKind::FullWithHelloRetryRequest)
+        );
+        assert_eq!(state.alpn_protocol(), Some(&b"h2"[..]));
+        assert_eq!(server.negotiated().server_name.as_deref(), Some(NAME));
+        assert_eq!(server.negotiated().alpn.as_deref(), Some(&b"h2"[..]));
+        exchange(&mut client, &mut server).await;
+    })
+    .await
+    .unwrap();
+}
+
+struct Mtls {
+    root: CertificateDer<'static>,
+    server: CertifiedKey,
+    client_cert: CertificateDer<'static>,
+    client_key: Vec<u8>,
+}
+
+fn mtls_material(provider: &Arc<CryptoProvider>) -> Mtls {
+    let mut ca_params = rcgen::CertificateParams::default();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = rcgen::Issuer::new(ca_params, ca_key);
+    let server_key = rcgen::KeyPair::generate().unwrap();
+    let server_cert = rcgen::CertificateParams::new(vec![NAME.into()])
+        .unwrap()
+        .signed_by(&server_key, &issuer)
+        .unwrap();
+    let server = CertifiedKey::from_der(
+        vec![server_cert.der().clone()],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_key.serialize_der())),
+        provider,
+    )
+    .unwrap();
+    let client_key = rcgen::KeyPair::generate().unwrap();
+    let client_cert = rcgen::CertificateParams::new(vec!["client.test".into()])
+        .unwrap()
+        .signed_by(&client_key, &issuer)
+        .unwrap();
+    Mtls {
+        root: ca.der().clone(),
+        server,
+        client_cert: client_cert.der().clone(),
+        client_key: client_key.serialize_der(),
+    }
+}
+
+#[tokio::test]
+async fn ech_inner_handshake_authenticates_client_certificate() {
+    timeout(Duration::from_secs(10), async {
+        let provider = ring_provider();
+        let certs = mtls_material(&provider);
+        let material = material(1);
+        let keys = ech::ServerKeys::parse(&material.keys).unwrap();
+        let client_roots = {
+            let mut roots = RootCertStore::empty();
+            roots.add(certs.root.clone()).unwrap();
+            roots
+        };
+        let ech = ech::client_config(&material.list).unwrap();
+        #[allow(deprecated)]
+        let mut crypto = ring::default_provider();
+        crypto.kx_groups = vec![ring::kx_group::X25519, ring::kx_group::SECP256R1];
+        let client_config = ClientConfig::builder_with_provider(Arc::new(crypto))
+            .with_ech(ech.into())
+            .unwrap()
+            .with_root_certificates(client_roots)
+            .with_client_auth_cert(
+                vec![certs.client_cert.clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certs.client_key.clone())),
+            )
+            .unwrap();
+        let mut client_config = client_config;
+        client_config.alpn_protocols = vec![b"h2".to_vec()];
+        let mut roots = RootCertStore::empty();
+        roots.add(certs.root.clone()).unwrap();
+        let verifier =
+            rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .unwrap();
+        let options = ServerOptions {
+            suites: CipherSuite::ALL.to_vec(),
+            groups: vec![P256],
+            alpn: vec![b"h2".to_vec()],
+            client_cert_verifier: Some(verifier),
+        };
+
+        let (client_io, mut server_io) = duplex(1 << 16);
+        let connector = TlsConnector::from(Arc::new(client_config));
+        let dial = connector.connect(ServerName::try_from(NAME).unwrap(), client_io);
+        let accept = async move {
+            let (raw, _) = xrustcore_tls::browser::read_client_hello(&mut server_io)
+                .await
+                .unwrap();
+            let inner = keys.open(&raw).unwrap().unwrap();
+            inner
+                .accept(server_io, &options, &certs.server)
+                .await
+                .unwrap()
+        };
+        let (client, mut server) = tokio::join!(dial, accept);
+        let mut client = client.unwrap();
+        let state = client.get_ref().1;
+        assert_eq!(state.ech_status(), rustls::client::EchStatus::Accepted);
+        assert_eq!(
+            state.handshake_kind(),
+            Some(HandshakeKind::FullWithHelloRetryRequest)
+        );
+        assert_eq!(
+            server.negotiated().peer_certificate.as_deref(),
+            Some(certs.client_cert.as_ref())
+        );
+        exchange(&mut client, &mut server).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn ech_server_keys_skip_unknown_config_versions() {
+    let material = material(1);
+    let mut unknown = vec![0xba, 0xdd];
+    vector(&mut unknown, &[1, 2, 3, 4, 5]);
+    let mut entries = Vec::new();
+    vector(&mut entries, &[7; 32]);
+    vector(&mut entries, &unknown);
+    entries.extend_from_slice(&material.keys);
+    ech::ServerKeys::parse(&entries).unwrap();
+    assert!(ech::ServerKeys::parse(&[]).is_err());
+}

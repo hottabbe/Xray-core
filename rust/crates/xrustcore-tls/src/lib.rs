@@ -20,7 +20,8 @@ mod record;
 mod retry;
 mod stream;
 
-use std::{io, net::SocketAddr};
+use rustls::server::danger::ClientCertVerifier;
+use std::{io, net::SocketAddr, sync::Arc};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpStream, ToSocketAddrs},
@@ -92,6 +93,9 @@ pub struct ServerOptions {
     pub suites: Vec<CipherSuite>,
     pub groups: Vec<u16>,
     pub alpn: Vec<Vec<u8>>,
+    /// Require or offer TLS 1.3 client certificate authentication.
+    /// Currently used by the ECH inner handshake.
+    pub client_cert_verifier: Option<Arc<dyn ClientCertVerifier>>,
 }
 
 impl Default for ServerOptions {
@@ -100,6 +104,7 @@ impl Default for ServerOptions {
             suites: CipherSuite::ALL.to_vec(),
             groups: vec![X25519_MLKEM768, X25519, P256],
             alpn: Vec::new(),
+            client_cert_verifier: None,
         }
     }
 }

@@ -99,30 +99,31 @@ pub(super) struct Server {
     keys: ech::ServerKeys,
     identities: Arc<ServerKeys>,
     options: ServerOptions,
+    tls13: bool,
 }
 
 pub(super) fn server(
     mut tls: Config,
     require_client_cert: bool,
 ) -> Result<(ServerConfig, Option<Arc<Server>>), TransportError> {
+    let tls13 = tls.max_version != "1.2";
     let keys = if tls.ech_server_keys.is_empty() {
         None
     } else {
-        if require_client_cert || tls.max_version == "1.2" {
-            return Err(UNSUPPORTED);
-        }
         let bytes = Zeroizing::new(std::mem::take(&mut tls.ech_server_keys));
         Some(ech::ServerKeys::parse(&bytes).map_err(|_| UNSUPPORTED)?)
     };
-    let (config, identities) = config::server(tls, require_client_cert)?;
+    let (config, identities, client_verifier) = config::server(tls, require_client_cert)?;
     let ech = keys.map(|keys| {
         Arc::new(Server {
             keys,
             identities,
+            tls13,
             options: ServerOptions {
                 // ring's default TLS 1.3 client offers P-384 on its first flight.
                 groups: vec![X25519_MLKEM768, X25519, P256, P384],
                 alpn: config.alpn_protocols.clone(),
+                client_cert_verifier: client_verifier,
                 ..Default::default()
             },
         })
@@ -144,6 +145,11 @@ impl Server {
             .await
             .map_err(handshake)?;
         if let Some(inner) = self.keys.open(&raw).map_err(handshake)? {
+            if !self.tls13 {
+                return Err(handshake(xrustcore_tls::Error::Protocol(
+                    "ECH requires TLS 1.3",
+                )));
+            }
             let name = inner.server_name().map_err(handshake)?;
             let key = self.identities.for_name(name).ok_or_else(|| {
                 TransportError::TlsHandshake(io::Error::other(

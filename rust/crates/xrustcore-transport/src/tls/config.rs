@@ -4,7 +4,7 @@ use rustls::{
     ClientConfig, RootCertStore, ServerConfig, SupportedProtocolVersion,
     client::Resumption,
     crypto::{CryptoProvider, ring},
-    server::{NoServerSessionStorage, WebPkiClientVerifier},
+    server::{NoServerSessionStorage, WebPkiClientVerifier, danger::ClientCertVerifier},
     version::{TLS12, TLS13},
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -308,10 +308,16 @@ fn build_client(
     Ok((client, name, require_h2))
 }
 
+type ServerParts = (
+    ServerConfig,
+    Arc<ServerKeys>,
+    Option<Arc<dyn ClientCertVerifier>>,
+);
+
 pub(super) fn server(
     config: Config,
     require_client_certificate: bool,
-) -> Result<(ServerConfig, Arc<ServerKeys>), TransportError> {
+) -> Result<ServerParts, TransportError> {
     server_with_provider(config, require_client_certificate, provider())
 }
 
@@ -331,14 +337,14 @@ pub(crate) fn x25519_server(
     // Prefer a first-flight share for quic-go and Go's custom tls13-full.
     let mut crypto = provider();
     Arc::make_mut(&mut crypto).kx_groups = vec![ring::kx_group::X25519, ring::kx_group::SECP256R1];
-    server_with_provider(config, require_client_certificate, crypto).map(|(server, _)| server)
+    server_with_provider(config, require_client_certificate, crypto).map(|(server, _, _)| server)
 }
 
 fn server_with_provider(
     config: Config,
     require_client_certificate: bool,
     provider: Arc<CryptoProvider>,
-) -> Result<(ServerConfig, Arc<ServerKeys>), TransportError> {
+) -> Result<ServerParts, TransportError> {
     let versions = validate(&config)?;
     let protocols = alpn(&config)?;
     if !config.pinned_peer_cert_sha256.is_empty() || !config.verify_peer_cert_by_name.is_empty() {
@@ -357,10 +363,13 @@ fn server_with_provider(
     let builder = ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(versions)
         .map_err(|_| TransportError::InvalidConfig("invalid TLS server versions"))?;
+    let mut client_verifier: Option<Arc<dyn ClientCertVerifier>> = None;
     let builder = if require_client_certificate {
-        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(certs.roots), provider)
-            .build()
-            .map_err(invalid)?;
+        let verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(certs.roots), provider.clone())
+                .build()
+                .map_err(invalid)?;
+        client_verifier = Some(verifier.clone());
         builder.with_client_cert_verifier(verifier)
     } else {
         builder.with_no_client_auth()
@@ -378,5 +387,5 @@ fn server_with_provider(
         server.session_storage = Arc::new(NoServerSessionStorage {});
         server.send_tls13_tickets = 0;
     }
-    Ok((server, keys))
+    Ok((server, keys, client_verifier))
 }

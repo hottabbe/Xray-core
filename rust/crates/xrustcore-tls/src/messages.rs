@@ -8,9 +8,11 @@ use crate::{CipherSuite, Error, Result, ServerOptions};
 pub(crate) const SERVER_HELLO: u8 = 2;
 pub(crate) const ENCRYPTED_EXTENSIONS: u8 = 8;
 pub(crate) const CERTIFICATE: u8 = 11;
+pub(crate) const CERTIFICATE_REQUEST: u8 = 13;
 pub(crate) const CERTIFICATE_VERIFY: u8 = 15;
 pub(crate) const FINISHED: u8 = 20;
 pub(crate) const KEY_UPDATE: u8 = 24;
+pub(crate) const ENCRYPTED_CLIENT_HELLO: u16 = 0xfe0d;
 pub(crate) const COMPRESSED_CERTIFICATE: u8 = 25;
 pub(crate) const HRR: [u8; 32] = [
     0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
@@ -161,6 +163,16 @@ pub(crate) fn server_hello(
     group: u16,
     share: &[u8],
 ) -> Result<Vec<u8>> {
+    server_hello_with_ech(hello, suite, group, share, None)
+}
+
+pub(crate) fn server_hello_with_ech(
+    hello: &ClientHello<'_>,
+    suite: CipherSuite,
+    group: u16,
+    share: &[u8],
+    ech: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     let mut random = HRR;
     if !share.is_empty() {
         getrandom::fill(&mut random).map_err(|_| UtlsError::Entropy)?;
@@ -178,6 +190,9 @@ pub(crate) fn server_hello(
         put16(&mut key, share)?;
     }
     extension(&mut exts, 51, &key)?;
+    if let Some(ech) = ech {
+        extension(&mut exts, ENCRYPTED_CLIENT_HELLO, ech)?;
+    }
     put16(&mut body, &exts)?;
     message(SERVER_HELLO, &body)
 }
@@ -353,6 +368,28 @@ pub(crate) fn certificate_chain<'a>(chain: impl IntoIterator<Item = &'a [u8]>) -
     let mut body = vec![0];
     put24(&mut body, &entry)?;
     message(CERTIFICATE, &body)
+}
+
+pub(crate) fn client_certificate(body: &[u8]) -> Result<Vec<Vec<u8>>> {
+    let mut cert = Reader(body);
+    if !cert.vec8()?.is_empty() {
+        return Err(Error::Protocol("unsupported client certificate context"));
+    }
+    let mut entries = Reader(cert.vec24()?);
+    cert.end()?;
+    let mut chain = Vec::new();
+    while !entries.0.is_empty() {
+        let der = entries.vec24()?;
+        let extensions = entries.vec16()?;
+        if chain.len() >= 32 || der.is_empty() {
+            return Err(INVALID);
+        }
+        if !extensions.is_empty() {
+            return Err(Error::Protocol("unsolicited client certificate extension"));
+        }
+        chain.push(der.to_vec());
+    }
+    Ok(chain)
 }
 
 pub(crate) fn leaf(body: &[u8]) -> Result<&[u8]> {
