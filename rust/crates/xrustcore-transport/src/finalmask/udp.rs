@@ -23,7 +23,7 @@ use super::{
     filter::Filter,
     header::Headers,
     hop::{Hop, Socket},
-    noise::Noise,
+    noise::{Burst, Noise},
     proto, realm,
     salamander::Gecko,
     sudoku::{MAX_WIRE, Sudoku},
@@ -195,16 +195,32 @@ impl FinalMask {
 
 // Extra datagrams emitted *before* the original, in order, and the delay
 // after each one. The one-to-one fast path never allocates this vector.
-pub(crate) type Prelude = Vec<(Vec<u8>, u64)>;
+struct Frame {
+    data: Vec<u8>,
+    delay: u64,
+    // Gecko can also produce prelude frames. Only noise is best effort.
+    noise: bool,
+}
 
-fn packets<'a>(
-    extra: &'a mut Prelude,
-    packet: &'a mut Vec<u8>,
-) -> impl Iterator<Item = &'a mut Vec<u8>> {
-    extra
-        .iter_mut()
-        .map(|(p, _)| p)
-        .chain(std::iter::once(packet))
+fn transform(
+    extra: &mut Vec<Frame>,
+    packet: &mut Vec<u8>,
+    mut apply: impl FnMut(&mut Vec<u8>) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut failure = None;
+    extra.retain_mut(|frame| match apply(&mut frame.data) {
+        Ok(()) => true,
+        Err(error) => {
+            if !frame.noise {
+                failure = Some(error);
+            }
+            false
+        }
+    });
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    apply(packet)
 }
 
 impl UdpChain {
@@ -240,66 +256,89 @@ impl UdpChain {
             || self
                 .stages
                 .iter()
-                .any(|s| matches!(s,Stage::Noise(n) if n.delayed()))
+                .any(|s| matches!(s,Stage::Noise(n) if n.may_delay()))
         {
-            return Err(UnsupportedSetting("QUIC udphop or delayed noise"));
+            return Err(UnsupportedSetting("QUIC udphop, scripted or delayed noise"));
         }
         Ok(())
     }
 
-    pub(crate) fn encode(
+    fn encode(
         &self,
         client: bool,
         peer: SocketAddr,
         packet: &mut Vec<u8>,
-    ) -> io::Result<Prelude> {
+        mut scripted_burst: Option<Burst>,
+    ) -> io::Result<Vec<Frame>> {
         if self.limited && packet.len() > self.wire_limit() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let mut extra = Prelude::new();
+        let mut extra = Vec::new();
         for stage in &self.stages {
             match stage {
                 Stage::Noise(noise) => {
-                    let mut burst = noise.before(peer)?;
+                    let mut burst: Vec<_> = scripted_burst
+                        .take()
+                        .map_or_else(|| noise.before(peer), Ok)?
+                        .into_iter()
+                        .map(|(data, delay)| Frame {
+                            data,
+                            delay,
+                            noise: true,
+                        })
+                        .collect();
                     burst.append(&mut extra);
                     extra = burst;
                 }
                 Stage::Gecko(gecko) => {
                     let mut frames = Vec::new();
-                    for (data, ms) in extra {
-                        let parts = gecko.encode(&data)?;
+                    for frame in extra {
+                        let parts = match gecko.encode(&frame.data) {
+                            Err(_) if frame.noise => continue,
+                            result => result?,
+                        };
                         let count = parts.len();
                         for (i, p) in parts.into_iter().enumerate() {
-                            frames.push((p, if i + 1 == count { ms } else { 0 }));
+                            frames.push(Frame {
+                                data: p,
+                                delay: if i + 1 == count { frame.delay } else { 0 },
+                                noise: frame.noise,
+                            });
                         }
                     }
                     let mut parts = gecko.encode(packet)?;
                     *packet = parts.pop().ok_or(io::ErrorKind::InvalidInput)?;
-                    frames.extend(parts.into_iter().map(|p| (p, 0)));
+                    frames.extend(parts.into_iter().map(|data| Frame {
+                        data,
+                        delay: 0,
+                        noise: false,
+                    }));
                     extra = frames;
                 }
                 Stage::Filter(_) | Stage::Punch(_) => {}
                 Stage::Sudoku(plan) => {
-                    for data in packets(&mut extra, packet) {
+                    transform(&mut extra, packet, |data| {
                         *data = plan.encode_datagram(data)?;
-                    }
+                        Ok(())
+                    })?;
                 }
                 Stage::Headers(headers) => {
-                    for data in packets(&mut extra, packet) {
-                        headers.seal(data)?;
-                    }
+                    transform(&mut extra, packet, |data| headers.seal(data))?;
                 }
                 Stage::Custom(prefix) => {
-                    for data in packets(&mut extra, packet) {
-                        prefix
-                            .prepend(client, peer, data)
-                            .map_err(io::Error::other)?;
-                    }
+                    transform(&mut extra, packet, |data| {
+                        prefix.prepend(client, peer, data).map_err(io::Error::other)
+                    })?;
                 }
             }
         }
-        if self.limited && packets(&mut extra, packet).any(|p| p.len() > self.wire_limit()) {
-            return Err(io::ErrorKind::InvalidInput.into());
+        if self.limited {
+            transform(&mut extra, packet, |data| {
+                if data.len() > self.wire_limit() {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                Ok(())
+            })?;
         }
         Ok(extra)
     }
@@ -641,8 +680,10 @@ impl PacketIo {
     // Quinn polls synchronously. validate_quic() excludes delayed stages
     // and rotating sockets, so both carriers can share the same plans.
     pub(crate) fn try_send(&self, peer: SocketAddr, mut data: Vec<u8>) -> io::Result<()> {
-        let extra = self.masks.encode(self.peer.is_some(), peer, &mut data)?;
-        for bytes in extra.iter().map(|(b, _)| b).chain(std::iter::once(&data)) {
+        let extra = self
+            .masks
+            .encode(self.peer.is_some(), peer, &mut data, None)?;
+        let write = |bytes: &[u8]| -> io::Result<()> {
             let sent = match &self.socket {
                 Socket::Turn(c) => c.try_send(bytes)?,
                 Socket::Tunnel(c) => c.try_send(bytes, peer)?,
@@ -652,7 +693,15 @@ impl PacketIo {
             if sent != bytes.len() {
                 return Err(io::ErrorKind::WriteZero.into());
             }
+            Ok(())
+        };
+        for frame in extra {
+            let result = write(&frame.data);
+            if !frame.noise {
+                result?;
+            }
         }
+        write(&data)?;
         self.masks.sent(peer);
         Ok(())
     }
@@ -714,10 +763,22 @@ impl PacketIo {
         } else {
             None
         };
-        let extra = self.masks.encode(self.peer.is_some(), peer, data)?;
-        for (frame, ms) in extra {
-            self.write_packet(&frame, peer).await?;
-            delay(ms).await;
+        let mut burst = None;
+        if self.masks.burst {
+            for stage in &self.masks.stages {
+                if let Stage::Noise(noise) = stage {
+                    burst = noise.scripted_burst(peer).await;
+                    break;
+                }
+            }
+        }
+        let extra = self.masks.encode(self.peer.is_some(), peer, data, burst)?;
+        for frame in extra {
+            let result = self.write_packet(&frame.data, peer).await;
+            if !frame.noise {
+                result?;
+            }
+            delay(frame.delay).await;
         }
         self.write_packet(data, peer).await?;
         self.masks.sent(peer);

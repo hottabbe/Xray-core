@@ -634,7 +634,10 @@ async fn udp_noise_script_uses_finalmask_platform_env() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("burst.lua"),
-        r#"function HandleNoise(plan) plan:Add("burst") end"#,
+        r#"function HandleNoise(plan)
+            plan:Add(string.rep("x", 65524), 25)
+            plan:Add("burst")
+        end"#,
     )
     .unwrap();
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -651,7 +654,9 @@ async fn udp_noise_script_uses_finalmask_platform_env() {
         dir.path(),
     )]));
     let client = raw::dial_udp(ctx).await.unwrap();
+    let started = std::time::Instant::now();
     client.send(b"payload").await.unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(25));
     let mut buf = [0; 16];
     for expected in [b"burst".as_slice(), b"payload"] {
         let (n, _) = timeout(LIMIT, socket.recv_from(&mut buf))

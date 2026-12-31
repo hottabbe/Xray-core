@@ -240,27 +240,14 @@ impl NoiseScriptEngine {
         Ok(Self { pool })
     }
 
-    fn packets(&self, addr: &str) -> Result<Vec<ScriptPacket>, LuaError> {
-        let mut packets = None;
-        let mut reported: Option<NativeError> = None;
-        let work = self
-            .pool
-            .with_state(None, &CancellationToken::new(), |lua| {
-                match call_hook(lua, addr)? {
-                    Ok(result) => packets = Some(result),
-                    Err(error) => reported = Some(error),
-                }
-                Ok(())
-            });
-        match work {
-            Err(error) => Err(error),
-            Ok(()) => {
-                if let Some(error) = reported {
-                    return Err(LuaError::Native(error));
-                }
-                Ok(packets.unwrap_or_default())
-            }
-        }
+    fn packets(&self, addr: SocketAddr, cancel: &CancellationToken) -> Burst {
+        self.pool
+            .with_state(None, cancel, |lua| call_hook(lua, &addr.to_string()))
+            .and_then(|result| result.map_err(LuaError::Native))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|packet| (packet.packet, packet.delay.as_millis() as u64))
+            .collect()
     }
 }
 
@@ -298,7 +285,7 @@ fn call_hook(lua: &Lua, addr: &str) -> Result<Result<Vec<ScriptPacket>, NativeEr
         Ok(values) => {
             let first = values.into_iter().next().unwrap_or(Value::Nil);
             match read_error(&first, "noise script error must be an error or a string") {
-                Err(error) => Err(error),
+                Err(error) => Ok(Err(NativeError::message(error.to_string()))),
                 Ok(Some(error)) => Ok(Err(error)),
                 Ok(None) => Ok(Ok(packets)),
             }
@@ -306,12 +293,24 @@ fn call_hook(lua: &Lua, addr: &str) -> Result<Result<Vec<ScriptPacket>, NativeEr
     }
 }
 
+pub(super) type Burst = Vec<(Vec<u8>, u64)>;
+
 pub(super) struct Noise {
     config: Config,
     pub(super) max_size: usize,
     reset: Mutex<HashMap<SocketAddr, Instant>>,
     counter: AtomicU32,
     script: Option<Arc<NoiseScriptEngine>>,
+}
+
+impl Drop for Noise {
+    fn drop(&mut self) {
+        // The socket owns this VM pool. A canceled write may still have an
+        // outstanding blocking job holding a reference to the engine.
+        if let Some(script) = &self.script {
+            script.pool.close();
+        }
+    }
 }
 
 impl Noise {
@@ -373,28 +372,38 @@ impl Noise {
         })
     }
 
-    pub(super) fn delayed(&self) -> bool {
-        self.config.items.iter().any(|i| i.delay_max > 0)
+    pub(super) fn may_delay(&self) -> bool {
+        self.script.is_some() || self.config.items.iter().any(|i| i.delay_max > 0)
     }
 
-    pub(super) fn before(&self, addr: SocketAddr) -> io::Result<Vec<(Vec<u8>, u64)>> {
-        if self
-            .reset
+    fn suppressed(&self, addr: SocketAddr) -> bool {
+        self.reset
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&addr)
             .is_some_and(|t| self.config.reset_max == 0 || Instant::now() <= *t)
-        {
+    }
+
+    pub(super) async fn scripted_burst(&self, addr: SocketAddr) -> Option<Burst> {
+        let script = self.script.clone()?;
+        if self.suppressed(addr) {
+            return Some(Vec::new());
+        }
+        let cancel = CancellationToken::new();
+        let _guard = cancel.clone().drop_guard();
+        Some(
+            tokio::task::spawn_blocking(move || script.packets(addr, &cancel))
+                .await
+                .unwrap_or_default(),
+        )
+    }
+
+    pub(super) fn before(&self, addr: SocketAddr) -> io::Result<Burst> {
+        if self.suppressed(addr) {
             return Ok(Vec::new());
         }
         if let Some(script) = &self.script {
-            return Ok(match script.packets(&addr.to_string()) {
-                Ok(packets) => packets
-                    .into_iter()
-                    .map(|packet| (packet.packet, packet.delay.as_millis() as u64))
-                    .collect(),
-                Err(_) => Vec::new(),
-            });
+            return Ok(script.packets(addr, &CancellationToken::new()));
         }
         self.config
             .items
@@ -563,7 +572,7 @@ end
         // reusable; reset=0 with sent suppresses subsequent bursts, so use a
         // fresh peer.
         let other: SocketAddr = "127.0.0.1:2".parse().unwrap();
-        // Reset is suppressed for already-sent peers; use reset=1 config.
+        assert_eq!(plan.before(other).unwrap()[0].0, b"call-2");
         let (_dir2, config2) = script_config(
             r#"
 local noise = require("xray.finalmask.noise")
@@ -589,7 +598,7 @@ local calls = 0
 function HandleNoise(plan, address)
     calls = calls + 1
     if calls == 1 then
-        return "first call refused"
+        return {invalid = true}
     end
     plan:Add("call-" .. calls)
 end
@@ -641,6 +650,18 @@ end
         .unwrap();
         assert_eq!(plan.before(addr).unwrap()[0].0, b"once");
         assert!(plan.before(addr).unwrap().is_empty());
+    }
+
+    #[test]
+    fn quic_rejects_scripted_noise_before_sending() {
+        let (_dir, config) = script_config("function HandleNoise(plan) plan:Add('a', 1) end");
+        let chain = crate::FinalMask {
+            udp: vec![xrustcore_proto::TypedMessage::pack(&config)],
+            ..Default::default()
+        }
+        .udp_chain()
+        .unwrap();
+        assert!(chain.validate_quic().is_err());
     }
 
     #[test]
