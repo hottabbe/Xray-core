@@ -124,7 +124,7 @@ impl Client {
             Self::Tls(client) if upgrade => client.connect_alpn(stream, b"http/1.1").await,
             Self::Tls(client) if protocol == "grpc" => client.connect_alpn(stream, b"h2").await,
             Self::Tls(client) => client.connect(stream).await,
-            Self::Reality(config) => reality::connect(stream, &config, upgrade).await,
+            Self::Reality(config) => reality::connect(stream, &config, upgrade, &ctx.cancel).await,
         }
     }
 }
@@ -428,9 +428,19 @@ impl RawListener {
         ctx: ListenContext,
     ) -> Result<Self, TransportError> {
         let address = socket.local_addr()?;
+        // One listener-scoped job, cancelled with the accept set on close.
+        // A Target timeout is never a failed inbound handshake.
+        let mut handshakes = JoinSet::new();
+        if let Some(Server::Reality(server)) = &server {
+            let server = server.clone();
+            handshakes.spawn(async move {
+                reality::detect(server).await;
+                Ok(None)
+            });
+        }
         let socket = Arc::new(Mutex::new(Some(AcceptState {
             socket,
-            handshakes: JoinSet::new(),
+            handshakes,
             relays: JoinSet::new(),
         })));
         let weak_socket = Arc::downgrade(&socket);

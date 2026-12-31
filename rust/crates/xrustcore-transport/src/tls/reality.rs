@@ -1,13 +1,16 @@
 //! Adapter between Xray's decoded settings and the REALITY TLS 1.3 backend.
 
+mod spider;
+
 use std::{io, sync::Arc};
 
 use xrustcore_core::async_trait;
 use xrustcore_net::{Destination, Network};
 use xrustcore_proto::xray::transport::internet::reality::{Config, LimitFallback};
+use xrustcore_session::CancellationToken;
 use xrustcore_tls::{
-    Accepted, ClientHelloParams, RealityClientConfig, RealityServer, RealityServerConfig,
-    RealityStream, ServerOptions,
+    Accepted, ClientHelloParams, Connected, RealityClientConfig, RealityServer,
+    RealityServerConfig, RealityStream, ServerOptions,
 };
 use xrustcore_utls::reality::LimitFallback as Limit;
 use zeroize::Zeroizing;
@@ -45,6 +48,7 @@ impl SecurityLayer for RealitySecurity {
                 stream,
                 &config,
                 matches!(protocol, "websocket" | "httpupgrade"),
+                &ctx.cancel,
             )
             .await
         })
@@ -222,6 +226,18 @@ pub(crate) async fn connect(
     stream: BoxStream,
     config: &RealityClientConfig,
     http1: bool,
+    cancel: &CancellationToken,
+) -> Result<BoxStream, TransportError> {
+    let verifier = super::config::site_verifier().await?;
+    connect_with_verifier(stream, config, http1, cancel, verifier).await
+}
+
+async fn connect_with_verifier(
+    stream: BoxStream,
+    config: &RealityClientConfig,
+    http1: bool,
+    cancel: &CancellationToken,
+    verifier: Arc<rustls::client::WebPkiServerVerifier>,
 ) -> Result<BoxStream, TransportError> {
     // Keep the browser preset (including ALPN) for Go-compatible carriers.
     // Only the HTTP/1.1 upgrades need the WebSocket ALPN/ALPS adjustment.
@@ -229,10 +245,24 @@ pub(crate) async fn connect(
     let mut params =
         ClientHelloParams::new(spec, &config.server_name).map_err(|e| RealityConfig(e.into()))?;
     params.websocket = http1;
-    let stream = xrustcore_tls::client_with_params(stream, config, params)
+    let site = xrustcore_tls::browser::Client::new(
+        super::config::server_name(&config.server_name)?,
+        verifier,
+    );
+    match xrustcore_tls::client_or_redirect(stream, config, params, &site)
         .await
-        .map_err(|e| TlsHandshake(e.into()))?;
-    Ok(Box::new(stream))
+        .map_err(|e| TlsHandshake(e.into()))?
+    {
+        Connected::Session(stream) => Ok(Box::new(stream)),
+        Connected::Redirect(stream) => {
+            tracing::warn!("REALITY: received real certificate (potential MITM or redirection)");
+            spider::navigate(stream, config, spec, cancel).await;
+            Err(TlsHandshake(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "REALITY: processed invalid connection",
+            )))
+        }
+    }
 }
 
 pub(crate) async fn server(ctx: &ListenContext) -> Result<Arc<RealityServer>, TransportError> {
@@ -254,6 +284,12 @@ pub(crate) async fn server(ctx: &ListenContext) -> Result<Arc<RealityServer>, Tr
         .await?
         .map(Arc::new)
         .map_err(RealityConfig)
+}
+
+pub(crate) async fn detect(server: Arc<RealityServer>) {
+    if let Ok(verifier) = super::config::site_verifier().await {
+        server.detect_post_handshake_records(verifier).await;
+    }
 }
 
 pub(crate) async fn accept(

@@ -109,33 +109,37 @@ pub(crate) struct Established {
     pub hs: Handshake,
     pub suite: CipherSuite,
     pub group: u16,
-    pub sh: Vec<u8>,
-    pub retried: bool,
+    pub proof_sh: Vec<u8>,
+    pub second: Option<Vec<u8>>,
 }
 
 pub(crate) async fn client<S: AsyncRead + AsyncWrite + Unpin>(
     io: &mut S,
     first: &ClientHello<'_>,
     keys: ClientKeys,
-    mut sh: Vec<u8>,
+    sh: Vec<u8>,
 ) -> Result<Established> {
-    let retried = sh.get(6..38) == Some(&HRR);
-    let (suite, group, hs) = if retried {
+    let (suite, group, hs, second) = if sh.get(6..38) == Some(&HRR) {
         let (selected, second, keys) = change(first, &sh, keys)?;
         let hello = parse_client_hello(&second)?;
         let prefix = transcript(selected, first.raw, &sh, &second)?;
         io.write_all(DUMMY_CCS).await?;
         io.write_all(&plain_handshake(&second)?).await?;
         io.flush().await?;
-        sh = Flight::default().read(io, None, SERVER_HELLO).await?;
-        let (suite, group, response) = messages::parse_server_hello(&sh[4..], &hello)?;
+        let last = Flight::default().read(io, None, SERVER_HELLO).await?;
+        let (suite, group, response) = messages::parse_server_hello(&last[4..], &hello)?;
         if suite != selected {
             return Err(Error::Protocol(
                 "cipher suite changed after HelloRetryRequest",
             ));
         }
         let shared = keys.complete(group, response)?;
-        (suite, group, Handshake::new(suite, &shared, &prefix, &sh)?)
+        (
+            suite,
+            group,
+            Handshake::new(suite, &shared, &prefix, &last)?,
+            Some(second),
+        )
     } else {
         let (suite, group, response) = messages::parse_server_hello(&sh[4..], first)?;
         let shared = keys.complete(group, response)?;
@@ -143,25 +147,34 @@ pub(crate) async fn client<S: AsyncRead + AsyncWrite + Unpin>(
             suite,
             group,
             Handshake::new(suite, &shared, first.raw, &sh)?,
+            None,
         )
     };
     Ok(Established {
         hs,
         suite,
         group,
-        sh,
-        retried,
+        proof_sh: sh,
+        second,
     })
 }
 
-/// REALITY admission and the identity proof bind to the original offer.
-/// The TLS key schedule, independently, commits to both hellos and the HRR.
+pub(crate) struct Retried {
+    pub prefix: Vec<u8>,
+    pub key: Vec<u8>,
+    pub second: Vec<u8>,
+    pub hrr: Vec<u8>,
+}
+
+/// Admission uses the sealed SID from CH1. uTLS updates Hello.Raw to CH2
+/// before VerifyPeerCertificate but its public ServerHello still holds
+/// the first message (HRR). The TLS transcript separately binds the final SH.
 pub(crate) async fn server<S: AsyncRead + AsyncWrite + Unpin>(
     io: &mut S,
     first: &ClientHello<'_>,
     suite: CipherSuite,
     group: u16,
-) -> Result<(Vec<u8>, Vec<u8>)> {
+) -> Result<Retried> {
     let hrr = messages::server_hello(first, suite, group, &[])?;
     io.write_all(&plain_handshake(&hrr)?).await?;
     io.write_all(DUMMY_CCS).await?;
@@ -172,7 +185,12 @@ pub(crate) async fn server<S: AsyncRead + AsyncWrite + Unpin>(
     if second != second_hello(first, Some((group, key)), None)? {
         return Err(Error::Protocol("inconsistent second ClientHello"));
     }
-    Ok((transcript(suite, first.raw, &hrr, &second)?, key.to_vec()))
+    Ok(Retried {
+        prefix: transcript(suite, first.raw, &hrr, &second)?,
+        key: key.to_vec(),
+        second,
+        hrr,
+    })
 }
 
 #[cfg(test)]

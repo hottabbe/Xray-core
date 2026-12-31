@@ -114,6 +114,44 @@ async fn security_layer_negotiates_h2_and_cancels_inline_fallback() {
 }
 
 #[tokio::test]
+async fn listener_cancellation_closes_stalled_target_probes_without_accept() {
+    timeout(Duration::from_secs(5), async {
+        let dest = TcpListener::bind(LOCAL).await.unwrap();
+        let server = memory(&Config {
+            dest: dest.local_addr().unwrap().to_string(),
+            private_key: vec![7; 32],
+            short_ids: vec![vec![0; 8]],
+            server_names: vec![NAME.into()],
+            ..Default::default()
+        });
+        let cancel = CancellationToken::new();
+        let listener = TransportRegistry::new()
+            .listen(ListenContext::new(
+                LOCAL.parse().unwrap(),
+                Arc::new(server),
+                cancel.clone(),
+            ))
+            .await
+            .unwrap();
+        let mut probes = vec![];
+        for _ in 0..3 {
+            let (mut probe, _) = dest.accept().await.unwrap();
+            xrustcore_tls::browser::read_client_hello(&mut probe)
+                .await
+                .unwrap();
+            probes.push(probe);
+        }
+        cancel.cancel();
+        for mut probe in probes {
+            assert_eq!(probe.read(&mut [0]).await.unwrap(), 0);
+        }
+        listener.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn expired_hello_is_replayed_with_proxy_and_only_verified_stream_is_accepted() {
     timeout(Duration::from_secs(8), async {
         let registry = TransportRegistry::new();
@@ -153,6 +191,31 @@ async fn expired_hello_is_replayed_with_proxy_and_only_verified_stream_is_accept
                 StreamAddr::Unix(_) => unreachable!(),
             };
             let requests = async {
+                // One isolated Target probe per ALPN class, with its own
+                // PROXY addresses. No actual client data is needed to start.
+                let mut offers = Vec::new();
+                for _ in 0..3 {
+                    let (mut probe, peer) = dest.accept().await.unwrap();
+                    let expected = header(xver, peer, dest.local_addr().unwrap());
+                    let mut proxy = vec![0; expected.len()];
+                    probe.read_exact(&mut proxy).await.unwrap();
+                    assert_eq!(proxy, expected);
+                    let (raw, _) = xrustcore_tls::browser::read_client_hello(&mut probe)
+                        .await
+                        .unwrap();
+                    let hello = xrustcore_utls::parse_client_hello(&raw).unwrap();
+                    assert_eq!(hello.server_name, Some(NAME));
+                    offers.push(hello.extension(16).unwrap_or_default().to_vec());
+                }
+                offers.sort();
+                assert_eq!(
+                    offers,
+                    [
+                        vec![],
+                        b"\0\x09\x08http/1.1".to_vec(),
+                        b"\0\x0c\x02h2\x08http/1.1".to_vec()
+                    ]
+                );
                 let mut stale = TcpStream::connect(addr).await.unwrap();
                 let params = ClientHelloParams::new(client.spec().unwrap(), NAME).unwrap();
                 let hello = client.seal(params, 1).unwrap();

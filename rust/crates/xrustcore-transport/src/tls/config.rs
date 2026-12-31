@@ -108,6 +108,32 @@ fn add_default_roots(roots: &mut RootCertStore, use_system: bool) -> Result<(), 
     Ok(())
 }
 
+/// REALITY's public-site verification uses the host trust store. Keep file
+/// system access off the executor and share the parsed roots between dials.
+pub(super) async fn site_verifier()
+-> Result<Arc<rustls::client::WebPkiServerVerifier>, TransportError> {
+    static VERIFIER: tokio::sync::OnceCell<Arc<rustls::client::WebPkiServerVerifier>> =
+        tokio::sync::OnceCell::const_new();
+    VERIFIER
+        .get_or_try_init(|| async {
+            tokio::task::spawn_blocking(|| {
+                let mut roots = RootCertStore::empty();
+                if add_default_roots(&mut roots, true).is_err() {
+                    add_default_roots(&mut roots, false)?;
+                }
+                rustls::client::WebPkiServerVerifier::builder_with_provider(
+                    Arc::new(roots),
+                    provider(),
+                )
+                .build()
+                .map_err(invalid)
+            })
+            .await?
+        })
+        .await
+        .cloned()
+}
+
 pub(crate) struct ClientIdentity {
     pub(crate) chain: Vec<CertificateDer<'static>>,
     pub(crate) key: PrivateKeyDer<'static>,
@@ -144,8 +170,9 @@ pub(crate) fn browser_client(
 pub(super) fn client(
     config: Config,
     policy: PeerVerification,
+    ech: Option<rustls::client::EchConfig>,
 ) -> Result<(ClientConfig, Option<ServerName<'static>>), TransportError> {
-    client_with(config, policy, None, None)
+    build_client(config, policy, None, None, ech)
 }
 
 pub(super) fn client_with(
@@ -153,6 +180,16 @@ pub(super) fn client_with(
     policy: PeerVerification,
     override_identity: Option<ClientIdentity>,
     warp_spki: Option<Vec<u8>>,
+) -> Result<(ClientConfig, Option<ServerName<'static>>), TransportError> {
+    build_client(config, policy, override_identity, warp_spki, None)
+}
+
+fn build_client(
+    config: Config,
+    policy: PeerVerification,
+    override_identity: Option<ClientIdentity>,
+    warp_spki: Option<Vec<u8>>,
+    ech: Option<rustls::client::EchConfig>,
 ) -> Result<(ClientConfig, Option<ServerName<'static>>), TransportError> {
     let versions = validate(&config)?;
     let protocols = alpn(&config)?;
@@ -178,9 +215,12 @@ pub(super) fn client_with(
         add_default_roots(&mut certs.roots, config.use_system_ca)?;
     }
     let provider = provider();
-    let builder = ClientConfig::builder_with_provider(provider.clone())
-        .with_protocol_versions(versions)
-        .map_err(|_| TransportError::InvalidConfig("invalid TLS client versions"))?;
+    let builder = ClientConfig::builder_with_provider(provider.clone());
+    let builder = match ech {
+        Some(config) => builder.with_ech(config.into()),
+        None => builder.with_protocol_versions(versions),
+    }
+    .map_err(|_| TransportError::InvalidConfig("invalid TLS client versions"))?;
     let warp_spki = warp_spki.filter(|_| {
         policy != PeerVerification::AllowInsecure
             && config.pinned_peer_cert_sha256.is_empty()
@@ -235,10 +275,10 @@ pub(super) fn client_with(
     Ok((client, name))
 }
 
-pub(crate) fn server(
+pub(super) fn server(
     config: Config,
     require_client_certificate: bool,
-) -> Result<ServerConfig, TransportError> {
+) -> Result<(ServerConfig, Arc<ServerKeys>), TransportError> {
     server_with_provider(config, require_client_certificate, provider())
 }
 
@@ -258,14 +298,14 @@ pub(crate) fn x25519_server(
     // Prefer a first-flight share for quic-go and Go's custom tls13-full.
     let mut crypto = provider();
     Arc::make_mut(&mut crypto).kx_groups = vec![ring::kx_group::X25519, ring::kx_group::SECP256R1];
-    server_with_provider(config, require_client_certificate, crypto)
+    server_with_provider(config, require_client_certificate, crypto).map(|(server, _)| server)
 }
 
 fn server_with_provider(
     config: Config,
     require_client_certificate: bool,
     provider: Arc<CryptoProvider>,
-) -> Result<ServerConfig, TransportError> {
+) -> Result<(ServerConfig, Arc<ServerKeys>), TransportError> {
     let versions = validate(&config)?;
     let protocols = alpn(&config)?;
     if !config.pinned_peer_cert_sha256.is_empty() || !config.verify_peer_cert_by_name.is_empty() {
@@ -286,7 +326,8 @@ fn server_with_provider(
     } else {
         builder.with_no_client_auth()
     };
-    let mut server = builder.with_cert_resolver(Arc::new(keys));
+    let keys = Arc::new(keys);
+    let mut server = builder.with_cert_resolver(keys.clone());
     server.alpn_protocols = protocols;
     if config.enable_session_resumption {
         server.ticketer = ring::Ticketer::new()
@@ -295,5 +336,5 @@ fn server_with_provider(
         server.session_storage = Arc::new(NoServerSessionStorage {});
         server.send_tls13_tickets = 0;
     }
-    Ok(server)
+    Ok((server, keys))
 }

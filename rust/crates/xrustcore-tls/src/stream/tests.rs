@@ -31,6 +31,34 @@ fn stream<S>(io: S, client: bool) -> RealityStream<S> {
 }
 
 #[tokio::test]
+async fn padded_target_records_and_key_updates_share_the_non_advancing_budget() {
+    let mut tx = keys().0;
+    let mut wire = vec![];
+    for (count, body) in [(32, b"one"), (32, b"two"), (33, b"bad")] {
+        for i in 0..count {
+            if i % 2 == 0 {
+                let before = wire.len();
+                record::empty(&mut tx, 22 + i, &mut wire).unwrap();
+                assert_eq!(wire.len() - before, 22 + i);
+            } else {
+                record::seal(&mut tx, HANDSHAKE, &[24, 0, 0, 1, 0], &mut wire).unwrap();
+                tx.update().unwrap();
+            }
+        }
+        record::seal(&mut tx, APP, body, &mut wire).unwrap();
+    }
+    let mut io = stream(tokio::io::join(&wire[..], tokio::io::sink()), false);
+    let mut plain = Vec::new();
+    let error = io.read_to_end(&mut plain).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(plain, b"onetwo");
+    assert_eq!(
+        io.key_update(true).await.unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
+}
+
+#[tokio::test]
 async fn empty_records_fragmented_update_and_authenticated_eof() {
     let (mut tx, mut rx) = keys();
     let mut wire = vec![];

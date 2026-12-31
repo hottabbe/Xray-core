@@ -338,9 +338,18 @@ pub(crate) fn parse_encrypted_extensions<'a>(
 }
 
 pub(crate) fn certificate(der: &[u8]) -> Result<Vec<u8>> {
+    certificate_chain([der])
+}
+
+pub(crate) fn certificate_chain<'a>(chain: impl IntoIterator<Item = &'a [u8]>) -> Result<Vec<u8>> {
     let mut entry = Vec::new();
-    put24(&mut entry, der)?;
-    entry.extend([0, 0]);
+    for der in chain {
+        put24(&mut entry, der)?;
+        entry.extend([0, 0]);
+        if entry.len() > MAX_HELLO_LEN - 8 {
+            return Err(INVALID);
+        }
+    }
     let mut body = vec![0];
     put24(&mut body, &entry)?;
     message(CERTIFICATE, &body)

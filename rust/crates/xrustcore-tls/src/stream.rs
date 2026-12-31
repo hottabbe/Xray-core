@@ -169,6 +169,10 @@ impl<S, N> Stream<S, N> {
     pub fn get_ref(&self) -> &S {
         &self.io
     }
+
+    pub(crate) fn into_inner(self) -> S {
+        self.io
+    }
 }
 
 impl<S> RealityStream<S> {
@@ -213,7 +217,9 @@ impl<S, N> Stream<S, N> {
 
 impl<S: AsyncWrite + Unpin> RealityStream<S> {
     /// Rotate outbound keys; optionally request a reciprocal KeyUpdate.
-    /// The peer's response is processed by the next reads.
+    /// The peer's response is processed by the next reads. Use `false`
+    /// towards xtls/reality 4bb46b2afd8b: its server padding code cannot
+    /// encode a KeyUpdate response. uTLS clients can answer `true`.
     pub async fn key_update(&mut self, request: bool) -> io::Result<()> {
         if self.output.closing {
             return Err(broken_pipe());
@@ -293,7 +299,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, N> Stream<S, N> {
                 _ => return Poll::Ready(Err(Error::Protocol("interleaved TLS record").into())),
             }
             self.ignored += 1;
-            if self.ignored > 64 {
+            if self.ignored > 32 {
                 return Poll::Ready(Err(
                     Error::Protocol("too many empty or control records").into()
                 ));

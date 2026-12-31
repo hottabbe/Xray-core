@@ -55,6 +55,29 @@ pub struct Verified {
 }
 
 impl Verified {
+    /// Called at server Finished, before client ALPS changes the transcript.
+    pub(crate) fn tls13(
+        hs: &crate::crypto::Handshake,
+        hello: &ClientHello<'_>,
+        extensions: messages::Extensions<'_>,
+        cert: &[u8],
+        chain: Chain,
+        retried: bool,
+    ) -> Result<Self> {
+        Ok(Self {
+            server_name: hello.server_name.map(str::to_owned),
+            alpn: extensions.alpn,
+            application_settings: extensions.alps.map(|(_, data)| data.to_vec()),
+            hello_retry: retried,
+            certificate_compression: (cert[0] == messages::COMPRESSED_CERTIFICATE)
+                .then(|| u16::from_be_bytes([cert[4], cert[5]])),
+            resumed: false,
+            extended_master_secret: false,
+            chain,
+            exporter: Some(hs.exporter()?),
+        })
+    }
+
     pub fn leaf_der(&self) -> &[u8] {
         &self.chain[0]
     }
@@ -72,7 +95,7 @@ impl Verified {
     }
 }
 
-type Chain = Arc<[CertificateDer<'static>]>;
+pub(crate) type Chain = Arc<[CertificateDer<'static>]>;
 
 pub struct Client {
     name: ServerName<'static>,
@@ -103,24 +126,12 @@ impl Client {
         }
         io.write_all(&xrustcore_utls::record(hello.raw)?).await?;
         io.flush().await?;
-        let mut flight = Flight::default();
-        let sh = flight.read(&mut io, None, SERVER_HELLO).await?;
-        let mut r = Reader(&sh[4..]);
-        r.take(34)?;
-        r.vec8()?;
-        let suite = r.u16()?;
-        if matches!(suite, 0x1301..=0x1303) {
-            if !hello.supported_versions.contains(&0x0304) {
-                return Err(INVALID);
-            }
-            flight.boundary()?;
+        let (flight, sh, tls13) = Flight::start(&mut io, &hello).await?;
+        if tls13 {
             let keys = keys.ok_or(Error::Protocol("missing TLS 1.3 key share"))?;
             Ok((self.tls13(io, hello, keys, sh, flight).await?, None))
         } else {
-            if !hello.supported_versions.contains(&0x0303) {
-                return Err(INVALID);
-            }
-            self.tls12(io, hello, session, &sh, flight).await
+            self.tls12(io, hello, session, &sh, flight, true).await
         }
     }
 
@@ -131,7 +142,12 @@ impl Client {
         Ok(())
     }
 
-    fn certificates(&self, body: &[u8], hello: &ClientHello<'_>, tls13: bool) -> Result<Chain> {
+    pub(crate) fn certificates(
+        &self,
+        body: &[u8],
+        hello: &ClientHello<'_>,
+        tls13: bool,
+    ) -> Result<Chain> {
         let mut r = Reader(body);
         if tls13 && !r.vec8()?.is_empty() {
             return Err(INVALID);
@@ -184,6 +200,19 @@ impl Client {
         Ok(())
     }
 
+    pub(crate) fn verify_tls13(
+        &self,
+        hello: &ClientHello<'_>,
+        chain: &Chain,
+        hash: &[u8],
+        cv: &[u8],
+    ) -> Result<()> {
+        let mut signed = vec![0x20; 64];
+        signed.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
+        signed.extend_from_slice(hash);
+        self.verify_signature(hello, &chain[0], &signed, cv, None)
+    }
+
     async fn tls13<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
         mut io: S,
@@ -192,9 +221,9 @@ impl Client {
         sh: Vec<u8>,
         mut flight: Flight,
     ) -> Result<ClientStream<S>> {
-        let crate::retry::Established {
-            mut hs, retried, ..
-        } = crate::retry::client(&mut io, &hello, keys, sh).await?;
+        let crate::retry::Established { mut hs, second, .. } =
+            crate::retry::client(&mut io, &hello, keys, sh).await?;
+        let retried = second.is_some();
         flight.compat_ccs = true;
         let ee = flight
             .read(&mut io, Some(&mut hs.server), ENCRYPTED_EXTENSIONS)
@@ -206,42 +235,23 @@ impl Client {
             .await?;
         let body = crate::compression::body(&hello, &cert)?;
         let chain = self.certificates(&body, &hello, true)?;
-        let certificate_compression = (cert[0] == messages::COMPRESSED_CERTIFICATE)
-            .then(|| u16::from_be_bytes([cert[4], cert[5]]));
         hs.update(&cert);
         let cv = flight
             .read(&mut io, Some(&mut hs.server), CERTIFICATE_VERIFY)
             .await?;
-        let mut signed = vec![0x20; 64];
-        signed.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
-        signed.extend_from_slice(hs.hash().as_ref());
-        self.verify_signature(&hello, &chain[0], &signed, &cv[4..], None)?;
+        self.verify_tls13(&hello, &chain, hs.hash().as_ref(), &cv[4..])?;
         hs.update(&cv);
         let fin = flight.read(&mut io, Some(&mut hs.server), FINISHED).await?;
         flight.boundary()?;
         verify_finished(&hs.server, &hs, &fin)?;
         hs.update(&fin);
-        let exporter = hs.exporter()?;
+        let alps = extensions.alps.map(|(id, _)| id);
+        let verified = Verified::tls13(&hs, &hello, extensions, &cert, chain, retried)?;
         let (tx, rx) = hs.application()?;
-        let reply = client_reply(&mut hs, retried, extensions.alps.map(|(id, _)| id))?;
+        let reply = client_reply(&mut hs, retried, alps)?;
         io.write_all(&reply).await?;
         io.flush().await?;
-        let mut stream = Stream::new(
-            io,
-            Verified {
-                server_name: hello.server_name.map(str::to_owned),
-                alpn: extensions.alpn,
-                application_settings: extensions.alps.map(|(_, data)| data.to_vec()),
-                hello_retry: retried,
-                certificate_compression,
-                resumed: false,
-                extended_master_secret: false,
-                chain,
-                exporter: Some(exporter),
-            },
-            tx,
-            rx,
-        );
+        let mut stream = Stream::new(io, verified, tx, rx);
         // RFC 8446 §4.2.9: no NewSessionTicket without psk_key_exchange_modes.
         stream.accept_tickets = hello.extension(45).is_some();
         Ok(stream)
@@ -269,13 +279,35 @@ pub(crate) fn check_ticket13(body: &[u8]) -> Result<()> {
 /// TLS 1.2 allows ServerHello and the certificate to share a record. In
 /// both versions we enforce an empty deframer at each change of keys.
 #[derive(Default)]
-struct Flight {
+pub(crate) struct Flight {
     record: Incoming,
     buffered: Vec<u8>,
     compat_ccs: bool,
 }
 
 impl Flight {
+    pub(crate) async fn start<S: AsyncRead + Unpin>(
+        io: &mut S,
+        hello: &ClientHello<'_>,
+    ) -> Result<(Self, Vec<u8>, bool)> {
+        let mut flight = Self::default();
+        let sh = flight.read(io, None, SERVER_HELLO).await?;
+        let mut r = Reader(&sh[4..]);
+        r.take(34)?;
+        r.vec8()?;
+        let tls13 = matches!(r.u16()?, 0x1301..=0x1303);
+        if !hello
+            .supported_versions
+            .contains(&if tls13 { 0x0304 } else { 0x0303 })
+        {
+            return Err(INVALID);
+        }
+        if tls13 {
+            flight.boundary()?;
+        }
+        Ok((flight, sh, tls13))
+    }
+
     fn boundary(&self) -> Result<()> {
         Reader(&self.buffered).end()
     }

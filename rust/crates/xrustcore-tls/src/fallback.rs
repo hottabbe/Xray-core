@@ -60,7 +60,7 @@ pub(crate) async fn receive<S: AsyncRead + Unpin>(
     }
 }
 
-fn proxy_header(version: u64, peer: SocketAddr, local: SocketAddr) -> Result<Vec<u8>> {
+pub(crate) fn proxy_header(version: u64, peer: SocketAddr, local: SocketAddr) -> Result<Vec<u8>> {
     let source = peer.ip().to_canonical();
     let destination = local.ip().to_canonical();
     let (family, size) = match (source, destination) {
@@ -137,9 +137,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Fallback<S> {
             drop(self.prefix);
             pump(reader, up, self.upload).await
         };
-        tokio::try_join!(upload, pump(down, writer, self.download)).map_err(Error::Dest)?;
+        tokio::try_join!(upload, download(down, writer, self.download)).map_err(Error::Dest)?;
         Ok(())
     }
+}
+
+async fn download(
+    mut reader: impl AsyncRead + Unpin,
+    mut writer: impl AsyncWrite + Unpin,
+    mut limit: Option<Box<Bucket>>,
+) -> io::Result<()> {
+    if let Some(bucket) = &mut limit {
+        // xtls/reality writes s2cSaved before creating its download bucket.
+        // After failed admission this is one Target read of at most 17 KiB.
+        let mut saved = vec![0; 17 * 1024];
+        let n = reader.read(&mut saved).await?;
+        if n == 0 {
+            return writer.shutdown().await;
+        }
+        writer.write_all(&saved[..n]).await?;
+        writer.flush().await?;
+        bucket.start = Instant::now();
+    }
+    pump(reader, writer, limit).await
 }
 
 async fn pump(
@@ -148,7 +168,8 @@ async fn pump(
     limit: Option<Box<Bucket>>,
 ) -> io::Result<()> {
     if let Some(mut bucket) = limit {
-        let mut buffer = vec![0; 8192];
+        // io.Copy's generic buffer when the reader is RatelimitedConn.
+        let mut buffer = vec![0; 32 * 1024];
         loop {
             let n = reader.read(&mut buffer).await?;
             if n == 0 {
@@ -164,16 +185,16 @@ async fn pump(
     writer.shutdown().await
 }
 
-// Per direction and per connection. Store byte credits scaled by 10^9 so
-// even small reads and subsecond intervals retain fractional tokens.
-const SCALE: u128 = 1_000_000_000;
-
+// juju/ratelimit.NewBucketWithRate refills in discrete quanta anchored
+// at creation. Debt can exceed capacity when a single read is very large.
 struct Bucket {
     after: u64,
-    rate: u128,
+    quantum: u128,
+    interval_ns: u128,
     capacity: u128,
-    credit: u128,
-    last: Instant,
+    used: u128,
+    start: Instant,
+    tick: u128,
 }
 
 impl Bucket {
@@ -182,13 +203,30 @@ impl Bucket {
         if rate == 0 {
             return None;
         }
-        let capacity = u128::from(limit.burst_bytes_per_sec.max(rate)) * SCALE;
+        let capacity = u128::from(limit.burst_bytes_per_sec.max(rate));
+        // First quantum whose integer fill interval is within 1% of rate.
+        let mut quantum = 1u128;
+        let interval_ns = loop {
+            let scaled = quantum * 1_000_000_000;
+            let ns = scaled / u128::from(rate);
+            let actual = ns * u128::from(rate);
+            if (scaled - actual) * 100 <= actual {
+                break ns;
+            }
+            quantum = (quantum * 11 / 10).max(quantum + 1);
+        };
         Some(Box::new(Self {
-            after: limit.after_bytes,
-            rate: rate.into(),
+            after: if limit.after_bytes > i64::MAX as u64 {
+                0
+            } else {
+                limit.after_bytes
+            },
+            quantum,
+            interval_ns,
             capacity,
-            credit: capacity,
-            last: Instant::now(),
+            used: 0,
+            start: Instant::now(),
+            tick: 0,
         }))
     }
 
@@ -199,16 +237,16 @@ impl Bucket {
             return;
         }
         let now = Instant::now();
-        let refill = (now - self.last).as_nanos().saturating_mul(self.rate);
-        self.last = now;
-        let available = self.credit.saturating_add(refill).min(self.capacity);
-        let cost = n as u128 * SCALE;
-        self.credit = available.saturating_sub(cost);
-        if cost > available {
-            // A read is at most 8192 bytes and the rate at least 1 byte/s.
-            let nanos = (cost - available).div_ceil(self.rate);
-            self.last += Duration::from_nanos(nanos as u64);
-            sleep_until(self.last).await;
+        let elapsed = (now - self.start).as_nanos();
+        let tick = elapsed / self.interval_ns;
+        let refill = (tick - self.tick).saturating_mul(self.quantum);
+        self.tick = tick;
+        self.used = self.used.saturating_sub(refill) + n as u128;
+        if self.used > self.capacity {
+            let ticks = (self.used - self.capacity).div_ceil(self.quantum);
+            // At most a 32 KiB read at 1 byte/s; retain partial tick time.
+            let nanos = ticks * self.interval_ns - elapsed % self.interval_ns;
+            sleep_until(now + Duration::from_nanos(nanos as u64)).await;
         }
     }
 }
@@ -235,5 +273,53 @@ mod tests {
         tokio::time::advance(Duration::from_secs(3)).await;
         bucket.wait(30).await;
         assert_eq!(start.elapsed(), Duration::from_millis(4500));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn crossing_read_and_initial_target_read_are_independent() {
+        let limits = LimitFallback {
+            after_bytes: 1,
+            bytes_per_sec: 4,
+            burst_bytes_per_sec: 1,
+        };
+        let input = vec![1; 17 * 1024 + 32 * 1024 + 7];
+        let start = Instant::now();
+        let mut output = vec![];
+        download(input.as_slice(), &mut output, Bucket::new(&limits))
+            .await
+            .unwrap();
+        assert_eq!(output, input);
+        // Target first read free; entire next read crosses After; 7 - 4 = 3.
+        assert_eq!(start.elapsed(), Duration::from_millis(750));
+
+        let mut bucket = Bucket::new(&limits).unwrap();
+        tokio::time::advance(Duration::from_millis(200)).await;
+        bucket.wait(9).await;
+        bucket.wait(4).await;
+        bucket.wait(1).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+        bucket.wait(13).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(4250));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_rate_limited_upload_releases_both_halves() {
+        let (mut client, io) = tokio::io::duplex(128);
+        let (writer, mut target) = tokio::io::duplex(128);
+        client.write_all(&[1; 100]).await.unwrap();
+        let limits = LimitFallback {
+            bytes_per_sec: 1,
+            ..Default::default()
+        };
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                pump(io, writer, Bucket::new(&limits))
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(target.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
     }
 }

@@ -10,7 +10,8 @@ use xrustcore_utls::{
 };
 
 use crate::{
-    Accepted, Error, Negotiated, Peer, RealityClientConfig, RealityServer, RealityStream, Result,
+    Accepted, Connected, Error, Negotiated, Peer, RealityClientConfig, RealityServer,
+    RealityStream, Result, browser,
     crypto::{Handshake, Traffic},
     fallback,
     messages::{
@@ -107,7 +108,8 @@ pub(crate) async fn client<S: AsyncRead + AsyncWrite + Unpin>(
     mut io: S,
     config: &RealityClientConfig,
     params: ClientHelloParams<'_>,
-) -> Result<RealityStream<S>> {
+    redirect: Option<&browser::Client>,
+) -> Result<Connected<S>> {
     let seconds =
         u32::try_from(now()?.as_secs()).map_err(|_| Error::Protocol("REALITY time overflow"))?;
     let sealed = config.seal(params, seconds)?;
@@ -115,15 +117,21 @@ pub(crate) async fn client<S: AsyncRead + AsyncWrite + Unpin>(
     io.write_all(&xrustcore_utls::record(hello.raw)?).await?;
     io.flush().await?;
 
+    let (first, sh, tls13) = browser::Flight::start(&mut io, &hello).await?;
+    if !tls13 {
+        let pkix = redirect.ok_or(Error::Protocol("REALITY requires TLS 1.3"))?;
+        let (stream, _) = pkix.tls12(io, hello, None, &sh, first, false).await?;
+        return Ok(Connected::Redirect(stream));
+    }
     let mut flight = Flight::default();
-    let sh = flight.read(&mut io, None, SERVER_HELLO).await?;
     let crate::retry::Established {
         mut hs,
         suite,
         group,
-        sh,
-        retried,
+        proof_sh,
+        second,
     } = crate::retry::client(&mut io, &hello, sealed.keys, sh).await?;
+    let retried = second.is_some();
     let ee = flight
         .read(&mut io, Some(&mut hs.server), ENCRYPTED_EXTENSIONS)
         .await?;
@@ -133,25 +141,58 @@ pub(crate) async fn client<S: AsyncRead + AsyncWrite + Unpin>(
     let cert = flight
         .read(&mut io, Some(&mut hs.server), CERTIFICATE)
         .await?;
-    let leaf = config.verify_certificate(
-        &sealed.auth_key,
-        hello.raw,
-        &sh,
-        messages::leaf(&crate::compression::body(&hello, &cert)?)?,
-    )?;
+    let body = crate::compression::body(&hello, &cert)?;
+    let proof = messages::leaf(&body).and_then(|der| {
+        Ok(config.verify_certificate(
+            &sealed.auth_key,
+            second.as_deref().unwrap_or(hello.raw),
+            &proof_sh,
+            der,
+        )?)
+    });
+    // Choose the identity before CertificateVerify. A failed signature or
+    // Finished is terminal regardless of the identity selected.
+    enum Identity<'a> {
+        Reality(xrustcore_utls::reality::VerifiedLeaf),
+        Site(&'a browser::Client, browser::Chain),
+    }
+    let identity = match (proof, redirect) {
+        (Ok(leaf), _) => Identity::Reality(leaf),
+        (Err(_), Some(pkix)) => Identity::Site(pkix, pkix.certificates(&body, &hello, true)?),
+        (Err(error), None) => return Err(error),
+    };
     hs.update(&cert);
     let cv = flight
         .read(&mut io, Some(&mut hs.server), CERTIFICATE_VERIFY)
         .await?;
-    leaf.verify_certificate_verify(hs.hash().as_ref(), messages::signature(&cv[4..])?)?;
+    match &identity {
+        Identity::Reality(leaf) => {
+            leaf.verify_certificate_verify(hs.hash().as_ref(), messages::signature(&cv[4..])?)?
+        }
+        Identity::Site(pkix, chain) => {
+            pkix.verify_tls13(&hello, chain, hs.hash().as_ref(), &cv[4..])?
+        }
+    }
     hs.update(&cv);
     let fin = flight.read(&mut io, Some(&mut hs.server), FINISHED).await?;
     verify_finished(&hs.server, &hs, &fin)?;
     hs.update(&fin);
 
     let (tx, rx) = hs.application()?;
-    let reply = client_reply(&mut hs, retried, extensions.alps.map(|(id, _)| id))?;
-    io.write_all(&reply).await?;
+    let alps = extensions.alps.map(|(id, _)| id);
+    let leaf = match identity {
+        Identity::Reality(leaf) => leaf,
+        Identity::Site(_, chain) => {
+            let verified =
+                browser::Verified::tls13(&hs, &hello, extensions, &cert, chain, retried)?;
+            io.write_all(&client_reply(&mut hs, retried, alps)?).await?;
+            io.flush().await?;
+            let mut stream = browser::ClientStream::new(io, verified, tx, rx);
+            stream.accept_tickets = hello.extension(45).is_some();
+            return Ok(Connected::Redirect(stream));
+        }
+    };
+    io.write_all(&client_reply(&mut hs, retried, alps)?).await?;
     io.flush().await?;
     let negotiated = Negotiated {
         suite,
@@ -166,7 +207,9 @@ pub(crate) async fn client<S: AsyncRead + AsyncWrite + Unpin>(
     if config.show {
         tracing::debug!(?suite, group, "REALITY server verified");
     }
-    Ok(RealityStream::new(io, negotiated, tx, rx))
+    Ok(Connected::Session(RealityStream::new(
+        io, negotiated, tx, rx,
+    )))
 }
 
 pub(crate) async fn server<S: AsyncRead + AsyncWrite + Unpin>(
@@ -201,6 +244,7 @@ pub(crate) async fn server<S: AsyncRead + AsyncWrite + Unpin>(
         None
     };
     let alpn = messages::select_alpn(&auth.hello, &server.options)?;
+    let records = server.record_lengths(&auth.hello)?;
     let mut alps = None;
     if let Some(settings) = server.application_settings.as_deref()
         && alpn.as_deref() == Some(b"h2")
@@ -218,7 +262,7 @@ pub(crate) async fn server<S: AsyncRead + AsyncWrite + Unpin>(
         server_flight(server, auth, suite, group, retry, alpn, alps)?;
     io.write_all(&flight).await?;
     io.flush().await?;
-    let (rx, tx) = hs.application()?;
+    let (rx, mut tx) = hs.application()?;
     let mut flight = Flight::default();
     if let Some((id, _)) = alps {
         let ee = flight
@@ -231,6 +275,14 @@ pub(crate) async fn server<S: AsyncRead + AsyncWrite + Unpin>(
     }
     let fin = flight.read(&mut io, Some(&mut hs.client), FINISHED).await?;
     verify_finished(&hs.client, &hs, &fin)?;
+    if !records.is_empty() {
+        let mut out = Vec::new();
+        for &length in records {
+            record::empty(&mut tx, length, &mut out)?;
+        }
+        io.write_all(&out).await?;
+        io.flush().await?;
+    }
     if server.config.show {
         tracing::debug!(suite = ?negotiated.suite, group = negotiated.group, "REALITY client verified");
     }
@@ -244,14 +296,18 @@ fn server_flight(
     auth: Authenticated<'_>,
     suite: crate::CipherSuite,
     group: u16,
-    retry: Option<(Vec<u8>, Vec<u8>)>,
+    retry: Option<crate::retry::Retried>,
     alpn: Option<Vec<u8>>,
     alps: Option<(u16, &[u8])>,
 ) -> Result<(Handshake, Vec<u8>, Negotiated)> {
     let hello = &auth.hello;
-    let (prefix, offered) = match &retry {
-        Some((prefix, key)) => (prefix.as_slice(), key.as_slice()),
-        None => (hello.raw, hello.key_share(group).ok_or(messages::INVALID)?),
+    let (prefix, offered, proof_hello) = match &retry {
+        Some(r) => (r.prefix.as_slice(), r.key.as_slice(), r.second.as_slice()),
+        None => (
+            hello.raw,
+            hello.key_share(group).ok_or(messages::INVALID)?,
+            hello.raw,
+        ),
     };
     let share = server_key_share(group, offered)?;
     let sh = messages::server_hello(hello, suite, group, &share.data)?;
@@ -261,9 +317,10 @@ fn server_flight(
         out.extend_from_slice(DUMMY_CCS);
     }
 
+    let proof_sh = retry.as_ref().map_or(sh.as_slice(), |r| r.hrr.as_slice());
     let der = server
         .identity
-        .certificate(&auth.auth_key, hello.raw, &sh)?;
+        .certificate(&auth.auth_key, proof_hello, proof_sh)?;
     let ee = messages::encrypted_extensions(hello.server_name.is_some(), alpn.as_deref(), alps)?;
     send(&mut hs, &mut out, &ee)?;
     let mut cert = messages::certificate(&der)?;
@@ -292,7 +349,7 @@ fn server_flight(
     Ok((hs, out, negotiated))
 }
 
-fn send(hs: &mut Handshake, out: &mut Vec<u8>, message: &[u8]) -> Result<()> {
+pub(crate) fn send(hs: &mut Handshake, out: &mut Vec<u8>, message: &[u8]) -> Result<()> {
     hs.update(message);
     record::seal(&mut hs.server, HANDSHAKE, message, out)
 }

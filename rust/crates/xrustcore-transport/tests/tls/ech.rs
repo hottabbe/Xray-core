@@ -1,0 +1,395 @@
+use super::*;
+use data_encoding::BASE64;
+use tokio::net::UdpSocket;
+use xrustcore_dns::wire::{Header, Message, Record, RecordClass, RecordData, RecordType};
+use xrustcore_proto::xray::transport::internet::{HappyEyeballsConfig, SocketConfig};
+
+const OUTER: &str = "public.test";
+
+fn vector(out: &mut Vec<u8>, value: &[u8]) {
+    out.extend((value.len() as u16).to_be_bytes());
+    out.extend(value);
+}
+
+fn configs(aead: u8) -> (Config, Config) {
+    let (identity, root) = issued(NAME);
+    let mut server = server(identity);
+    // The outer name is intentionally absent from the certificate.
+    server.reject_unknown_sni = true;
+    let mut client = client(vec![root]);
+    let mut sk = [0; 32];
+    getrandom::fill(&mut sk).unwrap();
+    let pk =
+        xrustcore_tls::RealityServerConfig::new(String::new(), vec![], sk, vec![]).public_key();
+    let mut body = vec![42, 0, 32];
+    vector(&mut body, &pk);
+    vector(&mut body, &[0, 1, 0, aead]);
+    body.extend([32, OUTER.len() as u8]);
+    body.extend(OUTER.as_bytes());
+    body.extend([0, 0]);
+    let mut config = vec![0xfe, 0x0d];
+    vector(&mut config, &body);
+    let mut list = Vec::new();
+    vector(&mut list, &config);
+    client.ech_config_list = BASE64.encode(&list);
+    vector(&mut server.ech_server_keys, &sk);
+    vector(&mut server.ech_server_keys, &config);
+    (client, server)
+}
+
+#[tokio::test]
+async fn encrypted_inner_name_and_ordinary_tls_share_the_listener() {
+    for aead in 1..=3 {
+        let (mut client, server) = configs(aead);
+        let mut listener = listen(&server).await;
+        let (c, s) = pair(&mut *listener, Arc::new(memory(&client))).await;
+        let s = s.unwrap();
+        let c = c.unwrap();
+        let info = s.tls_info().unwrap();
+        assert_eq!(info.server_name, Some(NAME));
+        assert_eq!(info.version, TlsVersion::Tls13);
+        assert_eq!(info.alpn, Some(b"h2".as_slice()));
+        exchange(c, s).await;
+        client.ech_config_list.clear();
+        if aead == 1 {
+            client.max_version = "1.2".into();
+        }
+        let (c, s) = handshake(&mut *listener, &client).await;
+        exchange(c, s).await;
+    }
+}
+
+#[tokio::test]
+async fn browser_grease_uses_ordinary_tls_on_ech_listener() {
+    use xrustcore_utls::{ClientHelloParams, ClientHelloSpec, build_client_hello};
+
+    let (client, server) = configs(1);
+    let mut listener = listen(&server).await;
+    let addr = tcp(listener.local_addr());
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(client.certificate[0].certificate.clone().into())
+        .unwrap();
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier =
+        rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .unwrap();
+    let browser = xrustcore_tls::browser::Client::new(NAME.try_into().unwrap(), verifier);
+    let spec = ClientHelloSpec::Chrome155;
+    let params = ClientHelloParams::new(spec, NAME).unwrap();
+    let raw = build_client_hello(spec, &params).unwrap();
+    assert!(
+        xrustcore_utls::parse_client_hello(&raw)
+            .unwrap()
+            .extension(0xfe0d)
+            .is_some()
+    );
+    let dial = async {
+        let io = TcpStream::connect(addr).await.unwrap();
+        browser
+            .connect(io, &raw, Some(params.keys), None)
+            .await
+            .unwrap()
+            .0
+    };
+    timeout(LIMIT, async {
+        let (mut client, stream) = tokio::join!(dial, listener.accept());
+        let mut server = stream.unwrap();
+        assert_eq!(server.tls_info().unwrap().server_name, Some(NAME));
+        client.write_all(b"ok").await.unwrap();
+        client.flush().await.unwrap();
+        let mut data = [0; 2];
+        server.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"ok");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn rejected_ech_never_delivers_a_stream_or_retries_with_the_private_name() {
+    let (mut client, ech_server) = configs(1);
+    let (identity, root) = self_signed(OUTER);
+    // Even an otherwise trusted public site cannot complete a required ECH dial.
+    client.certificate.push(root);
+    let mut listener = listen(&server(identity)).await;
+    let (c, s) = pair(&mut *listener, Arc::new(memory(&client))).await;
+    assert!(matches!(c, Err(TransportError::TlsHandshake(_))));
+    assert!(s.is_err());
+    let sink = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ctx = dial_ctx(sink.local_addr().unwrap(), Arc::new(memory(&client)));
+    let inspect = async {
+        let (mut io, _) = sink.accept().await.unwrap();
+        let (mut raw, _) = xrustcore_tls::browser::read_client_hello(&mut io)
+            .await
+            .unwrap();
+        let outer = xrustcore_utls::parse_client_hello(&raw).unwrap();
+        assert_eq!(outer.server_name, Some(OUTER));
+        assert!(outer.extension(0xfe0d).is_some());
+        assert!(
+            !raw.windows(NAME.len())
+                .any(|bytes| bytes == NAME.as_bytes())
+        );
+        let keys = xrustcore_tls::ech::ServerKeys::parse(&ech_server.ech_server_keys).unwrap();
+        let inner = keys.open(&raw).unwrap().expect("authenticated inner hello");
+        assert_eq!(inner.server_name().unwrap(), Some(NAME));
+        // The entire outer hello, including its random, is authenticated.
+        raw[6] ^= 1;
+        assert!(keys.open(&raw).unwrap().is_none());
+    };
+    let registry = TransportRegistry::new();
+    let (dial, _) = tokio::join!(registry.dial(ctx), inspect);
+    assert!(dial.is_err());
+}
+
+fn answer(bytes: &[u8], list: &[u8], ttl: u32) -> Vec<u8> {
+    let mut query = Message::parse(bytes).unwrap();
+    let q = &query.questions[0];
+    assert_eq!(q.name.as_str(), "lookup.test.");
+    assert_eq!(q.qtype, RecordType::HTTPS);
+    query.header.flags |= Header::RESPONSE;
+    let mut rdata = vec![0, 1, 0, 0, 1, 0, 3, 2, b'h', b'2', 0, 5];
+    vector(&mut rdata, list);
+    query.answers.push(Record {
+        name: q.name.clone(),
+        class: RecordClass::IN,
+        ttl,
+        data: RecordData::Https(rdata),
+    });
+    query.to_bytes().unwrap()
+}
+
+#[tokio::test]
+async fn udp_https_lookup_is_cached_by_profile_until_ttl() {
+    let (mut client, server) = configs(1);
+    let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let list = BASE64.decode(client.ech_config_list.as_bytes()).unwrap();
+    client.ech_config_list = format!("lookup.test+udp://{}", dns.local_addr().unwrap());
+    let config = Arc::new(memory(&client));
+    let mut listener = listen(&server).await;
+    let resolve = async {
+        let mut buf = vec![0; 1024];
+        for ttl in [0, 60] {
+            let (n, peer) = dns.recv_from(&mut buf).await.unwrap();
+            dns.send_to(&answer(&buf[..n], &list, ttl), peer)
+                .await
+                .unwrap();
+        }
+    };
+    let dial = async {
+        for _ in 0..3 {
+            let (c, s) = pair(&mut *listener, config.clone()).await;
+            exchange(c.unwrap(), s.unwrap()).await;
+        }
+    };
+    timeout(LIMIT, async {
+        tokio::join!(resolve, dial);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn invalid_dns_response_and_cancelled_lookup_never_dial_target() {
+    let (mut client, _) = configs(1);
+    let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let list = BASE64.decode(client.ech_config_list.as_bytes()).unwrap();
+    client.ech_config_list = format!("lookup.test+udp://{}", dns.local_addr().unwrap());
+    let config = Arc::new(memory(&client));
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let registry = TransportRegistry::new();
+    timeout(LIMIT, async {
+        for case in 0..4 {
+            let ctx = dial_ctx(target.local_addr().unwrap(), config.clone());
+            let cancel = ctx.cancel.clone();
+            let resolve = async {
+                let mut buf = [0; 1024];
+                let (n, peer) = dns.recv_from(&mut buf).await.unwrap();
+                let mut reply = Message::parse(&answer(&buf[..n], &list, 60)).unwrap();
+                match case {
+                    0 => reply.header.id ^= 1,
+                    1 => reply.header.flags |= Header::TRUNCATED,
+                    2 => reply.answers[0].data = RecordData::Https(vec![0, 1, 0, 0, 5, 0, 2, 1]),
+                    _ => return cancel.cancel(),
+                }
+                dns.send_to(&reply.to_bytes().unwrap(), peer).await.unwrap();
+            };
+            let (result, _) = tokio::join!(registry.dial(ctx), resolve);
+            if case == 3 {
+                assert!(matches!(result, Err(TransportError::Cancelled)));
+            } else {
+                assert!(matches!(result, Err(TransportError::InvalidConfig(_))));
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        timeout(Duration::from_millis(10), target.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn h2c_dns_post_selects_ech_from_matching_question() {
+    let (mut client, server) = configs(1);
+    let dns = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let list = BASE64.decode(client.ech_config_list.as_bytes()).unwrap();
+    client.ech_config_list = format!("lookup.test+h2c://{}/dns-query", dns.local_addr().unwrap());
+    client.ech_socket_settings = Some(SocketConfig {
+        dialer_proxy: "required-route".into(),
+        ..Default::default()
+    });
+    assert!(matches!(
+        invalid_dial(memory(&client)).await,
+        TransportError::UnsupportedSetting(_)
+    ));
+    client.ech_socket_settings = Some(SocketConfig {
+        happy_eyeballs: Some(HappyEyeballsConfig {
+            interleave: 1,
+            max_concurrent_try: 4,
+            ..Default::default()
+        }),
+        tcp_keep_alive_idle: 60,
+        tcp_keep_alive_interval: 30,
+        ..Default::default()
+    });
+    let mut listener = listen(&server).await;
+    let resolve = async {
+        let mut conn = h2::server::handshake(dns.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        let (req, mut respond) = conn.accept().await.unwrap().unwrap();
+        assert_eq!(req.method(), "POST");
+        assert_eq!(req.uri().scheme_str(), Some("https"));
+        assert_eq!(req.uri().path(), "/dns-query");
+        assert_eq!(req.headers()["content-type"], "application/dns-message");
+        let mut stream = req.into_body();
+        let mut query = Vec::new();
+        while let Some(bytes) = stream.data().await {
+            query.extend(bytes.unwrap());
+        }
+        assert_eq!(&query[..2], &[0, 0]);
+        let mut body = respond
+            .send_response(http::Response::new(()), false)
+            .unwrap();
+        body.send_data(answer(&query, &list, 60).into(), true)
+            .unwrap();
+        let _ = conn.accept().await;
+    };
+    let dial = async {
+        let (c, s) = handshake(&mut *listener, &client).await;
+        exchange(c, s).await;
+    };
+    timeout(LIMIT, async {
+        tokio::join!(resolve, dial);
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn malformed_key_sets_and_list_suffixes_fail_closed() {
+    let (client, mut server) = configs(1);
+    let mut list = BASE64.decode(client.ech_config_list.as_bytes()).unwrap();
+    for n in 0..list.len() {
+        assert!(xrustcore_tls::ech::client_config(&list[..n]).is_err());
+    }
+    list.push(0);
+    assert!(xrustcore_tls::ech::client_config(&list).is_err());
+    for n in 0..server.ech_server_keys.len() {
+        assert!(xrustcore_tls::ech::ServerKeys::parse(&server.ech_server_keys[..n]).is_err());
+    }
+    server.ech_server_keys[10] ^= 1;
+    assert!(xrustcore_tls::ech::ServerKeys::parse(&server.ech_server_keys).is_err());
+}
+
+#[tokio::test]
+#[ignore = "requires XRUSTCORE_GO_XRAY and XRUSTCORE_GO_ECH (Go TLS helper)"]
+async fn xray_generated_keys_go_tls_both_directions() {
+    use std::{env::var_os, process::Stdio};
+    use tokio::{
+        io::{AsyncBufReadExt, BufReader},
+        process::Command,
+    };
+
+    timeout(Duration::from_secs(20), async {
+        let output = Command::new(var_os("XRUSTCORE_GO_XRAY").unwrap())
+            .args(["tls", "ech", "--serverName", OUTER])
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success());
+        let out = String::from_utf8(output.stdout).unwrap();
+        let mut lines = out.lines();
+        let list = lines
+            .find(|line| line.starts_with("ECH config list:"))
+            .and_then(|_| lines.next())
+            .unwrap();
+        let keys = lines
+            .find(|line| line.starts_with("ECH server keys:"))
+            .and_then(|_| lines.next())
+            .unwrap();
+
+        let helper = var_os("XRUSTCORE_GO_ECH").unwrap();
+        let mut peer = Command::new(&helper)
+            .args(["server", NAME])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        peer.stdin
+            .take()
+            .unwrap()
+            .write_all(format!("{keys}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut lines = BufReader::new(peer.stdout.take().unwrap()).lines();
+        let leaf = BASE64
+            .decode(lines.next_line().await.unwrap().unwrap().as_bytes())
+            .unwrap();
+        let addr = lines.next_line().await.unwrap().unwrap().parse().unwrap();
+        let mut cfg = client(vec![trust(&leaf)]);
+        cfg.ech_config_list = list.into();
+        let ctx = dial_ctx(addr, Arc::new(memory(&cfg)));
+        let mut stream = TransportRegistry::new().dial(ctx).await.unwrap();
+        stream.write_all(b"ping").await.unwrap();
+        stream.flush().await.unwrap();
+        let mut response = [0; 4];
+        stream.read_exact(&mut response).await.unwrap();
+        assert_eq!(&response, b"pong");
+        assert!(peer.wait().await.unwrap().success());
+
+        let (identity, root) = self_signed(NAME);
+        let mut cfg = server(identity);
+        cfg.ech_server_keys = BASE64.decode(keys.as_bytes()).unwrap();
+        cfg.reject_unknown_sni = true;
+        let mut listener = listen(&cfg).await;
+        let mut peer = Command::new(&helper)
+            .args(["client", NAME, &tcp(listener.local_addr()).to_string()])
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let root = BASE64.encode(&root.certificate);
+        peer.stdin
+            .take()
+            .unwrap()
+            .write_all(format!("{list}\n{root}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut stream = listener.accept().await.unwrap();
+        assert_eq!(stream.tls_info().unwrap().server_name, Some(NAME));
+        stream.read_exact(&mut response).await.unwrap();
+        assert_eq!(&response, b"ping");
+        stream.write_all(b"pong").await.unwrap();
+        stream.flush().await.unwrap();
+        assert!(peer.wait().await.unwrap().success());
+    })
+    .await
+    .unwrap();
+}

@@ -164,7 +164,13 @@ impl ServerKeys {
 
 impl ResolvesServerCert for ServerKeys {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        if let Some(sni) = hello.server_name() {
+        self.for_name(hello.server_name())
+    }
+}
+
+impl ServerKeys {
+    pub(super) fn for_name(&self, name: Option<&str>) -> Option<Arc<CertifiedKey>> {
+        if let Some(sni) = name {
             let suffix = sni.split_once('.').map(|(_, suffix)| suffix);
             for entry in &self.keys {
                 if entry.names.iter().any(|name| {

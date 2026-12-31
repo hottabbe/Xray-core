@@ -115,7 +115,11 @@ async fn go_client_rust_server() {
 #[tokio::test]
 #[ignore = "requires XRUSTCORE_GO_REALITY (Xray uTLS client, h2 ALPS)"]
 async fn go_utls_application_settings_and_retry() {
-    for (group, pq) in [(X25519, "pq"), (xrustcore_tls::P256, "plain")] {
+    for (group, pq) in [
+        (X25519, "pq"),
+        (xrustcore_tls::P256, "plain"),
+        (xrustcore_tls::P256, "pq"),
+    ] {
         bounded(async {
             let (_, config) = configs(NAME, pq == "pq");
             let server = RealityServer::with_options(

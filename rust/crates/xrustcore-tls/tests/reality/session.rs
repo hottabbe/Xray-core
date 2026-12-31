@@ -23,7 +23,7 @@ async fn all_suites_modern_fingerprints_and_key_shares() {
                 ("firefox", P256),
                 ("safari", X25519_MLKEM768),
             ] {
-                let (mut cfg, mut sc) = configs(NAME, false);
+                let (mut cfg, mut sc) = configs(NAME, group == P256 && fp == "yandex");
                 sc.min_client_ver = Some(XRAY_VERSION);
                 sc.max_client_ver = Some(XRAY_VERSION);
                 cfg.fingerprint = fp.into();
@@ -37,6 +37,7 @@ async fn all_suites_modern_fingerprints_and_key_shares() {
                 )
                 .unwrap();
                 let srv = if group == P256 && fp == "yandex" {
+                    cfg.mldsa65_verify = srv.mldsa65_public_key();
                     srv.with_certificate_compression()
                         .with_application_settings(vec![0, 0, 0, 4, 0, 0, 0, 0, 0])
                         .unwrap()

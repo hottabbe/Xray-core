@@ -10,6 +10,8 @@
 pub mod browser;
 mod compression;
 mod crypto;
+mod detect;
+pub mod ech;
 mod fallback;
 mod handshake;
 mod messages;
@@ -107,6 +109,7 @@ pub struct RealityServer {
     options: ServerOptions,
     application_settings: Option<Vec<u8>>,
     compress_certificates: bool,
+    profiles: detect::Profiles,
 }
 
 /// Only `Session` can be delivered to an application. A `Fallback` has
@@ -160,7 +163,9 @@ impl RealityServer {
             return Err(UtlsError::Config("invalid TLS 1.3 server preferences").into());
         }
         let identity = RealityIdentity::generate(&config)?;
+        let profiles = detect::profiles(&config.server_names);
         Ok(Self {
+            profiles,
             config,
             identity,
             options,
@@ -258,5 +263,26 @@ pub async fn client_with_params<S: AsyncRead + AsyncWrite + Unpin>(
     config: &RealityClientConfig,
     params: ClientHelloParams<'_>,
 ) -> Result<RealityStream<S>> {
-    handshake::client(stream, config, params).await
+    match handshake::client(stream, config, params, None).await? {
+        Connected::Session(stream) => Ok(stream),
+        Connected::Redirect(_) => Err(Error::Protocol("missing REALITY proof")),
+    }
+}
+
+/// Only `Session` proves the peer knows the REALITY secret. A public PKIX
+/// certificate permits HTTP navigation on the same connection, never proxy data.
+pub enum Connected<S> {
+    Session(RealityStream<S>),
+    Redirect(browser::ClientStream<S>),
+}
+
+/// Like [`client_with_params`], but also finish a PKIX-verified handshake
+/// with the public site when redirected. No reconnect or insecure mode.
+pub async fn client_or_redirect<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    config: &RealityClientConfig,
+    params: ClientHelloParams<'_>,
+    verifier: &browser::Client,
+) -> Result<Connected<S>> {
+    handshake::client(stream, config, params, Some(verifier)).await
 }

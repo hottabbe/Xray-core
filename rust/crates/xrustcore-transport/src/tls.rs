@@ -7,6 +7,7 @@
 
 mod certificates;
 mod config;
+mod ech;
 pub(crate) mod reality;
 mod verify;
 
@@ -37,7 +38,7 @@ pub enum SecurityType {
     None,
     Tls,
     Reality,
-    /// ECH requests are rejected rather than sending an ordinary ClientHello.
+    /// ECH is configured within TLS; a standalone security layer is invalid.
     Ech,
 }
 
@@ -293,23 +294,38 @@ struct CachedClient {
     verification: PeerVerification,
     connector: TlsConnector,
     name: Option<ServerName<'static>>,
+    discovery: Option<ech::Discovery>,
+    ech: bool,
 }
 
 impl CachedClient {
-    fn new(settings: TypedMessage, verification: PeerVerification) -> Result<Self, TransportError> {
-        let (client, name) = config::client(settings.unpack()?, verification)?;
-        Ok(Self {
-            settings,
-            verification,
-            connector: TlsConnector::from(Arc::new(client)),
-            name,
+    async fn new(
+        settings: TypedMessage,
+        verification: PeerVerification,
+        ctx: &DialContext,
+    ) -> Result<Self, TransportError> {
+        let mut tls: Config = settings.unpack()?;
+        let (ech, discovery) = ech::client(&mut tls, ctx).await?;
+        spawn_blocking(move || {
+            let encrypted = ech.is_some();
+            let (client, name) = config::client(tls, verification, ech)?;
+            Ok(Self {
+                settings,
+                verification,
+                connector: TlsConnector::from(Arc::new(client)),
+                name,
+                discovery,
+                ech: encrypted,
+            })
         })
+        .await?
     }
 }
 
 pub(crate) struct Client {
     connector: TlsConnector,
     name: ServerName<'static>,
+    ech: bool,
     pub(crate) explicit_name: bool,
 }
 
@@ -329,13 +345,7 @@ impl Client {
         stream: BoxStream,
         protocol: &[u8],
     ) -> Result<BoxStream, TransportError> {
-        let stream = self
-            .connector
-            .with_alpn(vec![protocol.to_vec()])
-            .connect(self.name, stream)
-            .await
-            .map_err(TransportError::TlsHandshake)?;
-        Ok(Box::new(TlsStream::Client(stream)))
+        self.handshake(stream, Some(protocol)).await
     }
 
     pub(crate) async fn prepare(ctx: &DialContext) -> Result<Self, TransportError> {
@@ -362,15 +372,18 @@ impl Client {
         let verification = config.tls.verification;
         let mut cache = config.tls.client.lock().await;
         // The protobuf and policy are public, so check both before reusing a
-        // verifier or session. Never keep the lock during network I/O.
+        // verifier or session. ECH DNS misses are single-flight per profile;
+        // destination connections and handshakes always run outside the lock.
         let cached = match cache.as_ref() {
-            Some(cached) if cached.settings == *settings && cached.verification == verification => {
+            Some(cached)
+                if cached.settings == *settings
+                    && cached.verification == verification
+                    && cached.discovery.as_ref().is_none_or(|d| d.valid(ctx)) =>
+            {
                 cached
             }
             _ => {
-                let settings = settings.clone();
-                let client =
-                    spawn_blocking(move || CachedClient::new(settings, verification)).await??;
+                let client = CachedClient::new(settings.clone(), verification, ctx).await?;
                 cache.insert(Box::new(client))
             }
         };
@@ -385,40 +398,70 @@ impl Client {
                 ));
             }
         };
+        if cached.ech && !matches!(name, ServerName::DnsName(_)) {
+            return Err(TransportError::InvalidConfig(
+                "ECH requires a DNS serverName",
+            ));
+        }
         Ok(Self {
             connector: cached.connector.clone(),
             name,
+            ech: cached.ech,
             explicit_name: cached.name.is_some(),
         })
     }
 
     pub(crate) async fn connect(self, stream: BoxStream) -> Result<BoxStream, TransportError> {
-        let stream = self
-            .connector
-            .connect(self.name, stream)
-            .await
-            .map_err(TransportError::TlsHandshake)?;
+        self.handshake(stream, None).await
+    }
+
+    async fn handshake(
+        self,
+        stream: BoxStream,
+        protocol: Option<&[u8]>,
+    ) -> Result<BoxStream, TransportError> {
+        let stream = match protocol {
+            Some(protocol) => self
+                .connector
+                .with_alpn(vec![protocol.to_vec()])
+                .connect(self.name, stream),
+            None => self.connector.connect(self.name, stream),
+        }
+        .await
+        .map_err(TransportError::TlsHandshake)?;
+        if self.ech && stream.get_ref().1.ech_status() != rustls::client::EchStatus::Accepted {
+            return Err(TransportError::TlsHandshake(io::Error::other(
+                "ECH was not accepted",
+            )));
+        }
         Ok(Box::new(TlsStream::Client(stream)))
     }
 }
 
 #[derive(Clone)]
-pub(crate) struct Server(TlsAcceptor);
+pub(crate) struct Server(TlsAcceptor, Option<Arc<ech::Server>>);
 
 impl Server {
     pub(crate) async fn prepare(ctx: &ListenContext) -> Result<Self, TransportError> {
         let settings = settings(&ctx.stream_config)?.clone();
         let require = ctx.stream_config.tls.require_client_certificate;
-        let build = if ctx.stream_config.protocol_name == "chimera" {
-            config::chimera_server
-        } else {
-            config::server
-        };
-        let server = spawn_blocking(move || build(settings.unpack()?, require)).await??;
-        Ok(Self(TlsAcceptor::from(Arc::new(server))))
+        let chimera = ctx.stream_config.protocol_name == "chimera";
+        spawn_blocking(move || {
+            let tls = settings.unpack()?;
+            let (server, ech) = if chimera {
+                (config::chimera_server(tls, require)?, None)
+            } else {
+                ech::server(tls, require)?
+            };
+            Ok(Self(TlsAcceptor::from(Arc::new(server)), ech))
+        })
+        .await?
     }
 
     pub(crate) async fn accept(&self, stream: BoxStream) -> Result<BoxStream, TransportError> {
+        if let Some(ech) = &self.1 {
+            return ech.accept(&self.0, stream).await;
+        }
         let stream = self
             .0
             .accept(stream)

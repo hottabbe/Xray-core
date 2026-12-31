@@ -119,6 +119,28 @@ pub(crate) struct Handshake {
 }
 
 impl Handshake {
+    /// RFC 9849 §7.2: hash the reconstructed ClientHelloInner and
+    /// ServerHello with the last eight bytes of server_random zeroed.
+    pub(crate) fn confirm_ech(
+        suite: CipherSuite,
+        hello: &xrustcore_utls::ClientHello<'_>,
+        sh: &mut [u8],
+    ) -> Result<()> {
+        sh.get_mut(30..38).ok_or(CRYPTO)?.fill(0);
+        let mut transcript = digest::Context::new(suite.hash());
+        transcript.update(hello.raw);
+        transcript.update(sh);
+        Secret {
+            suite,
+            prk: hkdf::Salt::new(suite.kdf(), &[]).extract(hello.random),
+        }
+        .expand(
+            b"ech accept confirmation",
+            transcript.finish().as_ref(),
+            &mut sh[30..38],
+        )
+    }
+
     pub(crate) fn new(
         suite: CipherSuite,
         shared: &[u8],

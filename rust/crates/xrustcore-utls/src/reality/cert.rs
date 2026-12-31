@@ -15,7 +15,7 @@ use super::{AuthKey, RealityClientConfig, RealityServerConfig};
 use crate::{Error, MAX_HELLO_LEN, Result, random};
 
 /// Reuse per listener. Per-connection certificates bind this identity to
-/// the auth key and, optionally, both final handshake messages.
+/// the auth key and, optionally, the two hello messages exposed by uTLS.
 pub struct RealityIdentity {
     ed25519: Ed25519KeyPair,
     ml_dsa: Option<Box<SigningKey<MlDsa65>>>,
@@ -69,8 +69,8 @@ impl RealityIdentity {
             .map(|k| k.verifying_key().encode().to_vec())
     }
 
-    /// Pass the actual on-wire handshakes, including the encrypted SID and
-    /// final ServerHello key share, without TLS record headers.
+    /// Pass the on-wire hellos (with encrypted SID, without record headers).
+    /// After HelloRetryRequest, uTLS exposes CH2 and HRR to its verifier.
     pub fn certificate(
         &self,
         auth_key: &AuthKey,

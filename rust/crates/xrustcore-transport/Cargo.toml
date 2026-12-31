@@ -49,6 +49,7 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", 
 tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
 tokio-util = { workspace = true, features = ["io"] }
+tracing.workspace = true
 webpki-roots.workspace = true
 x509-parser.workspace = true
 xrustcore-core.workspace = true
@@ -72,7 +73,7 @@ socket2 = { workspace = true, features = ["all"] }
 [dev-dependencies]
 xrustcore-config.workspace = true
 tempfile = { workspace = true, features = ["getrandom"] }
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["process", "test-util"] }
 
 [lints]
 workspace = true

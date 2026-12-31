@@ -1,5 +1,8 @@
 use std::{fs, net::SocketAddr, sync::Arc, time::Duration};
 
+#[path = "tls/ech.rs"]
+mod ech;
+
 use rcgen::{
     BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, generate_simple_self_signed,
 };

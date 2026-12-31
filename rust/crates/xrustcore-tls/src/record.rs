@@ -20,6 +20,7 @@ pub(crate) const MAX_PLAIN: usize = 1 << 14;
 const HEADER: usize = 5;
 const TAG: usize = 16;
 const MAX_CIPHER: usize = MAX_PLAIN + 1 + TAG;
+pub(crate) const MIN_WIRE: usize = HEADER + 1 + TAG;
 
 pub(crate) fn plain_handshake(data: &[u8]) -> Result<Vec<u8>> {
     if data.is_empty() || data.len() > MAX_PLAIN {
@@ -54,14 +55,34 @@ pub(crate) fn seal(tx: &mut Traffic, kind: u8, data: &[u8], out: &mut Vec<u8>) -
         out.extend_from_slice(tag.as_ref());
         return Ok(());
     }
+    seal_tls13(tx, kind, data, 0, out)
+}
+
+/// Reproduce one complete Target record, header and tag included. Padding
+/// follows the inner type, so the authenticated application payload is empty.
+pub(crate) fn empty(tx: &mut Traffic, wire: usize, out: &mut Vec<u8>) -> Result<()> {
+    if tx.is_tls12() || !(MIN_WIRE..=MIN_WIRE + MAX_PLAIN).contains(&wire) {
+        return Err(Error::Protocol("invalid REALITY record length"));
+    }
+    seal_tls13(tx, APP, &[], wire - MIN_WIRE, out)
+}
+
+fn seal_tls13(
+    tx: &mut Traffic,
+    kind: u8,
+    data: &[u8],
+    padding: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     let (key, nonce) = tx.next()?;
-    let [hi, lo] = ((data.len() + 1 + TAG) as u16).to_be_bytes();
+    let [hi, lo] = ((data.len() + 1 + padding + TAG) as u16).to_be_bytes();
     let header = [APP, 3, 3, hi, lo];
-    out.reserve(HEADER + data.len() + 1 + TAG);
+    out.reserve(MIN_WIRE + data.len() + padding);
     out.extend(header);
     let start = out.len();
     out.extend_from_slice(data);
     out.push(kind);
+    out.resize(out.len() + padding, 0);
     let tag = key
         .seal_in_place_separate_tag(nonce, aead::Aad::from(header), &mut out[start..])
         .map_err(|_| Error::Protocol("TLS record encryption failed"))?;

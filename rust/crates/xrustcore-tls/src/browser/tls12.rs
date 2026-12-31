@@ -56,6 +56,7 @@ impl Session {
 struct Server {
     random: [u8; 32],
     suite: Suite,
+    alpn: Option<Vec<u8>>,
     resumed: bool,
     ticket: bool,
     status: bool,
@@ -90,12 +91,12 @@ impl Server {
         let mut server = Self {
             random,
             suite,
+            alpn: None,
             resumed: sid == hello.session_id,
             ticket: false,
             status: false,
             ems: false,
         };
-        let mut h2 = false;
         for (code, data) in r.extensions()? {
             let offer = hello
                 .extension(code)
@@ -110,10 +111,12 @@ impl Server {
                     }
                     points.end()?;
                 }
-                16 if data == b"\0\x03\x02h2"
-                    && messages::protocols(offer)?.contains(&b"h2".as_slice()) =>
-                {
-                    h2 = true
+                16 => {
+                    let selected = messages::protocols(data)?;
+                    if selected.len() != 1 || !messages::protocols(offer)?.contains(&selected[0]) {
+                        return Err(Error::Protocol("invalid ALPN selection"));
+                    }
+                    server.alpn = Some(selected[0].to_vec());
                 }
                 18 if !data.is_empty() => {}
                 23 if data.is_empty() => server.ems = true,
@@ -122,8 +125,8 @@ impl Server {
                 _ => return Err(Error::Protocol("unsupported TLS 1.2 extension")),
             }
         }
-        if !h2 || (server.resumed && (!server.ems || server.status)) {
-            return Err(Error::Protocol("invalid h2 or resumed TLS parameters"));
+        if server.resumed && (!server.ems || server.status) {
+            return Err(Error::Protocol("invalid resumed TLS parameters"));
         }
         Ok(server)
     }
@@ -212,15 +215,21 @@ impl Transcript {
 }
 
 impl Client {
-    pub(super) async fn tls12<S: AsyncRead + AsyncWrite + Unpin>(
+    pub(crate) async fn tls12<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
         mut io: S,
         hello: ClientHello<'_>,
         session: Option<&Session>,
         sh: &[u8],
         mut flight: Flight,
+        require_h2: bool,
     ) -> Result<(ClientStream<S>, Option<Session>)> {
         let server = Server::parse(&sh[4..], &hello)?;
+        // A REALITY redirect may be a public site with no negotiated ALPN.
+        // The TLS 1.2 browser carrier still requires h2 before proceeding.
+        if require_h2 && server.alpn.as_deref() != Some(b"h2") {
+            return Err(Error::Protocol("expected h2 in TLS 1.2 ServerHello"));
+        }
         let suite = server.suite;
         let mut hs = Transcript {
             suite,
@@ -334,7 +343,7 @@ impl Client {
         }
         let verified = Verified {
             server_name: hello.server_name.map(str::to_owned),
-            alpn: Some(b"h2".to_vec()),
+            alpn: server.alpn,
             resumed: server.resumed,
             extended_master_secret: server.ems,
             hello_retry: false,
