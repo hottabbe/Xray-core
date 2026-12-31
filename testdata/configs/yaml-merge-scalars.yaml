@@ -1,0 +1,14 @@
+base: &base
+  protocol: freedom
+  tag: inherited
+outbounds:
+  - <<: *base
+    tag: first
+    tag: last
+    settings:
+      flags: [yes, NO, on, Off, Y, n, "yes", 'off', !!str on]
+      numbers: [012, 08, -010, "012"]
+      "<<": literal
+policy:
+  levels:
+    1: {connIdle: 010}

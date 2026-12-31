@@ -2038,6 +2038,31 @@
     }
   },
   {
+    "file": "invalid/duplicate-handler.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to create server \u003e multierr: app/proxyman/outbound: existing tag found: same | ",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "freedom",
+          "tag": "same"
+        },
+        {
+          "protocol": "blackhole",
+          "tag": "same"
+        }
+      ]
+    }
+  },
+  {
     "file": "invalid/grpc-option-type.json",
     "test": {
       "exit_code": 23,
@@ -3455,6 +3480,42 @@
           "tag": "freedom-out"
         }
       ]
+    }
+  },
+  {
+    "file": "invalid/version-component.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to create server \u003e app/version: invalid version component bad in 26.12.bad",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "version": {
+        "min": "26.12.bad"
+      }
+    }
+  },
+  {
+    "file": "invalid/version-min.json",
+    "test": {
+      "exit_code": 23,
+      "stdout": "Failed to start: main: failed to create server \u003e app/version: this config must be run on version 26.12.22.1 or higher",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "version": {
+        "min": "26.12.22.1"
+      }
     }
   },
   {
@@ -5192,6 +5253,165 @@
           "tag": "modern"
         }
       ]
+    }
+  },
+  {
+    "file": "stream-ignored-fields.json",
+    "test": {
+      "exit_code": 0,
+      "stdout": "Configuration OK.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "socks",
+          "settings": {
+            "address": "localhost",
+            "port": 1080,
+            "reverse": true,
+            "server": {}
+          },
+          "streamSettings": {
+            "address": "unused.test",
+            "finalmask": {
+              "quicParams": {
+                "brutalDisableLossCompensation": false,
+                "congestion": "reno",
+                "debug": true,
+                "disableChromeParrot": false,
+                "disableGSO": false,
+                "disablePathMTUDiscovery": false,
+                "disableStatelessReset": false,
+                "initConnectionReceiveWindow": 0,
+                "initStreamReceiveWindow": 0,
+                "keepAlivePeriod": 0,
+                "maxConnectionReceiveWindow": 0,
+                "maxIdleTimeout": 0,
+                "maxIncomingStreams": 0,
+                "maxStreamReceiveWindow": 0
+              }
+            },
+            "port": 9000
+          },
+          "tag": "plain"
+        },
+        {
+          "protocol": "http",
+          "settings": {
+            "address": "localhost",
+            "extension": [
+              "ignored"
+            ],
+            "port": 8080
+          },
+          "streamSettings": {
+            "address": "unused.test",
+            "finalmask": {
+              "quicParams": {
+                "brutalDisableLossCompensation": false,
+                "congestion": "reno",
+                "debug": false,
+                "disableChromeParrot": false,
+                "disableGSO": false,
+                "disablePathMTUDiscovery": false,
+                "disableStatelessReset": false,
+                "initConnectionReceiveWindow": 0,
+                "initStreamReceiveWindow": 0,
+                "keepAlivePeriod": 0,
+                "maxConnectionReceiveWindow": 0,
+                "maxIdleTimeout": 0,
+                "maxIncomingStreams": 0,
+                "maxStreamReceiveWindow": 0
+              }
+            },
+            "network": "xhttp",
+            "port": 9000,
+            "xhttpSettings": {
+              "mode": "stream-up",
+              "noGRPCHeader": false,
+              "noSSEHeader": false,
+              "scMaxBufferedPosts": 0,
+              "scMaxEachPostBytes": 0,
+              "scMinPostsIntervalMs": 0,
+              "scStreamUpServerSecs": 0,
+              "serverMaxHeaderBytes": 0,
+              "sessionIDLength": 0,
+              "uplinkChunkSize": 0,
+              "uplinkHTTPMethod": "HEAD",
+              "xPaddingBytes": 0,
+              "xPaddingObfsMode": false,
+              "xmux": {
+                "cMaxReuseTimes": 0,
+                "hKeepAlivePeriod": 0,
+                "hMaxRequestTimes": 0,
+                "hMaxReusableSecs": 0,
+                "maxConcurrency": 0,
+                "maxConnections": 0
+              }
+            }
+          },
+          "tag": "head"
+        },
+        {
+          "protocol": "vless",
+          "settings": {
+            "address": "localhost",
+            "encryption": "none",
+            "fallbacks": [
+              {
+                "dest": 8081
+              }
+            ],
+            "id": "test-client",
+            "port": 8080,
+            "reverse": {
+              "interval": 1,
+              "sniffing": {
+                "extension": true
+              },
+              "tag": "bridge"
+            }
+          },
+          "streamSettings": {
+            "network": "xhttp",
+            "port": 0,
+            "xhttpSettings": {
+              "mode": "packet-up",
+              "noGRPCHeader": false,
+              "noSSEHeader": false,
+              "scMaxBufferedPosts": 0,
+              "scMaxEachPostBytes": 0,
+              "scMinPostsIntervalMs": 0,
+              "scStreamUpServerSecs": 0,
+              "serverMaxHeaderBytes": 0,
+              "sessionIDLength": 0,
+              "uplinkChunkSize": 0,
+              "uplinkHTTPMethod": "CONNECT",
+              "xPaddingBytes": 0,
+              "xPaddingObfsMode": false,
+              "xmux": {
+                "cMaxReuseTimes": 0,
+                "hKeepAlivePeriod": 0,
+                "hMaxRequestTimes": 0,
+                "hMaxReusableSecs": 0,
+                "maxConcurrency": 0,
+                "maxConnections": 0
+              }
+            }
+          },
+          "tag": "connect"
+        }
+      ],
+      "version": {
+        "max": "026.12.22.0",
+        "min": "25.skipped"
+      }
     }
   },
   {
@@ -7499,6 +7719,57 @@
           "tag": "vless-out"
         }
       ]
+    }
+  },
+  {
+    "file": "yaml-merge-scalars.yaml",
+    "test": {
+      "exit_code": 0,
+      "stdout": "Configuration OK.",
+      "stderr": ""
+    },
+    "dump": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "merged_json": {
+      "outbounds": [
+        {
+          "protocol": "freedom",
+          "settings": {
+            "\u003c\u003c": "literal",
+            "flags": [
+              true,
+              false,
+              true,
+              false,
+              true,
+              false,
+              "yes",
+              "off",
+              "on"
+            ],
+            "numbers": [
+              10,
+              8,
+              -8,
+              "012"
+            ]
+          },
+          "tag": "last"
+        }
+      ],
+      "policy": {
+        "levels": {
+          "1": {
+            "connIdle": 8,
+            "statsUserDownlink": false,
+            "statsUserOnline": false,
+            "statsUserUplink": false
+          }
+        }
+      }
     }
   }
 ]

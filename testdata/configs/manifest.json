@@ -32,6 +32,7 @@
   {"file":"invalid/chimera-tls13-alpn.json","format":"json","expected":"fail","notes":"Dedicated TLS 1.3 tunnel rejects explicit ALPN."},
   {"file":"invalid/chimera-wrong-network.json","format":"json","expected":"fail","notes":"chimeraSettings with raw transport."},
   {"file":"invalid/dns-script-policy.json","format":"json","expected":"fail","notes":"A DNS script cannot be mixed with parallel query selection."},
+  {"file":"invalid/duplicate-handler.json","format":"json","expected":"fail","notes":"Duplicate outbound tags conflict during core initialization, after successful build and dump."},
   {"file":"invalid/grpc-option-type.json","format":"json","expected":"fail","notes":"Invalid nested gRPC flag type fails at decode, including on dump."},
   {"file":"invalid/hray-mux-conflict.json","format":"json","expected":"fail","notes":"hrayNoUdpMux with nonzero xudpMaxInnerConns."},
   {"file":"invalid/httpupgrade-host-header.json","format":"json","expected":"fail","notes":"HTTPUpgrade rejects Host inside headers."},
@@ -68,6 +69,8 @@
   {"file":"invalid/unknown-outbound-field.json","format":"json","expected":"fail","notes":"Misspelled protocol field is ignored during decode, then fails because protocol is missing."},
   {"file":"invalid/unknown-protocol.json","format":"json","expected":"fail","notes":"Unregistered outbound protocol name."},
   {"file":"invalid/unknown-security.json","format":"json","expected":"fail","notes":"Unregistered security with otherwise valid RAW stream."},
+  {"file":"invalid/version-component.json","format":"json","expected":"fail","notes":"The first undecided component must parse as a signed decimal integer."},
+  {"file":"invalid/version-min.json","format":"json","expected":"fail","notes":"A fourth nonzero minimum version component exceeds a zero-padded core version."},
   {"file":"invalid/vless-encryption-key.json","format":"json","expected":"fail","notes":"Encryption requires a complete X25519 or ML-KEM key segment."},
   {"file":"invalid/vless-fallback-decryption.json","format":"json","expected":"fail","notes":"An encrypted inbound cannot also have fallback destinations."},
   {"file":"invalid/vless-inbound-udp443.json","format":"json","expected":"fail","notes":"The Vision UDP/443 suffix is outbound-only."},
@@ -99,6 +102,7 @@
   {"file":"shadowsocks.json","format":"json","expected":"pass","notes":"Legacy AEAD and SS2022 TCP/UDP; Xray uses password for the SS2022 key."},
   {"file":"socket-options.json","format":"json","expected":"pass","notes":"Socket strategy, TFO, Happy Eyeballs, congestion, keepalive and system-specific sockopts."},
   {"file":"ss-chacha-2022.json","format":"json","expected":"pass","notes":"ChaCha20-Poly1305 legacy and SS2022 with a synthetic 32-byte password."},
+  {"file":"stream-ignored-fields.json","format":"json","expected":"pass","notes":"Unused endpoint, QUIC and proxy settings, VLESS reverse extensions, HEAD and CONNECT XHTTP methods; padded version bounds."},
   {"file":"stream-proxies.json","format":"json","expected":"pass","notes":"VLESS/WS, VLESS/gRPC, VMess/mKCP, Trojan/XHTTP; representative inbound and outbound schemas."},
   {"file":"tls-ech-discovery.json","format":"json","expected":"pass","notes":"TLS 1.3 ECH config discovery string with dedicated DNS socket settings; no network during Build."},
   {"file":"tls-ech-static.json","format":"json","expected":"pass","notes":"Static ECHConfigList and matching RFC 7748 fixture server keys, TLS 1.3, explicit trust anchor and inner name."},
@@ -130,5 +134,6 @@
   {"file":"xhttp-h3-download-h2.json","format":"json","expected":"pass","notes":"Packet-up H3 with H2 download endpoint, nested h2Params, independent pools, session placement and inherited sockopt."},
   {"file":"xhttp-packet-up.json","format":"json","expected":"pass","notes":"XHTTP packet-up with GET/cookie data, padding, session/sequence IDs and bounded XMUX."},
   {"file":"xhttp-stream-one-echo.json","format":"json","expected":"pass","notes":"Single-stream XHTTP with TLS ALPN, header controls and native padding."},
-  {"file":"xhttp-stream-up-download.json","format":"json","expected":"pass","notes":"SplitHTTP alias in stream-up mode with separate HTTP/2 TLS downlink stream."}
+  {"file":"xhttp-stream-up-download.json","format":"json","expected":"pass","notes":"SplitHTTP alias in stream-up mode with separate HTTP/2 TLS downlink stream."},
+  {"file":"yaml-merge-scalars.yaml","format":"yaml","expected":"pass","notes":"YAML merge aliases, duplicate keys, numeric keys, plain and quoted booleans and octal scalars."}
 ]

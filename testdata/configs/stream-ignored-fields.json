@@ -1,0 +1,40 @@
+{
+  "version": {"min": "25.skipped", "max": "026.12.22.0"},
+  "outbounds": [
+    {
+      "tag": "plain",
+      "protocol": "socks",
+      "settings": {"address": "localhost", "port": 1080, "server": {}, "reverse": true},
+      "streamSettings": {
+        "address": "unused.test",
+        "port": 9000,
+        "finalmask": {"quicParams": {"congestion": "reno", "debug": true}}
+      }
+    },
+    {
+      "tag": "head",
+      "protocol": "http",
+      "settings": {"address": "localhost", "port": 8080, "extension": ["ignored"]},
+      "streamSettings": {
+        "network": "xhttp",
+        "address": "unused.test",
+        "port": 9000,
+        "xhttpSettings": {"mode": "stream-up", "uplinkHTTPMethod": "HEAD"},
+        "finalmask": {"quicParams": {"congestion": "reno"}}
+      }
+    },
+    {
+      "tag": "connect",
+      "protocol": "vless",
+      "settings": {
+        "address": "localhost", "port": 8080, "id": "test-client", "encryption": "none",
+        "reverse": {"tag": "bridge", "interval": 1, "sniffing": {"extension": true}},
+        "fallbacks": [{"dest": 8081}]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "xhttpSettings": {"mode": "packet-up", "uplinkHTTPMethod": "CONNECT"}
+      }
+    }
+  ]
+}
