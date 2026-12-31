@@ -1356,6 +1356,7 @@ impl Dispatcher {
         &self,
         mut context: RouteContext<'_>,
         user_level: u32,
+        logger: &Arc<RuntimeLogger>,
     ) -> Option<Arc<Outbound>> {
         context.user_level = (user_level & 0xffff) as u16;
         let table = self.routing.snapshot();
@@ -1366,6 +1367,9 @@ impl Dispatcher {
             if route.used_default {
                 table.default.as_ref()
             } else {
+                if let Some(index) = route.rule_index {
+                    table.fire_webhook(index, &context, route.outbound_tag, user_level, logger);
+                }
                 table.tagged(route.outbound_tag)
             }
         } else {
@@ -1559,6 +1563,7 @@ impl Dispatcher {
 
     pub(crate) async fn shutdown(&self) {
         self.cancel.cancel();
+        self.routing.close().await;
         self.xudp.close();
         for outbound in &self.routing.snapshot().outbounds {
             match &outbound.handler {
@@ -1739,9 +1744,6 @@ impl Connector for RoutedConnector {
     }
 
     fn authenticated(&self, email: Option<&str>, level: u32, route: Option<u16>) {
-        if email.is_none() && level == 0 && route.is_none() {
-            return;
-        }
         self.user.get_or_init(|| {
             self.dispatcher
                 .user_stats
@@ -1750,9 +1752,6 @@ impl Connector for RoutedConnector {
     }
 
     fn authenticated_request(&self, email: Option<&str>, level: u32) -> Option<Box<dyn Connector>> {
-        if email.is_none() && level == 0 {
-            return None;
-        }
         let mut connector = self.clone();
         connector.user = Arc::default();
         connector.authenticated(email, level, None);
@@ -1922,12 +1921,13 @@ impl RoutedConnector {
             user: self.email(),
             outbound: Some(&session),
             content: Some(&content),
+            authenticated: self.user.get().is_some(),
             ..RouteContext::default()
         }
         .with_target(&target);
         let outbound = self
             .dispatcher
-            .select(context, self.level())
+            .select(context, self.level(), &self.logger)
             .await
             .ok_or_else(|| io::Error::other("no outbound selected"))?;
         let early = matches!(&outbound.handler, OutboundHandler::Vless(vless)
@@ -2369,12 +2369,13 @@ impl RoutedConnector {
                 user: self.email(),
                 outbound: Some(&session),
                 content: Some(&content),
+                authenticated: self.user.get().is_some(),
                 ..RouteContext::default()
             }
             .with_target(&target);
             let outbound = self
                 .dispatcher
-                .select(context, self.level())
+                .select(context, self.level(), &self.logger)
                 .await
                 .ok_or_else(|| io::Error::other("no outbound selected"))?;
             let outbound = outbound.as_ref();

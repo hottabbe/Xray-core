@@ -17,6 +17,8 @@ pub struct RouteContext<'a> {
     pub resolved_target_ips: Option<&'a [IpAddr]>,
     /// Authenticated user level (Go `Context.UserLevel`, truncated to u16).
     pub user_level: u16,
+    /// Whether a session user is attached (Go `inbound.User != nil`).
+    pub authenticated: bool,
 }
 
 impl<'a> RouteContext<'a> {

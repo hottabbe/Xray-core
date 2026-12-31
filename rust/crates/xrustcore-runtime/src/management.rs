@@ -200,6 +200,7 @@ impl CommanderConfig {
             }));
         }
         if enabled(Service::Logger) {
+            let log = log.clone();
             server.logger = Some(Arc::new(move || {
                 let log = log.clone();
                 async move {
@@ -212,7 +213,10 @@ impl CommanderConfig {
         }
         if enabled(Service::Routing) {
             server.routing_stats = Some(dispatcher.events.clone());
-            server.routing = Some(Arc::new(Routing { dispatcher }));
+            server.routing = Some(Arc::new(Routing {
+                dispatcher,
+                logger: log.clone(),
+            }));
         }
         if enabled(Service::Observatory) {
             let observations = observations.ok_or_else(|| {
@@ -802,6 +806,7 @@ impl HandlerBackend for Handlers {
 
 struct Routing {
     dispatcher: Arc<Dispatcher>,
+    logger: Arc<RuntimeLogger>,
 }
 
 impl Routing {
@@ -955,6 +960,9 @@ impl RoutingBackend for Routing {
             .await;
         if route.used_default {
             return Err(no_match());
+        }
+        if let Some(index) = route.rule_index {
+            table.fire_test_route(index, &context, route.outbound_tag, &self.logger);
         }
         context.outbound_tag = route.outbound_tag.to_owned();
         context.outbound_group_tags = route.balancer_tag.into_iter().map(str::to_owned).collect();

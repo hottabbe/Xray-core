@@ -10,10 +10,10 @@ use std::{
 use prost::Message as _;
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream, UdpSocket},
     task::JoinSet,
-    time::timeout,
+    time::{sleep, timeout},
 };
 use xrustcore_config::{ConfigValue, build_config};
 use xrustcore_geodata::{Cidr, GeoIp, GeoIpList};
@@ -1188,4 +1188,570 @@ fn freedom_proto_validation_rejects_invalid_fragment_noise_reply_and_action() {
         let error = error.to_string();
         assert!(error.contains(expected), "{error}");
     }
+}
+
+async fn read_webhook_request<S>(stream: &mut S) -> (String, Vec<u8>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut data = Vec::new();
+    let mut buffer = [0u8; 1024];
+    let header_end = loop {
+        let read = stream.read(&mut buffer).await.unwrap();
+        assert!(read > 0, "unexpected EOF while reading webhook request");
+        data.extend_from_slice(&buffer[..read]);
+        if let Some(index) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+            break index;
+        }
+    };
+    let head = String::from_utf8_lossy(&data[..header_end]).into_owned();
+    let mut content_length = 0usize;
+    for line in head.lines().skip(1) {
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            content_length = value.trim().parse().unwrap();
+        }
+    }
+    let body_start = header_end + 4;
+    while data.len() < body_start + content_length {
+        let read = stream.read(&mut buffer).await.unwrap();
+        assert!(read > 0, "unexpected EOF while reading webhook body");
+        data.extend_from_slice(&buffer[..read]);
+    }
+    (head, data[body_start..body_start + content_length].to_vec())
+}
+
+async fn respond_webhook<S: AsyncWrite + Unpin>(stream: &mut S, status: u16, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await.unwrap();
+    stream.shutdown().await.unwrap();
+}
+
+fn webhook_socks_runtime(rule: Value) -> Runtime {
+    runtime(json!({
+        "inbounds":[{
+            "tag":"socks","listen":"127.0.0.1","port":0,"protocol":"socks",
+            "settings":{"auth":"password","accounts":[{"user":"user","pass":"pass"}]}
+        }],
+        "outbounds":[{"tag":"direct","protocol":"freedom"}],
+        "routing":{"rules":[rule]}
+    }))
+}
+
+#[tokio::test]
+async fn routing_webhook_posts_event_and_deduplicates_by_email_ttl() {
+    timeout(Duration::from_secs(10), async {
+        let origin = listener().await;
+        let origin_addr = origin.local_addr().unwrap();
+        let webhook = listener().await;
+        let webhook_addr = webhook.local_addr().unwrap();
+        let rule = json!({
+            "inboundTag":["socks"],
+            "outboundTag":"direct",
+            "webhook":{
+                "url":format!("http://{webhook_addr}/hook?x=1"),
+                "deduplication":1,
+                "headers":{"X-Custom":"value","Content-Type":"application/json"}
+            }
+        });
+        let runtime = webhook_socks_runtime(rule);
+        runtime.start().await.unwrap();
+        let proxy = runtime.local_addrs()[0].addr;
+
+        let (client, status) = socks(proxy, true, &origin_addr.to_string()).await;
+        assert_eq!(status, Socks5ReplyCode::Success);
+        let source_port = client.local_addr().unwrap().port();
+        drop(client);
+        let (mut stream, _) = timeout(LIMIT, webhook.accept()).await.unwrap().unwrap();
+        let (head, body) = read_webhook_request(&mut stream).await;
+        respond_webhook(&mut stream, 200, "ok").await;
+        let lower = head.to_ascii_lowercase();
+        assert!(head.starts_with("POST /hook?x=1 HTTP/1.1\r\n"), "{head}");
+        assert!(
+            lower.contains("\r\ncontent-type: application/json\r\n"),
+            "{head}"
+        );
+        assert!(lower.contains("\r\nx-custom: value\r\n"), "{head}");
+        let event: Value = serde_json::from_slice(&body).unwrap();
+        let object = event.as_object().unwrap();
+        assert_eq!(object.len(), 13, "{event}");
+        for key in [
+            "email",
+            "level",
+            "protocol",
+            "network",
+            "source",
+            "destination",
+            "originalTarget",
+            "routeTarget",
+            "inboundTag",
+            "inboundName",
+            "inboundLocal",
+            "outboundTag",
+            "ts",
+        ] {
+            assert!(object.contains_key(key), "missing {key}: {event}");
+        }
+        assert_eq!(event["email"], "user");
+        assert_eq!(event["level"], 0);
+        assert_eq!(event["protocol"], "");
+        assert_eq!(event["network"], "tcp");
+        assert_eq!(event["source"], format!("127.0.0.1:{source_port}"));
+        assert_eq!(
+            event["destination"],
+            format!("127.0.0.1:{}", origin_addr.port())
+        );
+        assert_eq!(
+            event["originalTarget"],
+            format!("tcp:127.0.0.1:{}", origin_addr.port())
+        );
+        assert!(event["routeTarget"].is_null());
+        assert_eq!(event["inboundTag"], "socks");
+        assert_eq!(event["inboundName"], "socks");
+        assert_eq!(event["inboundLocal"], format!("127.0.0.1:{}", proxy.port()));
+        assert_eq!(event["outboundTag"], "direct");
+        let timestamp = event["ts"].as_i64().unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert!((now - timestamp).abs() <= 5, "{timestamp} vs {now}");
+
+        // A duplicate email inside the TTL is suppressed.
+        let (client, status) = socks(proxy, true, &origin_addr.to_string()).await;
+        assert_eq!(status, Socks5ReplyCode::Success);
+        drop(client);
+        assert!(
+            timeout(Duration::from_millis(300), webhook.accept())
+                .await
+                .is_err(),
+            "duplicate email within TTL must not be posted"
+        );
+        sleep(Duration::from_millis(900)).await;
+
+        // Once the TTL has elapsed the same email fires again.
+        let (client, status) = socks(proxy, true, &origin_addr.to_string()).await;
+        assert_eq!(status, Socks5ReplyCode::Success);
+        drop(client);
+        let (mut stream, _) = timeout(LIMIT, webhook.accept()).await.unwrap().unwrap();
+        let (head, body) = read_webhook_request(&mut stream).await;
+        respond_webhook(&mut stream, 200, "ok").await;
+        assert!(head.starts_with("POST /hook?x=1 HTTP/1.1\r\n"), "{head}");
+        let event: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(event["email"], "user");
+        runtime.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn routing_webhook_config_is_accepted() {
+    let runtime = runtime(json!({
+        "outbounds":[{"tag":"direct","protocol":"freedom"}],
+        "routing":{"rules":[{
+            "inboundTag":["in"],"outboundTag":"direct",
+            "webhook":{
+                "url":"http://127.0.0.1:1/hook",
+                "deduplication":60,
+                "headers":{"X-Test":"value"}
+            }
+        }]}
+    }));
+    assert!(!runtime.is_running());
+    assert!(
+        Runtime::from_config_value(&ConfigValue::Json(json!({
+            "outbounds":[{"tag":"direct","protocol":"freedom"}],
+            "routing":{"rules":[{
+                "network":"tcp",
+                "outboundTag":"direct",
+                "webhook":{"url":"/tmp/missing.sock:/hook"}
+            }]}
+        })))
+        .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn routing_webhook_only_fires_for_the_winning_rule() {
+    timeout(LIMIT, async {
+        let origin = listener().await;
+        let origin_addr = origin.local_addr().unwrap();
+        let winning = listener().await;
+        let winning_addr = winning.local_addr().unwrap();
+        let other = listener().await;
+        let other_addr = other.local_addr().unwrap();
+        let runtime = runtime(json!({
+            "inbounds":[{
+                "tag":"socks","listen":"127.0.0.1","port":0,"protocol":"socks",
+                "settings":{"auth":"password","accounts":[{"user":"user","pass":"pass"}]}
+            }],
+            "outbounds":[{"tag":"direct","protocol":"freedom"}],
+            "routing":{"rules":[
+                {
+                    "inboundTag":["other"],
+                    "outboundTag":"direct",
+                    "webhook":{"url":format!("http://{other_addr}/never")}
+                },
+                {
+                    "inboundTag":["socks"],
+                    "outboundTag":"direct",
+                    "webhook":{"url":format!("http://{winning_addr}/winner")}
+                }
+            ]}
+        }));
+        runtime.start().await.unwrap();
+        let proxy = runtime.local_addrs()[0].addr;
+        let (client, status) = socks(proxy, true, &origin_addr.to_string()).await;
+        assert_eq!(status, Socks5ReplyCode::Success);
+        drop(client);
+        let (mut stream, _) = timeout(LIMIT, winning.accept()).await.unwrap().unwrap();
+        let (head, _) = read_webhook_request(&mut stream).await;
+        respond_webhook(&mut stream, 200, "ok").await;
+        assert!(head.starts_with("POST /winner HTTP/1.1\r\n"), "{head}");
+        assert!(
+            timeout(Duration::from_millis(200), other.accept())
+                .await
+                .is_err(),
+            "non-winning rule webhook must not fire"
+        );
+        runtime.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn routing_webhook_unix_socket_posts_event() {
+    timeout(LIMIT, async {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("webhook.sock");
+        let socket_listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let origin = listener().await;
+        let origin_addr = origin.local_addr().unwrap();
+        let rule = json!({
+            "inboundTag":["socks"],
+            "outboundTag":"direct",
+            "webhook":{"url":format!("{}:/hook", socket.to_string_lossy())}
+        });
+        let runtime = webhook_socks_runtime(rule);
+        runtime.start().await.unwrap();
+        let proxy = runtime.local_addrs()[0].addr;
+        let (client, status) = socks(proxy, true, &origin_addr.to_string()).await;
+        assert_eq!(status, Socks5ReplyCode::Success);
+        drop(client);
+        let (mut stream, _) = timeout(LIMIT, socket_listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let (head, body) = read_webhook_request(&mut stream).await;
+        respond_webhook(&mut stream, 200, "ok").await;
+        assert!(head.starts_with("POST /hook HTTP/1.1\r\n"), "{head}");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("\r\nhost: localhost\r\n"),
+            "{head}"
+        );
+        let event: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(event["email"], "user");
+        assert_eq!(event["outboundTag"], "direct");
+        runtime.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn routing_webhook_shutdown_cancels_in_flight_and_logs_failures() {
+    timeout(LIMIT, async {
+        let origin = listener().await;
+        let origin_addr = origin.local_addr().unwrap();
+        let webhook = listener().await;
+        let webhook_addr = webhook.local_addr().unwrap();
+        let rule = json!({
+            "inboundTag":["socks"],
+            "outboundTag":"direct",
+            "webhook":{"url":format!("http://{webhook_addr}/hang")}
+        });
+        let first_runtime = webhook_socks_runtime(rule);
+        first_runtime.start().await.unwrap();
+        let proxy = first_runtime.local_addrs()[0].addr;
+        let (client, status) = socks(proxy, true, &origin_addr.to_string()).await;
+        assert_eq!(status, Socks5ReplyCode::Success);
+        drop(client);
+        let (mut stream, _) = timeout(LIMIT, webhook.accept()).await.unwrap().unwrap();
+        let (_head, _body) = read_webhook_request(&mut stream).await;
+        let started = std::time::Instant::now();
+        timeout(Duration::from_secs(2), first_runtime.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "shutdown waited for the webhook timeout"
+        );
+        drop(stream);
+
+        // Malformed URLs are accepted at config time and logged when fired.
+        let directory = tempfile::tempdir().unwrap();
+        let error_log = directory.path().join("error.log");
+        let runtime = runtime(json!({
+            "log":{"loglevel":"debug","error":error_log.to_string_lossy()},
+            "inbounds":[{
+                "tag":"socks","listen":"127.0.0.1","port":0,"protocol":"socks",
+                "settings":{"auth":"password","accounts":[{"user":"user","pass":"pass"}]}
+            }],
+            "outbounds":[{"tag":"direct","protocol":"freedom"}],
+            "routing":{"rules":[{
+                "inboundTag":["socks"],"outboundTag":"direct",
+                "webhook":{"url":"://bad url"}
+            }]}
+        }));
+        runtime.start().await.unwrap();
+        let proxy = runtime.local_addrs()[0].addr;
+        let (client, status) = socks(proxy, true, &origin_addr.to_string()).await;
+        assert_eq!(status, Socks5ReplyCode::Success);
+        drop(client);
+        let mut logged = false;
+        for _ in 0..100 {
+            if std::fs::read_to_string(&error_log)
+                .is_ok_and(|log| log.contains("webhook: request build failed"))
+            {
+                logged = true;
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(logged, "malformed webhook URL should log a build warning");
+        runtime.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test]
+async fn routing_webhook_abstract_unix_socket_supports_padded_at() {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr as StdSocketAddr, UnixListener as StdUnixListener};
+
+    timeout(LIMIT, async {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!("xrust-webhook-{}-{unique}", std::process::id());
+        let mut padded = name.as_bytes().to_vec();
+        padded.resize(107, 0);
+        let address = StdSocketAddr::from_abstract_name(&padded).unwrap();
+        let std_listener = StdUnixListener::bind_addr(&address).unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let socket_listener = tokio::net::UnixListener::from_std(std_listener).unwrap();
+        let origin = listener().await;
+        let origin_addr = origin.local_addr().unwrap();
+        let rule = json!({
+            "inboundTag":["socks"],
+            "outboundTag":"direct",
+            "webhook":{"url":format!("@@{name}:/hook")}
+        });
+        let runtime = webhook_socks_runtime(rule);
+        runtime.start().await.unwrap();
+        let proxy = runtime.local_addrs()[0].addr;
+        let (client, status) = socks(proxy, true, &origin_addr.to_string()).await;
+        assert_eq!(status, Socks5ReplyCode::Success);
+        drop(client);
+        let (mut stream, _) = timeout(LIMIT, socket_listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let (head, body) = read_webhook_request(&mut stream).await;
+        respond_webhook(&mut stream, 200, "ok").await;
+        assert!(head.starts_with("POST /hook HTTP/1.1\r\n"), "{head}");
+        let event: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(event["email"], "user");
+        runtime.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn routing_webhook_follows_redirects_with_go_method_rules() {
+    timeout(LIMIT, async {
+        let origin = listener().await;
+        let origin_addr = origin.local_addr().unwrap();
+        let redirect = listener().await;
+        let redirect_addr = redirect.local_addr().unwrap();
+        let final_target = listener().await;
+        let final_addr = final_target.local_addr().unwrap();
+        let final_url = format!("http://{final_addr}/final?x=1");
+        let rule = json!({
+            "inboundTag":["socks"],
+            "outboundTag":"direct",
+            "webhook":{"url":format!("http://{redirect_addr}/start")}
+        });
+        let runtime = webhook_socks_runtime(rule);
+        runtime.start().await.unwrap();
+        let proxy = runtime.local_addrs()[0].addr;
+
+        // 307 preserves the POST method and JSON body.
+        let (client, status) = socks(proxy, true, &origin_addr.to_string()).await;
+        assert_eq!(status, Socks5ReplyCode::Success);
+        drop(client);
+        let (mut stream, _) = timeout(LIMIT, redirect.accept()).await.unwrap().unwrap();
+        let (head, body) = read_webhook_request(&mut stream).await;
+        assert!(head.starts_with("POST /start HTTP/1.1\r\n"), "{head}");
+        assert!(!body.is_empty());
+        let response = format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: {final_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let (mut stream, _) = timeout(LIMIT, final_target.accept()).await.unwrap().unwrap();
+        let (head, body) = read_webhook_request(&mut stream).await;
+        respond_webhook(&mut stream, 200, "ok").await;
+        assert!(head.starts_with("POST /final?x=1 HTTP/1.1\r\n"), "{head}");
+        let event: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(event["email"], "user");
+
+        // 302 changes the redirected request to GET without a body.
+        let (client, status) = socks(proxy, true, &origin_addr.to_string()).await;
+        assert_eq!(status, Socks5ReplyCode::Success);
+        drop(client);
+        let (mut stream, _) = timeout(LIMIT, redirect.accept()).await.unwrap().unwrap();
+        let (head, _body) = read_webhook_request(&mut stream).await;
+        assert!(head.starts_with("POST /start HTTP/1.1\r\n"), "{head}");
+        let response = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {final_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let (mut stream, _) = timeout(LIMIT, final_target.accept()).await.unwrap().unwrap();
+        let (head, body) = read_webhook_request(&mut stream).await;
+        respond_webhook(&mut stream, 200, "ok").await;
+        assert!(head.starts_with("GET /final?x=1 HTTP/1.1\r\n"), "{head}");
+        assert!(body.is_empty(), "302 redirect should drop the POST body");
+        runtime.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn routing_webhook_empty_email_skips_dedup_and_failed_balancer_does_not_fire() {
+    timeout(Duration::from_secs(10), async {
+        let origin = listener().await;
+        let origin_addr = origin.local_addr().unwrap();
+        let webhook = listener().await;
+        let webhook_addr = webhook.local_addr().unwrap();
+        let first_runtime = runtime(json!({
+            "inbounds":[{"tag":"socks","listen":"127.0.0.1","port":0,"protocol":"socks","settings":{}}],
+            "outbounds":[{"tag":"direct","protocol":"freedom"}],
+            "routing":{"rules":[{
+                "inboundTag":["socks"],
+                "outboundTag":"direct",
+                "webhook":{
+                    "url":format!("http://{webhook_addr}/event"),
+                    "deduplication":60
+                }
+            }]}
+        }));
+        first_runtime.start().await.unwrap();
+        let proxy = first_runtime.local_addrs()[0].addr;
+        for _ in 0..3 {
+            let (client, status) = socks(proxy, false, &origin_addr.to_string()).await;
+            assert_eq!(status, Socks5ReplyCode::Success);
+            drop(client);
+        }
+        for _ in 0..3 {
+            let (mut stream, _) = timeout(LIMIT, webhook.accept()).await.unwrap().unwrap();
+            let (head, body) = read_webhook_request(&mut stream).await;
+            respond_webhook(&mut stream, 200, "ok").await;
+            assert!(head.starts_with("POST /event HTTP/1.1\r\n"), "{head}");
+            let event: Value = serde_json::from_slice(&body).unwrap();
+            assert!(event["email"].is_null(), "{event}");
+            assert_eq!(event["level"], 0);
+        }
+        first_runtime.shutdown().await.unwrap();
+
+        let failing = listener().await;
+        let failing_addr = failing.local_addr().unwrap();
+        let failing_runtime = runtime(json!({
+            "inbounds":[{"tag":"socks","listen":"127.0.0.1","port":0,"protocol":"socks","settings":{}}],
+            "outbounds":[{"tag":"direct","protocol":"freedom"}],
+            "routing":{
+                "balancers":[{"tag":"empty","selector":["does-not-match"]}],
+                "rules":[{
+                    "inboundTag":["socks"],
+                    "balancerTag":"empty",
+                    "webhook":{"url":format!("http://{failing_addr}/never")}
+                }]
+            }
+        }));
+        failing_runtime.start().await.unwrap();
+        let proxy = failing_runtime.local_addrs()[0].addr;
+        let (client, status) = socks(proxy, false, &origin_addr.to_string()).await;
+        assert_eq!(status, Socks5ReplyCode::Success);
+        drop(client);
+        assert!(
+            timeout(Duration::from_millis(200), failing.accept())
+                .await
+                .is_err(),
+            "failed balancer must not fire its rule webhook"
+        );
+        failing_runtime.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn routing_webhook_status_errors_log_warning_only() {
+    timeout(LIMIT, async {
+        let origin = listener().await;
+        let origin_addr = origin.local_addr().unwrap();
+        let webhook = listener().await;
+        let webhook_addr = webhook.local_addr().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let error_log = directory.path().join("error.log");
+        let runtime = runtime(json!({
+            "log":{"loglevel":"debug","error":error_log.to_string_lossy()},
+            "inbounds":[{
+                "tag":"socks","listen":"127.0.0.1","port":0,"protocol":"socks",
+                "settings":{"auth":"password","accounts":[{"user":"user","pass":"pass"}]}
+            }],
+            "outbounds":[{"tag":"direct","protocol":"freedom"}],
+            "routing":{"rules":[{
+                "inboundTag":["socks"],"outboundTag":"direct",
+                "webhook":{"url":format!("http://{webhook_addr}/fail")}
+            }]}
+        }));
+        runtime.start().await.unwrap();
+        let proxy = runtime.local_addrs()[0].addr;
+        let (client, status) = socks(proxy, true, &origin_addr.to_string()).await;
+        assert_eq!(status, Socks5ReplyCode::Success);
+        drop(client);
+        let (mut stream, _) = timeout(LIMIT, webhook.accept()).await.unwrap().unwrap();
+        let (_head, _body) = read_webhook_request(&mut stream).await;
+        respond_webhook(&mut stream, 500, "failure body").await;
+        let mut logged = false;
+        for _ in 0..100 {
+            if std::fs::read_to_string(&error_log)
+                .is_ok_and(|log| log.contains("[Warning] webhook: POST returned status 500"))
+            {
+                logged = true;
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(logged, "HTTP 500 should log a warning");
+        runtime.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
 }

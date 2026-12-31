@@ -898,6 +898,95 @@ async fn bind_failures_roll_back_api_and_proxy_ports() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn routing_test_route_fires_winning_rule_webhook() {
+    timeout(LIMIT, async {
+        let webhook = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let webhook_addr = webhook.local_addr().unwrap();
+        let runtime = runtime(json!({
+            "api":{"tag":"api","listen":"127.0.0.1:0","services":["RoutingService"]},
+            "outbounds":[{"tag":"direct","protocol":"freedom"}],
+            "routing":{"rules":[{
+                "inboundTag":["in"],"outboundTag":"direct",
+                "webhook":{"url":format!("http://{webhook_addr}/test")}
+            }]}
+        }))
+        .unwrap();
+        runtime.start().await.unwrap();
+        let mut api = client(runtime.api_addrs()[0]).await;
+        let route = api
+            .routing
+            .test_route(TestRouteRequest {
+                routing_context: Some(RoutingContext {
+                    inbound_tag: "in".into(),
+                    network: xrustcore_proto::xray::common::net::Network::Tcp as i32,
+                    source_i_ps: vec![vec![127, 0, 0, 1]],
+                    local_i_ps: vec![vec![127, 0, 0, 1]],
+                    source_port: 1234,
+                    local_port: 1080,
+                    target_domain: "example.com".into(),
+                    target_port: 443,
+                    user: "alice".into(),
+                    protocol: "http".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(route.outbound_tag, "direct");
+        let (mut stream, _) = timeout(LIMIT, webhook.accept()).await.unwrap().unwrap();
+        let mut data = Vec::new();
+        let mut buffer = [0u8; 1024];
+        let header_end = loop {
+            let read = stream.read(&mut buffer).await.unwrap();
+            assert!(read > 0);
+            data.extend_from_slice(&buffer[..read]);
+            if let Some(index) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+                break index;
+            }
+        };
+        let head = String::from_utf8_lossy(&data[..header_end]).into_owned();
+        let mut content_length = 0usize;
+        for line in head.lines().skip(1) {
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                content_length = value.trim().parse().unwrap();
+            }
+        }
+        while data.len() < header_end + 4 + content_length {
+            let read = stream.read(&mut buffer).await.unwrap();
+            assert!(read > 0);
+            data.extend_from_slice(&buffer[..read]);
+        }
+        let body = &data[header_end + 4..header_end + 4 + content_length];
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(head.starts_with("POST /test HTTP/1.1\r\n"), "{head}");
+        let event: Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(event["email"], "alice");
+        assert!(event["level"].is_null());
+        assert_eq!(event["protocol"], "http");
+        assert_eq!(event["network"], "tcp");
+        assert_eq!(event["source"], "127.0.0.1:1234");
+        assert_eq!(event["destination"], "example.com:443");
+        assert!(event["originalTarget"].is_null());
+        assert!(event["routeTarget"].is_null());
+        assert_eq!(event["inboundTag"], "in");
+        assert!(event["inboundName"].is_null());
+        assert_eq!(event["inboundLocal"], "127.0.0.1:1080");
+        assert_eq!(event["outboundTag"], "direct");
+        assert!(event["ts"].as_i64().unwrap() > 0);
+        runtime.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn commander_configuration_validates_addresses_tags_and_service_dependencies() {
     for (api, message) in [
