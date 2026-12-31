@@ -260,6 +260,25 @@ fn geodata_uses_config_env_and_checks_the_requested_code() {
 }
 
 #[test]
+fn test_compiles_application_scripts_without_executing_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hook.lua");
+    for app in ["dns", "routing"] {
+        let check = |script: &str| {
+            let config = json!({ (app): { "script": script } });
+            stdin(&["run", "-test"], config.to_string().as_bytes())
+        };
+        for script in ["missing.lua", "base64:eA==", "base64+gzip:eA=="] {
+            assert_eq!(check(script).status.code(), Some(23));
+        }
+        fs::write(&path, "function Broken(").unwrap();
+        assert_eq!(check(path.to_str().unwrap()).status.code(), Some(23));
+        fs::write(&path, "error('only at startup')").unwrap();
+        assert!(check(path.to_str().unwrap()).status.success());
+    }
+}
+
+#[test]
 fn run_usage_and_flag_errors() {
     let dir = tempfile::tempdir().unwrap();
     for args in [

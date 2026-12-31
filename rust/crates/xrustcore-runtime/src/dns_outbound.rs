@@ -215,6 +215,12 @@ impl DnsOutbound {
                         rcode = match error {
                             DnsError::ResponseCode(code) if code.0 <= 15 => code,
                             DnsError::NoRecords => RCode::NO_ERROR,
+                            DnsError::Script(message) => {
+                                let _ = connector
+                                    .logger
+                                    .log(Level::Warning, format_args!("DNS script: {message}"));
+                                return None;
+                            }
                             _ => RCode::SERV_FAIL,
                         };
                         (Vec::new(), 0)

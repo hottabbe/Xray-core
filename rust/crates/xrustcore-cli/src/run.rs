@@ -68,6 +68,7 @@ pub(super) fn execute(mut args: &[OsString]) -> CliResult {
         let built = build_config_with_env(&config).map_err(fail)?;
         drop(stdin);
         if test {
+            Runtime::validate_scripts(&built).map_err(start_error)?;
             return write_line("Configuration OK.");
         }
         let runtime = Runtime::from_built_config(&built).map_err(start_error)?;

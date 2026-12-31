@@ -553,3 +553,105 @@ async fn routing_script_timeout_falls_back_to_default_outbound() {
     .await
     .unwrap();
 }
+
+#[test]
+fn nested_hooks_share_a_worker_and_shutdown_interrupts_routed_dns() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let route = dir.path().join("route.lua");
+        let query = dir.path().join("query.lua");
+        std::fs::write(&route, r#"
+            local dns = require("xray.dns")
+            function HandleRoute(ctx, inbound, _, _, _, domain, network, _, _, _, skip)
+                if skip then
+                    assert(network == 3)
+                    assert(not pcall(dns.Query, "recursive.test", true, false, false))
+                    return "direct"
+                end
+                local ips, ttl, err = dns.Query(domain, true, false, false)
+                assert(not err and #ips == 1 and ttl == 4294967295)
+                return "direct", "nested"
+            end
+        "#).unwrap();
+        std::fs::write(&query, r#"
+            local server = require("xray.dns").Servers[1]
+            function HandleDNSQuery(name, v4, v6, fake)
+                local ips, ttl, err = server:Query(name, v4, v6, fake)
+                return ips, 4294967295, err
+            end
+        "#).unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (origin, echo) = echo_server().await;
+        let config = runtime(json!({
+            "inbounds":[{"tag":"proxy","listen":"127.0.0.1","port":0,"protocol":"http"}],
+            "outbounds":[{"tag":"deny","protocol":"blackhole"},
+                {"tag":"direct","protocol":"freedom","settings":{"domainStrategy":"ForceIPv4"}}],
+            "dns":{"script":query, "servers":[{"address":"127.0.0.1", "port":socket.local_addr().unwrap().port()}]},
+            "routing":{"script":route}
+        }));
+        config.start().await.unwrap();
+        let proxy = config.local_addrs()[0].addr;
+        let mut buf = [0; 512];
+        let limit = Duration::from_secs(2);
+        let client = tokio::spawn(request(proxy, "nested.test", origin));
+        let (n, peer) = timeout(limit, socket.recv_from(&mut buf)).await.unwrap().unwrap();
+        let mut response = Message::parse(&buf[..n]).unwrap();
+        assert_eq!(response.questions[0].name.as_str(), "nested.test.");
+        response.header.flags |= 0x8000;
+        response.answers.push(Record {
+            name: response.questions[0].name.clone(), class: RecordClass::IN, ttl: 60,
+            data: RecordData::A(Ipv4Addr::LOCALHOST),
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        socket.send_to(&response.to_bytes().unwrap(), peer).await.unwrap();
+        assert!(timeout(limit, client).await.unwrap().unwrap());
+        let blocked = tokio::spawn(request(proxy, "delayed.test", origin));
+        timeout(limit, socket.recv_from(&mut buf)).await.unwrap().unwrap();
+        let start = std::time::Instant::now();
+        timeout(limit, config.shutdown()).await.unwrap().unwrap();
+        assert!(start.elapsed() < limit);
+        blocked.abort();
+        echo.abort();
+    });
+}
+
+#[tokio::test]
+async fn shutdown_cancels_protected_initialization_after_logger_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("startup.lua");
+    let log = dir.path().join("startup.log");
+    std::fs::write(
+        &script,
+        r#"
+        require("xray.log").Warning("entering hook initialization")
+        while true do pcall(function() while true do end end) end
+    "#,
+    )
+    .unwrap();
+    let config = Arc::new(runtime(json!({
+        "log":{"error": log, "loglevel":"warning"},
+        "outbounds":[{"tag":"direct","protocol":"freedom"}],
+        "routing":{"script":script}
+    })));
+    let starting = config.clone();
+    let task = tokio::spawn(async move { starting.start().await });
+    timeout(Duration::from_secs(2), async {
+        while !std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("entering hook initialization")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let started = std::time::Instant::now();
+    config.shutdown().await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(task.await.unwrap().is_err());
+}

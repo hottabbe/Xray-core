@@ -895,7 +895,9 @@ impl RoutingBackend for Routing {
     }
 
     async fn test_route(&self, mut context: RoutingContext) -> ApiResult<RoutingContext> {
-        if context.source_i_ps.len() > 1 || context.local_i_ps.len() > 1 {
+        let table = self.dispatcher.routing.snapshot();
+        if table.script.is_none() && (context.source_i_ps.len() > 1 || context.local_i_ps.len() > 1)
+        {
             return Err(Status::unimplemented(
                 "TestRoute supports one source and local IP each",
             ));
@@ -915,25 +917,24 @@ impl RoutingBackend for Routing {
             address,
             port: Port::new(port as u16),
         };
-        let origin = |ips: &[Vec<u8>], port| {
-            let ip = ips.first().map(parse).transpose()?;
-            Ok::<_, Status>(Some(endpoint(
+        let addresses = |ips: &[Vec<u8>]| ips.iter().map(parse).collect::<ApiResult<Vec<_>>>();
+        let source_ips = addresses(&context.source_i_ps)?;
+        let local_ips = addresses(&context.local_i_ps)?;
+        let origin = |ips: &[std::net::IpAddr], port| {
+            let ip = ips.first().copied();
+            Some(endpoint(
                 ip.map_or_else(|| Address::Domain(String::new()), Address::from),
                 port,
-            )))
+            ))
         };
         let inbound = Inbound {
             tag: context.inbound_tag.clone(),
-            source: origin(&context.source_i_ps, context.source_port)?,
-            local: origin(&context.local_i_ps, context.local_port)?,
+            source: origin(&source_ips, context.source_port),
+            local: origin(&local_ips, context.local_port),
             vless_route: Some(Port::new(context.vless_route as u16)),
             ..Default::default()
         };
-        let ips = context
-            .target_i_ps
-            .iter()
-            .map(parse)
-            .collect::<ApiResult<Vec<_>>>()?;
+        let ips = addresses(&context.target_i_ps)?;
         let target = endpoint(
             Address::Domain(context.target_domain.clone()),
             context.target_port,
@@ -946,7 +947,6 @@ impl RoutingBackend for Routing {
             content.attributes.insert(key.clone(), value.clone());
         }
         let no_match = || Status::not_found("no matching route");
-        let table = self.dispatcher.routing.snapshot();
         let route_context = RouteContext {
             inbound: Some(&inbound),
             user: Some(&context.user),
@@ -959,6 +959,8 @@ impl RoutingBackend for Routing {
             let mut input = crate::routing::script_input(&route_context);
             // Unlike the static matcher, Lua distinguishes NetworkUnknown from NetworkUNIX.
             input.network = context.network;
+            input.source_ips = (!source_ips.is_empty()).then_some(source_ips);
+            input.local_ips = (!local_ips.is_empty()).then_some(local_ips);
             let router = table.compiled.as_ref().map(|(router, _)| router);
             let health = self.dispatcher.health();
             match script.pick_route(input, router, health.as_ref()).await {

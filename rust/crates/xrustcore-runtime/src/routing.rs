@@ -1282,9 +1282,9 @@ pub(crate) struct ScriptInput {
     user: String,
     vless_route: u16,
     skip_dns_resolve: bool,
-    source_ips: Option<Vec<IpAddr>>,
+    pub(crate) source_ips: Option<Vec<IpAddr>>,
     target_ips: Option<Vec<IpAddr>>,
-    local_ips: Option<Vec<IpAddr>>,
+    pub(crate) local_ips: Option<Vec<IpAddr>>,
     attributes: Arc<BTreeMap<String, String>>,
     original_target: Option<xrustcore_net::Destination>,
 }
@@ -1581,9 +1581,7 @@ fn read_route_result(outbound: &Value, rule: &Value, error: &Value) -> RouteRead
 }
 
 pub(crate) struct RouterScriptEngine {
-    program: Program,
-    setup: StateSetup,
-    pool: Mutex<Option<Arc<Pool>>>,
+    pool: Arc<Pool>,
 }
 
 impl RouterScriptEngine {
@@ -1614,29 +1612,25 @@ impl RouterScriptEngine {
                 }
                 Ok(())
             });
+        let factory = program.new_state_factory(ROUTER_SCRIPT_TIMEOUT * 20, setup);
+        let pool = Pool::deferred(ROUTER_SCRIPT_TIMEOUT, factory)
+            .map_err(|error| RuntimeError::Config(error.to_string()))?;
         Ok(Arc::new(Self {
-            program,
-            setup,
-            pool: Mutex::new(None),
+            pool: Arc::new(pool),
         }))
     }
 
-    fn ensure_pool(&self) -> Result<Arc<Pool>, LuaError> {
-        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pool) = guard.as_ref() {
-            return Ok(pool.clone());
-        }
-        let factory = self
-            .program
-            .new_state_factory(ROUTER_SCRIPT_TIMEOUT * 20, self.setup.clone());
-        let pool = Arc::new(Pool::new(ROUTER_SCRIPT_TIMEOUT, factory)?);
-        *guard = Some(pool.clone());
-        Ok(pool)
+    pub(crate) fn cancel(&self) {
+        self.pool.pool_cancel().cancel();
+    }
+
+    pub(crate) fn close(&self) {
+        self.pool.close();
     }
 
     fn start(&self) -> Result<(), String> {
-        self.ensure_pool()
-            .map(|_| ())
+        self.pool
+            .start()
             .map_err(|error| format!("failed to initialize routing script: {error}"))
     }
 
@@ -1646,83 +1640,43 @@ impl RouterScriptEngine {
         router: Option<&Router>,
         health: Option<&HealthSnapshot>,
     ) -> Result<Option<ScriptRoute>, NativeError> {
-        let pool = self
-            .ensure_pool()
-            .map_err(|error| NativeError::message(error.to_string()))?;
-        let handle = tokio::runtime::Handle::try_current()
-            .map_err(|_| NativeError::message("routing script requires a Tokio runtime"))?;
-        let cancel = CancellationToken::new();
-        let guard = CancelScriptOnDrop(cancel.clone());
-        let timeout = pool.timeout();
+        let pool = self.pool.clone();
         let router = router.cloned();
         let health = health.cloned();
-        let result = tokio::task::spawn_blocking(move || {
-            let deadline = Instant::now() + timeout;
-            let call = LuaCallContext {
-                handle,
-                deadline,
-                cancel: cancel.clone(),
-                pool_cancel: pool.pool_cancel(),
+        let result = LuaCallContext::run(pool, move |lua| {
+            lua.set_app_data(RouterCallData { router, health });
+            let input = Arc::new(input);
+            let context = lua.create_userdata(RouteContextUserData(input.clone()))?;
+            let value: Value = lua.globals().get("HandleRoute")?;
+            let Value::Function(function) = value else {
+                return Err(LuaError::message(
+                    "routing script must define HandleRoute(...)",
+                ));
             };
-            let mut outcome: Option<RouteRead> = None;
-            let work = pool.with_state(None, &cancel, |lua| {
-                lua.set_app_data(call.clone());
-                lua.set_app_data(RouterCallData {
-                    router: router.clone(),
-                    health: health.clone(),
-                });
-                let input = Arc::new(input);
-                let context = lua.create_userdata(RouteContextUserData(input.clone()))?;
-                let value: Value = lua.globals().get("HandleRoute")?;
-                let Value::Function(function) = value else {
-                    return Err(LuaError::message(
-                        "routing script must define HandleRoute(...)",
-                    ));
-                };
-                let args = MultiValue::from_vec(vec![
-                    Value::UserData(context),
-                    Value::String(lua.create_string(&input.inbound_tag)?),
-                    Value::Integer(i64::from(input.source_port)),
-                    Value::Integer(i64::from(input.target_port)),
-                    Value::Integer(i64::from(input.local_port)),
-                    Value::String(lua.create_string(&input.target_domain)?),
-                    Value::Integer(i64::from(input.network)),
-                    Value::String(lua.create_string(&input.protocol)?),
-                    Value::String(lua.create_string(&input.user)?),
-                    Value::Integer(i64::from(input.vless_route)),
-                    Value::Boolean(input.skip_dns_resolve),
-                ]);
-                let values: MultiValue = function.call(args)?;
-                let mut values: Vec<Value> = values.into_iter().collect();
-                while values.len() < 3 {
-                    values.push(Value::Nil);
-                }
-                values.truncate(3);
-                outcome = Some(read_route_result(&values[0], &values[1], &values[2]));
-                Ok(())
-            });
-            match work {
-                Err(error) => Err(NativeError::message(error.to_string())),
-                Ok(()) => match outcome {
-                    Some(RouteRead::Route(route)) => Ok(Some(route)),
-                    Some(RouteRead::NoMatch) => Ok(None),
-                    Some(RouteRead::Error(error)) => Err(error),
-                    None => Err(NativeError::message("routing script produced no result")),
-                },
-            }
+            let args = MultiValue::from_vec(vec![
+                Value::UserData(context),
+                Value::String(lua.create_string(&input.inbound_tag)?),
+                Value::Integer(i64::from(input.source_port)),
+                Value::Integer(i64::from(input.target_port)),
+                Value::Integer(i64::from(input.local_port)),
+                Value::String(lua.create_string(&input.target_domain)?),
+                Value::Integer(i64::from(input.network)),
+                Value::String(lua.create_string(&input.protocol)?),
+                Value::String(lua.create_string(&input.user)?),
+                Value::Integer(i64::from(input.vless_route)),
+                Value::Boolean(input.skip_dns_resolve),
+            ]);
+            let (outbound, rule, error) = function.call(args)?;
+            lua.remove_app_data::<RouterCallData>();
+            Ok(read_route_result(&outbound, &rule, &error))
         })
         .await
-        .map_err(|error| NativeError::message(format!("routing script task failed: {error}")))?;
-        drop(guard);
-        result
-    }
-}
-
-struct CancelScriptOnDrop(CancellationToken);
-
-impl Drop for CancelScriptOnDrop {
-    fn drop(&mut self) {
-        self.0.cancel();
+        .map_err(|error| NativeError::message(error.to_string()))?;
+        match result {
+            RouteRead::Route(route) => Ok(Some(route)),
+            RouteRead::NoMatch => Ok(None),
+            RouteRead::Error(error) => Err(error),
+        }
     }
 }
 

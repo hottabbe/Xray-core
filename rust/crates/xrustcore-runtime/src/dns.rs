@@ -2,7 +2,7 @@ use std::{
     future::Future,
     io,
     net::IpAddr,
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{Arc, OnceLock, Weak, mpsc},
     time::{Duration, Instant},
 };
 
@@ -131,16 +131,114 @@ impl DnsDatagram for RoutedDatagram {
 
 const SCRIPT_EXECUTION_TIMEOUT: Duration = Duration::from_secs(6);
 
+// Only root calls take a worker. Tokio DNS, file and platform resolver work
+// must still have access to the application's entire blocking pool.
+const LUA_WORKERS: usize = 16;
+static EXECUTOR: OnceLock<io::Result<tokio::runtime::Runtime>> = OnceLock::new();
+static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(LUA_WORKERS);
+
+enum CallbackEvent {
+    Run(Box<dyn FnOnce() + Send>),
+    Done,
+}
+
+tokio::task_local! {
+    static LUA_PARENT: (LuaCallContext, mpsc::Sender<CallbackEvent>);
+}
+
 /// Per-call execution state exposed to Lua callbacks.
 #[derive(Clone)]
 pub(crate) struct LuaCallContext {
-    pub(crate) handle: Handle,
-    pub(crate) deadline: Instant,
-    pub(crate) cancel: CancellationToken,
-    pub(crate) pool_cancel: CancellationToken,
+    handle: Handle,
+    deadline: Instant,
+    cancel: CancellationToken,
+    pool_cancel: CancellationToken,
+    depth: usize,
+    upstream: bool,
 }
 
 impl LuaCallContext {
+    pub(crate) async fn run<T: Send + 'static>(
+        pool: Arc<Pool>,
+        work: impl FnOnce(&Lua) -> Result<T, LuaError> + Send + 'static,
+    ) -> Result<T, LuaError> {
+        let parent = LUA_PARENT.try_with(Clone::clone).ok();
+        let mut deadline = Instant::now() + pool.timeout();
+        let (cancel, depth) = if let Some((caller, _)) = &parent {
+            caller.check()?;
+            // route -> DNS -> route (routed upstream) is valid. Do not
+            // allow an unbounded chain through either module.
+            if caller.depth >= 3 {
+                return Err(LuaError::message("recursive Lua DNS lookup"));
+            }
+            deadline = deadline.min(caller.deadline);
+            (caller.cancel.child_token(), caller.depth + 1)
+        } else {
+            (CancellationToken::new(), 1)
+        };
+        let _guard = cancel.clone().drop_guard();
+        let pool_cancel = pool.pool_cancel();
+        let call = Self {
+            handle: Handle::try_current()
+                .map_err(|_| LuaError::message("Lua requires a Tokio runtime"))?,
+            deadline,
+            cancel: cancel.clone(),
+            pool_cancel: pool_cancel.clone(),
+            depth,
+            upstream: is_upstream_query(),
+        };
+        let run = move || {
+            call.check()?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            pool.with_state(Some(remaining), &cancel, |lua| {
+                lua.set_app_data(call.clone());
+                let result = work(lua);
+                lua.remove_app_data::<Self>();
+                call.check()?;
+                result
+            })
+        };
+        let execute = async move {
+            if let Some((_, events)) = parent {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                events
+                    .send(CallbackEvent::Run(Box::new(move || {
+                        let _ = tx.send(run());
+                    })))
+                    .map_err(|_| LuaError::message("context canceled"))?;
+                return rx
+                    .await
+                    .map_err(|_| LuaError::message("context canceled"))?;
+            }
+            let executor = EXECUTOR
+                .get_or_init(|| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .thread_name("xrust-lua")
+                        .max_blocking_threads(LUA_WORKERS)
+                        .build()
+                })
+                .as_ref()
+                .map_err(|error| LuaError::message(error.to_string()))?;
+            let permit = SLOTS
+                .acquire()
+                .await
+                .map_err(|_| LuaError::message("Lua executor closed"))?;
+            executor
+                .spawn_blocking(move || {
+                    let _permit = permit;
+                    run()
+                })
+                .await
+                .map_err(|error| LuaError::message(format!("Lua worker failed: {error}")))?
+        };
+        tokio::select! {
+            biased;
+            () = pool_cancel.cancelled() => Err(LuaError::message("context canceled")),
+            () = tokio::time::sleep_until(deadline.into()) => Err(LuaError::message("context deadline exceeded")),
+            result = execute => result,
+        }
+    }
+
     pub(crate) fn from_lua(lua: &Lua, message: &str) -> mlua::Result<Self> {
         let context = lua
             .app_data_ref::<Self>()
@@ -166,7 +264,14 @@ impl LuaCallContext {
         future: impl Future<Output = T> + Send + 'static,
     ) -> Result<T, LuaError> {
         self.check()?;
-        let (sender, receiver) = std::sync::mpsc::sync_channel::<Result<T, LuaError>>(1);
+        if self.upstream {
+            return Err(LuaError::message("recursive Lua DNS lookup"));
+        }
+        // While awaiting network IO, service nested VM requests on this
+        // same thread. No semaphore permit or second blocking worker needed.
+        let (events, receiver) = mpsc::channel();
+        let (sender, mut result) = tokio::sync::oneshot::channel();
+        let future = LUA_PARENT.scope((self.clone(), events.clone()), future);
         let cancel = self.cancel.clone();
         let pool_cancel = self.pool_cancel.clone();
         let deadline = self.deadline;
@@ -181,6 +286,7 @@ impl LuaCallContext {
                 result = future => Ok(result),
             };
             let _ = sender.send(result);
+            let _ = events.send(CallbackEvent::Done);
         });
         loop {
             if self.cancel.is_cancelled() || self.pool_cancel.is_cancelled() {
@@ -193,7 +299,12 @@ impl LuaCallContext {
                 return Err(LuaError::message("context deadline exceeded"));
             }
             match receiver.recv_timeout(remaining.min(Duration::from_millis(20))) {
-                Ok(result) => return result,
+                Ok(CallbackEvent::Run(job)) => job(),
+                Ok(CallbackEvent::Done) => {
+                    return result
+                        .try_recv()
+                        .map_err(|_| LuaError::message("context canceled"))?;
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(LuaError::message("context canceled"));
@@ -241,6 +352,23 @@ fn bool_arg(args: &[Value], index: usize, argument: usize) -> mlua::Result<bool>
     }
 }
 
+// Keep the typed resolver error for a script that returns it, while exposing
+// the same text as the Go DNS API to tostring and xray.log.
+#[derive(Debug)]
+struct ScriptDnsError(DnsError);
+
+impl std::fmt::Display for ScriptDnsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            DnsError::NoRecords => f.write_str("empty response"),
+            DnsError::ResponseCode(code) => write!(f, "rcode: {}", code.0),
+            error => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ScriptDnsError {}
+
 fn query_result(
     lua: &Lua,
     result: Result<(Vec<IpAddr>, u32), DnsError>,
@@ -255,7 +383,7 @@ fn query_result(
             ]))
         }
         Err(error) => {
-            let error = push_error(lua, Some(NativeError::new(error)))?;
+            let error = push_error(lua, Some(NativeError::new(ScriptDnsError(error))))?;
             Ok(MultiValue::from_vec(vec![
                 Value::Nil,
                 Value::Integer(0),
@@ -326,9 +454,7 @@ pub(crate) fn dns_module(core: Arc<DnsCore>, client: Option<Arc<DnsClient>>) -> 
 }
 
 struct DnsScriptEngine {
-    program: Program,
-    setup: StateSetup,
-    pool: Mutex<Option<Arc<Pool>>>,
+    pool: Arc<Pool>,
 }
 
 impl DnsScriptEngine {
@@ -357,24 +483,12 @@ impl DnsScriptEngine {
                 }
                 Ok(())
             });
+        let factory = program.new_state_factory(SCRIPT_EXECUTION_TIMEOUT * 20, setup);
+        let pool =
+            Pool::deferred(SCRIPT_EXECUTION_TIMEOUT, factory).map_err(|error| error.to_string())?;
         Ok(Arc::new(Self {
-            program,
-            setup,
-            pool: Mutex::new(None),
+            pool: Arc::new(pool),
         }))
-    }
-
-    fn ensure_pool(&self) -> Result<Arc<Pool>, LuaError> {
-        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pool) = guard.as_ref() {
-            return Ok(pool.clone());
-        }
-        let factory = self
-            .program
-            .new_state_factory(SCRIPT_EXECUTION_TIMEOUT * 20, self.setup.clone());
-        let pool = Arc::new(Pool::new(SCRIPT_EXECUTION_TIMEOUT, factory)?);
-        *guard = Some(pool.clone());
-        Ok(pool)
     }
 }
 
@@ -415,10 +529,13 @@ fn read_lua_query_result(
 }
 
 fn map_native_error(error: NativeError) -> DnsError {
-    if let Some(dns) = error.downcast_ref::<DnsError>() {
+    if let Some(dns) = error
+        .downcast_ref::<ScriptDnsError>()
+        .map(|error| &error.0)
+        .or_else(|| error.downcast_ref::<DnsError>())
+    {
         match dns {
             DnsError::NoRecords => return DnsError::NoRecords,
-            DnsError::Timeout => return DnsError::Timeout,
             DnsError::ResponseCode(code) => return DnsError::ResponseCode(*code),
             _ => {}
         }
@@ -426,19 +543,18 @@ fn map_native_error(error: NativeError) -> DnsError {
     DnsError::Script(error.to_string())
 }
 
-struct CancelOnDrop(CancellationToken);
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
-}
-
 #[async_trait]
 impl DnsScript for DnsScriptEngine {
+    fn cancel(&self) {
+        self.pool.pool_cancel().cancel();
+    }
+
+    fn close(&self) {
+        self.pool.close();
+    }
     fn start(&self) -> Result<(), String> {
-        self.ensure_pool()
-            .map(|_| ())
+        self.pool
+            .start()
             .map_err(|error| format!("failed to initialize DNS script: {error}"))
     }
 
@@ -449,54 +565,21 @@ impl DnsScript for DnsScriptEngine {
         ipv6: bool,
         fake: bool,
     ) -> Result<(Vec<IpAddr>, u32), DnsError> {
-        let pool = self
-            .ensure_pool()
-            .map_err(|error| DnsError::Script(error.to_string()))?;
-        let handle = Handle::try_current()
-            .map_err(|_| DnsError::Script("DNS script requires a Tokio runtime".into()))?;
+        let pool = self.pool.clone();
         let domain = domain.to_ascii_lowercase();
-        let cancel = CancellationToken::new();
-        let guard = CancelOnDrop(cancel.clone());
-        let timeout = pool.timeout();
-        let result = tokio::task::spawn_blocking(move || {
-            let deadline = Instant::now() + timeout;
-            let call = LuaCallContext {
-                handle,
-                deadline,
-                cancel: cancel.clone(),
-                pool_cancel: pool.pool_cancel(),
+        LuaCallContext::run(pool, move |lua| {
+            let value: Value = lua.globals().get("HandleDNSQuery")?;
+            let Value::Function(function) = value else {
+                return Err(LuaError::message(
+                    "DNS script must define HandleDNSQuery(...)",
+                ));
             };
-            let mut outcome: Option<Result<(Vec<IpAddr>, u32), NativeError>> = None;
-            let work = pool.with_state(None, &cancel, |lua| {
-                lua.set_app_data(call.clone());
-                let value: Value = lua.globals().get("HandleDNSQuery")?;
-                let Value::Function(function) = value else {
-                    return Err(LuaError::message(
-                        "DNS script must define HandleDNSQuery(...)",
-                    ));
-                };
-                let values: MultiValue = function.call((domain.as_str(), ipv4, ipv6, fake))?;
-                let mut values: Vec<Value> = values.into_iter().collect();
-                while values.len() < 3 {
-                    values.push(Value::Nil);
-                }
-                values.truncate(3);
-                outcome = Some(read_lua_query_result(&values[0], &values[1], &values[2]));
-                Ok(())
-            });
-            match work {
-                Err(error) => Err(DnsError::Script(error.to_string())),
-                Ok(()) => match outcome {
-                    Some(Ok((ips, ttl))) => Ok((ips, ttl)),
-                    Some(Err(error)) => Err(map_native_error(error)),
-                    None => Err(DnsError::Script("DNS script produced no result".into())),
-                },
-            }
+            let (ips, ttl, err) = function.call((domain.as_str(), ipv4, ipv6, fake))?;
+            Ok(read_lua_query_result(&ips, &ttl, &err))
         })
         .await
-        .map_err(|error| DnsError::Script(format!("DNS script task failed: {error}")))?;
-        drop(guard);
-        result
+        .map_err(|error| DnsError::Script(error.to_string()))?
+        .map_err(map_native_error)
     }
 }
 

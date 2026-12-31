@@ -350,6 +350,7 @@ impl NameServer {
                     return Ok(CachedAddresses {
                         ips,
                         expires_at: min_expiry(alias_expiry, expires_at),
+                        script_ttl: None,
                     });
                 } else if followed_alias {
                     // This reply ended with an alias: ask the same server for
@@ -813,6 +814,9 @@ impl Default for DnsClientConfig {
 struct CachedAddresses {
     ips: Vec<IpAddr>,
     expires_at: Instant,
+    // Script answers bypass the cache. Forward their complete uint32 TTL
+    // independently of the RFC 2181 expiry policy for upstream records.
+    script_ttl: Option<u32>,
 }
 
 impl CachedAddresses {
@@ -820,10 +824,14 @@ impl CachedAddresses {
         Ok(Self {
             ips: nonempty(ips)?,
             expires_at: expiry(Instant::now(), ttl),
+            script_ttl: None,
         })
     }
 
     fn remaining_ttl(&self) -> u32 {
+        if let Some(ttl) = self.script_ttl {
+            return ttl;
+        }
         let remaining = self.expires_at.saturating_duration_since(Instant::now());
         (remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0)) as u32
     }
@@ -1197,7 +1205,11 @@ impl DnsCore {
                             fake_enabled,
                         )
                         .await?;
-                    return CachedAddresses::new(ips, ttl);
+                    return Ok(CachedAddresses {
+                        ips: nonempty(ips)?,
+                        expires_at: Instant::now(),
+                        script_ttl: Some(ttl),
+                    });
                 }
                 return self.lookup(&name, allows, fake_enabled).await;
             }
@@ -1512,6 +1524,9 @@ pub trait DnsScript: Send + Sync {
     fn start(&self) -> Result<(), String> {
         Ok(())
     }
+
+    fn cancel(&self) {}
+    fn close(&self) {}
 }
 
 /// An asynchronous resolver. Share it (or its [`DnsCore`]) to share cached
@@ -1571,6 +1586,22 @@ impl DnsClient {
         self.script
             .as_ref()
             .map_or(Ok(()), |script| script.start().map_err(DnsError::Script))
+    }
+
+    pub fn has_script(&self) -> bool {
+        self.script.is_some()
+    }
+
+    pub fn close_script(&self) {
+        if let Some(script) = &self.script {
+            script.close();
+        }
+    }
+
+    pub fn cancel_script(&self) {
+        if let Some(script) = &self.script {
+            script.cancel();
+        }
     }
 
     pub async fn close_connections(&self) {

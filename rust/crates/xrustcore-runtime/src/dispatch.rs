@@ -1512,6 +1512,16 @@ impl Dispatcher {
         Ok(())
     }
 
+    pub(crate) fn close_scripts(&self) {
+        let table = self.routing.snapshot();
+        self.dns.cancel_script();
+        if let Some(script) = &table.script {
+            script.cancel();
+            script.close();
+        }
+        self.dns.close_script();
+    }
+
     async fn select(
         &self,
         mut context: RouteContext<'_>,
@@ -1528,10 +1538,20 @@ impl Dispatcher {
             let health = self.health();
             match script.pick_route(input, router, health.as_ref()).await {
                 Ok(Some(route)) => {
-                    let _ = &route.rule_tag;
+                    let _ = logger.log(
+                        Level::Debug,
+                        format_args!(
+                            "routing script: outboundTag={:?} ruleTag={:?}",
+                            route.outbound_tag, route.rule_tag
+                        ),
+                    );
                     table.tagged(&route.outbound_tag)
                 }
-                Ok(None) | Err(_) => table.default.as_ref(),
+                Ok(None) => table.default.as_ref(),
+                Err(error) => {
+                    let _ = logger.log(Level::Warning, format_args!("routing script: {error}"));
+                    table.default.as_ref()
+                }
             }
         } else if let Some(router) = &table.compiled {
             let route = self.match_route(router, context).await;
@@ -1771,6 +1791,7 @@ impl Dispatcher {
 
     pub(crate) async fn shutdown(&self) {
         self.cancel.cancel();
+        self.close_scripts();
         self.routing.close().await;
         self.xudp.close();
         for outbound in &self.routing.snapshot().outbounds {

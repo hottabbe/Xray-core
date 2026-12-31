@@ -61,7 +61,7 @@ pub(crate) struct TunPlatform {
 }
 
 impl TunPlatform {
-    pub(crate) fn apply(
+    pub(crate) async fn apply(
         tag: &str,
         config: &TunInboundConfig,
         interface: Option<InterfaceRef>,
@@ -76,9 +76,10 @@ impl TunPlatform {
             logger,
             &SystemPlatformServices,
         )
+        .await
     }
 
-    pub(crate) fn apply_with(
+    pub(crate) async fn apply_with(
         tag: &str,
         config: &TunInboundConfig,
         interface: Option<InterfaceRef>,
@@ -209,6 +210,7 @@ impl TunPlatform {
                     address,
                     config.dns_may_use_system_resolver,
                 )
+                .await
                 .map_err(|error| {
                     format!(
                         "inbound {tag:?}: unable to set the system DNS (remove autoSystemDnsToGateway to run without): no DNS path at {address}:53: {error}"
@@ -286,7 +288,7 @@ pub(crate) fn dns_may_use_system_resolver(config: Option<&dns_proto::Config>) ->
 /// address to the derived gateway address would be routed to a DNS outbound
 /// and that the internal resolver cannot loop back through the system
 /// resolver.
-pub(crate) fn verify_dns_routing(
+pub(crate) async fn verify_dns_routing(
     dispatcher: &Dispatcher,
     inbound_tag: &str,
     source: IpAddr,
@@ -337,18 +339,30 @@ pub(crate) fn verify_dns_routing(
             "no route for {address}:53: router feature unavailable or no rules"
         ));
     };
-    let route = router.match_route(&context);
-    if route.rule_index.is_none() {
-        return Err(format!("no route for {address}:53"));
-    }
-    if route.balancer_tag.is_some() && route.used_default {
-        return Err(format!(
-            "no route for {address}:53: no available outbound in balancer"
-        ));
-    }
+    let tag = if let Some(script) = &table.script {
+        let input = crate::routing::script_input(&context);
+        let health = dispatcher.health();
+        script
+            .pick_route(input, Some(router), health.as_ref())
+            .await
+            .map_err(|error| format!("no route for {address}:53: {error}"))?
+            .ok_or_else(|| format!("no route for {address}:53"))?
+            .outbound_tag
+    } else {
+        let route = router.match_route(&context);
+        if route.rule_index.is_none() {
+            return Err(format!("no route for {address}:53"));
+        }
+        if route.balancer_tag.is_some() && route.used_default {
+            return Err(format!(
+                "no route for {address}:53: no available outbound in balancer"
+            ));
+        }
+        route.outbound_tag.to_owned()
+    };
     let outbound = table
-        .tagged(route.outbound_tag)
-        .ok_or_else(|| format!("outbound {} does not exist", route.outbound_tag))?;
+        .tagged(&tag)
+        .ok_or_else(|| format!("outbound {tag} does not exist"))?;
     if !matches!(&outbound.handler, OutboundHandler::Dns(_)) {
         return Err(format!("outbound {} does not handle DNS", outbound.tag));
     }
@@ -418,6 +432,14 @@ mod tests {
     }
 
     fn dispatcher(env: &PlatformEnv, rules: Vec<router::RoutingRule>) -> Dispatcher {
+        dispatcher_with_script(env, rules, String::new())
+    }
+
+    fn dispatcher_with_script(
+        env: &PlatformEnv,
+        rules: Vec<router::RoutingRule>,
+        script: String,
+    ) -> Dispatcher {
         let outbounds = vec![
             outbound("direct", OutboundHandler::Blackhole),
             outbound("dns", dns_outbound(env)),
@@ -428,6 +450,7 @@ mod tests {
         let routing = RoutingState::new(
             Some(router::Config {
                 rule: rules,
+                script,
                 ..Default::default()
             }),
             outbounds,
@@ -479,7 +502,7 @@ mod tests {
         }
     }
 
-    fn verify(
+    async fn verify(
         env: &PlatformEnv,
         with_dns_app: bool,
         servers: Vec<NameServer>,
@@ -503,6 +526,7 @@ mod tests {
             address.parse().unwrap(),
             dns_may,
         )
+        .await
     }
 
     fn udp_server(ip: [u8; 4]) -> NameServer {
@@ -539,8 +563,51 @@ mod tests {
         &'a str,
     );
 
-    #[test]
-    fn verify_dns_routing_decisions_match_go() {
+    #[tokio::test]
+    async fn verify_dns_routing_uses_active_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tun.lua");
+        for (rules, tag, valid) in [
+            (vec![], "dns", true),
+            (vec![port53_rule()], "block", false),
+            (vec![port53_rule()], "", false),
+        ] {
+            std::fs::write(
+                &path,
+                format!(
+                    r#"
+                function HandleRoute(ctx, inbound, source, target, _, domain, network)
+                    assert(inbound == "tun" and source == 49152 and target == 53)
+                    assert(domain == "" and network == 3)
+                    assert(ctx:GetSourceIPs()[1]:String() == "192.168.100.1")
+                    assert(ctx:GetTargetIPs()[1]:String() == "192.168.100.2")
+                    return "{tag}"
+                end
+            "#
+                ),
+            )
+            .unwrap();
+            let dispatcher = dispatcher_with_script(
+                &PlatformEnv::default(),
+                rules,
+                path.to_string_lossy().into_owned(),
+            );
+            dispatcher.start_scripts().unwrap();
+            let result = verify_dns_routing(
+                &dispatcher,
+                "tun",
+                "192.168.100.1".parse().unwrap(),
+                "192.168.100.2".parse().unwrap(),
+                false,
+            )
+            .await;
+            assert_eq!(result.is_ok(), valid, "{result:?}");
+            dispatcher.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_dns_routing_decisions_match_go() {
         let env = PlatformEnv::default();
         let upstream = udp_server([9, 9, 9, 9]);
         let cases: Vec<VerifyCase<'_>> = vec![
@@ -602,7 +669,8 @@ mod tests {
                 rules,
                 "192.168.100.1",
                 "192.168.100.2",
-            );
+            )
+            .await;
             match expected {
                 "" => assert!(result.is_ok(), "{name}: {result:?}"),
                 expected => {
@@ -616,8 +684,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn verify_dns_routing_ipv6_and_family_mismatch() {
+    #[tokio::test]
+    async fn verify_dns_routing_ipv6_and_family_mismatch() {
         let env = PlatformEnv::default();
         let servers = vec![udp_server([9, 9, 9, 9])];
         assert!(
@@ -629,6 +697,7 @@ mod tests {
                 "fc00::1",
                 "fc00::2"
             )
+            .await
             .is_ok()
         );
         let error = verify(
@@ -639,6 +708,7 @@ mod tests {
             "192.168.100.1",
             "fc00::2",
         )
+        .await
         .unwrap_err();
         assert!(error.contains("invalid source address"), "{error}");
     }
@@ -832,8 +902,8 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn applies_and_reverts_routes_outbound_interface_and_dns() {
+    #[tokio::test]
+    async fn applies_and_reverts_routes_outbound_interface_and_dns() {
         let env = PlatformEnv::default();
         let dispatcher = test_dispatcher(&env);
         let services = MockServices::new();
@@ -849,6 +919,7 @@ mod tests {
             &logger,
             &services,
         )
+        .await
         .unwrap();
         assert_eq!(
             services.control.events.lock().unwrap().as_slice(),
@@ -885,8 +956,8 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn route_failure_rolls_back_outbound_binding_and_skips_dns() {
+    #[tokio::test]
+    async fn route_failure_rolls_back_outbound_binding_and_skips_dns() {
         let env = PlatformEnv::default();
         let dispatcher = test_dispatcher(&env);
         let services = MockServices::new();
@@ -903,6 +974,7 @@ mod tests {
             &logger,
             &services,
         )
+        .await
         .err()
         .unwrap()
         .to_string();
@@ -919,8 +991,8 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn dns_preflight_failure_reverts_routes_and_binding() {
+    #[tokio::test]
+    async fn dns_preflight_failure_reverts_routes_and_binding() {
         let env = PlatformEnv::default();
         let dispatcher = dispatcher(&env, vec![]);
         let services = MockServices::new();
@@ -936,6 +1008,7 @@ mod tests {
             &logger,
             &services,
         )
+        .await
         .err()
         .unwrap()
         .to_string();
@@ -950,8 +1023,8 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn dns_command_failure_rolls_back_routes_and_binding() {
+    #[tokio::test]
+    async fn dns_command_failure_rolls_back_routes_and_binding() {
         let env = PlatformEnv::default();
         let dispatcher = test_dispatcher(&env);
         let services = MockServices::new();
@@ -968,6 +1041,7 @@ mod tests {
             &logger,
             &services,
         )
+        .await
         .err()
         .unwrap()
         .to_string();
@@ -989,14 +1063,15 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn missing_native_interface_errors_for_routes_and_dns() {
+    #[tokio::test]
+    async fn missing_native_interface_errors_for_routes_and_dns() {
         let env = PlatformEnv::default();
         let dispatcher = test_dispatcher(&env);
         let services = MockServices::new();
         let logger = Arc::new(RuntimeLogger::default());
         let error =
             TunPlatform::apply_with("tun", &test_config(), None, &dispatcher, &logger, &services)
+                .await
                 .err()
                 .unwrap()
                 .to_string();
@@ -1006,8 +1081,8 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn no_platform_options_is_a_noop() {
+    #[tokio::test]
+    async fn no_platform_options_is_a_noop() {
         let env = PlatformEnv::default();
         let dispatcher = test_dispatcher(&env);
         let services = MockServices::new();
@@ -1017,7 +1092,9 @@ mod tests {
         config.auto_system_dns_to_gateway = false;
         config.auto_outbounds_interface.clear();
         let mut platform =
-            TunPlatform::apply_with("tun", &config, None, &dispatcher, &logger, &services).unwrap();
+            TunPlatform::apply_with("tun", &config, None, &dispatcher, &logger, &services)
+                .await
+                .unwrap();
         platform.close();
         assert!(services.control.events.lock().unwrap().is_empty());
         assert!(services.installs.lock().unwrap().is_empty());

@@ -623,7 +623,7 @@ pub(crate) async fn open(
             return Err(format!("inbound {tag:?}: TUN stack: {error}").into());
         }
     };
-    let platform = match TunPlatform::apply(tag, config, interface, dispatcher, logger) {
+    let platform = match TunPlatform::apply(tag, config, interface, dispatcher, logger).await {
         Ok(platform) => platform,
         Err(error) => {
             stack.close().await;

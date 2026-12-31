@@ -179,6 +179,68 @@ impl Drop for MockUdp {
 }
 
 #[tokio::test]
+async fn scripted_answers_preserve_ttl_fake_gating_and_typed_errors() {
+    let upstream = MockUdp::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dns.lua");
+    std::fs::write(
+        &path,
+        r#"
+        local servers = require("xray.dns").Servers
+        function HandleDNSQuery(name, v4, v6, fake)
+            assert(fake and v4 and not v6)
+            local ips, ttl, err = servers[2]:Query(name, v4, v6, false)
+            assert(not ips and ttl == 0 and tostring(err) == "empty response")
+            if name == "fake.test" then return servers[2]:Query(name, v4, v6, fake) end
+            if name == "ordinary.test" then return nil, 0, "rcode: 3" end
+            if name == "exception.test" then error("lookup failed") end
+            ips, ttl, err = servers[1]:Query(name, v4, v6, fake)
+            if name == "missing.test" then assert(tostring(err) == "rcode: 3") end
+            if name == "empty.test" then assert(tostring(err) == "empty response") end
+            if err then return nil, 0, err end
+            return ips, tonumber(string.match(name, "^%d+"))
+        end
+    "#,
+    )
+    .unwrap();
+    let mut value = config(json!({}));
+    value["dns"] = json!({
+        "script": path, "servers":[format!("udp+local://{}", upstream.addr), "fakedns"]
+    });
+    let (runtime, addr) = start(value).await;
+    let socket = udp_client(addr).await;
+    for ttl in [0, i32::MAX as u32, 1 << 31, u32::MAX] {
+        let request = query(&format!("{ttl}.test"), RecordType::A, 10);
+        let response = query_udp(&socket, &request, RCode::NO_ERROR).await;
+        assert_eq!(response.answers[0].ttl, ttl);
+        assert_eq!(response.answers[0].data, RecordData::A(ADDRESS));
+    }
+    for (name, code) in [
+        ("missing.test", RCode::NX_DOMAIN),
+        ("empty.test", RCode::NO_ERROR),
+    ] {
+        assert!(
+            query_udp(&socket, &query(name, RecordType::A, 11), code)
+                .await
+                .answers
+                .is_empty()
+        );
+    }
+    for name in ["ordinary.test", "exception.test"] {
+        socket.send(&query(name, RecordType::A, 12)).await.unwrap();
+        assert!(timeout(NO_REPLY, socket.recv(&mut [0; 512])).await.is_err());
+    }
+    let fake = query_udp(
+        &socket,
+        &query("fake.test", RecordType::A, 13),
+        RCode::NO_ERROR,
+    )
+    .await;
+    assert!(matches!(fake.answers[0].data, RecordData::A(ip) if ip.octets()[0] == 198));
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn udp_hijack_uses_dns_app_cache_and_reports_failures() {
     let upstream = MockUdp::start().await;
     let mut value = config(json!({"rewriteAddress":"127.0.0.2","rewritePort":1}));

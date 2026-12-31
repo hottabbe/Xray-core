@@ -632,6 +632,10 @@ impl Component for Listeners {
             // Open the instance logger first so platform setup during bind
             // (system routes, outbound interface, system DNS) can log like Go.
             self.log.start()?;
+            if dispatcher.dns.has_script() || table.script.is_some() {
+                let dispatcher = dispatcher.clone();
+                tokio::task::spawn_blocking(move || dispatcher.start_scripts()).await??;
+            }
             let pending =
                 std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
             for (config, inbound) in pending {

@@ -351,6 +351,8 @@ async fn scripted_routes_survive_rule_reload_and_publish_once_per_loopback_hop()
             function HandleRoute(ctx, inbound, _, _, _, _, network)
                 if inbound == "probe" then
                     assert(network == router.NetworkUnknown)
+                    assert(ctx:GetSourceIPs()[2]:String() == "192.0.2.2")
+                    assert(ctx:GetLocalIPs()[2]:String() == "192.0.2.4")
                     local attrs = ctx:GetAttributes()
                     assert(not pcall(function() attrs.tag = "reject" end))
                     return attrs.tag, "shared"
@@ -416,6 +418,8 @@ async fn scripted_routes_survive_rule_reload_and_publish_once_per_loopback_hop()
             .test_route(TestRouteRequest {
                 routing_context: Some(RoutingContext {
                     inbound_tag: "probe".into(),
+                    source_i_ps: vec![vec![192, 0, 2, 1], vec![192, 0, 2, 2]],
+                    local_i_ps: vec![vec![192, 0, 2, 3], vec![192, 0, 2, 4]],
                     attributes: [("tag".into(), "direct".into())].into(),
                     ..Default::default()
                 }),
