@@ -26,6 +26,7 @@ type Suite = &'static Tls12CipherSuite;
 pub struct Session {
     verifier: Weak<WebPkiServerVerifier>,
     name: ServerName<'static>,
+    alternatives: Vec<ServerName<'static>>,
     sni: Option<String>,
     chain: Chain,
     suite: Suite,
@@ -48,6 +49,7 @@ impl Session {
         !self.expired()
             && self.verifier.ptr_eq(&Arc::downgrade(&client.verifier))
             && self.name == client.name
+            && self.alternatives == client.alternatives
             && self.sni.as_deref() == hello.server_name
             && contains(hello.cipher_suites, self.suite.common.suite.into())
     }
@@ -327,6 +329,7 @@ impl Client {
                 next = Some(Session {
                     verifier: Arc::downgrade(&self.verifier),
                     name: self.name.clone(),
+                    alternatives: self.alternatives.clone(),
                     sni: hello.server_name.map(str::to_owned),
                     chain: chain.clone(),
                     suite,

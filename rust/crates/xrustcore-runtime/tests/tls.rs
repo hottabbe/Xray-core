@@ -1,5 +1,8 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
+#[path = "tls/mitm.rs"]
+mod mitm;
+
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use serde_json::{Value, json};
 use tokio::{

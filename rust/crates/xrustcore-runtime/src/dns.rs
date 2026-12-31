@@ -82,11 +82,23 @@ impl DnsDispatch {
     }
 }
 
+// Both DoH and ECH bootstrap pass URL.Hostname()/SplitHostPort to RAW
+// and reset any inherited HTTP/1.1 preference. Address Display brackets IPv6.
+pub(crate) fn h2c_mitm(target: &Destination) -> xrustcore_session::Mitm {
+    xrustcore_session::Mitm {
+        server_name: match &target.address {
+            Address::Ipv6(ip) => ip.to_string(),
+            address => address.to_string(),
+        },
+        http11: false,
+    }
+}
+
 #[async_trait]
 impl UpstreamDispatcher for DnsDispatch {
     async fn h2c(&self, tag: &str, target: Destination) -> io::Result<Box<dyn DnsStream>> {
         let mut connector = self.connector(tag)?;
-        connector.inbound.mitm.server_name = target.address.to_string();
+        connector.inbound.mitm = h2c_mitm(&target);
         let stream = UPSTREAM_QUERY
             .scope((), connector.connect_routed(target, None, "https"))
             .await

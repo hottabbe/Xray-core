@@ -81,19 +81,51 @@ pub(super) fn alpn(config: &Config) -> Result<Vec<Vec<u8>>, TransportError> {
     Ok(protocols)
 }
 
+pub(super) struct Forwarded {
+    pub session: Mitm,
+    pub verify: bool,
+    no_sni: bool,
+    forward_alpn: bool,
+    pub browser: Option<Browser>,
+}
+
+pub(super) struct Browser {
+    pub spec: xrustcore_utls::ClientHelloSpec,
+    pub client: xrustcore_tls::browser::Client,
+}
+
 /// Resolve before ECH discovery, which may use the effective server name.
-pub(super) fn forward_mitm(config: &mut Config, mitm: &Mitm) {
-    if is_from_mitm(&config.server_name) {
+pub(super) fn forward_mitm(config: &mut Config, mitm: &Mitm) -> Result<Forwarded, TransportError> {
+    let override_name = is_from_mitm(&config.server_name);
+    if override_name {
         config.server_name.clone_from(&mitm.server_name);
     }
-    if mitm.http11 && matches!(&config.next_protocol[..], [name] if is_from_mitm(name)) {
+    let no_sni = override_name && config.server_name.is_empty();
+    if no_sni && !config.ech_config_list.is_empty() {
+        return Err(TransportError::InvalidConfig(
+            "ECH requires a DNS serverName",
+        ));
+    }
+    let forward_alpn = matches!(&config.next_protocol[..], [name] if is_from_mitm(name));
+    if mitm.http11 && forward_alpn {
         config.next_protocol[0] = "http/1.1".into();
     }
+    Ok(Forwarded {
+        session: mitm.clone(),
+        verify: config
+            .verify_peer_cert_by_name
+            .iter()
+            .any(|name| is_from_mitm(name)),
+        no_sni,
+        forward_alpn,
+        browser: None,
+    })
 }
 
 /// Any remaining `fromMitm` ALPN requires negotiated h2.
-fn client_alpn(config: &Config) -> Result<(Vec<Vec<u8>>, bool), TransportError> {
-    let from_mitm = config.next_protocol.len() == 1
+fn client_alpn(config: &Config, raw: bool) -> Result<(Vec<Vec<u8>>, bool), TransportError> {
+    let from_mitm = raw
+        && config.next_protocol.len() == 1
         && config
             .next_protocol
             .first()
@@ -196,7 +228,7 @@ pub(super) fn client(
     config: Config,
     policy: PeerVerification,
     ech: Option<rustls::client::EchConfig>,
-    mitm: Option<&Mitm>,
+    mitm: Option<&mut Forwarded>,
 ) -> Result<(ClientConfig, Option<ServerName<'static>>, bool), TransportError> {
     build_client(config, policy, None, None, ech, mitm)
 }
@@ -249,17 +281,32 @@ fn build_client(
     override_identity: Option<ClientIdentity>,
     warp_spki: Option<Vec<u8>>,
     ech: Option<rustls::client::EchConfig>,
-    mitm: Option<&Mitm>,
+    mitm: Option<&mut Forwarded>,
 ) -> Result<(ClientConfig, Option<ServerName<'static>>, bool), TransportError> {
     let versions = validate(&config)?;
     let mut provider = provider();
     preferences::apply(Arc::make_mut(&mut provider), &config)?;
-    let (protocols, require_h2) = client_alpn(&config)?;
+    let (protocols, require_h2) = client_alpn(&config, mitm.is_some())?;
     let name = (!config.server_name.is_empty()
         && (mitm.is_some() || !is_from_mitm(&config.server_name)))
     .then(|| server_name(&config.server_name))
     .transpose()?;
-    let names = verification_names(&config.verify_peer_cert_by_name, mitm)?;
+    let no_sni = mitm.as_ref().is_some_and(|forwarded| forwarded.no_sni);
+    let mut names = verification_names(
+        &config.verify_peer_cert_by_name,
+        mitm.as_ref().map(|m| &m.session),
+    )?;
+    if no_sni && names.is_none() {
+        // RAW WithOverrideName("") is distinct from WithDestination.
+        // A leaf pin is sufficient, but a pinned CA still needs a name.
+        if !config.pinned_peer_cert_sha256.is_empty() {
+            names = Some(Vec::new());
+        } else if policy != PeerVerification::AllowInsecure {
+            return Err(TransportError::TlsHandshake(std::io::Error::other(
+                "tls: either ServerName or InsecureSkipVerify must be specified in the tls.Config",
+            )));
+        }
+    }
     if config
         .pinned_peer_cert_sha256
         .iter()
@@ -273,6 +320,40 @@ fn build_client(
     let mut certs = certificates::load(config.certificate, false)?;
     if !config.disable_system_root {
         add_default_roots(&mut certs.roots, config.use_system_ca)?;
+    }
+    // RAW UClient uses the browser offer and WebsocketHandshakeContext for
+    // HTTP/1.1. Only use that path when it can enforce the entire profile.
+    // Pins, mTLS, explicit crypto constraints, ECH and tickets stay on rustls.
+    if let Some(forwarded) = mitm
+        && forwarded.forward_alpn
+        && !no_sni
+        && !forwarded.session.server_name.is_empty()
+        && let Some(sni) = &name
+        && ech.is_none()
+        && policy != PeerVerification::AllowInsecure
+        && !config.enable_session_resumption
+        && config.pinned_peer_cert_sha256.is_empty()
+        && certs.identities.is_empty()
+        && !certs.roots.is_empty()
+        && key_log.is_none()
+        && versions.len() == 2
+        && config.curve_preferences.is_empty()
+        && config.cipher_suites.is_empty()
+        && let Ok(spec) = xrustcore_utls::ClientHelloSpec::from_fingerprint(&config.fingerprint)
+        && let Some((primary, alternatives)) = names
+            .as_deref()
+            .unwrap_or(std::slice::from_ref(sni))
+            .split_first()
+    {
+        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(certs.roots.clone()),
+            provider.clone(),
+        )
+        .build()
+        .map_err(invalid)?;
+        let client = xrustcore_tls::browser::Client::new(primary.clone(), verifier)
+            .with_alternative_names(alternatives.to_vec());
+        forwarded.browser = Some(Browser { spec, client });
     }
     let builder = ClientConfig::builder_with_provider(provider.clone());
     let builder = match ech {
@@ -326,6 +407,7 @@ fn build_client(
         None => builder.with_no_client_auth(),
     };
     client.alpn_protocols = protocols;
+    client.enable_sni = !no_sni;
     if let Some(log) = key_log {
         client.key_log = log;
     }

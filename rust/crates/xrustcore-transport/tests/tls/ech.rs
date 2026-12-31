@@ -68,6 +68,39 @@ async fn encrypted_inner_name_and_ordinary_tls_share_the_listener() {
 }
 
 #[tokio::test]
+async fn from_mitm_forwards_inner_name_and_protocol_without_reusing_another_session() {
+    let (mut client, server) = configs(1);
+    let mut listener = listen(&server).await;
+    client.server_name = "fromMitm".into();
+    client.verify_peer_cert_by_name = vec!["fromMitm".into()];
+    client.next_protocol = vec!["fromMitm".into()];
+    let profile = Arc::new(memory(&client));
+    let registry = TransportRegistry::new();
+    for (name, http11) in [(NAME, false), ("wrong.example", false), (NAME, true)] {
+        let mut ctx = dial_ctx(tcp(listener.local_addr()), profile.clone());
+        ctx.mitm.server_name = name.into();
+        ctx.mitm.http11 = http11;
+        let (dial, accept) = tokio::join!(registry.dial(ctx), listener.accept());
+        if name != NAME {
+            assert!(
+                tls_error(dial)
+                    .to_string()
+                    .contains("Domain Fronting certificate from wrong.example")
+            );
+            continue;
+        }
+        let accepted = accept.unwrap();
+        let info = accepted.tls_info().unwrap();
+        assert_eq!(info.server_name, Some(NAME));
+        assert_eq!(
+            info.alpn.unwrap(),
+            if http11 { &b"http/1.1"[..] } else { b"h2" }
+        );
+        exchange(dial.unwrap(), accepted).await;
+    }
+}
+
+#[tokio::test]
 async fn encrypted_handshake_respects_configured_groups() {
     let (mut client, mut server) = configs(1);
     server.curve_preferences = vec!["X25519MLKEM768".into()];

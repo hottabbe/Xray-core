@@ -948,19 +948,78 @@ async fn from_mitm_without_inbound_context_does_not_fall_back_for_explicit_verif
         );
         ctx.resolved_addr = Some(bound.ip());
         let registry = TransportRegistry::new();
+        let err = registry.dial(ctx).await.err().unwrap();
+        assert!(
+            err.to_string()
+                .contains("either ServerName or InsecureSkipVerify")
+        );
+        // A separate verification name allows the handshake, but the
+        // destination name must not leak into SNI in place of the override.
+        config.verify_peer_cert_by_name = vec![NAME.into()];
+        let mut ctx = DialContext::new(
+            format!("{NAME}:{}", bound.port()).parse().unwrap(),
+            Arc::new(memory(&config)),
+            CancellationToken::new(),
+        );
+        ctx.resolved_addr = Some(bound.ip());
         let (c, s) = tokio::try_join!(registry.dial(ctx), listener.accept()).unwrap();
-        assert_eq!(s.tls_info().unwrap().server_name, Some(NAME));
+        assert_eq!(s.tls_info().unwrap().server_name, None);
         exchange(c, s).await;
     }
     let mut config = client(vec![root.clone()]);
     config.verify_peer_cert_by_name = vec!["fromMitm".into()];
     let (c, _) = pair(&mut *listener, Arc::new(memory(&config))).await;
-    assert!(matches!(c, Err(TransportError::TlsHandshake(_))));
+    assert!(
+        c.err()
+            .unwrap()
+            .to_string()
+            .contains("MITM freedom RAW TLS: failed to verify Domain Fronting certificate from ")
+    );
     config.verify_peer_cert_by_name.push(NAME.into());
     handshake(&mut *listener, &config).await;
     config.verify_peer_cert_by_name.pop();
     config.pinned_peer_cert_sha256 = vec![digest(&SHA256, &root.certificate).as_ref().to_vec()];
     handshake(&mut *listener, &config).await;
+}
+
+#[tokio::test]
+async fn from_mitm_chrome_offer_forwards_sni_and_removes_h2_settings_for_http11() {
+    let (_, root) = self_signed(NAME);
+    let mut config = client(vec![root]);
+    config.server_name = "fromMitm".into();
+    config.fingerprint = "chrome".into();
+    config.next_protocol = vec!["fromMitm".into()];
+    config.verify_peer_cert_by_name = vec!["fromMitm".into()];
+    let settings = Arc::new(memory(&config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    for http11 in [true, false] {
+        let mut ctx = dial_ctx(listener.local_addr().unwrap(), settings.clone());
+        ctx.mitm.server_name = "sub.transport.test".into();
+        ctx.mitm.http11 = http11;
+        let registry = TransportRegistry::new();
+        let inspect = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (raw, _) = xrustcore_tls::browser::read_client_hello(&mut socket)
+                .await
+                .unwrap();
+            let hello = xrustcore_utls::parse_client_hello(&raw).unwrap();
+            assert_eq!(hello.server_name, Some("sub.transport.test"));
+            assert!(hello.extension(0xfe0d).is_some()); // browser ECH GREASE
+            assert_eq!(hello.extension(xrustcore_utls::ALPS_NEW).is_some(), !http11);
+            assert_eq!(
+                hello.extension(16).unwrap(),
+                if http11 {
+                    &b"\x00\x09\x08http/1.1"[..]
+                } else {
+                    b"\x00\x0c\x02h2\x08http/1.1"
+                }
+            );
+        };
+        let (result, ()) = timeout(LIMIT, async { tokio::join!(registry.dial(ctx), inspect) })
+            .await
+            .unwrap();
+        assert!(result.is_err());
+    }
 }
 
 #[tokio::test]
@@ -971,6 +1030,7 @@ async fn from_mitm_suffixes_and_negotiated_alpn_are_isolated_across_cached_dials
     let mut listener = listen(&inbound).await;
     let mut config = client(vec![root]);
     config.enable_session_resumption = true;
+    config.fingerprint = "chrome".into();
     config.server_name = "front.test".into();
     config.next_protocol = vec!["fromMitm".into()];
     config.verify_peer_cert_by_name = vec!["wrong.test".into(), "FROMMITM".into()];
@@ -996,7 +1056,7 @@ async fn from_mitm_suffixes_and_negotiated_alpn_are_isolated_across_cached_dials
             );
             exchange(c.unwrap(), s).await;
         } else {
-            assert!(matches!(c, Err(TransportError::TlsHandshake(_))));
+            assert!(c.err().unwrap().to_string().contains("MITM freedom RAW TLS: failed to verify Domain Fronting certificate from unrelated.test"));
         }
     }
 }
@@ -1045,7 +1105,12 @@ async fn from_mitm_alpn_rejects_multi_lists_and_requires_default_h2() {
     let mut client_config = client(vec![root]);
     client_config.next_protocol = vec!["fromMitm".into()];
     let (c, _s) = pair(&mut *listener, Arc::new(memory(&client_config))).await;
-    assert!(matches!(c, Err(TransportError::TlsHandshake(_))));
+    assert!(
+        c.err()
+            .unwrap()
+            .to_string()
+            .contains("MITM freedom RAW TLS: unexpected Negotiated Protocol (http/1.1) with ")
+    );
 }
 
 #[tokio::test]

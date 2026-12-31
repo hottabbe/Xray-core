@@ -952,8 +952,12 @@ async fn serve(
     );
     connector.original_destination = original_destination;
     let protocol = inbound.protocol.snapshot();
+    // Go dokodemo inspects tls.Interface after unwrapping stats only.
+    // Logical XHTTP/gRPC/WS streams can expose carrier metadata for other
+    // consumers, but their carrier SNI is not the redirected destination.
     if matches!(protocol.as_ref(), Protocol::Dokodemo(config) if config.follow_redirect)
         && inbound.stream.security_type == xrustcore_transport::SecurityType::Tls
+        && matches!(inbound.stream.protocol_name.as_str(), "raw" | "mkcp")
         && let Some(tls) = stream.tls_info()
     {
         connector.inbound.mitm.server_name = tls.server_name.unwrap_or_default().to_owned();

@@ -1529,8 +1529,7 @@ impl DialerProxy for DispatcherDialerProxy {
         cancel: CancellationToken,
     ) -> Result<BoxStream, TransportError> {
         let (mut connector, outbound) = self.handler(tag, Some(cancel))?;
-        connector.inbound.mitm.server_name = destination.address.to_string();
-        connector.inbound.mitm.http11 = false;
+        connector.inbound.mitm = crate::dns::h2c_mitm(&destination);
         self.redirect(async move { connector.connect_tagged(destination, &outbound).await })
             .await
     }

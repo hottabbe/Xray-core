@@ -99,6 +99,7 @@ pub(crate) type Chain = Arc<[CertificateDer<'static>]>;
 
 pub struct Client {
     name: ServerName<'static>,
+    alternatives: Vec<ServerName<'static>>,
     verifier: Arc<WebPkiServerVerifier>,
 }
 
@@ -106,7 +107,18 @@ impl Client {
     /// The verification name can differ from the clear SNI. Create a
     /// separate verifier for each trust policy and destination.
     pub fn new(name: ServerName<'static>, verifier: Arc<WebPkiServerVerifier>) -> Self {
-        Self { name, verifier }
+        Self {
+            name,
+            alternatives: Vec::new(),
+            verifier,
+        }
+    }
+
+    /// Xray's explicit verification names are independent of the wire SNI.
+    /// Every candidate still requires full PKIX and handshake verification.
+    pub fn with_alternative_names(mut self, names: Vec<ServerName<'static>>) -> Self {
+        self.alternatives = names;
+        self
     }
 
     pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
@@ -137,8 +149,18 @@ impl Client {
 
     fn verify_chain(&self, chain: &[CertificateDer<'_>]) -> Result<()> {
         let (leaf, intermediates) = chain.split_first().ok_or(INVALID)?;
+        let name = if self.alternatives.is_empty() {
+            &self.name
+        } else {
+            // Select a matching candidate before building the chain once.
+            let parsed = rustls::server::ParsedCertificate::try_from(leaf)?;
+            std::iter::once(&self.name)
+                .chain(&self.alternatives)
+                .find(|name| rustls::client::verify_server_name(&parsed, name).is_ok())
+                .unwrap_or(&self.name)
+        };
         self.verifier
-            .verify_server_cert(leaf, intermediates, &self.name, &[], UnixTime::now())?;
+            .verify_server_cert(leaf, intermediates, name, &[], UnixTime::now())?;
         Ok(())
     }
 

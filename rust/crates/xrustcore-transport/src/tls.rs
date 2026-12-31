@@ -202,8 +202,8 @@ fn tls_info<S>(stream: &TlsStream<S>) -> Option<TlsInfo<'_>> {
 }
 
 /// Wrap an existing [`BoxStream`] with [`SecurityLayer::connect`] or
-/// [`SecurityLayer::accept`]. Fingerprint names do not change the rustls
-/// ClientHello. Use RAW's listener for shared server state across accepts.
+/// [`SecurityLayer::accept`]. RAW MITM can use a browser offer when the
+/// profile is supported. Use RAW's listener for shared state across accepts.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TlsSecurity;
 
@@ -318,7 +318,7 @@ pub(crate) fn masque_client_config(
 
 struct CachedClient {
     settings: TypedMessage,
-    mitm: Option<xrustcore_session::Mitm>,
+    mitm: Option<Arc<config::Forwarded>>,
     verification: PeerVerification,
     connector: TlsConnector,
     name: Option<ServerName<'static>>,
@@ -334,17 +334,16 @@ impl CachedClient {
         ctx: &DialContext,
     ) -> Result<Self, TransportError> {
         let mut tls: Config = settings.unpack()?;
-        let mitm = (ctx.stream_config.protocol_name == "raw").then(|| ctx.mitm.clone());
-        if let Some(mitm) = &mitm {
-            config::forward_mitm(&mut tls, mitm);
-        }
+        let mut mitm = raw_session(ctx)
+            .map(|session| config::forward_mitm(&mut tls, session))
+            .transpose()?;
         let (ech, discovery) = ech::client(&mut tls, ctx).await?;
         spawn_blocking(move || {
             let encrypted = ech.is_some();
-            let (client, name, require_h2) = config::client(tls, verification, ech, mitm.as_ref())?;
+            let (client, name, require_h2) = config::client(tls, verification, ech, mitm.as_mut())?;
             Ok(Self {
                 settings,
-                mitm,
+                mitm: mitm.map(Arc::new),
                 verification,
                 connector: TlsConnector::from(Arc::new(client)),
                 name,
@@ -357,12 +356,17 @@ impl CachedClient {
     }
 }
 
+fn raw_session(ctx: &DialContext) -> Option<&xrustcore_session::Mitm> {
+    (crate::unified_protocol_name(&ctx.stream_config.protocol_name) == "raw").then_some(&ctx.mitm)
+}
+
 pub(crate) struct Client {
     connector: TlsConnector,
     name: ServerName<'static>,
     ech: bool,
     vision_direct: bool,
     require_h2: bool,
+    mitm: Option<Arc<config::Forwarded>>,
     pub(crate) explicit_name: bool,
 }
 
@@ -414,8 +418,7 @@ impl Client {
         let cached = match cache.as_ref() {
             Some(cached)
                 if cached.settings == *settings
-                    && cached.mitm.as_ref()
-                        == (config.protocol_name == "raw").then_some(&ctx.mitm)
+                    && cached.mitm.as_ref().map(|m| &m.session) == raw_session(ctx)
                     && cached.verification == verification
                     && cached.discovery.as_ref().is_none_or(|d| d.valid(ctx)) =>
             {
@@ -448,6 +451,7 @@ impl Client {
             ech: cached.ech,
             vision_direct: config.tls.vision_direct,
             require_h2: cached.require_h2,
+            mitm: cached.mitm.clone(),
             explicit_name: cached.name.is_some(),
         })
     }
@@ -461,19 +465,53 @@ impl Client {
         stream: BoxStream,
         protocol: Option<&[u8]>,
     ) -> Result<BoxStream, TransportError> {
-        if self.vision_direct {
-            let tls = self.connect_io(vision::Gate::new(stream), protocol).await?;
-            return Ok(Box::new(vision::Secured(tls)));
+        let require_h2 = self.require_h2 && protocol.is_none();
+        let mitm = self.mitm.clone();
+        let failure = |error: io::Error| {
+            if let Some(mitm) = mitm.as_ref().filter(|m| m.verify) {
+                return TransportError::TlsHandshake(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "MITM freedom RAW TLS: failed to verify Domain Fronting certificate from {}: {error}",
+                        mitm.session.server_name
+                    ),
+                ));
+            }
+            TransportError::TlsHandshake(error)
+        };
+        let stream: BoxStream = if self.vision_direct {
+            let tls = self
+                .connect_io(vision::Gate::new(stream), protocol)
+                .await
+                .map_err(failure)?;
+            Box::new(vision::Secured(tls))
+        } else if protocol.is_none()
+            && let Some(browser) = mitm.as_ref().and_then(|m| m.browser.as_ref())
+        {
+            Box::pin(browser.connect(stream, &self.name, !require_h2))
+                .await
+                .map_err(failure)?
+        } else {
+            Box::new(self.connect_io(stream, protocol).await.map_err(failure)?)
+        };
+        if require_h2 {
+            let negotiated = stream.tls_info().and_then(|t| t.alpn).unwrap_or_default();
+            if negotiated != b"h2" {
+                let negotiated = String::from_utf8_lossy(negotiated);
+                let name = mitm.as_ref().map_or("", |m| &m.session.server_name);
+                return Err(TransportError::TlsHandshake(io::Error::other(format!(
+                    "MITM freedom RAW TLS: unexpected Negotiated Protocol ({negotiated}) with {name}"
+                ))));
+            }
         }
-        Ok(Box::new(self.connect_io(stream, protocol).await?))
+        Ok(stream)
     }
 
     async fn connect_io<S: AsyncRead + AsyncWrite + Unpin>(
         self,
         stream: S,
         protocol: Option<&[u8]>,
-    ) -> Result<TlsStream<S>, TransportError> {
-        let require_h2 = self.require_h2 && protocol.is_none();
+    ) -> io::Result<TlsStream<S>> {
         let stream = match protocol {
             Some(protocol) => self
                 .connector
@@ -481,19 +519,31 @@ impl Client {
                 .connect(self.name, stream),
             None => self.connector.connect(self.name, stream),
         }
-        .await
-        .map_err(TransportError::TlsHandshake)?;
+        .await?;
         if self.ech && stream.get_ref().1.ech_status() != rustls::client::EchStatus::Accepted {
-            return Err(TransportError::TlsHandshake(io::Error::other(
-                "ECH was not accepted",
-            )));
-        }
-        if require_h2 && stream.get_ref().1.alpn_protocol() != Some(b"h2".as_slice()) {
-            return Err(TransportError::TlsHandshake(io::Error::other(
-                "fromMitm ALPN requires negotiated h2",
-            )));
+            return Err(io::Error::other("ECH was not accepted"));
         }
         Ok(TlsStream::Client(stream))
+    }
+}
+
+impl config::Browser {
+    async fn connect(
+        &self,
+        stream: BoxStream,
+        name: &ServerName<'_>,
+        http11: bool,
+    ) -> io::Result<BoxStream> {
+        use xrustcore_utls::{ClientHelloParams, build_client_hello};
+        let name = name.to_str();
+        let mut params = ClientHelloParams::new(self.spec, &name).map_err(io::Error::other)?;
+        params.websocket = http11;
+        let hello = build_client_hello(self.spec, &params).map_err(io::Error::other)?;
+        let (tls, _) = self
+            .client
+            .connect(stream, &hello, Some(params.keys), None)
+            .await?;
+        Ok(Box::new(tls))
     }
 }
 

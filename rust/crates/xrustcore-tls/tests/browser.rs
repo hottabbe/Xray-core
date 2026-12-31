@@ -275,3 +275,22 @@ async fn different_trust_store_cannot_send_a_cached_ticket() {
     ));
     assert_eq!(b.read(&mut [0]).await.unwrap(), 0);
 }
+
+#[tokio::test]
+async fn changed_verification_names_cannot_send_a_cached_ticket() {
+    let (client, acceptor) = pair(0xc02b);
+    let client = client.with_alternative_names(vec!["another.test".try_into().unwrap()]);
+    let session = exchange(&client, &acceptor, None).await.unwrap();
+    let restricted = client.with_alternative_names(Vec::new());
+    let spec = ClientHelloSpec::Chrome155;
+    let p = ClientHelloParams::new(spec, NAME).unwrap();
+    let raw = build_with_ticket(spec, &p, session.ticket()).unwrap();
+    let (a, mut b) = duplex(4096);
+    assert!(matches!(
+        restricted
+            .connect(a, &raw, Some(p.keys), Some(&session))
+            .await,
+        Err(xrustcore_tls::Error::Protocol(_))
+    ));
+    assert_eq!(b.read(&mut [0]).await.unwrap(), 0);
+}
