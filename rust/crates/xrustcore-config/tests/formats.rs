@@ -242,7 +242,7 @@ true: bool-key
     assert_eq!(value["g"], "123");
     assert_eq!(value["h"], "aGVsbG8=");
     assert_eq!(value["list"], json!([1, 2]));
-    assert_eq!(value["nested"], json!({"x": "y"}));
+    assert_eq!(value["nested"], json!({"x": true}));
     assert_eq!(value["1"], "int-key");
     assert_eq!(value["true"], "bool-key");
     assert_eq!(value["1.5"], "float-key");
@@ -254,6 +254,31 @@ fn yaml_anchors_and_aliases_are_resolved() {
     let value = parse_yaml(yaml.as_bytes()).expect("anchors resolve");
     assert_eq!(value["base"], value["ref"]);
     assert_eq!(value["ref"]["port"], 443);
+}
+
+#[test]
+fn yaml_go_merge_order_and_scalar_style() {
+    let value = parse_yaml(
+        br#"
+base: &base {a: 1, b: 2}
+other: &other {a: 3, c: 4}
+before: {b: 9, <<: [*base, *other]}
+after: {<<: *base, b: 9}
+flags: [On, OFF, Yes, y, no, N, "on", 'yes', !!str off]
+numbers: [012, 08, -010, "012", !!str 012]
+literal: |-
+  yes
+"#,
+    )
+    .unwrap();
+    assert_eq!(value["before"], json!({"a": 1, "b": 2, "c": 4}));
+    assert_eq!(value["after"], json!({"a": 1, "b": 9}));
+    assert_eq!(
+        value["flags"],
+        json!([true, false, true, true, false, false, "on", "yes", "off"])
+    );
+    assert_eq!(value["numbers"], json!([10, 8, -8, "012", "012"]));
+    assert_eq!(value["literal"], "yes");
 }
 
 #[test]
@@ -269,10 +294,7 @@ fn yaml_rejects_custom_tags_nonfinite_numbers_and_bad_roots() {
     assert_eq!(format, ConfigFormat::Yaml);
     assert!(message.contains("not representable in JSON"), "{message}");
 
-    let error = parse_yaml(b"a: 1\na: 2\n").expect_err("duplicate YAML key fails");
-    let (format, location, _) = parse_error(error);
-    assert_eq!(format, ConfigFormat::Yaml);
-    assert_eq!(location.line, Some(1));
+    assert_eq!(parse_yaml(b"a: 1\na: 2\n").unwrap(), json!({"a": 2}));
 
     let error = load_bytes(b"- 1\n- 2\n", ConfigFormat::Yaml, &LoadOptions::default())
         .expect_err("array root is invalid config");

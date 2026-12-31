@@ -1,6 +1,8 @@
 //! Format decoders producing a JSON-compatible value tree.
 
-use serde::Deserialize;
+mod yaml;
+
+use serde::de::DeserializeSeed;
 use serde_json::{Map, Number, Value};
 
 use crate::error::{ConfigError, TextLocation};
@@ -82,14 +84,15 @@ pub(crate) fn decode_yaml(input: &[u8], origin: &str) -> Result<Value, ConfigErr
     let Some(document) = documents.next() else {
         return Ok(Value::Null);
     };
-    let yaml = serde_yaml_ng::Value::deserialize(document)
+    let yaml = yaml::Decoder(input)
+        .deserialize(document)
         .map_err(|error| yaml_parse_error(origin, &error))?;
     if documents.next().is_some() {
         return Err(ConfigError::MultipleYamlDocuments {
             origin: origin.to_string(),
         });
     }
-    yaml_value_to_json(yaml, origin, 0)
+    yaml_value_to_json(yaml.value(), origin, 0)
 }
 
 fn yaml_parse_error(origin: &str, error: &serde_yaml_ng::Error) -> ConfigError {
