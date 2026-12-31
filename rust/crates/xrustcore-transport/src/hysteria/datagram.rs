@@ -5,6 +5,7 @@
 use std::{
     collections::HashMap,
     io,
+    pin::{Pin, pin},
     sync::{Arc, Mutex},
     task::{Context, Poll, ready},
     time::Duration,
@@ -33,6 +34,12 @@ pub(super) struct Session {
     id: u32,
     rx: mpsc::Receiver<Bytes>,
     activity: Arc<Mutex<Instant>>,
+    pending: Option<PendingDatagram>,
+}
+
+struct PendingDatagram {
+    data: Bytes,
+    send: Pin<Box<dyn Future<Output = Result<(), quinn::SendDatagramError>> + Send>>,
 }
 
 impl Session {
@@ -61,23 +68,54 @@ impl Session {
         Poll::Ready(Ok(()))
     }
 
-    pub(super) fn write(&self, conn: &Connection, packet: &[u8]) -> io::Result<usize> {
+    pub(super) fn write(
+        &mut self,
+        cx: &mut Context<'_>,
+        conn: &Connection,
+        packet: &[u8],
+    ) -> Poll<io::Result<usize>> {
         if self.rx.is_closed() {
-            return Err(io::ErrorKind::BrokenPipe.into());
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         if packet.len() < 4 || packet.len() > self.info(conn).max_payload {
-            return Err(io::Error::new(
+            return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid Hysteria datagram size",
-            ));
+            )));
         }
-        let mut data = BytesMut::with_capacity(packet.len());
-        data.put_u32(self.id);
-        data.extend_from_slice(&packet[4..]);
-        conn.send_datagram(data.freeze())
-            .map_err(io::Error::other)?;
+        // A cancelled poll_write can be followed by a different message.
+        // Only resume the pending send if it is still the requested payload.
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.data[4..] != packet[4..])
+        {
+            self.pending = None;
+        }
+        if self.pending.is_none() {
+            let mut data = BytesMut::with_capacity(packet.len());
+            data.put_u32(self.id);
+            data.extend_from_slice(&packet[4..]);
+            let data = data.freeze();
+            // Go blocks at 32 queued frames. Quinn's non-waiting API would
+            // silently evict earlier fragments while the pacer is asleep.
+            if let Poll::Ready(result) = pin!(conn.send_datagram_wait(data.clone())).poll(cx) {
+                result.map_err(io::Error::other)?;
+                self.touch();
+                return Poll::Ready(Ok(packet.len()));
+            }
+            let conn = conn.clone();
+            self.pending = Some(PendingDatagram {
+                data: data.clone(),
+                send: Box::pin(async move { conn.send_datagram_wait(data).await }),
+            });
+        }
+        let pending = self.pending.as_mut().unwrap();
+        let result = ready!(pending.send.as_mut().poll(cx));
+        self.pending = None;
+        result.map_err(io::Error::other)?;
         self.touch();
-        Ok(packet.len())
+        Poll::Ready(Ok(packet.len()))
     }
 }
 
@@ -103,7 +141,12 @@ impl Table {
                 activity: activity.clone(),
             },
         );
-        Session { id, rx, activity }
+        Session {
+            id,
+            rx,
+            activity,
+            pending: None,
+        }
     }
 }
 

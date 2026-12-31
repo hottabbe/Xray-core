@@ -6,10 +6,7 @@ use std::{
 };
 
 use quinn::{RecvStream, SendStream};
-use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
-    time::Sleep,
-};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::sync::{DropGuard, WaitForCancellationFutureOwned};
 use xrustcore_session::CancellationToken;
 
@@ -61,7 +58,6 @@ impl Link {
             read_cancel: wait(),
             write_cancel: wait(),
             finished: false,
-            delay: None,
         })
     }
 }
@@ -78,7 +74,6 @@ struct Stream {
     read_cancel: Pin<Box<WaitForCancellationFutureOwned>>,
     write_cancel: Pin<Box<WaitForCancellationFutureOwned>>,
     finished: bool,
-    delay: Option<Pin<Box<Sleep>>>,
 }
 
 impl Stream {
@@ -153,14 +148,13 @@ impl AsyncWrite for Stream {
         if this.finished {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        this.link
-            .quic
-            .rate
-            .write(cx, &mut this.delay, buf.len(), |cx, n| match &mut this.io {
-                Io::Tcp(tx, _) => AsyncWrite::poll_write(Pin::new(tx), cx, &buf[..n]),
-                Io::Udp(session) => Poll::Ready(session.write(&this.link.quic.conn, buf)),
-                Io::Cancelled => Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into())),
-            })
+        // QUIC charges wire bytes (including retransmissions) to a single
+        // per-connection pacer for both streams and datagrams.
+        match &mut this.io {
+            Io::Tcp(tx, _) => AsyncWrite::poll_write(Pin::new(tx), cx, buf),
+            Io::Udp(session) => session.write(cx, &this.link.quic.conn, buf),
+            Io::Cancelled => Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into())),
+        }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

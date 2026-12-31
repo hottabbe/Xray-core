@@ -2,7 +2,8 @@
 //! sender, profiles and bandwidth sampler).
 //!
 //! The state machine, constants and profiles match the Go implementation.
-//! Quinn's `Controller` API is adapted in [`BbrController`]: Quinn reports
+//! Hysteria sends wire PNs and exact per-packet events directly to BBR.
+//! Other profiles keep the batch adapter in [`BbrController`]: Quinn reports
 //! `on_sent` once per UDP transmit (possibly a GSO batch) and `on_ack` per QUIC
 //! packet, and losses after `on_end_acks`. Sent batches are tracked separately
 //! and acked/lost byte counts are fed to the sampler; pending ACK batches are
@@ -19,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use quinn::congestion::{Controller, ControllerMetrics};
+use quinn::congestion::{Controller, ControllerMetrics, PacketController, PacketInfo, SendStatus};
 use quinn_proto::RttEstimator;
 use xrustcore_proto::xray::transport::internet::QuicParams;
 
@@ -302,12 +303,10 @@ impl BbrSender {
         self.profile
     }
 
-    #[allow(dead_code)]
     pub(super) fn time_until_send(&self) -> Option<Time> {
         self.pacer.time_until_send(self.bandwidth_for_pacer())
     }
 
-    #[allow(dead_code)]
     pub(super) fn has_pacing_budget(&self, now: Time) -> bool {
         self.pacer.budget(now, self.bandwidth_for_pacer()) >= self.max_datagram_size
     }
@@ -337,7 +336,6 @@ impl BbrSender {
         );
     }
 
-    #[allow(dead_code)]
     pub(super) fn can_send(&self, bytes_in_flight: ByteCount) -> bool {
         bytes_in_flight < self.get_congestion_window()
     }
@@ -992,7 +990,7 @@ struct PendingAck {
     completed: Vec<PacketNumber>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct BbrState {
     sender: Option<BbrSender>,
     base: Option<Instant>,
@@ -1002,6 +1000,7 @@ struct BbrState {
     batches: HashMap<Instant, VecDeque<SendBatchEntry>>,
     pending_ack: Option<PendingAck>,
     acked_buf: Vec<AckedPacketInfo>,
+    lost_buf: Vec<LostPacketInfo>,
     acked_bytes_buf: ByteCount,
     completed_buf: Vec<PacketNumber>,
 }
@@ -1117,6 +1116,15 @@ pub(super) struct BbrController {
     state: Mutex<BbrState>,
 }
 
+impl Clone for BbrController {
+    fn clone(&self) -> Self {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self {
+            state: Mutex::new(state.clone()),
+        }
+    }
+}
+
 impl std::fmt::Debug for BbrController {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BbrController").finish_non_exhaustive()
@@ -1141,10 +1149,84 @@ impl BbrController {
                 batches: HashMap::new(),
                 pending_ack: None,
                 acked_buf: Vec::new(),
+                lost_buf: Vec::new(),
                 acked_bytes_buf: 0,
                 completed_buf: Vec::new(),
             }),
         }
+    }
+}
+
+impl PacketController for BbrController {
+    fn send_status(&mut self, now: Instant, in_flight: u64, rtt: &RttEstimator) -> SendStatus {
+        let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        let elapsed = state.now(now);
+        let bbr = state.sender();
+        bbr.rtt_stats_mut().sample(rtt);
+        super::send_status(
+            now,
+            elapsed,
+            bbr.can_send(in_flight as i64),
+            bbr.has_pacing_budget(elapsed),
+            bbr.time_until_send(),
+        )
+    }
+
+    fn on_packet_sent(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        packet: PacketInfo,
+        ack_eliciting: bool,
+    ) {
+        let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        let elapsed = state.now(now);
+        state.sender().on_packet_sent(
+            elapsed,
+            in_flight as i64,
+            packet.number as i64,
+            packet.bytes.into(),
+            ack_eliciting,
+        );
+        // Discarded spaces do not generate congestion events. Bound
+        // the lifetime of those samples.
+        if packet.number.is_multiple_of(1024) {
+            state.prune(now);
+        }
+    }
+
+    fn on_feedback(
+        &mut self,
+        now: Instant,
+        prior: u64,
+        rtt: Option<&RttEstimator>,
+        lost: &[PacketInfo],
+        acked: &[PacketInfo],
+    ) {
+        let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        let elapsed = state.now(now);
+        let mut acks = std::mem::take(&mut state.acked_buf);
+        let mut losses = std::mem::take(&mut state.lost_buf);
+        acks.extend(acked.iter().map(|p| AckedPacketInfo {
+            packet_number: p.number as i64,
+            bytes_acked: p.bytes.into(),
+        }));
+        losses.extend(lost.iter().map(|p| LostPacketInfo {
+            packet_number: p.number as i64,
+            bytes_lost: p.bytes.into(),
+        }));
+        let bbr = state.sender();
+        if let Some(rtt) = rtt {
+            bbr.rtt_stats_mut().sample(rtt);
+        }
+        bbr.on_congestion_event_ex(prior as i64, elapsed, &acks, &losses);
+        for p in lost.iter().chain(acked) {
+            bbr.remove_sent(p.number as i64);
+        }
+        acks.clear();
+        losses.clear();
+        state.acked_buf = acks;
+        state.lost_buf = losses;
     }
 }
 
@@ -1353,21 +1435,7 @@ impl Controller for BbrController {
     }
 
     fn clone_box(&self) -> Box<dyn Controller> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Box::new(Self {
-            state: Mutex::new(BbrState {
-                sender: state.sender.clone(),
-                base: state.base,
-                mtu: state.mtu,
-                in_flight: state.in_flight,
-                next_pn: state.next_pn,
-                batches: state.batches.clone(),
-                pending_ack: state.pending_ack.clone(),
-                acked_buf: state.acked_buf.clone(),
-                acked_bytes_buf: state.acked_bytes_buf,
-                completed_buf: state.completed_buf.clone(),
-            }),
-        })
+        Box::new(self.clone())
     }
 
     fn initial_window(&self) -> u64 {

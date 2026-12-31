@@ -2,6 +2,8 @@
 //! uses the DATAGRAM parameter adapter and negotiates the rate after auth.
 
 mod congestion;
+#[cfg(test)]
+mod packet_tests;
 mod parameters;
 mod socket;
 
@@ -12,7 +14,7 @@ use quinn::{
     TransportConfig, VarInt,
     crypto::rustls::{HandshakeData, QuicClientConfig, QuicServerConfig},
 };
-use quinn_proto::RandomConnectionIdGenerator;
+use quinn_proto::{ConnectionIdGenerator, RandomConnectionIdGenerator};
 use tokio::{
     sync::mpsc,
     task::{JoinHandle, JoinSet},
@@ -54,6 +56,7 @@ struct Settings {
     profile: Profile,
     params: QuicParams,
     stream_window: VarInt,
+    max_stream_window: VarInt,
     initial_window: VarInt,
     window: VarInt,
 }
@@ -100,25 +103,38 @@ impl Settings {
                 (6, 3, 15)
             }
         };
-        // Quinn has a fixed stream window. Never silently discard an
-        // explicit request for stream auto-tuning.
-        let stream_window = window(
-            q.init_stream_receive_window
-                .max(q.max_stream_receive_window),
-            stream << 20,
-        )?;
-        if q.init_stream_receive_window != 0
-            && q.max_stream_receive_window != 0
-            && q.init_stream_receive_window != q.max_stream_receive_window
-        {
-            return Err(UnsupportedSetting("QUIC variable stream window"));
-        }
+        let hysteria = matches!(profile, Profile::Hysteria);
+        let (stream_window, max_stream_window) = if hysteria {
+            // Go sets the initial credits independently. A smaller tuning
+            // ceiling prevents further growth, never reduces the initial grant.
+            (
+                window(q.init_stream_receive_window, stream << 20)?,
+                window(q.max_stream_receive_window, stream << 20)?,
+            )
+        } else {
+            if q.init_stream_receive_window != 0
+                && q.max_stream_receive_window != 0
+                && q.init_stream_receive_window != q.max_stream_receive_window
+            {
+                return Err(UnsupportedSetting("QUIC variable stream window"));
+            }
+            let fixed = window(
+                q.init_stream_receive_window
+                    .max(q.max_stream_receive_window),
+                stream << 20,
+            )?;
+            (fixed, fixed)
+        };
         let max = window(q.max_conn_receive_window, max << 20)?;
         let initial_window = window(
             q.init_conn_receive_window,
-            max.into_inner().min(initial << 20),
+            if hysteria {
+                initial << 20
+            } else {
+                max.into_inner().min(initial << 20)
+            },
         )?;
-        if q.max_conn_receive_window != 0 && initial_window > max {
+        if !hysteria && q.max_conn_receive_window != 0 && initial_window > max {
             return Err(InvalidConfig(
                 "QUIC initial connection window exceeds maximum",
             ));
@@ -127,8 +143,9 @@ impl Settings {
             profile,
             params: q,
             stream_window,
+            max_stream_window,
             initial_window,
-            window: max.max(initial_window),
+            window: max,
         })
     }
 
@@ -155,12 +172,7 @@ impl Settings {
     }
 
     fn max_receive_window(&self, server: bool) -> VarInt {
-        let window = if self.chrome(server) && matches!(self.profile, Profile::Hysteria) {
-            self.window.max((15u32 << 20).into())
-        } else {
-            self.window
-        };
-        window.max(self.initial_receive_window(server))
+        self.window.max(self.initial_receive_window(server))
     }
 
     fn initial_mtu_for(&self, server: bool) -> u16 {
@@ -240,8 +252,15 @@ impl Settings {
             .enable_segmentation_offload(!q.disable_gso);
         match self.profile {
             Profile::Hysteria => {
-                t.initial_mtu(self.initial_mtu_for(server))
+                t.quic_go_packetization(self.chrome(server))
+                    .receive_window_limits(
+                        self.max_stream_window
+                            .max(self.stream_receive_window_for(server)),
+                        self.max_receive_window(server),
+                    )
+                    .initial_mtu(self.initial_mtu_for(server))
                     .datagram_receive_buffer_size(Some(256 * 1024))
+                    .datagram_send_queue_limit(32)
                     .datagram_send_buffer_size(256 * 1024);
                 if server {
                     let limit = if q.max_incoming_streams == 0 {
@@ -297,8 +316,54 @@ impl Settings {
         {
             t.mtu_discovery_config(None);
         }
-        congestion::configure(&mut t, q, rate);
+        congestion::configure(&mut t, matches!(self.profile, Profile::Hysteria), rate);
         Arc::new(t)
+    }
+
+    fn client_config(&self, crypto: Arc<QuicClientConfig>, rate: &Arc<Rate>) -> ClientConfig {
+        let chrome = self.chrome(false);
+        let mut config = ClientConfig::new(match self.profile {
+            Profile::Hysteria => Arc::new(parameters::Client::new(crypto, chrome)),
+            Profile::Xhttp { .. } | Profile::Masque { .. } => crypto,
+        });
+        if matches!(self.profile, Profile::Hysteria) {
+            config.initial_dst_cid_provider(Arc::new(move || {
+                let len = if chrome { 8 } else { fastrand::usize(8..=20) };
+                RandomConnectionIdGenerator::new(len).generate_cid()
+            }));
+        }
+        config.transport_config(self.transport(false, rate));
+        config
+    }
+
+    fn endpoint(&self, server: bool) -> Result<EndpointConfig, TransportError> {
+        let mut endpoint = EndpointConfig::default();
+        if let Some(size) = self.max_udp_payload_size_for(server) {
+            endpoint
+                .max_udp_payload_size(size)
+                .map_err(|_| InvalidConfig("invalid QUIC max UDP payload size"))?;
+        }
+        if matches!(self.profile, Profile::Hysteria) {
+            // Go's client never sets a reset key. On the server it is optional.
+            endpoint.send_stateless_resets(server && !self.params.disable_stateless_reset);
+        }
+        let len = match (self.profile, server) {
+            (
+                Profile::Masque {
+                    connection_id_len, ..
+                },
+                false,
+            ) => connection_id_len,
+            (Profile::Hysteria, _) | (Profile::Xhttp { .. }, false) => {
+                // Dedicated client sockets permit an empty Chrome source CID.
+                Some(if self.chrome(server) { 0 } else { 4 })
+            }
+            _ => None,
+        };
+        if let Some(len) = len {
+            endpoint.cid_generator(move || Box::new(RandomConnectionIdGenerator::new(len)));
+        }
+        Ok(endpoint)
     }
 }
 
@@ -368,7 +433,6 @@ impl Connected {
             self.conn.side().is_server(),
             remote_rx,
         );
-        self.expand_window();
     }
 }
 
@@ -469,35 +533,9 @@ impl Setup {
             QuicClientConfig::try_from(tls)
                 .map_err(|_| InvalidConfig("invalid QUIC client TLS"))?,
         );
-        let chrome = self.settings.chrome(false);
-        let mut config = ClientConfig::new(match self.settings.profile {
-            Profile::Hysteria => Arc::new(parameters::Client::new(crypto, chrome)),
-            Profile::Xhttp { .. } | Profile::Masque { .. } => crypto,
-        });
         let rate = Arc::new(Rate::default());
-        config.transport_config(self.settings.transport(false, &rate));
-        let mut endpoint_config = EndpointConfig::default();
-        if let Some(size) = self.settings.max_udp_payload_size_for(false) {
-            endpoint_config
-                .max_udp_payload_size(size)
-                .map_err(|_| InvalidConfig("invalid QUIC max UDP payload size"))?;
-        }
-        if let Profile::Masque {
-            connection_id_len: Some(len),
-            ..
-        } = self.settings.profile
-        {
-            endpoint_config.cid_generator(move || Box::new(RandomConnectionIdGenerator::new(len)));
-        } else if !matches!(self.settings.profile, Profile::Masque { .. }) {
-            if !self.settings.params.disable_chrome_parrot {
-                // A dedicated UDP socket per destination allows an empty
-                // client CID, matching Go's ZeroLengthConnectionIDGenerator.
-                endpoint_config.cid_generator(|| Box::new(RandomConnectionIdGenerator::new(0)));
-            } else {
-                // Go's default non-Chrome client connection ID length is 4.
-                endpoint_config.cid_generator(|| Box::new(RandomConnectionIdGenerator::new(4)));
-            }
-        }
+        let config = self.settings.client_config(crypto, &rate);
+        let endpoint_config = self.settings.endpoint(false)?;
         let socket = open(self.masks, dest).await?;
         let peer = socket.peer_addr()?;
         let local = socket.local_addr()?;
@@ -533,12 +571,7 @@ impl Setup {
             Profile::Xhttp { .. } | Profile::Masque { .. } => crypto,
         });
         config.migration(false).max_incoming(64);
-        let mut endpoint_config = EndpointConfig::default();
-        if let Some(size) = self.settings.max_udp_payload_size_for(true) {
-            endpoint_config
-                .max_udp_payload_size(size)
-                .map_err(|_| InvalidConfig("invalid QUIC max UDP payload size"))?;
-        }
+        let endpoint_config = self.settings.endpoint(true)?;
         let socket = self.masks.listen(&options, &bind).await?;
         let local = socket.local_addr()?;
         let socket = socket::Socket::new(socket::wrap(socket)?);
@@ -750,6 +783,24 @@ mod tests {
         assert_eq!(plain.max_udp_payload_size_for(false), Some(1452));
         assert_eq!(plain.stream_receive_window_for(false).into_inner(), 8 << 20);
         assert_eq!(plain.initial_receive_window(false).into_inner(), 20 << 20);
+
+        let low_caps = Settings::new(
+            QuicParams {
+                disable_chrome_parrot: true,
+                max_stream_receive_window: 16384,
+                init_conn_receive_window: 65536,
+                max_conn_receive_window: 32768,
+                ..Default::default()
+            },
+            Profile::Hysteria,
+        )
+        .unwrap();
+        assert_eq!(
+            low_caps.stream_receive_window_for(false).into_inner(),
+            8 << 20
+        );
+        assert_eq!(low_caps.initial_receive_window(false).into_inner(), 65536);
+        assert_eq!(low_caps.max_receive_window(false).into_inner(), 65536);
 
         // Explicit timeouts, windows, BBR profile and stateless-reset switch
         // are accepted; keepalive is capped at idle/2.

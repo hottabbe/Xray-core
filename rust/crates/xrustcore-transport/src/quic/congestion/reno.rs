@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use quinn::congestion::{Controller, ControllerMetrics};
+use quinn::congestion::{Controller, ControllerMetrics, PacketController, PacketInfo, SendStatus};
 use quinn_proto::RttEstimator;
 
 use super::{
@@ -156,11 +156,12 @@ impl RenoPacer {
             max_burst as ByteCount
         } else {
             let scaled = (bw as u128) * ns / 1_000_000_000u128;
-            scaled.min(max_burst.max(0) as u128).min(i64::MAX as u128) as ByteCount
+            // quic-go caps only on overflow. The normal burst may exceed
+            // ten packets at rates above 10*MTU per two milliseconds.
+            scaled.min(i64::MAX as u128) as ByteCount
         }
     }
 
-    #[allow(dead_code)]
     fn time_until_send(&self, rate_bits: Bandwidth) -> Option<Time> {
         let last_sent = self.last_sent_time?;
         if self.budget_at_last_sent >= self.max_datagram_size {
@@ -227,12 +228,10 @@ impl Reno {
         self.max_datagram_size * MAX_CONGESTION_WINDOW_PACKETS
     }
 
-    #[allow(dead_code)]
     pub(super) fn time_until_send(&self) -> Option<Time> {
         self.pacer.time_until_send(self.pacing_rate())
     }
 
-    #[allow(dead_code)]
     pub(super) fn has_pacing_budget(&self, now: Time) -> bool {
         self.pacer.budget(now, self.pacing_rate()) >= self.max_datagram_size
     }
@@ -254,7 +253,6 @@ impl Reno {
         self.hybrid_slow_start.on_packet_sent(packet_number);
     }
 
-    #[allow(dead_code)]
     pub(super) fn can_send(&self, bytes_in_flight: ByteCount) -> bool {
         bytes_in_flight < self.get_congestion_window()
     }
@@ -419,6 +417,7 @@ struct SendEntry {
     remaining: ByteCount,
 }
 
+#[derive(Clone)]
 pub(super) struct RenoController {
     reno: Reno,
     base: Instant,
@@ -484,6 +483,65 @@ impl RenoController {
         self.acked_bytes = 0;
         self.batch_prior_in_flight = None;
         self.in_flight = post_flight;
+    }
+}
+
+impl PacketController for RenoController {
+    fn send_status(&mut self, now: Instant, in_flight: u64, rtt: &RttEstimator) -> SendStatus {
+        self.reno.rtt_stats_mut().sample(rtt);
+        let elapsed = self.now(now);
+        super::send_status(
+            now,
+            elapsed,
+            self.reno.can_send(in_flight as i64),
+            self.reno.has_pacing_budget(elapsed),
+            self.reno.time_until_send(),
+        )
+    }
+
+    fn on_packet_sent(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        packet: PacketInfo,
+        ack_eliciting: bool,
+    ) {
+        self.reno.on_packet_sent(
+            self.now(now),
+            in_flight as i64,
+            packet.number as i64,
+            packet.bytes.into(),
+            ack_eliciting,
+        );
+    }
+
+    fn on_feedback(
+        &mut self,
+        now: Instant,
+        prior: u64,
+        rtt: Option<&RttEstimator>,
+        lost: &[PacketInfo],
+        acked: &[PacketInfo],
+    ) {
+        if let Some(rtt) = rtt {
+            self.reno.rtt_stats_mut().sample(rtt);
+            self.reno.maybe_exit_slow_start();
+        }
+        // quic-go detects losses (entering recovery) before growing cwnd
+        // for deliveries reported by this same ACK.
+        for packet in lost.iter().filter(|p| !p.is_mtu_probe) {
+            self.reno
+                .on_congestion_event(packet.number as i64, packet.bytes.into(), prior as i64);
+        }
+        let time = self.now(now);
+        for packet in acked {
+            self.reno.on_packet_acked(
+                packet.number as i64,
+                packet.bytes.into(),
+                prior as i64,
+                time,
+            );
+        }
     }
 }
 
@@ -647,17 +705,7 @@ impl Controller for RenoController {
     }
 
     fn clone_box(&self) -> Box<dyn Controller> {
-        Box::new(Self {
-            reno: self.reno.clone(),
-            base: self.base,
-            mtu: self.mtu,
-            in_flight: self.in_flight,
-            next_pn: self.next_pn,
-            batches: self.batches.clone(),
-            acked: self.acked.clone(),
-            acked_bytes: self.acked_bytes,
-            batch_prior_in_flight: self.batch_prior_in_flight,
-        })
+        Box::new(self.clone())
     }
 
     fn initial_window(&self) -> u64 {

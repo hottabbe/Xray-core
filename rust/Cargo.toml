@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
+exclude = ["vendor/quinn-proto"]
 members = [
     "crates/xrustcore-proto",
     "crates/xrustcore-buf",
@@ -136,6 +137,9 @@ webpki-roots = "1"
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 x509-parser = "0.18"
 zeroize = "1"
+
+[patch.crates-io]
+quinn-proto = { path = "vendor/quinn-proto" }
 
 [workspace.lints.cargo]
 unused_dependencies = "warn"

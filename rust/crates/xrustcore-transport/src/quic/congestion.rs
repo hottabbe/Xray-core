@@ -2,7 +2,7 @@
 //! - `reno`: port of quic-go's `cubicSender` in Reno mode (default before auth),
 //! - `bbr`: port of `transport/internet/hysteria/congestion/bbr` with profiles,
 //! - `brutal` / `force-brutal`: port of `congestion/brutal` with ACK-rate loss
-//!   compensation and an application-byte pacer for Quinn.
+//!   compensation. Hysteria paces packets; XHTTP retains application pacing.
 //!
 //! Quinn builds one controller per connection from a `ControllerFactory`, while
 //! Go swaps the controller after Hysteria HTTP/3 auth. A per-connection
@@ -20,7 +20,10 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed},
+        atomic::{
+            AtomicBool, AtomicU8, AtomicU64,
+            Ordering::{Acquire, Relaxed, Release},
+        },
     },
     task::{Context, Poll, ready},
     time::{Duration, Instant},
@@ -28,7 +31,9 @@ use std::{
 
 use quinn::{
     TransportConfig,
-    congestion::{Controller, ControllerFactory, ControllerMetrics},
+    congestion::{
+        Controller, ControllerFactory, ControllerMetrics, PacketController, PacketInfo, SendStatus,
+    },
 };
 use quinn_proto::RttEstimator;
 use tokio::time::Sleep;
@@ -66,6 +71,14 @@ pub(crate) struct RttStats {
 }
 
 impl RttStats {
+    fn sample(&mut self, rtt: &RttEstimator) {
+        if let Some(smoothed) = rtt.smoothed() {
+            self.smoothed_rtt = smoothed;
+            self.latest_rtt = rtt.latest();
+            self.min_rtt = rtt.min();
+        }
+    }
+
     pub(crate) fn min_rtt(&self) -> Duration {
         self.min_rtt
     }
@@ -123,11 +136,14 @@ pub(super) fn validate(q: &QuicParams) -> Result<(), TransportError> {
     Ok(())
 }
 
-pub(super) fn configure(t: &mut TransportConfig, _q: &QuicParams, rate: &Arc<Rate>) {
-    t.congestion_controller_factory(Arc::new(Factory { rate: rate.clone() }));
+pub(super) fn configure(t: &mut TransportConfig, packet_mode: bool, rate: &Arc<Rate>) {
+    t.congestion_controller_factory(Arc::new(Factory {
+        rate: rate.clone(),
+        packet_mode,
+    }));
 }
 
-/// Negotiated congestion mode and the shared Brutal application pacer.
+/// Negotiated congestion mode and the shared XHTTP application pacer.
 pub(crate) struct Rate {
     mode: AtomicU8,
     bps: AtomicU64,
@@ -172,7 +188,6 @@ impl Rate {
                 disable_loss_compensation,
             } => (MODE_BRUTAL, bps, disable_loss_compensation),
         };
-        self.mode.store(code, Relaxed);
         self.bps.store(bps, Relaxed);
         self.disable_loss_compensation.store(disable, Relaxed);
         self.ack_rate_bits.store(1.0f64.to_bits(), Relaxed);
@@ -180,10 +195,12 @@ impl Rate {
         if let Ok(mut bucket) = self.bucket.lock() {
             *bucket = None;
         }
+        // Publish the negotiated rate before the driver can observe Brutal.
+        self.mode.store(code, Release);
     }
 
     pub(super) fn mode(&self) -> Mode {
-        match self.mode.load(Relaxed) {
+        match self.mode.load(Acquire) {
             MODE_RENO => Mode::Reno,
             MODE_BBR_STANDARD => Mode::Bbr(BbrProfile::Standard),
             MODE_BBR_CONSERVATIVE => Mode::Bbr(BbrProfile::Conservative),
@@ -307,12 +324,42 @@ impl Rate {
     }
 }
 
+/// quic-go tests the live budget first. The minimum pacing delay only
+/// applies when a timer is needed, not when another event wakes the driver.
+fn send_status(
+    now: Instant,
+    elapsed: Time,
+    can_send: bool,
+    has_budget: bool,
+    deadline: Option<Time>,
+) -> SendStatus {
+    if !can_send {
+        return SendStatus::Congested;
+    }
+    if has_budget {
+        return SendStatus::Ready;
+    }
+    let delay = deadline.unwrap_or_default().saturating_sub(elapsed);
+    SendStatus::Paced(now + delay.max(Duration::from_nanos(1)))
+}
+
+trait Adaptive: Controller + PacketController {
+    fn clone_inner(&self) -> Box<dyn Adaptive>;
+}
+
+impl<T: Controller + PacketController + Clone + 'static> Adaptive for T {
+    fn clone_inner(&self) -> Box<dyn Adaptive> {
+        Box::new(self.clone())
+    }
+}
+
 fn build_controller(
     mode: Mode,
     rate: &Arc<Rate>,
     initial_mtu: u16,
     now: Instant,
-) -> Box<dyn Controller> {
+    packet_mode: bool,
+) -> Box<dyn Adaptive> {
     match mode {
         Mode::Reno => Box::new(RenoController::new(initial_mtu, now)),
         Mode::Bbr(profile) => Box::new(BbrController::new(profile, initial_mtu, now)),
@@ -324,6 +371,7 @@ fn build_controller(
             disable_loss_compensation,
             rate.clone(),
             now,
+            packet_mode,
         )),
     }
 }
@@ -333,20 +381,22 @@ struct SwitchState {
     initial_mtu: u16,
     mtu: u16,
     last_now: Instant,
-    inner: Box<dyn Controller>,
+    inner: Box<dyn Adaptive>,
 }
 
 pub(super) struct Switchable {
     rate: Arc<Rate>,
     state: Mutex<SwitchState>,
+    packet_mode: bool,
 }
 
 impl Switchable {
-    fn new(rate: Arc<Rate>, initial_mtu: u16, now: Instant) -> Self {
+    fn new(rate: Arc<Rate>, initial_mtu: u16, now: Instant, packet_mode: bool) -> Self {
         let mode = rate.mode();
-        let inner = build_controller(mode, &rate, initial_mtu, now);
+        let inner = build_controller(mode, &rate, initial_mtu, now, packet_mode);
         Self {
             rate,
+            packet_mode,
             state: Mutex::new(SwitchState {
                 mode,
                 initial_mtu,
@@ -366,7 +416,8 @@ impl Switchable {
             return;
         }
         state.mode = target;
-        state.inner = build_controller(target, &self.rate, state.initial_mtu, now);
+        state.inner =
+            build_controller(target, &self.rate, state.initial_mtu, now, self.packet_mode);
         if state.mtu > state.initial_mtu {
             state.inner.on_mtu_update(state.mtu);
         }
@@ -375,15 +426,60 @@ impl Switchable {
 
 impl ControllerFactory for Factory {
     fn build(self: Arc<Self>, now: Instant, mtu: u16) -> Box<dyn Controller> {
-        Box::new(Switchable::new(self.rate.clone(), mtu, now))
+        Box::new(Switchable::new(
+            self.rate.clone(),
+            mtu,
+            now,
+            self.packet_mode,
+        ))
     }
 }
 
 struct Factory {
     rate: Arc<Rate>,
+    packet_mode: bool,
+}
+
+impl PacketController for Switchable {
+    fn send_status(&mut self, now: Instant, in_flight: u64, rtt: &RttEstimator) -> SendStatus {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.sync_rate(&mut state, now);
+        state.inner.send_status(now, in_flight, rtt)
+    }
+
+    fn on_packet_sent(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        packet: PacketInfo,
+        ack_eliciting: bool,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.sync_rate(&mut state, now);
+        state
+            .inner
+            .on_packet_sent(now, in_flight, packet, ack_eliciting);
+    }
+
+    fn on_feedback(
+        &mut self,
+        now: Instant,
+        prior: u64,
+        rtt: Option<&RttEstimator>,
+        lost: &[PacketInfo],
+        acked: &[PacketInfo],
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.sync_rate(&mut state, now);
+        state.inner.on_feedback(now, prior, rtt, lost, acked);
+    }
 }
 
 impl Controller for Switchable {
+    fn packet_controller(&mut self) -> Option<&mut dyn PacketController> {
+        self.packet_mode.then_some(self)
+    }
+
     fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.sync_rate(&mut state, now);
@@ -457,12 +553,13 @@ impl Controller for Switchable {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Box::new(Self {
             rate: self.rate.clone(),
+            packet_mode: self.packet_mode,
             state: Mutex::new(SwitchState {
                 mode: state.mode,
                 initial_mtu: state.initial_mtu,
                 mtu: state.mtu,
                 last_now: state.last_now,
-                inner: state.inner.clone_box(),
+                inner: state.inner.clone_inner(),
             }),
         })
     }
@@ -582,7 +679,10 @@ mod tests {
         let rate = Arc::new(Rate::default());
         rate.set_mode(Mode::Reno);
         let now = Instant::now();
-        let factory = Arc::new(Factory { rate: rate.clone() });
+        let factory = Arc::new(Factory {
+            rate: rate.clone(),
+            packet_mode: true,
+        });
         let cc = factory.build(now, 1280);
         assert_eq!(cc.initial_window(), 32 * 1280);
         assert!(cc.metrics().ssthresh.is_some(), "expected Reno metrics");

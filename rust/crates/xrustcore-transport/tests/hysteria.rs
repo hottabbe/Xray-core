@@ -296,6 +296,44 @@ async fn udp_interconn_preserves_messages_and_rewrites_only_session_id() {
 }
 
 #[tokio::test]
+async fn brutal_udp_burst_waits_for_packet_budget_without_evicting_fragments() {
+    timeout(LIMIT, async {
+        let (server, mut client) = pair(settings("secret"));
+        client.quic_params = Some(QuicParams {
+            congestion: "force-brutal".into(),
+            brutal_up: 128_000,
+            ..Default::default()
+        });
+        let mut listen = bind(server);
+        listen.hysteria_users = Some(vec![]);
+        let registry = TransportRegistry::new();
+        let mut listener = registry.listen(listen).await.unwrap();
+        let mut ctx = dial(ip(listener.local_addr()), client);
+        ctx.hysteria_datagram = true;
+        let mut tx = registry.dial(ctx).await.unwrap();
+        let start = Instant::now();
+        let send = async {
+            for index in 0..80u8 {
+                tx.write_all(&[index; 1100]).await.unwrap();
+            }
+        };
+        let receive = async {
+            let mut rx = listener.accept().await.unwrap();
+            let mut packet = [0; 1200];
+            for index in 0..80u8 {
+                assert_eq!(rx.read(&mut packet).await.unwrap(), 1100);
+                assert_eq!(packet[4..1100], [index; 1096]);
+            }
+        };
+        tokio::join!(send, receive);
+        assert!(start.elapsed() >= Duration::from_millis(400));
+        listener.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn auth_failure_and_plain_transport_has_no_udp() {
     timeout(LIMIT, async {
         let (server, client) = pair(settings("right"));
@@ -436,16 +474,16 @@ async fn quic_modes_and_minimal_windows() {
                 brutal_down: 2_000_000,
                 brutal_disable_loss_compensation: mode == "force-brutal",
                 init_stream_receive_window: 16384,
-                max_stream_receive_window: 16384,
+                max_stream_receive_window: 32768,
                 init_conn_receive_window: 16384,
-                max_conn_receive_window: 32768,
+                max_conn_receive_window: 65536,
+                disable_stateless_reset: true,
                 max_idle_timeout: 4,
                 keep_alive_period: 2,
                 disable_gso: true,
                 disable_chrome_parrot: true,
                 disable_path_mtu_discovery: true,
                 max_incoming_streams: 8,
-                ..Default::default()
             };
             server.quic_params = Some(q.clone());
             client.quic_params = Some(q);
@@ -815,8 +853,8 @@ async fn invalid_settings_rejected_before_io() {
             ..Default::default()
         },
         QuicParams {
-            init_stream_receive_window: 16384,
-            max_stream_receive_window: 32768,
+            init_stream_receive_window: 32768,
+            max_stream_receive_window: 16383,
             ..Default::default()
         },
         QuicParams {

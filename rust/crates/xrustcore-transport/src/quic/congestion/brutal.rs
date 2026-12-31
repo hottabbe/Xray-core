@@ -1,8 +1,6 @@
 //! Port of `transport/internet/hysteria/congestion/brutal/brutal.go`.
-//! Pacing is applied at the application-write boundary through the shared
-//! [`Rate`] pacer so both TCP streams and UDP datagrams are shaped at
-//! `bps / ackRate`; Quinn's own cwnd window uses the same loss-compensated
-//! rate.
+//! Hysteria uses the sender's pacing budget and congestion window for every
+//! QUIC datagram; the aggregate callbacks serve other transport profiles.
 
 use std::{
     any::Any,
@@ -10,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use quinn::congestion::{Controller, ControllerMetrics};
+use quinn::congestion::{Controller, ControllerMetrics, PacketController, PacketInfo, SendStatus};
 use quinn_proto::RttEstimator;
 
 use super::pacer::{INITIAL_PACKET_SIZE, Pacer};
@@ -59,17 +57,14 @@ impl BrutalSender {
         (self.bps as f64 / self.ack_rate) as ByteCount
     }
 
-    #[allow(dead_code)]
     pub(super) fn time_until_send(&self) -> Option<Time> {
         self.pacer.time_until_send(self.bandwidth())
     }
 
-    #[allow(dead_code)]
     pub(super) fn has_pacing_budget(&self, now: Time) -> bool {
         self.pacer.budget(now, self.bandwidth()) >= self.max_datagram_size
     }
 
-    #[allow(dead_code)]
     pub(super) fn can_send(&self, bytes_in_flight: ByteCount) -> bool {
         bytes_in_flight <= self.get_congestion_window()
     }
@@ -194,11 +189,12 @@ impl BrutalSender {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct BrutalController {
     sender: BrutalSender,
     rate: Arc<Rate>,
     base: Instant,
-    mtu: u16,
+    packet_mode: bool,
     batch_acked: usize,
     in_flight: ByteCount,
 }
@@ -217,12 +213,13 @@ impl BrutalController {
         disable_loss_compensation: bool,
         rate: Arc<Rate>,
         now: Instant,
+        packet_mode: bool,
     ) -> Self {
         Self {
             sender: BrutalSender::new(bps, disable_loss_compensation),
             rate,
             base: now,
-            mtu: 1280,
+            packet_mode,
             batch_acked: 0,
             in_flight: 0,
         }
@@ -231,15 +228,51 @@ impl BrutalController {
     fn now(&self, now: Instant) -> Time {
         TIME_BASE + now.saturating_duration_since(self.base)
     }
+}
 
-    fn effective_window(&self) -> u64 {
-        // Go's BrutalSender floors cwnd at one max datagram size. Quinn's
-        // send loop requires strictly more window than the next datagram
-        // (bytes_in_flight + segment_size >= window blocks), so keep the same
-        // two-MTU floor the previous Brutal controller needed to avoid stalls.
-        let cwnd = self.sender.get_congestion_window().max(0);
-        let mtu = self.sender.max_datagram_size.max(1);
-        cwnd.max(2 * mtu).max(1) as u64
+impl PacketController for BrutalController {
+    fn send_status(&mut self, now: Instant, in_flight: u64, rtt: &RttEstimator) -> SendStatus {
+        self.sender.rtt_stats_mut().sample(rtt);
+        let elapsed = self.now(now);
+        super::send_status(
+            now,
+            elapsed,
+            self.sender.can_send(in_flight as i64),
+            self.sender.has_pacing_budget(elapsed),
+            self.sender.time_until_send(),
+        )
+    }
+
+    fn on_packet_sent(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        packet: PacketInfo,
+        ack_eliciting: bool,
+    ) {
+        self.sender.on_packet_sent(
+            self.now(now),
+            in_flight as i64,
+            packet.number as i64,
+            packet.bytes.into(),
+            ack_eliciting,
+        );
+    }
+
+    fn on_feedback(
+        &mut self,
+        now: Instant,
+        prior: u64,
+        rtt: Option<&RttEstimator>,
+        lost: &[PacketInfo],
+        acked: &[PacketInfo],
+    ) {
+        if let Some(rtt) = rtt {
+            self.sender.rtt_stats_mut().sample(rtt);
+        }
+        self.sender
+            .on_congestion_event_ex(prior as i64, self.now(now), acked.len(), lost.len());
+        self.rate.set_ack_rate(self.sender.ack_rate());
     }
 }
 
@@ -306,32 +339,30 @@ impl Controller for BrutalController {
     }
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
-        self.mtu = new_mtu;
         self.sender.set_max_datagram_size(new_mtu as ByteCount);
     }
 
     fn window(&self) -> u64 {
-        self.effective_window()
+        let cwnd = self.sender.get_congestion_window();
+        if self.packet_mode {
+            cwnd as u64
+        } else {
+            // Stock Quinn checks in_flight + next_datagram < cwnd.
+            cwnd.max(2 * self.sender.max_datagram_size) as u64
+        }
     }
 
     fn metrics(&self) -> ControllerMetrics {
         let bandwidth = self.sender.bandwidth().max(0) as u64;
         let mut metrics = ControllerMetrics::default();
-        metrics.congestion_window = self.effective_window();
+        metrics.congestion_window = self.window();
         metrics.ssthresh = None;
         metrics.pacing_rate = Some(bandwidth.saturating_mul(8));
         metrics
     }
 
     fn clone_box(&self) -> Box<dyn Controller> {
-        Box::new(Self {
-            sender: self.sender.clone(),
-            rate: self.rate.clone(),
-            base: self.base,
-            mtu: self.mtu,
-            batch_acked: self.batch_acked,
-            in_flight: self.in_flight,
-        })
+        Box::new(self.clone())
     }
 
     fn initial_window(&self) -> u64 {
@@ -391,15 +422,16 @@ mod tests {
     }
 
     #[test]
-    fn adapter_window_keeps_quinn_send_headroom() {
+    fn packet_window_allows_one_mtu_in_flight() {
         use quinn::congestion::Controller;
         let rate = Arc::new(Rate::default());
         let test_now = Instant::now();
-        let mut cc = BrutalController::new(400_000, false, rate, test_now);
-        // With a tiny RTT Go's cwnd clamps to one MTU; Quinn needs room for
-        // at least another datagram to make progress.
+        let mut cc = BrutalController::new(400_000, false, rate, test_now, true);
         cc.sender.rtt_stats_mut().smoothed_rtt = Duration::from_micros(1);
-        assert_eq!(cc.sender.get_congestion_window(), 1280);
+        assert_eq!(cc.window(), 1280);
+        assert!(cc.sender.can_send(1280));
+        assert!(!cc.sender.can_send(1281));
+        cc.packet_mode = false;
         assert_eq!(cc.window(), 2560);
     }
 

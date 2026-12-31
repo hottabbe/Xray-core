@@ -41,7 +41,7 @@ const CHROME_MAX_DATAGRAM_FRAME_SIZE: u64 = 65536;
 const HYSTERIA_MAX_DATAGRAM_FRAME_SIZE: u64 = 1200;
 const HYSTERIA_MAX_UDP_PAYLOAD_SIZE: u64 = 1452;
 
-fn decode_tlvs(bytes: &[u8]) -> Option<Vec<(u64, Vec<u8>)>> {
+pub(super) fn decode_tlvs(bytes: &[u8]) -> Option<Vec<(u64, Vec<u8>)>> {
     let mut input = bytes;
     let mut out = Vec::new();
     while !input.is_empty() {
@@ -219,14 +219,10 @@ impl crypto::ClientConfig for Client {
     ) -> Result<Box<dyn crypto::Session>, ConnectError> {
         let mut encoded = Vec::new();
         params.write(&mut encoded);
-        let rewritten = rewrite_client_local(&encoded, self.chrome);
-        // Receiver side is the server for client-sent parameters.
-        let local = rewritten
-            .as_deref()
-            .and_then(|b| parse_local(b, Side::Server));
-        self.inner
-            .clone()
-            .start_session(version, name, local.as_ref().unwrap_or(params))
+        // Parsing these local bytes back into TransportParameters drops
+        // version_information, ORIG, large-id GREASE and the shuffled order.
+        let local = rewrite_client_local(&encoded, self.chrome).unwrap_or(encoded);
+        self.inner.start_session_with_params(version, name, local)
     }
 }
 
