@@ -130,6 +130,34 @@ async fn echo(client: BoxStream, mut server: BoxStream, n: usize) {
 }
 
 #[tokio::test]
+async fn explicit_h3_curve_replaces_the_default_first_flight_groups() {
+    timeout(LIMIT, async {
+        let (mut server, mut client) = pair(settings("secret"));
+        for memory in [&mut server, &mut client] {
+            let mut tls = memory
+                .security_settings
+                .as_ref()
+                .unwrap()
+                .unpack::<tls::Config>()
+                .unwrap();
+            tls.curve_preferences = vec!["CurveP384".into()];
+            tls.cipher_suites = "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256".into();
+            memory.security_settings = Some(TypedMessage::pack(&tls));
+        }
+        let registry = TransportRegistry::new();
+        let mut listener = registry.listen(bind(server)).await.unwrap();
+        let stream = registry
+            .dial(dial(ip(listener.local_addr()), client))
+            .await
+            .unwrap();
+        assert_eq!(stream.tls_info().unwrap().version, TlsVersion::Tls13);
+        echo(stream, listener.accept().await.unwrap(), 32).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn tls_h3_streams_share_quic_and_allow_half_close() {
     timeout(LIMIT, async {
         let (server, client) = pair(settings("secret"));

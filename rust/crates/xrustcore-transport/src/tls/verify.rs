@@ -33,7 +33,7 @@ pub(super) struct PeerVerifier {
     pub policy: PeerVerification,
     pub roots: RootCertStore,
     pub pins: Vec<Vec<u8>>,
-    pub names: Vec<ServerName<'static>>,
+    pub names: Option<Vec<ServerName<'static>>>,
     pub algorithms: WebPkiSupportedAlgorithms,
 }
 
@@ -103,7 +103,7 @@ impl ServerCertVerifier for PeerVerifier {
             )
         };
         if self.pins.is_empty() {
-            if self.policy == PeerVerification::AllowInsecure && self.names.is_empty() {
+            if self.policy == PeerVerification::AllowInsecure && self.names.is_none() {
                 return Ok(ServerCertVerified::assertion());
             }
             verify_chain(&self.roots)?;
@@ -121,14 +121,15 @@ impl ServerCertVerifier for PeerVerifier {
             }
         }
 
-        if self.names.is_empty() {
+        if let Some(names) = &self.names {
+            if !names
+                .iter()
+                .any(|name| verify_server_name(&leaf, name).is_ok())
+            {
+                return Err(Error::InvalidCertificate(CertificateError::NotValidForName));
+            }
+        } else {
             verify_server_name(&leaf, server_name)?;
-        } else if !self
-            .names
-            .iter()
-            .any(|name| verify_server_name(&leaf, name).is_ok())
-        {
-            return Err(Error::InvalidCertificate(CertificateError::NotValidForName));
         }
         Ok(ServerCertVerified::assertion())
     }

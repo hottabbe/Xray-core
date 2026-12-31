@@ -52,6 +52,13 @@ struct Hybrid {
     kem: DecapsulationKey768,
 }
 
+impl Hybrid {
+    fn write_public(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.kem.encapsulation_key().to_bytes());
+        out.extend_from_slice(PublicKey::from(&self.x).as_bytes());
+    }
+}
+
 /// One offer's ephemeral secrets. Consumed on completion of key agreement.
 pub struct ClientKeys {
     pub(crate) spec: Option<ClientHelloSpec>,
@@ -62,6 +69,27 @@ pub struct ClientKeys {
 }
 
 impl ClientKeys {
+    /// A single fresh hybrid share, independent of any browser profile.
+    pub fn x25519_mlkem768() -> Result<(Self, Vec<u8>)> {
+        let seed = Zeroizing::new(random::<64>()?);
+        let hybrid = Box::new(Hybrid {
+            x: StaticSecret::from(random::<32>()?),
+            kem: DecapsulationKey768::from_seed((*seed).into()),
+        });
+        let mut public = Vec::with_capacity(EK_LEN + 32);
+        hybrid.write_public(&mut public);
+        Ok((
+            Self {
+                spec: None,
+                classical: None,
+                hybrid: Some(hybrid),
+                ec: None,
+                p256_public: None,
+            },
+            public,
+        ))
+    }
+
     /// A single fresh share for a custom TLS 1.3 offer.
     pub fn x25519() -> Result<(Self, [u8; 32])> {
         let key = StaticSecret::from(random::<32>()?);
@@ -166,8 +194,7 @@ impl ClientKeys {
         if let Some(h) = &self.hybrid {
             out.extend(X25519_MLKEM768.to_be_bytes());
             out.extend(((EK_LEN + 32) as u16).to_be_bytes());
-            out.extend_from_slice(&h.kem.encapsulation_key().to_bytes());
-            out.extend_from_slice(PublicKey::from(&h.x).as_bytes());
+            h.write_public(out);
         }
         if let Some(key) = &self.classical {
             out.extend(X25519.to_be_bytes());

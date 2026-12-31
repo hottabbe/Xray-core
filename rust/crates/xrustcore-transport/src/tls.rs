@@ -10,6 +10,7 @@ mod config;
 mod ech;
 mod keylog;
 mod ocsp;
+mod preferences;
 pub(crate) mod reality;
 mod verify;
 mod vision;
@@ -316,6 +317,7 @@ pub(crate) fn masque_client_config(
 
 struct CachedClient {
     settings: TypedMessage,
+    mitm: Option<xrustcore_session::Mitm>,
     verification: PeerVerification,
     connector: TlsConnector,
     name: Option<ServerName<'static>>,
@@ -331,12 +333,17 @@ impl CachedClient {
         ctx: &DialContext,
     ) -> Result<Self, TransportError> {
         let mut tls: Config = settings.unpack()?;
+        let mitm = (ctx.stream_config.protocol_name == "raw").then(|| ctx.mitm.clone());
+        if let Some(mitm) = &mitm {
+            config::forward_mitm(&mut tls, mitm);
+        }
         let (ech, discovery) = ech::client(&mut tls, ctx).await?;
         spawn_blocking(move || {
             let encrypted = ech.is_some();
-            let (client, name, require_h2) = config::client(tls, verification, ech)?;
+            let (client, name, require_h2) = config::client(tls, verification, ech, mitm.as_ref())?;
             Ok(Self {
                 settings,
+                mitm,
                 verification,
                 connector: TlsConnector::from(Arc::new(client)),
                 name,
@@ -400,12 +407,14 @@ impl Client {
         let config = &ctx.stream_config;
         let verification = config.tls.verification;
         let mut cache = config.tls.client.lock().await;
-        // The protobuf and policy are public, so check both before reusing a
-        // verifier or session. ECH DNS misses are single-flight per profile;
+        // Bind verifiers and sessions to the forwarded name even when SNI is
+        // static (domain fronting). ECH DNS misses are single-flight per profile;
         // destination connections and handshakes always run outside the lock.
         let cached = match cache.as_ref() {
             Some(cached)
                 if cached.settings == *settings
+                    && cached.mitm.as_ref()
+                        == (config.protocol_name == "raw").then_some(&ctx.mitm)
                     && cached.verification == verification
                     && cached.discovery.as_ref().is_none_or(|d| d.valid(ctx)) =>
             {

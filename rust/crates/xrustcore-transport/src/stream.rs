@@ -120,6 +120,16 @@ pub trait DialerProxy: Send + Sync {
         cancel: CancellationToken,
     ) -> Result<BoxStream, TransportError>;
 
+    /// h2c ECH lookup: forward the resolver host to the tagged RAW TLS dialer.
+    async fn dial_proxy_h2c(
+        &self,
+        tag: &str,
+        destination: Destination,
+        cancel: CancellationToken,
+    ) -> Result<BoxStream, TransportError> {
+        self.dial_proxy(tag, destination, cancel).await
+    }
+
     /// UDP equivalent of `dial_proxy`. TCP-only embedders fail closed.
     async fn dial_proxy_udp(
         &self,
@@ -151,6 +161,8 @@ pub struct DialContext {
     /// Original inbound address for the PROXY protocol mask. Defaults to
     /// the local endpoint of the connected socket.
     pub proxy_source: Option<SocketAddr>,
+    /// Forwarded TLS name and protocol for RAW `fromMitm` settings.
+    pub mitm: xrustcore_session::Mitm,
     /// Resolution policy passed to xrustcore-net (currently the system resolver).
     pub resolve_strategy: DomainStrategy,
     pub address_family: AddressFamilyPreference,
@@ -181,6 +193,7 @@ impl DialContext {
             resolved_addr: None,
             source_ip: None,
             proxy_source: None,
+            mitm: Default::default(),
             resolve_strategy: DomainStrategy::AsIs,
             address_family: AddressFamilyPreference::System,
             hysteria_datagram: false,

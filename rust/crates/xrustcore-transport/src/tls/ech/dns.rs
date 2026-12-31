@@ -92,6 +92,9 @@ pub(super) async fn lookup(
         });
         let query = Bytes::from(query.to_bytes().map_err(|_| INVALID)?);
         let tcp: BoxStream = match proxy {
+            Some((hook, tag)) if uri.scheme_str() == Some("h2c") => {
+                hook.dial_proxy_h2c(&tag, dest, cancel.clone()).await?
+            }
             Some((hook, tag)) => hook.dial_proxy(&tag, dest, cancel.clone()).await?,
             None => Box::new(options.dial_tcp_with_keepalive(&dest, keepalive).await?),
         };

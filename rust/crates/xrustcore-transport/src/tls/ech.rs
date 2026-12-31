@@ -120,6 +120,11 @@ pub(super) fn server(
         let bytes = Zeroizing::new(std::mem::take(&mut tls.ech_server_keys));
         Some(ech::ServerKeys::parse(&bytes).map_err(|_| UNSUPPORTED)?)
     };
+    let groups = if keys.is_some() {
+        super::preferences::groups(&tls.curve_preferences)?
+    } else {
+        None
+    };
     let (config, identities, client_verifier) = config::server(tls, require_client_cert)?;
     let ech = keys.map(|keys| {
         Arc::new(Server {
@@ -127,8 +132,10 @@ pub(super) fn server(
             identities,
             tls13,
             options: ServerOptions {
-                // ring's default TLS 1.3 client offers P-384 on its first flight.
-                groups: vec![X25519_MLKEM768, X25519, P256, P384],
+                groups: groups.map_or_else(
+                    || vec![X25519_MLKEM768, X25519, P256, P384],
+                    |groups| groups.iter().map(|g| u16::from(g.name())).collect(),
+                ),
                 alpn: config.alpn_protocols.clone(),
                 client_cert_verifier: client_verifier,
                 ..Default::default()

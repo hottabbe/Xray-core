@@ -51,6 +51,15 @@ impl fmt::Display for SessionId {
     }
 }
 
+/// TLS context forwarded by a redirecting dokodemo inbound or routed h2c.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Mitm {
+    /// Original TLS name, independent of routing and address rewrites.
+    pub server_name: String,
+    /// The inbound connection did not negotiate h2.
+    pub http11: bool,
+}
+
 /// Metadata about the incoming connection.
 #[derive(Clone, Debug, Default)]
 pub struct Inbound {
@@ -66,6 +75,8 @@ pub struct Inbound {
     pub name: String,
     /// VLESS routing value, when conveyed by the inbound.
     pub vless_route: Option<Port>,
+    /// Forwarded TLS settings for RAW `fromMitm` dials.
+    pub mitm: Mitm,
 }
 
 /// Metadata about one outbound hop.

@@ -266,11 +266,6 @@ impl ChimeraConfig {
             return Err(InvalidConfig("chimera: missing TLS settings"));
         }
         if let Some(t) = &tls {
-            if !t.cipher_suites.is_empty() || !t.curve_preferences.is_empty() {
-                return Err(TransportError::UnsupportedSetting(
-                    "TLS cipherSuites/curvePreferences",
-                ));
-            }
             if !t.ech_config_list.is_empty()
                 || !t.ech_server_keys.is_empty()
                 || t.ech_socket_settings.is_some()

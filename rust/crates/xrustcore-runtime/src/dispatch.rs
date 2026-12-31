@@ -1318,6 +1318,19 @@ impl DispatcherDialerProxy {
 
 #[async_trait]
 impl DialerProxy for DispatcherDialerProxy {
+    async fn dial_proxy_h2c(
+        &self,
+        tag: &str,
+        destination: Destination,
+        cancel: CancellationToken,
+    ) -> Result<BoxStream, TransportError> {
+        let (mut connector, outbound) = self.handler(tag, Some(cancel))?;
+        connector.inbound.mitm.server_name = destination.address.to_string();
+        connector.inbound.mitm.http11 = false;
+        self.redirect(async move { connector.connect_tagged(destination, &outbound).await })
+            .await
+    }
+
     async fn dial_proxy(
         &self,
         tag: &str,
@@ -1714,6 +1727,7 @@ impl Dispatcher {
                 name: "dialerProxy".into(),
                 source: inbound.and_then(|inbound| inbound.source.clone()),
                 local: inbound.and_then(|inbound| inbound.local.clone()),
+                mitm: inbound.map(|i| i.mitm.clone()).unwrap_or_default(),
                 ..Inbound::default()
             },
             scope: DialScope::capture(),
@@ -1913,6 +1927,7 @@ impl RoutedConnector {
         let source_ip = self.source_ip(&stream)?;
         let mut ctx = DialContext::new(destination, stream, self.cancel.clone());
         ctx.source_ip = source_ip;
+        ctx.mitm = self.inbound.mitm.clone();
         Ok(ctx)
     }
 

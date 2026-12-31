@@ -84,6 +84,16 @@ impl DnsDispatch {
 
 #[async_trait]
 impl UpstreamDispatcher for DnsDispatch {
+    async fn h2c(&self, tag: &str, target: Destination) -> io::Result<Box<dyn DnsStream>> {
+        let mut connector = self.connector(tag)?;
+        connector.inbound.mitm.server_name = target.address.to_string();
+        let stream = UPSTREAM_QUERY
+            .scope((), connector.connect_routed(target, None, "https"))
+            .await
+            .map_err(io::Error::other)?;
+        Ok(Box::new(stream))
+    }
+
     async fn tcp(
         &self,
         tag: &str,

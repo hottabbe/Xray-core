@@ -916,6 +916,14 @@ async fn serve(
         local,
     );
     connector.original_destination = original_destination;
+    let protocol = inbound.protocol.snapshot();
+    if matches!(protocol.as_ref(), Protocol::Dokodemo(config) if config.follow_redirect)
+        && inbound.stream.security_type == xrustcore_transport::SecurityType::Tls
+        && let Some(tls) = stream.tls_info()
+    {
+        connector.inbound.mitm.server_name = tls.server_name.unwrap_or_default().to_owned();
+        connector.inbound.mitm.http11 = tls.alpn != Some(b"h2");
+    }
     #[cfg(unix)]
     let connector = {
         let mut connector = connector;
@@ -942,7 +950,6 @@ async fn serve(
     }
     let connector = Arc::new(connector);
     let stream = inbound.traffic.wrap(stream);
-    let protocol = inbound.protocol.snapshot();
     let result = tokio::select! {
         biased;
         () = cancel.cancelled() => return,

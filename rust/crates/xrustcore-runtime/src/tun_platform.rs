@@ -313,11 +313,9 @@ pub(crate) async fn verify_dns_routing(
         .map_err(|error| format!("invalid DNS address {address}: {error}"))?;
     let inbound = Inbound {
         source: Some(source_destination),
-        local: None,
-        gateway: None,
         tag: inbound_tag.to_owned(),
         name: "tun".into(),
-        vless_route: None,
+        ..Inbound::default()
     };
     let outbound = SessionOutbound {
         original_target: Some(target.clone()),

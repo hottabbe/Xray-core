@@ -86,6 +86,14 @@ impl Dokodemo {
                     port: original.port,
                 });
             }
+            let name = &connector.inbound.mitm.server_name;
+            if !name.is_empty() {
+                return Some(Destination {
+                    network: Network::Tcp,
+                    address: Address::Domain(name.clone()),
+                    port: self.port,
+                });
+            }
             return self.fallback_destination(Network::Tcp);
         }
         self.non_redirect_destination(Network::Tcp, Self::local_port(connector))

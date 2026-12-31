@@ -561,6 +561,44 @@ fn removed_and_invalid_settings_fail_build_after_dump() {
 }
 
 #[test]
+fn tls_preferences_and_peer_verification_survive_stream_build() {
+    let suites = "unknown: TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256";
+    for curves in [json!("X25519,CurveP256"), json!(["X25519", "CurveP256"])] {
+        let mut raw = json!({"outbounds":[{"protocol":"freedom","streamSettings":{
+            "security":"tls","tlsSettings":{
+                "serverName":"fromMitm","alpn":["fromMitm"],"enableSessionResumption":true,
+                "cipherSuites":suites,"curvePreferences":curves,"useSystemCA":true,
+                "verifyPeerCertByName":" first.test, ,fromMitm, last.test ",
+                "pinnedPeerCertSha256":format!(" {},, {} ", "ab:".repeat(32), "CD".repeat(32))
+            }
+        }}]});
+        let stream = sender(&build(raw.clone()), 0).stream_settings.unwrap();
+        let tls = stream.security_settings[0].unpack::<tls::Config>().unwrap();
+        assert_eq!(tls.server_name, "fromMitm");
+        assert_eq!(tls.next_protocol, ["fromMitm"]);
+        assert!(tls.enable_session_resumption && tls.use_system_ca);
+        assert_eq!(tls.cipher_suites, suites);
+        assert_eq!(tls.curve_preferences, ["X25519", "CurveP256"]);
+        assert_eq!(
+            tls.verify_peer_cert_by_name,
+            ["first.test", "fromMitm", "last.test"]
+        );
+        assert_eq!(
+            tls.pinned_peer_cert_sha256,
+            [vec![0xab; 32], vec![0xcd; 32]]
+        );
+        raw["outbounds"][0]["streamSettings"]["tlsSettings"]["pinnedPeerCertSha256"] =
+            json!("01:02");
+        assert!(
+            build_config(&ConfigValue::Json(raw))
+                .unwrap_err()
+                .to_string()
+                .contains("incorrect pinnedPeerCertSha256 length")
+        );
+    }
+}
+
+#[test]
 fn xhttp_download_is_a_complete_typed_stream_even_inside_extra() {
     let download = json!({
         "method": "splithttp", "network": "tcp", "address": "down.test", "port": 8443,

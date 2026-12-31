@@ -31,6 +31,10 @@ pub trait UpstreamDispatcher: Send + Sync {
         protocol: &str,
         target: Destination,
     ) -> io::Result<Box<dyn DnsStream>>;
+    /// Routed h2c leaves TLS to the outbound and retains HTTPS routing metadata.
+    async fn h2c(&self, tag: &str, target: Destination) -> io::Result<Box<dyn DnsStream>> {
+        self.tcp(tag, "https", target).await
+    }
     async fn udp(&self, tag: &str, target: Destination) -> io::Result<Box<dyn DnsDatagram>>;
 }
 

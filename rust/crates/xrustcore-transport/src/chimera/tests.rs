@@ -363,6 +363,31 @@ fn destination_authority_and_host_ports() {
 }
 
 #[test]
+fn route12_accepts_tls_preferences_but_rejects_client_auth() {
+    let cfg = Config {
+        route12: Some(route("")),
+        ..config()
+    };
+    let mut settings = tls::Config {
+        cipher_suites: "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256".into(),
+        curve_preferences: vec!["CurveP256".into()],
+        ..tls()
+    };
+    client(cfg.clone(), settings.clone()).unwrap();
+    settings.certificate.push(tls::Certificate {
+        key_path: "client.key".into(),
+        certificate_path: "client.pem".into(),
+        ..Default::default()
+    });
+    assert!(matches!(
+        client(cfg, settings),
+        Err(TransportError::InvalidConfig(
+            "chimera: client certificates are unsupported"
+        ))
+    ));
+}
+
+#[test]
 fn strict_tls_matrix() {
     for (min, max, ok) in [
         ("1.2", "1.2", true),

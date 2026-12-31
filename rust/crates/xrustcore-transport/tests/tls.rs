@@ -644,8 +644,116 @@ async fn invalid_dial(config: MemoryStreamConfig) -> TransportError {
 }
 
 #[tokio::test]
+async fn tls12_preferences_are_per_profile_and_server_peer_checks_do_not_request_auth() {
+    let (identity, root) = self_signed(NAME);
+    let mut inbound = server(identity);
+    inbound.max_version = "1.2".into();
+    inbound.cipher_suites =
+        "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256:TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384".into();
+    inbound.curve_preferences = vec!["unknown".into(), "cUrVeP256".into()];
+    inbound.verify_peer_cert_by_name = vec!["fromMitm".into()];
+    inbound.pinned_peer_cert_sha256 = vec![vec![0; 32]];
+    let mut listener = listen(&inbound).await;
+    let mut outbound = client(vec![root]);
+    outbound.curve_preferences = vec!["CurveP521".into(), "CURVEP256".into()];
+    outbound.cipher_suites = format!(
+        "unknown: {} :{}",
+        inbound.cipher_suites, inbound.cipher_suites
+    );
+    let (c, s) = handshake(&mut *listener, &outbound).await;
+    assert_eq!(c.tls_info().unwrap().version, TlsVersion::Tls12);
+    assert_eq!(s.tls_info().unwrap().cipher_suite, Some(0xc02b));
+    exchange(c, s).await;
+    outbound.curve_preferences = vec!["X25519".into()];
+    let (c, _) = pair(&mut *listener, Arc::new(memory(&outbound))).await;
+    assert!(matches!(c, Err(TransportError::TlsHandshake(_))));
+    outbound.curve_preferences = vec!["unknown".into()];
+    outbound.cipher_suites = "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256".into();
+    let (c, _) = pair(&mut *listener, Arc::new(memory(&outbound))).await;
+    assert!(matches!(c, Err(TransportError::TlsHandshake(_))));
+    outbound.cipher_suites = "not-a-suite:tls_ecdhe_rsa_with_aes_128_gcm_sha256".into();
+    handshake(&mut *listener, &outbound).await;
+}
+
+#[tokio::test]
+async fn tls12_client_offers_supported_groups_in_configured_order() {
+    let key = generate_simple_self_signed(vec![NAME.into()]).unwrap();
+    #[allow(deprecated, reason = "use the same provider as the transport")]
+    let provider = rustls::crypto::ring::default_provider();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![key.cert.der().clone()], key.signing_key.into())
+            .unwrap(),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let registry = TransportRegistry::new();
+    for (first, last, expected) in [
+        ("CurveP256", "X25519", rustls::NamedGroup::secp256r1),
+        ("X25519", "CurveP256", rustls::NamedGroup::X25519),
+    ] {
+        let mut config = client(vec![trust(key.cert.der())]);
+        config.curve_preferences = vec!["unknown".into(), first.into(), last.into()];
+        let ctx = dial_ctx(listener.local_addr().unwrap(), Arc::new(memory(&config)));
+        let accept = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            acceptor.accept(socket).await.unwrap()
+        };
+        let (c, s) = tokio::join!(registry.dial(ctx), accept);
+        c.unwrap();
+        assert_eq!(
+            s.get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .unwrap()
+                .name(),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn hybrid_tls13_group_and_fixed_tls13_suites() {
+    let (identity, root) = self_signed(NAME);
+    let mut inbound = server(identity);
+    inbound.curve_preferences = vec!["X25519MLKEM768".into()];
+    inbound.cipher_suites = "TLS_AES_128_GCM_SHA256".into();
+    let mut listener = listen(&inbound).await;
+    let mut outbound = client(vec![root]);
+    outbound.cipher_suites = "TLS_RSA_WITH_AES_128_CBC_SHA".into();
+    outbound.curve_preferences = vec!["x25519mlkem768".into()];
+    let (c, s) = handshake(&mut *listener, &outbound).await;
+    assert_eq!(c.tls_info().unwrap().version, TlsVersion::Tls13);
+    exchange(c, s).await;
+    outbound.curve_preferences = vec!["X25519".into()];
+    let (c, _) = pair(&mut *listener, Arc::new(memory(&outbound))).await;
+    assert!(matches!(c, Err(TransportError::TlsHandshake(_))));
+}
+
+#[tokio::test]
 async fn rejects_bad_tls_settings_before_dial() {
     for config in [
+        Config {
+            cipher_suites: "unknown:TLS_AES_128_GCM_SHA256".into(),
+            max_version: "1.2".into(),
+            ..Default::default()
+        },
+        Config {
+            cipher_suites: "TLS_RSA_WITH_AES_128_GCM_SHA256".into(),
+            max_version: "1.2".into(),
+            ..Default::default()
+        },
+        Config {
+            curve_preferences: vec!["CurveP521".into()],
+            ..Default::default()
+        },
+        Config {
+            curve_preferences: vec!["X25519MLKEM768".into()],
+            max_version: "1.2".into(),
+            ..Default::default()
+        },
         Config {
             min_version: "1.3".into(),
             max_version: "1.2".into(),
@@ -825,7 +933,7 @@ async fn silent_peer_does_not_block_accept_and_is_closed_on_cancel() {
 }
 
 #[tokio::test]
-async fn from_mitm_server_name_defers_to_destination_and_defers_verify_list() {
+async fn from_mitm_without_inbound_context_does_not_fall_back_for_explicit_verification() {
     let (identity, root) = self_signed(NAME);
     let mut listener = listen(&server(identity)).await;
     let bound = tcp(listener.local_addr());
@@ -843,13 +951,53 @@ async fn from_mitm_server_name_defers_to_destination_and_defers_verify_list() {
         assert_eq!(s.tls_info().unwrap().server_name, Some(NAME));
         exchange(c, s).await;
     }
-    let mut config = client(vec![root]);
-    config.server_name = "fromMitm".into();
+    let mut config = client(vec![root.clone()]);
     config.verify_peer_cert_by_name = vec!["fromMitm".into()];
-    assert!(matches!(
-        invalid_dial(memory(&config)).await,
-        TransportError::UnsupportedSetting("TLS verifyPeerCertByName fromMitm")
-    ));
+    let (c, _) = pair(&mut *listener, Arc::new(memory(&config))).await;
+    assert!(matches!(c, Err(TransportError::TlsHandshake(_))));
+    config.verify_peer_cert_by_name.push(NAME.into());
+    handshake(&mut *listener, &config).await;
+    config.verify_peer_cert_by_name.pop();
+    config.pinned_peer_cert_sha256 = vec![digest(&SHA256, &root.certificate).as_ref().to_vec()];
+    handshake(&mut *listener, &config).await;
+}
+
+#[tokio::test]
+async fn from_mitm_suffixes_and_negotiated_alpn_are_isolated_across_cached_dials() {
+    let (identity, root) = self_signed(NAME);
+    let mut inbound = server(identity);
+    inbound.enable_session_resumption = true;
+    let mut listener = listen(&inbound).await;
+    let mut config = client(vec![root]);
+    config.enable_session_resumption = true;
+    config.server_name = "front.test".into();
+    config.next_protocol = vec!["fromMitm".into()];
+    config.verify_peer_cert_by_name = vec!["wrong.test".into(), "FROMMITM".into()];
+    let memory = Arc::new(memory(&config));
+    let registry = TransportRegistry::new();
+    for (name, http11, ok) in [
+        ("deep.sub.transport.test", true, true),
+        ("unrelated.test", true, false),
+        (NAME, true, true),
+        (NAME, false, true),
+    ] {
+        let mut ctx = dial_ctx(tcp(listener.local_addr()), memory.clone());
+        ctx.mitm.server_name = name.into();
+        ctx.mitm.http11 = http11;
+        let (c, s) = tokio::join!(registry.dial(ctx), listener.accept());
+        if ok {
+            let s = s.unwrap();
+            let info = s.tls_info().unwrap();
+            assert_eq!(info.server_name, Some("front.test"));
+            assert_eq!(
+                info.alpn.unwrap(),
+                if http11 { &b"http/1.1"[..] } else { b"h2" }
+            );
+            exchange(c.unwrap(), s).await;
+        } else {
+            assert!(matches!(c, Err(TransportError::TlsHandshake(_))));
+        }
+    }
 }
 
 #[tokio::test]

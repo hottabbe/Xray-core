@@ -68,6 +68,19 @@ async fn encrypted_inner_name_and_ordinary_tls_share_the_listener() {
 }
 
 #[tokio::test]
+async fn encrypted_handshake_respects_configured_groups() {
+    let (mut client, mut server) = configs(1);
+    server.curve_preferences = vec!["X25519MLKEM768".into()];
+    let mut listener = listen(&server).await;
+    client.curve_preferences = vec!["CurveP256".into()];
+    let (c, s) = pair(&mut *listener, Arc::new(memory(&client))).await;
+    assert!(c.is_err() && s.is_err());
+    client.curve_preferences = vec!["X25519MLKEM768".into()];
+    let (c, s) = handshake(&mut *listener, &client).await;
+    exchange(c, s).await;
+}
+
+#[tokio::test]
 async fn browser_grease_uses_ordinary_tls_on_ech_listener() {
     for unsupported in [None, Some(1), Some(3)] {
         browser_grease(unsupported).await;

@@ -9,11 +9,12 @@ use rustls::{
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use xrustcore_proto::xray::transport::internet::tls::Config;
+use xrustcore_session::Mitm;
 
 use super::{
     PeerVerification,
     certificates::{self, ServerKeys, invalid},
-    keylog,
+    keylog, preferences,
     verify::{PeerVerifier, WarpSpkiVerifier},
 };
 use crate::{SecurityType, TransportError};
@@ -22,7 +23,7 @@ pub(super) fn provider() -> Arc<CryptoProvider> {
     // Explicit provider: no process-global defaults or provider ambiguity.
     #[allow(
         deprecated,
-        reason = "M2 uses classical TLS with ring; PQ profiles are a separate backend"
+        reason = "classic ring defaults; preferences adds the opt-in hybrid group"
     )]
     Arc::new(ring::default_provider())
 }
@@ -42,11 +43,6 @@ pub(super) fn validate(
         || config.ech_socket_settings.is_some()
     {
         return Err(TransportError::UnsupportedSecurity(SecurityType::Ech));
-    }
-    if !config.cipher_suites.is_empty() || !config.curve_preferences.is_empty() {
-        return Err(TransportError::UnsupportedSetting(
-            "TLS cipherSuites/curvePreferences",
-        ));
     }
     match (config.min_version.as_str(), config.max_version.as_str()) {
         ("" | "1.2", "" | "1.3") => Ok(BOTH),
@@ -85,10 +81,17 @@ pub(super) fn alpn(config: &Config) -> Result<Vec<Vec<u8>>, TransportError> {
     Ok(protocols)
 }
 
-/// Client-side ALPN. Go's RAW dialer expands a single `fromMitm` entry to
-/// the default h2/http1.1 list when no inbound protocol was forwarded, then
-/// requires h2 to be negotiated. The inbound-derived http/1.1 case needs
-/// transport context that is not part of the TLS layer.
+/// Resolve before ECH discovery, which may use the effective server name.
+pub(super) fn forward_mitm(config: &mut Config, mitm: &Mitm) {
+    if is_from_mitm(&config.server_name) {
+        config.server_name.clone_from(&mitm.server_name);
+    }
+    if mitm.http11 && matches!(&config.next_protocol[..], [name] if is_from_mitm(name)) {
+        config.next_protocol[0] = "http/1.1".into();
+    }
+}
+
+/// Any remaining `fromMitm` ALPN requires negotiated h2.
 fn client_alpn(config: &Config) -> Result<(Vec<Vec<u8>>, bool), TransportError> {
     let from_mitm = config.next_protocol.len() == 1
         && config
@@ -166,6 +169,8 @@ pub(crate) fn browser_client(
     name: &str,
 ) -> Result<xrustcore_tls::browser::Client, TransportError> {
     validate(&config)?;
+    // Like Go's newRoute12UClient, keep the preset ClientHello and reject
+    // client identities: the browser handshake has no client auth callback.
     let mut certs = certificates::load(config.certificate, false)?;
     if !certs.identities.is_empty() {
         return Err(TransportError::UnsupportedSetting(
@@ -191,8 +196,9 @@ pub(super) fn client(
     config: Config,
     policy: PeerVerification,
     ech: Option<rustls::client::EchConfig>,
+    mitm: Option<&Mitm>,
 ) -> Result<(ClientConfig, Option<ServerName<'static>>, bool), TransportError> {
-    build_client(config, policy, None, None, ech)
+    build_client(config, policy, None, None, ech, mitm)
 }
 
 pub(super) fn client_with(
@@ -201,7 +207,40 @@ pub(super) fn client_with(
     override_identity: Option<ClientIdentity>,
     warp_spki: Option<Vec<u8>>,
 ) -> Result<(ClientConfig, Option<ServerName<'static>>, bool), TransportError> {
-    build_client(config, policy, override_identity, warp_spki, None)
+    build_client(config, policy, override_identity, warp_spki, None, None)
+}
+
+fn verification_names(
+    names: &[String],
+    mitm: Option<&Mitm>,
+) -> Result<Option<Vec<ServerName<'static>>>, TransportError> {
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let mut names: Vec<_> = names.iter().map(String::as_str).collect();
+    if let Some(mitm) = mitm
+        && let Some(index) = names.iter().position(|name| is_from_mitm(name))
+    {
+        // Go RAW swaps the marker to the front, removes it, appends the
+        // inbound name and suffixes down to two labels, then reverses.
+        names.swap(0, index);
+        names.remove(0);
+        let mut suffix = mitm.server_name.as_str();
+        while !suffix.is_empty() {
+            names.push(suffix);
+            match suffix.split_once('.') {
+                Some((_, rest)) if rest.contains('.') => suffix = rest,
+                _ => break,
+            }
+        }
+        names.reverse();
+    }
+    // Some(empty) means an explicit check with no possible matching names.
+    names
+        .into_iter()
+        .map(server_name)
+        .collect::<Result<_, _>>()
+        .map(Some)
 }
 
 fn build_client(
@@ -210,26 +249,17 @@ fn build_client(
     override_identity: Option<ClientIdentity>,
     warp_spki: Option<Vec<u8>>,
     ech: Option<rustls::client::EchConfig>,
+    mitm: Option<&Mitm>,
 ) -> Result<(ClientConfig, Option<ServerName<'static>>, bool), TransportError> {
     let versions = validate(&config)?;
+    let mut provider = provider();
+    preferences::apply(Arc::make_mut(&mut provider), &config)?;
     let (protocols, require_h2) = client_alpn(&config)?;
-    let name = (!config.server_name.is_empty() && !is_from_mitm(&config.server_name))
-        .then(|| server_name(&config.server_name))
-        .transpose()?;
-    let names = config
-        .verify_peer_cert_by_name
-        .iter()
-        .map(|name| {
-            if is_from_mitm(name) {
-                // Forwarding the inbound SNI suffix list requires session
-                // context supplied by the transport, not just the TLS config.
-                return Err(TransportError::UnsupportedSetting(
-                    "TLS verifyPeerCertByName fromMitm",
-                ));
-            }
-            server_name(name)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let name = (!config.server_name.is_empty()
+        && (mitm.is_some() || !is_from_mitm(&config.server_name)))
+    .then(|| server_name(&config.server_name))
+    .transpose()?;
+    let names = verification_names(&config.verify_peer_cert_by_name, mitm)?;
     if config
         .pinned_peer_cert_sha256
         .iter()
@@ -244,7 +274,6 @@ fn build_client(
     if !config.disable_system_root {
         add_default_roots(&mut certs.roots, config.use_system_ca)?;
     }
-    let provider = provider();
     let builder = ClientConfig::builder_with_provider(provider.clone());
     let builder = match ech {
         Some(config) => builder.with_ech(config.into()),
@@ -254,7 +283,7 @@ fn build_client(
     let warp_spki = warp_spki.filter(|_| {
         policy != PeerVerification::AllowInsecure
             && config.pinned_peer_cert_sha256.is_empty()
-            && names.is_empty()
+            && names.is_none()
     });
     let builder = if let Some(spki) = warp_spki {
         builder
@@ -265,7 +294,7 @@ fn build_client(
             }))
     } else if policy != PeerVerification::AllowInsecure
         && config.pinned_peer_cert_sha256.is_empty()
-        && names.is_empty()
+        && names.is_none()
     {
         builder.with_root_certificates(certs.roots)
     } else {
@@ -343,15 +372,13 @@ pub(crate) fn x25519_server(
 fn server_with_provider(
     config: Config,
     require_client_certificate: bool,
-    provider: Arc<CryptoProvider>,
+    mut provider: Arc<CryptoProvider>,
 ) -> Result<ServerParts, TransportError> {
     let versions = validate(&config)?;
     let protocols = alpn(&config)?;
-    if !config.pinned_peer_cert_sha256.is_empty() || !config.verify_peer_cert_by_name.is_empty() {
-        return Err(TransportError::UnsupportedSetting(
-            "TLS server peer pins or names",
-        ));
-    }
+    preferences::apply(Arc::make_mut(&mut provider), &config)?;
+    // Go's GetTLSConfig leaves ClientAuth at NoClientCert; peer pins and
+    // names are outbound checks. Explicit Rust mTLS still uses its own roots.
     let key_log = keylog::open(&config.master_key_log);
     let certs = certificates::load(config.certificate, true)?;
     let keys = ServerKeys::new(

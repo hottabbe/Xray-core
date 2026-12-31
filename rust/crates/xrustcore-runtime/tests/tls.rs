@@ -204,6 +204,67 @@ async fn socks_tls12_to_plain_freedom_survives_failed_and_silent_peers() {
 }
 
 #[tokio::test]
+async fn redirecting_dokodemo_forwards_tls_context_through_freedom_rewrite() {
+    timeout(LIMIT, async {
+        let key = identity();
+        let mut origin = TransportRegistry::new()
+            .listen(ListenContext::new(
+                "127.0.0.1:0".parse().unwrap(),
+                Arc::new(memory(&tls::Config {
+                    certificate: vec![tls::Certificate {
+                        certificate: key.cert.pem().into_bytes(),
+                        key: key.signing_key.serialize_pem().into_bytes(),
+                        ..Default::default()
+                    }],
+                    reject_unknown_sni: true,
+                    ..Default::default()
+                })),
+                CancellationToken::new(),
+            ))
+            .await
+            .unwrap();
+        let port = match origin.local_addr() {
+            StreamAddr::Ip(addr) => addr.port(),
+            #[cfg(unix)]
+            StreamAddr::Unix(_) => panic!("expected TCP"),
+        };
+        let mut value = config("dokodemo-door", inline_tls(&key));
+        value["inbounds"][0]["settings"] = json!({
+            "network":"tcp", "followRedirect":true, "port":port
+        });
+        value["outbounds"][0]["settings"]["redirect"] = json!(format!("127.0.0.1:{port}"));
+        value["outbounds"][0]["streamSettings"] = json!({
+            "security":"tls","tlsSettings":{
+                "serverName":"fromMitm","verifyPeerCertByName":"fromMitm","alpn":["fromMitm"],
+                "disableSystemRoot":true,
+                "certificates":[{"usage":"verify","certificate":pem_lines(&key.cert.pem())}]
+            }
+        });
+        let runtime = Runtime::from_config_value(&ConfigValue::Json(value)).unwrap();
+        runtime.start().await.unwrap();
+        let mut stream = dial(
+            runtime.local_addrs()[0].addr,
+            Arc::new(memory(&client(&key))),
+        )
+        .await
+        .unwrap();
+        stream.write_all(b"ping").await.unwrap();
+        stream.flush().await.unwrap();
+        let mut peer = origin.accept().await.unwrap();
+        let info = peer.tls_info().unwrap();
+        assert_eq!(info.server_name, Some(NAME));
+        assert_eq!(info.alpn.unwrap(), b"http/1.1");
+        let mut data = [0; 4];
+        peer.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"ping");
+        drop((stream, peer));
+        runtime.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn http_connect_over_tls13_to_tls_freedom_preserves_destination_name() {
     timeout(LIMIT, async {
         let key = identity();

@@ -312,6 +312,14 @@ impl DohClient {
     }
 
     async fn connect(&self, timeout: Duration) -> Result<(Box<dyn DnsStream>, bool), DnsError> {
+        if self.url.h2c
+            && let Some(dispatcher) = &self.upstream.dispatcher
+        {
+            let tcp = dispatcher
+                .h2c(&self.upstream.tag, self.destination.clone())
+                .await?;
+            return Ok((tcp, true));
+        }
         let tcp = self
             .upstream
             .tcp("https", &self.destination, timeout)
