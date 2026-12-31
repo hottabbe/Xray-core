@@ -1786,7 +1786,9 @@ fn parse_stream(
         "websocket" | "httpupgrade" => stream.validate_upgrade_settings()?,
         "grpc" => stream.validate_grpc_settings()?,
         "chimera" => stream.validate_chimera_role(inbound)?,
-        "xhttp" => stream.validate_xhttp_settings()?,
+        "xhttp" => stream.validate_xhttp_client_settings(
+            !inbound && !env.get_or("xray.browser.dialer", "").is_empty(),
+        )?,
         "mkcp" => stream.validate_kcp_settings()?,
         "hysteria" => {
             let tls = tls.ok_or("Hysteria transport requires security: tls")?;

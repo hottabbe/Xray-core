@@ -58,7 +58,7 @@ impl StreamListener for Xhttp {
         if let Some(stream) = settings.download.take() {
             // downloadSettings never creates a second listener or a global
             // session table. All requests must converge on this handler.
-            Download::validate(&ctx.stream_config, *stream)?;
+            Download::validate(&ctx.stream_config, *stream, false)?;
         }
         if let Some(tls) = settings.tcp_tls.take() {
             Arc::make_mut(&mut ctx.stream_config).security_settings = Some(tls);

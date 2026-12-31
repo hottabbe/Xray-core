@@ -1,12 +1,22 @@
-use std::sync::Arc;
+use std::{io, net::SocketAddr, sync::Arc};
 
 use xrustcore_core::{DuplicateName, FactoryRegistry};
 use xrustcore_session::CancellationToken;
+use xrustcore_util::PlatformEnv;
 
 use crate::{
-    BoxStream, DialContext, ListenContext, Listener, StreamDialer, StreamListener, TransportError,
-    chimera::Chimera, grpc::Grpc, hysteria::Hysteria, mkcp::Mkcp, raw::RawTransport,
-    unified_protocol_name, upgrade::Upgrade, xdrive::Xdrive, xhttp::Xhttp,
+    BoxStream, DialContext, ListenContext, Listener, MemoryStreamConfig, SecurityType,
+    StreamDialer, StreamListener, TransportError,
+    browser_dialer::BrowserDialer,
+    chimera::Chimera,
+    grpc::Grpc,
+    hysteria::Hysteria,
+    mkcp::Mkcp,
+    raw::RawTransport,
+    unified_protocol_name,
+    upgrade::{Upgrade, UpgradeTransport},
+    xdrive::Xdrive,
+    xhttp::Xhttp,
 };
 
 pub trait Transport: StreamDialer + StreamListener {}
@@ -15,6 +25,7 @@ impl<T: StreamDialer + StreamListener> Transport for T {}
 
 /// Instance-local registry, including the per-profile HTTP connection pools.
 pub struct TransportRegistry {
+    browser: Arc<BrowserDialer>,
     raw: Arc<dyn Transport>,
     websocket: Arc<dyn Transport>,
     httpupgrade: Arc<dyn Transport>,
@@ -41,18 +52,41 @@ impl TransportRegistry {
     /// End background Chimera control sockets on runtime shutdown, even if
     /// another component still holds the registry and its outbound profiles.
     pub fn with_owner(owner: CancellationToken) -> Self {
+        let browser = Arc::new(BrowserDialer::new(owner.clone()));
         Self {
+            browser: browser.clone(),
             raw: Arc::new(RawTransport),
-            websocket: Arc::new(Upgrade::WebSocket),
-            httpupgrade: Arc::new(Upgrade::HttpUpgrade),
+            websocket: Arc::new(UpgradeTransport::new(Upgrade::WebSocket, browser.clone())),
+            httpupgrade: Arc::new(UpgradeTransport::new(Upgrade::HttpUpgrade, browser.clone())),
             grpc: Arc::new(Grpc::default()),
-            xhttp: Arc::new(Xhttp::default()),
+            xhttp: Arc::new(Xhttp::new(browser)),
             mkcp: Arc::new(Mkcp::default()),
             hysteria: Arc::new(Hysteria::default()),
             chimera: Arc::new(Chimera::new(owner)),
             xdrive: Arc::new(Xdrive),
             extensions: FactoryRegistry::new(),
         }
+    }
+
+    /// Apply `xray.browser.dialer` (or `XRAY_BROWSER_DIALER`) to this registry.
+    /// An empty address stops the listener and drops its idle connections.
+    /// An unchanged address keeps the listener, token and queue.
+    pub async fn reload_browser_dialer(&self, env: &PlatformEnv) -> io::Result<Option<SocketAddr>> {
+        self.browser.reload(env).await
+    }
+
+    pub async fn browser_dialer_addr(&self) -> Option<SocketAddr> {
+        self.browser.local_addr().await
+    }
+
+    /// Whether the browser, rather than the runtime DNS resolver, owns this dial.
+    pub async fn browser_dialer_applies(&self, stream: &MemoryStreamConfig) -> bool {
+        let eligible = match unified_protocol_name(&stream.protocol_name) {
+            "websocket" => true,
+            "xhttp" => stream.security_type != SecurityType::Reality,
+            _ => false,
+        };
+        eligible && self.browser.client().await.is_some()
     }
 
     pub fn register(

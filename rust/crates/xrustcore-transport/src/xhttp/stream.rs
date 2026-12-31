@@ -153,6 +153,7 @@ impl Body for Outgoing {
 
 pub(super) enum Source {
     Http(Incoming),
+    Browser(BoxStream),
     Split(Queue),
     End,
 }
@@ -244,6 +245,7 @@ impl AsyncRead for Stream {
                     }
                     Ok(None) => this.source = Source::End,
                 },
+                Source::Browser(stream) => return Pin::new(stream).poll_read(cx, buf),
                 Source::Split(queue) => match ready!(queue.poll_next(cx))? {
                     Upload::Packet(_, packet) => {
                         this.pending = packet.bytes;

@@ -1,5 +1,6 @@
 //! Tokio byte streams and the Chimera protocol/relay.
 
+mod browser_dialer;
 pub mod chimera;
 mod config;
 pub mod connectip;

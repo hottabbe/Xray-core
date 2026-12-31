@@ -29,17 +29,21 @@ use tokio_tungstenite::{
     },
 };
 use tokio_util::sync::PollSender;
+use xrustcore_proto::xray::transport::internet::tls;
+use xrustcore_session::CancellationToken;
 
 use super::{Settings, Socket, connect, io_error, with_budget};
 use crate::{
-    AsyncStream, BoxStream, DialContext, StreamAddr, TransportError, http_common::Metadata,
+    AsyncStream, BoxStream, DialContext, SecurityType, StreamAddr, TransportError,
+    browser_dialer::{self, BrowserDialer, Client},
+    http_common::Metadata,
     tls::TlsInfo,
 };
 
 const CHUNK: usize = 64 * 1024;
 const MAX_MESSAGE: usize = 4 * 1024 * 1024;
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-type Ws = WebSocketStream<Socket>;
+pub(crate) type Ws = WebSocketStream<BoxStream>;
 
 #[derive(Default)]
 struct State {
@@ -57,12 +61,12 @@ impl State {
 }
 
 enum Start {
-    Ready(Socket, Role),
-    Delayed(Box<(DialContext, Settings)>),
+    Ready(Box<Ws>, Option<CancellationToken>),
+    Delayed(Box<(DialContext, Settings, Arc<BrowserDialer>)>),
 }
 
 enum Outgoing {
-    Data(Bytes),
+    Data(Bytes, bool),
     Flush(oneshot::Sender<()>),
 }
 
@@ -76,18 +80,84 @@ struct Stream {
     driver: Option<JoinHandle<()>>,
 }
 
-pub(super) fn client(socket: Socket, period: u32) -> BoxStream {
-    spawn(Start::Ready(socket, Role::Client), period, Bytes::new())
+pub(crate) fn config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .read_buffer_size(4096)
+        .write_buffer_size(0)
+        .max_write_buffer_size(CHUNK * 2)
+        .max_frame_size(Some(MAX_MESSAGE))
+        .max_message_size(Some(MAX_MESSAGE))
 }
 
-pub(super) fn server(socket: Socket, period: u32, early: Bytes) -> BoxStream {
-    spawn(Start::Ready(socket, Role::Server), period, early)
+async fn wire(
+    ctx: &DialContext,
+    settings: &Settings,
+    browser: Option<&Client>,
+    early: Option<&[u8]>,
+) -> Result<Ws, TransportError> {
+    if let Some(browser) = browser {
+        let secure = ctx.stream_config.security_type == SecurityType::Tls;
+        let server_name = if secure {
+            ctx.stream_config
+                .security_settings
+                .as_ref()
+                .ok_or(TransportError::InvalidConfig(
+                    "missing WebSocket TLS settings",
+                ))?
+                .unpack::<tls::Config>()?
+                .server_name
+        } else {
+            String::new()
+        };
+        let destination = ctx.destination.address.to_string();
+        let host = [&settings.host, &server_name, &destination]
+            .into_iter()
+            .find(|host| !host.is_empty())
+            .unwrap_or(&destination);
+        let host = browser_dialer::authority(host, ctx.destination.port.get(), secure);
+        let scheme = if secure { "wss" } else { "ws" };
+        let url = format!("{scheme}://{host}{}", settings.path);
+        return browser.websocket(&url, early.unwrap_or_default()).await;
+    }
+    let socket = connect(ctx, settings, early).await?;
+    Ok(Ws::from_raw_socket(Box::new(socket), Role::Client, Some(config())).await)
 }
 
-pub(super) fn delayed(ctx: DialContext, settings: Settings) -> BoxStream {
+pub(super) async fn open(
+    ctx: &DialContext,
+    settings: &Settings,
+    browser: Option<Client>,
+) -> Result<BoxStream, TransportError> {
+    let ws = wire(ctx, settings, browser.as_ref(), None).await?;
+    let cancel = browser.map(|_| ctx.cancel.clone());
+    Ok(spawn(
+        Start::Ready(Box::new(ws), cancel),
+        settings.heartbeat,
+        Bytes::new(),
+    ))
+}
+
+pub(crate) fn established(ws: Ws, period: u32, cancel: CancellationToken) -> BoxStream {
+    spawn(
+        Start::Ready(Box::new(ws), Some(cancel)),
+        period,
+        Bytes::new(),
+    )
+}
+
+pub(super) async fn server(socket: Socket, period: u32, early: Bytes) -> BoxStream {
+    let ws = Ws::from_raw_socket(Box::new(socket), Role::Server, Some(config())).await;
+    spawn(Start::Ready(Box::new(ws), None), period, early)
+}
+
+pub(super) fn delayed(
+    ctx: DialContext,
+    settings: Settings,
+    browser: Arc<BrowserDialer>,
+) -> BoxStream {
     let period = settings.heartbeat;
     spawn(
-        Start::Delayed(Box::new((ctx, settings))),
+        Start::Delayed(Box::new((ctx, settings, browser))),
         period,
         Bytes::new(),
     )
@@ -95,8 +165,10 @@ pub(super) fn delayed(ctx: DialContext, settings: Settings) -> BoxStream {
 
 fn spawn(start: Start, period: u32, buffered: Bytes) -> BoxStream {
     let state = Arc::<State>::default();
-    if let Start::Ready(socket, _) = &start {
-        state.metadata.get_or_init(|| Metadata::from_socket(socket));
+    if let Start::Ready(ws, _) = &start {
+        state
+            .metadata
+            .get_or_init(|| Metadata::from_socket(ws.get_ref().as_ref()));
     }
     let (to_app, read) = mpsc::channel(1);
     let (write, mut from_app) = mpsc::channel(2);
@@ -125,39 +197,36 @@ async fn run(
     outgoing: &mut mpsc::Receiver<Outgoing>,
 ) -> io::Result<()> {
     let mut first = None;
-    let (socket, role) = match start {
-        Start::Ready(socket, role) => (socket, role),
+    let (ws, cancel) = match start {
+        Start::Ready(ws, cancel) => (*ws, cancel),
         Start::Delayed(params) => {
-            let (ctx, settings) = *params;
-            let data = tokio::select! {
+            let (ctx, settings, dialer) = *params;
+            let (data, complete) = tokio::select! {
                 biased;
                 () = ctx.cancel.cancelled() => return Err(io_error(TransportError::Cancelled)),
                 message = outgoing.recv() => match message {
-                    Some(Outgoing::Data(data)) => data,
+                    Some(Outgoing::Data(data, complete)) => (data, complete),
                     _ => return Ok(()), // closed before the first non-empty write
                 },
             };
             // Go sends all of the first write or none of it in the header.
-            let early = (data.len() <= settings.ed as usize).then_some(data.as_ref());
-            let socket = with_budget(&ctx.cancel, ctx.timeout, connect(&ctx, &settings, early))
-                .await
-                .map_err(io_error)?;
+            let early = (complete && data.len() <= settings.ed as usize).then_some(data.as_ref());
+            let (ws, browser) = with_budget(&ctx.cancel, ctx.timeout, async {
+                let browser = dialer.client().await;
+                let ws = wire(&ctx, &settings, browser.as_ref(), early).await?;
+                Ok((ws, browser.is_some()))
+            })
+            .await
+            .map_err(io_error)?;
             state
                 .metadata
-                .get_or_init(|| Metadata::from_socket(&socket));
+                .get_or_init(|| Metadata::from_socket(ws.get_ref().as_ref()));
             if early.is_none() {
                 first = Some(data);
             }
-            (socket, Role::Client)
+            (ws, browser.then_some(ctx.cancel))
         }
     };
-    let config = WebSocketConfig::default()
-        .read_buffer_size(4096)
-        .write_buffer_size(0)
-        .max_write_buffer_size(CHUNK * 2)
-        .max_frame_size(Some(MAX_MESSAGE))
-        .max_message_size(Some(MAX_MESSAGE));
-    let ws = Ws::from_raw_socket(socket, role, Some(config)).await;
     let (mut sink, mut source) = ws.split();
     // Neither a full application read queue nor a blocked socket write should
     // stall the opposite direction. Tungstenite queues replies to Ping and Close.
@@ -167,6 +236,12 @@ async fn run(
             result?;
             None
         },
+        () = async {
+            match &cancel {
+                Some(cancel) => cancel.cancelled().await,
+                None => pending().await,
+            }
+        } => return Err(io::ErrorKind::ConnectionAborted.into()),
     };
     let mut ws = sink
         .reunite(source)
@@ -265,7 +340,7 @@ async fn send(
                 }
             } => Message::Ping(Bytes::new()),
             command = rx.recv() => match command {
-                Some(Outgoing::Data(data)) => Message::Binary(data),
+                Some(Outgoing::Data(data, _)) => Message::Binary(data),
                 Some(Outgoing::Flush(ack)) => {
                     // SinkExt::send has flushed every preceding message.
                     let _ = ack.send(());
@@ -332,7 +407,10 @@ impl AsyncWrite for Stream {
         ready!(self.write.poll_reserve(cx)).map_err(|_| self.closed())?;
         let n = buf.len().min(CHUNK);
         self.write
-            .send_item(Outgoing::Data(Bytes::copy_from_slice(&buf[..n])))
+            .send_item(Outgoing::Data(
+                Bytes::copy_from_slice(&buf[..n]),
+                n == buf.len(),
+            ))
             .map_err(|_| self.closed())?;
         self.dirty = true;
         Poll::Ready(Ok(n))

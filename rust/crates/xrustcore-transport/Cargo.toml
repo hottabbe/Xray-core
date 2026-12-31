@@ -47,7 +47,7 @@ thiserror.workspace = true
 time = { workspace = true, features = ["parsing"] }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls.workspace = true
-tokio-tungstenite.workspace = true
+tokio-tungstenite = { workspace = true, features = ["handshake"] }
 tokio-util = { workspace = true, features = ["io"] }
 tracing.workspace = true
 webpki-roots.workspace = true

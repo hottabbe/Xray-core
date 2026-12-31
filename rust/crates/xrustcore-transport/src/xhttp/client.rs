@@ -27,7 +27,7 @@ use super::{
     write_timeout,
 };
 use crate::{
-    BoxStream, DialContext, SecurityType, StreamDialer,
+    BoxStream, DialContext, SecurityType, StreamDialer, browser_dialer,
     http_common::{Metadata, authority, take_xff},
     quic, raw,
     stream::with_budget,
@@ -468,7 +468,8 @@ async fn discard(reply: Reply) -> Result<(), TransportError> {
 struct Uplink {
     ctx: DialContext,
     cfg: Settings,
-    pool: Arc<Mutex<Pool>>,
+    pool: Option<Arc<Mutex<Pool>>>,
+    browser: Option<Arc<browser_dialer::BrowserDialer>>,
     // A shared GET/POST pair counts as one running session. An independent
     // upload checks out and holds its own lease, including across rotation.
     lease: Option<Arc<Metadata>>,
@@ -489,9 +490,10 @@ impl Uplink {
             false
         };
         if !reuse {
+            let pool = self.pool.as_ref().ok_or(TransportError::Cancelled)?;
             self.client = None;
             self.lease = None;
-            if packet && let Some(client) = self.pool.lock().await.take_upload() {
+            if packet && let Some(client) = pool.lock().await.take_upload() {
                 return Ok(self.client.insert(client));
             }
             let usage = if packet {
@@ -499,7 +501,7 @@ impl Uplink {
             } else {
                 Checkout::Single
             };
-            let (client, lease) = Pool::acquire(&self.pool, &self.ctx, &self.cfg, usage).await?;
+            let (client, lease) = Pool::acquire(pool, &self.ctx, &self.cfg, usage).await?;
             self.lease = Some(lease);
             return Ok(self.client.insert(client));
         }
@@ -508,22 +510,27 @@ impl Uplink {
 
     async fn release(self) {
         if let Some(client) = self.client
+            && let Some(slot) = self.pool
             && matches!(&client.sender, Sender::H1 { sender, uses, .. } if !sender.is_closed() && *uses > 0)
             && client.budget.available()
         {
-            let mut pool = self.pool.lock().await;
+            let mut pool = slot.lock().await;
             if pool.uploads.len() < MAX_CACHED {
                 pool.uploads.push((client, Instant::now() + IDLE));
-                pool.sweep(&self.pool);
+                pool.sweep(&slot);
             }
         }
     }
 
     async fn post(&mut self, seq: u64, bytes: Bytes) -> Result<(), TransportError> {
-        let mut req = self
+        let req = self
             .cfg
-            .request(&self.origin, RequestKind::Packet(&self.id, seq, bytes))?
-            .map(Outgoing::Fixed);
+            .request(&self.origin, RequestKind::Packet(&self.id, seq, bytes))?;
+        if let Some(browser) = &self.browser {
+            let client = browser.client().await.ok_or(TransportError::Cancelled)?;
+            return client.packet(req).await;
+        }
+        let mut req = req.map(Outgoing::Fixed);
         let client = self.acquire(true).await?;
         let Sender::H1 { sender, .. } = &mut client.sender else {
             return discard(client.start(req, true).await?).await;
@@ -579,7 +586,7 @@ impl Uplink {
     }
 }
 
-fn origin(ctx: &DialContext, settings: &Settings) -> Result<String, TransportError> {
+fn origin(ctx: &DialContext, settings: &Settings, browser: bool) -> Result<String, TransportError> {
     let mut host = settings.host.clone();
     let scheme = if ctx.stream_config.security_type != SecurityType::None {
         if host.is_empty() {
@@ -594,6 +601,9 @@ fn origin(ctx: &DialContext, settings: &Settings) -> Result<String, TransportErr
     }
     if host.parse::<std::net::Ipv6Addr>().is_ok() {
         host = format!("[{host}]");
+    }
+    if browser {
+        host = browser_dialer::authority(&host, ctx.destination.port.get(), scheme == "https");
     }
     authority(&host).ok_or(InvalidConfig("invalid XHTTP host"))?;
     Ok(format!("{scheme}://{host}"))
@@ -613,30 +623,33 @@ impl StreamDialer for Xhttp {
 
 impl Xhttp {
     async fn open(&self, mut ctx: DialContext) -> Result<BoxStream, TransportError> {
-        let dialer_proxy = ctx
-            .dialer_proxy
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| ctx.stream_config.dialer_proxy())
-            .map(str::to_owned);
-        let mut cfg = Settings::parse(&ctx.stream_config)?;
-        if cfg.download.is_some() {
-            cfg.validate_client(&ctx.stream_config)?;
-        } else if !cfg.h3 {
-            raw::validate_base(&ctx.stream_config)?;
+        let browser = self.browser.client().await;
+        let upload_browser = browser
+            .clone()
+            .filter(|_| ctx.stream_config.security_type != SecurityType::Reality);
+        let mut cfg = Settings::parse_client(&ctx.stream_config, upload_browser.is_some())?;
+        if upload_browser.is_none() {
+            if cfg.download.is_some() {
+                cfg.validate_client(&ctx.stream_config)?;
+            } else if !cfg.h3 {
+                raw::validate_base(&ctx.stream_config)?;
+            }
+            if cfg.h3 {
+                let dialer_proxy = ctx
+                    .dialer_proxy
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| ctx.stream_config.dialer_proxy());
+                if let Some(tag) = dialer_proxy {
+                    return Err(TransportError::UnsupportedDialerProxy(tag.to_owned()));
+                }
+                ctx.destination = quic::udp(&ctx.destination)?;
+            }
         }
-        if cfg.h3
-            && let Some(tag) = dialer_proxy
-        {
-            return Err(TransportError::UnsupportedDialerProxy(tag));
-        }
-        if cfg.h3 {
-            ctx.destination = quic::udp(&ctx.destination)?;
-        }
-        let upload_origin = origin(&ctx, &cfg)?;
+        let upload_origin = origin(&ctx, &cfg, upload_browser.is_some())?;
         let download = match cfg.download.take() {
             Some(stream) => {
-                let profile = self.download(&ctx, *stream).await?;
+                let profile = self.download(&ctx, *stream, browser.is_some()).await?;
                 let down = profile.context(&ctx).await?;
                 Some((profile, down))
             }
@@ -660,49 +673,70 @@ impl Xhttp {
         let cancel = ctx.cancel.clone();
         let (tx, rx) = mpsc::channel(1);
         let down_origin;
-        let (get_ctx, get_cfg, get_origin) = if let Some((profile, down)) = &download {
-            down_origin = origin(down, &profile.settings)?;
-            (down, &profile.settings, &down_origin)
-        } else {
-            (&ctx, &cfg, &upload_origin)
-        };
-        let (request, rx) = if cfg.mode == Mode::One {
-            let body = Outgoing::channel(rx, None, cancel.clone());
+        let (get_ctx, get_cfg, get_origin, get_browser) = if let Some((profile, down)) = &download {
+            down_origin = origin(down, &profile.settings, profile.browser)?;
             (
-                cfg.request(&upload_origin, RequestKind::Stream(""))?
-                    .map(|_| body),
-                None,
+                down,
+                &profile.settings,
+                &down_origin,
+                browser.as_ref().filter(|_| profile.browser),
             )
         } else {
-            (
-                get_cfg
-                    .request(get_origin, RequestKind::Download(&id))?
-                    .map(Outgoing::Fixed),
-                Some(rx),
-            )
+            (&ctx, &cfg, &upload_origin, upload_browser.as_ref())
         };
-        let slot = self.clients.slot(get_ctx).await;
-        let usage = if download.is_none() && rx.is_some() {
-            Checkout::GetWithUpload
+        let (source, metadata, checked_out, rx) = if let Some(browser) = get_browser {
+            if cfg.mode == Mode::One {
+                return Err(browser_stream_error());
+            }
+            let request = get_cfg.request(get_origin, RequestKind::Download(&id))?;
+            let stream = browser.get(request, cancel.clone()).await?;
+            let metadata = Arc::new(Metadata::from_socket(&*stream));
+            (Source::Browser(stream), metadata, None, Some(rx))
         } else {
-            Checkout::Single
+            let (request, rx) = if cfg.mode == Mode::One {
+                let body = Outgoing::channel(rx, None, cancel.clone());
+                (
+                    cfg.request(&upload_origin, RequestKind::Stream(""))?
+                        .map(|_| body),
+                    None,
+                )
+            } else {
+                (
+                    get_cfg
+                        .request(get_origin, RequestKind::Download(&id))?
+                        .map(Outgoing::Fixed),
+                    Some(rx),
+                )
+            };
+            let slot = self.clients.slot(get_ctx).await;
+            let usage = if download.is_none() && rx.is_some() {
+                Checkout::GetWithUpload
+            } else {
+                Checkout::Single
+            };
+            let (mut client, metadata) = Pool::acquire(&slot, get_ctx, get_cfg, usage).await?;
+            let body = response(client.start(request, false).await?).await?;
+            (Source::Http(body), metadata, Some((slot, client)), rx)
         };
-        let (mut client, metadata) = Pool::acquire(&slot, get_ctx, get_cfg, usage).await?;
-        let body = response(client.start(request, false).await?).await?;
         let mut max_write = 64 * 1024;
         if let Some(rx) = rx {
-            let pool = if download.is_some() {
-                self.clients.slot(&ctx).await
+            if upload_browser.is_some() && cfg.mode == Mode::Stream {
+                return Err(browser_stream_error());
+            }
+            let (pool, client) = if upload_browser.is_some() {
+                (None, None)
+            } else if download.is_some() {
+                (Some(self.clients.slot(&ctx).await), None)
             } else {
-                slot
+                let (slot, client) = checked_out.ok_or(TransportError::Cancelled)?;
+                let reuse = matches!(&client.sender, Sender::Shared(c) if c.streams() > 1);
+                (Some(slot), reuse.then_some(client))
             };
-            let client = (download.is_none()
-                && matches!(&client.sender, Sender::Shared(c) if c.streams() > 1))
-            .then_some(client);
             let mut uplink = Uplink {
                 ctx,
                 cfg,
                 pool,
+                browser: upload_browser.map(|_| self.browser.clone()),
                 lease: None,
                 client,
                 origin: upload_origin,
@@ -734,13 +768,11 @@ impl Xhttp {
             }
         }
         Ok(Stream::open(
-            metadata,
-            None,
-            Source::Http(body),
-            tx,
-            max_write,
-            cancel,
-            true,
+            metadata, None, source, tx, max_write, cancel, true,
         ))
     }
+}
+
+fn browser_stream_error() -> TransportError {
+    std::io::Error::other("bidirectional streaming for browser dialer not implemented yet").into()
 }

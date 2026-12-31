@@ -38,7 +38,9 @@ pub use xrustcore_apps::observatory::{
 };
 use xrustcore_apps::stats::StatsRegistry;
 use xrustcore_config::{BuiltConfig, ConfigError, ConfigValue, build_config_with_env};
-use xrustcore_core::{CancellationToken, CoreError, Instance};
+use xrustcore_core::{
+    CancellationToken, Component, ComponentResult, CoreError, Instance, async_trait,
+};
 use xrustcore_net::{Destination, Network};
 use xrustcore_proto::xray;
 pub use xrustcore_tun::{IpDevice, MultiQueueDevice};
@@ -82,6 +84,30 @@ pub struct Runtime {
     observatories: Vec<Arc<ObservationStore>>,
 }
 
+struct BrowserDialerService {
+    dispatcher: Arc<dispatch::Dispatcher>,
+    env: PlatformEnv,
+}
+
+#[async_trait]
+impl Component for BrowserDialerService {
+    async fn start(&self) -> ComponentResult {
+        self.dispatcher
+            .transports
+            .reload_browser_dialer(&self.env)
+            .await?;
+        Ok(())
+    }
+
+    async fn shutdown(&self) -> ComponentResult {
+        self.dispatcher
+            .transports
+            .reload_browser_dialer(&PlatformEnv::default())
+            .await?;
+        Ok(())
+    }
+}
+
 impl Runtime {
     pub fn from_config_value(config: &ConfigValue) -> Result<Self, RuntimeError> {
         Self::from_built_config(&build_config_with_env(config)?)
@@ -116,6 +142,13 @@ impl Runtime {
             })
             .collect();
         let listeners = Arc::new(Listeners::new(config, cancel.clone()));
+        instance.register_component(
+            "browser dialer",
+            Arc::new(BrowserDialerService {
+                dispatcher: dispatcher.clone(),
+                env: env.clone(),
+            }),
+        )?;
         instance.register_component("proxy listeners", listeners.clone())?;
         let mut observatories = Vec::new();
         for probe in probes {
@@ -208,6 +241,29 @@ impl Runtime {
 
     pub async fn close(&self) -> Result<(), RuntimeError> {
         self.shutdown().await
+    }
+
+    /// Re-read the browser dialer address for this running instance.
+    pub async fn reload_browser_dialer(
+        &self,
+        env: &PlatformEnv,
+    ) -> Result<Option<SocketAddr>, RuntimeError> {
+        if !self.instance.is_running() {
+            return Err(RuntimeError::Config("runtime is not running".into()));
+        }
+        self.dispatcher
+            .transports
+            .reload_browser_dialer(env)
+            .await
+            .map_err(|error| RuntimeError::Config(format!("browser dialer: {error}")))
+    }
+
+    /// Bound browser dialer address, if the instance has enabled it.
+    pub async fn browser_dialer_addr(&self) -> Option<SocketAddr> {
+        if !self.instance.is_running() {
+            return None;
+        }
+        self.dispatcher.transports.browser_dialer_addr().await
     }
 
     /// Bound socket addresses, available only while the instance is running.

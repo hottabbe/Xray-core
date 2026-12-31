@@ -27,8 +27,42 @@ use xrustcore_proxy::socks::{
     encode_udp_packet,
 };
 use xrustcore_runtime::{BoundInbound, Runtime, RuntimeError};
+use xrustcore_util::PlatformEnv;
 
 const LIMIT: Duration = Duration::from_secs(5);
+
+#[tokio::test]
+async fn browser_dialer_follows_runtime_lifecycle_and_environment() {
+    timeout(LIMIT, async {
+        let env = PlatformEnv::from_iter([("XRAY_BROWSER_DIALER", "127.0.0.1:0")]);
+        let runtime = Runtime::from_proto_with_env(&Default::default(), &env).unwrap();
+        let other =
+            Runtime::from_proto_with_env(&Default::default(), &PlatformEnv::default()).unwrap();
+        assert_eq!(runtime.browser_dialer_addr().await, None);
+        runtime.start().await.unwrap();
+        other.start().await.unwrap();
+        let addr = runtime.browser_dialer_addr().await.unwrap();
+        assert_eq!(other.browser_dialer_addr().await, None);
+        let mut socket = TcpStream::connect(addr).await.unwrap();
+        socket
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut page = String::new();
+        socket.read_to_string(&mut page).await.unwrap();
+        assert!(page.contains("<title>Browser Dialer</title>"));
+        assert_eq!(
+            runtime.reload_browser_dialer(&env).await.unwrap(),
+            Some(addr)
+        );
+        runtime.shutdown().await.unwrap();
+        assert_eq!(runtime.browser_dialer_addr().await, None);
+        assert!(TcpStream::connect(addr).await.is_err());
+        other.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
 
 fn runtime(value: Value) -> Runtime {
     Runtime::from_config_value(&ConfigValue::Json(value)).unwrap()

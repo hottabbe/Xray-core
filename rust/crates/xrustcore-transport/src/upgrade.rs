@@ -3,7 +3,7 @@
 
 mod handshake;
 mod headers;
-mod websocket;
+pub(crate) mod websocket;
 
 use std::{collections::HashMap, io, sync::Arc, time::Duration};
 
@@ -17,8 +17,8 @@ use xrustcore_proto::{
 
 use crate::{
     BoxStream, DialContext, ListenContext, Listener, MemoryStreamConfig, StreamDialer,
-    StreamListener, TransportError, TransportSettings, http_common::take_xff, raw,
-    stream::with_budget, unified_protocol_name,
+    StreamListener, TransportError, TransportSettings, browser_dialer::BrowserDialer,
+    http_common::take_xff, raw, stream::with_budget, unified_protocol_name,
 };
 use handshake::Socket;
 
@@ -29,6 +29,17 @@ const SERVER_TIMEOUT: Duration = Duration::from_secs(4);
 pub(crate) enum Upgrade {
     WebSocket,
     HttpUpgrade,
+}
+
+pub(crate) struct UpgradeTransport {
+    protocol: Upgrade,
+    browser: Arc<BrowserDialer>,
+}
+
+impl UpgradeTransport {
+    pub(crate) fn new(protocol: Upgrade, browser: Arc<BrowserDialer>) -> Self {
+        Self { protocol, browser }
+    }
 }
 
 struct Settings {
@@ -109,19 +120,27 @@ impl Upgrade {
 }
 
 #[async_trait]
-impl StreamDialer for Upgrade {
+impl StreamDialer for UpgradeTransport {
     async fn dial(&self, mut ctx: DialContext) -> Result<BoxStream, TransportError> {
         ctx.timeout = ctx.timeout.min(CLIENT_TIMEOUT);
         with_budget(&ctx.cancel.clone(), ctx.timeout, async move {
-            raw::validate_base(&ctx.stream_config)?;
-            let settings = self.settings(&ctx.stream_config)?;
-            if *self == Self::WebSocket && settings.ed > 0 {
-                return Ok(websocket::delayed(ctx, settings));
+            let settings = self.protocol.settings(&ctx.stream_config)?;
+            let browser = if self.protocol == Upgrade::WebSocket {
+                self.browser.client().await
+            } else {
+                None
+            };
+            if browser.is_none() {
+                raw::validate_base(&ctx.stream_config)?;
             }
-            let socket = connect(&ctx, &settings, None).await?;
-            Ok(match self {
-                Self::HttpUpgrade => Box::new(socket) as BoxStream,
-                Self::WebSocket => websocket::client(socket, settings.heartbeat),
+            Ok(match self.protocol {
+                Upgrade::HttpUpgrade => {
+                    Box::new(connect(&ctx, &settings, None).await?) as BoxStream
+                }
+                Upgrade::WebSocket if settings.ed > 0 => {
+                    websocket::delayed(ctx, settings, self.browser.clone())
+                }
+                Upgrade::WebSocket => websocket::open(&ctx, &settings, browser).await?,
             })
         })
         .await
@@ -164,9 +183,9 @@ async fn connect(
 }
 
 #[async_trait]
-impl StreamListener for Upgrade {
+impl StreamListener for UpgradeTransport {
     async fn listen(&self, mut ctx: ListenContext) -> Result<Box<dyn Listener>, TransportError> {
-        let mut settings = self.settings(&ctx.stream_config)?;
+        let mut settings = self.protocol.settings(&ctx.stream_config)?;
         if settings.accept_proxy_protocol || ctx.stream_config.sockopt.is_some() {
             let memory = Arc::make_mut(&mut ctx.stream_config);
             let opts = memory.sockopt.get_or_insert_default();
@@ -192,7 +211,9 @@ impl raw::Acceptor for Settings {
         let early = socket.accept(self).await?;
         Ok(Some(match self.protocol {
             Upgrade::HttpUpgrade => Box::new(socket),
-            Upgrade::WebSocket => websocket::server(socket, self.heartbeat, Bytes::from(early)),
+            Upgrade::WebSocket => {
+                websocket::server(socket, self.heartbeat, Bytes::from(early)).await
+            }
         }))
     }
 }

@@ -37,6 +37,7 @@ pub(crate) enum Profile {
     WebSocket,
     HttpUpgrade,
     Fetch,
+    BrowserFetch,
 }
 
 // common/utils/browser.go TryDefaultHeadersWith for WS/HTTPUpgrade ("ws") and "fetch".
@@ -46,10 +47,10 @@ pub(crate) fn defaults(values: &mut HashMap<String, String>, profile: Profile) {
         .any(|(key, value)| key.eq_ignore_ascii_case("User-Agent") && value == "golang");
     let variant = match profile {
         Profile::WebSocket | Profile::HttpUpgrade => HeaderVariant::WebSocket,
-        Profile::Fetch => HeaderVariant::Fetch,
+        Profile::Fetch | Profile::BrowserFetch => HeaderVariant::Fetch,
     };
     try_default_headers(&mut TransportHeaders(values), variant);
-    if golang && profile != Profile::WebSocket {
+    if golang && matches!(profile, Profile::Fetch | Profile::HttpUpgrade) {
         // Go's HTTP client injects its default User-Agent after the helper
         // removes the alias; raw WebSocket handshakes do not.
         insert(values, "User-Agent", "Go-http-client/1.1");

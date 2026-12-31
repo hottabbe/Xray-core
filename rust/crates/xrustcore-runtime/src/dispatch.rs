@@ -991,7 +991,7 @@ impl VlessOutbound {
                     dispatcher.ok_or_else(|| io::Error::from(io::ErrorKind::Interrupted))?;
                 ctx.timeout = budget.unwrap_or(dispatcher.dial_timeout);
                 ctx.resolved_addr = dispatcher
-                    .resolve_endpoint(&ctx.destination, strategy)
+                    .resolve_transport_endpoint(&ctx, strategy)
                     .await?;
                 let cancel = ctx.cancel.clone().drop_guard();
                 let stream = dispatcher.open_transport(ctx).await?;
@@ -1509,6 +1509,21 @@ impl Dispatcher {
         }
     }
 
+    async fn resolve_transport_endpoint(
+        &self,
+        ctx: &DialContext,
+        strategy: DomainStrategy,
+    ) -> io::Result<Option<IpAddr>> {
+        if self
+            .transports
+            .browser_dialer_applies(&ctx.stream_config)
+            .await
+        {
+            return Ok(None);
+        }
+        self.resolve_endpoint(&ctx.destination, strategy).await
+    }
+
     async fn open_transport(self: &Arc<Self>, ctx: DialContext) -> io::Result<BoxStream> {
         if ctx.stream_config.protocol_name == "xhttp" {
             let dispatcher = self.clone();
@@ -1717,12 +1732,11 @@ impl RoutedConnector {
         destination: Destination,
         strategy: DomainStrategy,
     ) -> Result<BoxStream, ProxyError> {
-        let resolved = self
-            .dispatcher
-            .resolve_endpoint(&destination, strategy)
-            .await?;
         let mut ctx = DialContext::new(destination, stream, self.cancel.clone());
-        ctx.resolved_addr = resolved;
+        ctx.resolved_addr = self
+            .dispatcher
+            .resolve_transport_endpoint(&ctx, strategy)
+            .await?;
         // XHTTP can have a PROXY mask only on its nested download endpoint.
         // The transport removes the source from unmasked pool keys.
         if ctx.stream_config.protocol_name == "xhttp"

@@ -25,18 +25,29 @@ use xrustcore_utls::ClientHelloSpec;
 
 use crate::{
     MemoryStreamConfig, SecurityType, TransportError, TransportSettings,
+    browser_dialer::BrowserDialer,
     http_common::{Endpoints, authority, headers},
     quic, raw, unified_protocol_name,
 };
 use TransportError::{InvalidConfig, UnsupportedSetting};
 use download::Download;
 
-#[derive(Default)]
 pub(crate) struct Xhttp {
+    browser: Arc<BrowserDialer>,
     clients: Endpoints<client::Pool>,
     // Keep an independent, stable TLS profile for each nested StreamConfig.
     // The outer profile is a weak key, just as it is for the main xmux pool.
     downloads: Endpoints<Option<Arc<Download>>>,
+}
+
+impl Xhttp {
+    pub(crate) fn new(browser: Arc<BrowserDialer>) -> Self {
+        Self {
+            browser,
+            clients: Endpoints::default(),
+            downloads: Endpoints::default(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -223,11 +234,20 @@ struct Settings {
 impl MemoryStreamConfig {
     /// Validate the selected SplitHTTP payload without dialing or binding.
     pub fn validate_xhttp_settings(&self) -> Result<(), TransportError> {
-        let mut settings = Settings::parse(self)?;
+        self.validate_xhttp_client_settings(false)
+    }
+
+    /// Preflight an outbound, using browser request settings on eligible legs.
+    pub fn validate_xhttp_client_settings(
+        &self,
+        browser_enabled: bool,
+    ) -> Result<(), TransportError> {
+        let browser = browser_enabled && self.security_type != SecurityType::Reality;
+        let mut settings = Settings::parse_client(self, browser)?;
         if let Some(stream) = settings.download.take() {
-            Download::validate(self, *stream)?;
+            Download::validate(self, *stream, browser_enabled)?;
         }
-        if settings.h3 {
+        if settings.h3 && !browser {
             settings.quic(self)?;
         }
         Ok(())
@@ -260,6 +280,10 @@ impl Settings {
     }
 
     fn parse(memory: &MemoryStreamConfig) -> Result<Self, TransportError> {
+        Self::parse_client(memory, false)
+    }
+
+    fn parse_client(memory: &MemoryStreamConfig, browser: bool) -> Result<Self, TransportError> {
         if unified_protocol_name(&memory.protocol_name) != "xhttp" {
             return Err(TransportError::UnsupportedTransport(
                 memory.protocol_name.clone(),
@@ -282,10 +306,10 @@ impl Settings {
             // Go's decideHTTPVersion and ListenXH both require exactly ["h3"].
             // A mixed list selects TCP; never negotiate h3 on a TCP socket.
             h3 = tls.next_protocol == ["h3"];
-            if tls.next_protocol.iter().any(|s| s.starts_with("h3-")) {
+            if !browser && tls.next_protocol.iter().any(|s| s.starts_with("h3-")) {
                 return Err(UnsupportedSetting("XHTTP HTTP/3 draft ALPN"));
             }
-            if !h3 && tls.next_protocol.iter().any(|s| s == "h3") {
+            if !browser && !h3 && tls.next_protocol.iter().any(|s| s == "h3") {
                 tls.next_protocol.retain(|s| s != "h3");
                 if !tls
                     .next_protocol
@@ -307,7 +331,7 @@ impl Settings {
         } else {
             Default::default()
         };
-        if !h3 && memory.quic_params.is_some() {
+        if !browser && !h3 && memory.quic_params.is_some() {
             return Err(UnsupportedSetting(
                 "XHTTP quicParams require TLS with ALPN [\"h3\"]",
             ));
@@ -324,7 +348,7 @@ impl Settings {
                 "XHTTP downloadSettings cannot be used in stream-one mode",
             ));
         }
-        let h2 = if h3 {
+        let h2 = if h3 || browser {
             h2_params::Params::default()
         } else {
             h2_params::Params::parse(&c.h2_params)?
@@ -366,7 +390,7 @@ impl Settings {
         }
         // createHTTPClient/withUserAgent selects the fetch profile per leg,
         // except for QUIC. An explicit User-Agent always wins.
-        if !h3 {
+        if !h3 && !browser {
             match ClientHelloSpec::from_fingerprint(&fingerprint) {
                 Ok(ClientHelloSpec::Firefox148) => {
                     headers::insert(&mut c.headers, "User-Agent", "firefox")
@@ -377,7 +401,14 @@ impl Settings {
                 _ => {}
             }
         }
-        headers::defaults(&mut c.headers, headers::Profile::Fetch);
+        headers::defaults(
+            &mut c.headers,
+            if browser {
+                headers::Profile::BrowserFetch
+            } else {
+                headers::Profile::Fetch
+            },
+        );
         let mut headers = HeaderMap::new();
         for (name, value) in c.headers {
             let value = HeaderValue::from_bytes(value.as_bytes())
@@ -564,14 +595,14 @@ mod tests {
         };
         parent.finalmask.platform_env = Some(PlatformEnv::default());
         assert!(matches!(
-            download::Download::validate(&parent, nested.clone()),
+            download::Download::validate(&parent, nested.clone(), false),
             Err(TransportError::GeoIpAsset(_))
         ));
         parent.finalmask.platform_env = Some(PlatformEnv::from_iter([(
             "xray.location.asset",
             dir.path(),
         )]));
-        assert!(download::Download::validate(&parent, nested).is_ok());
+        assert!(download::Download::validate(&parent, nested, false).is_ok());
     }
 
     fn parse(config: Config) -> Settings {

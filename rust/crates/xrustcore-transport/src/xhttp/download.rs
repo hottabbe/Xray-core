@@ -13,8 +13,8 @@ use xrustcore_proto::{
 
 use super::{InvalidConfig, Settings, UnsupportedSetting, Xhttp};
 use crate::{
-    BoxStream, DialContext, MemoryStreamConfig, StreamConfig, TransportError, TransportRegistry,
-    http_common::take_xff, quic, unified_protocol_name,
+    BoxStream, DialContext, MemoryStreamConfig, SecurityType, StreamConfig, TransportError,
+    TransportRegistry, http_common::take_xff, quic, unified_protocol_name,
 };
 
 type Lookup = Box<
@@ -63,6 +63,7 @@ pub(super) struct Download {
     memory: Arc<MemoryStreamConfig>,
     destination: Destination,
     pub(super) settings: Settings,
+    pub(super) browser: bool,
 }
 
 // Go dereferences Destination and type-asserts ProtocolSettings in Dial,
@@ -87,9 +88,11 @@ impl Download {
     pub(super) fn validate(
         parent: &MemoryStreamConfig,
         stream: StreamConfig,
+        browser_enabled: bool,
     ) -> Result<(), TransportError> {
         let (memory, destination) = endpoint(stream)?;
-        Self::new(parent, memory, destination)?;
+        let browser = browser_enabled && memory.security_type != SecurityType::Reality;
+        Self::new(parent, memory, destination, browser)?;
         Ok(())
     }
 
@@ -97,12 +100,13 @@ impl Download {
         parent: &MemoryStreamConfig,
         mut memory: MemoryStreamConfig,
         destination: Destination,
+        browser: bool,
     ) -> Result<Self, TransportError> {
         memory.finalmask.platform_env = parent.finalmask.platform_env.clone();
         if parent.sockopt.as_ref().is_some_and(|s| s.penetrate) {
             memory.sockopt.clone_from(&parent.sockopt);
         }
-        if let Some(opts) = &mut memory.sockopt {
+        if !browser && let Some(opts) = &mut memory.sockopt {
             take_xff(opts);
             if !opts.dialer_proxy.is_empty() {
                 return Err(TransportError::UnsupportedDialerProxy(
@@ -115,15 +119,18 @@ impl Download {
             DomainStrategy::try_from(opts.domain_strategy)
                 .map_err(|_| InvalidConfig("XHTTP downloadSettings domainStrategy"))?;
         }
-        let mut settings = Settings::parse(&memory)?;
+        let mut settings = Settings::parse_client(&memory, browser)?;
         // getHTTPClient opens a GET, not a recursive SplitHTTP dial. In
         // particular the nested mode does not select the upload protocol.
         settings.download = None;
-        settings.validate_client(&memory)?;
+        if !browser {
+            settings.validate_client(&memory)?;
+        }
         Ok(Self {
             memory: Arc::new(memory),
             destination,
             settings,
+            browser,
         })
     }
 
@@ -139,6 +146,9 @@ impl Download {
             parent.cancel.clone(),
         );
         ctx.timeout = parent.timeout;
+        if self.browser {
+            return Ok(ctx);
+        }
         ctx.proxy_source = parent.proxy_source;
         restrict_proxy_source(&mut ctx);
         if let Some(opts) = &self.memory.sockopt
@@ -160,8 +170,10 @@ impl Xhttp {
         &self,
         parent: &DialContext,
         stream: StreamConfig,
+        browser_enabled: bool,
     ) -> Result<Arc<Download>, TransportError> {
         let (memory, destination) = endpoint(stream)?;
+        let browser = browser_enabled && memory.security_type != SecurityType::Reality;
         let key = DialContext::new(
             destination,
             parent.stream_config.clone(),
@@ -169,13 +181,16 @@ impl Xhttp {
         );
         let slot = self.downloads.slot(&key).await;
         let mut cached = slot.lock().await;
-        if let Some(profile) = &*cached {
+        if let Some(profile) = &*cached
+            && profile.browser == browser
+        {
             return Ok(profile.clone());
         }
         let profile = Arc::new(Download::new(
             &parent.stream_config,
             memory,
             key.destination,
+            browser,
         )?);
         *cached = Some(profile.clone());
         Ok(profile)
