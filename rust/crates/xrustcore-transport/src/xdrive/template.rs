@@ -185,7 +185,7 @@ impl Template {
     pub(super) async fn open(
         self: Box<Self>,
         memory: Arc<MemoryStreamConfig>,
-        front: Option<xrustcore_net::Destination>,
+        front: Option<service::Route>,
     ) -> Result<Service> {
         let n = if self.def.concurrency <= 0 {
             64

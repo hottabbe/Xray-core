@@ -428,6 +428,50 @@ async fn echo_udp(socket: &UdpSocket, payload: &[u8]) {
 }
 
 #[tokio::test]
+async fn hysteria_dialer_proxy_carries_quic_through_socks_udp() {
+    timeout(LIMIT, async {
+        let key = key();
+        let remote = runtime(server(&key, json!([]), TOKEN));
+        remote.start().await.unwrap();
+        let addr = remote.local_addrs()[0].addr;
+        let gateway = runtime(json!({
+            "inbounds":[inbound("relay","socks",json!({"udp":true}))],
+            "outbounds":[{"protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}]
+        }));
+        gateway.start().await.unwrap();
+        let mut tunnel = outbound(addr, &key, TOKEN);
+        tunnel["settings"]["address"] = json!(NAME);
+        tunnel["streamSettings"]["sockopt"] =
+            json!({"domainStrategy":"ForceIPv4","dialerProxy":"via"});
+        let local = runtime(json!({
+            "dns":{"hosts":{NAME:"127.0.0.1"}},
+            "stats":{},"policy":{"system":{"statsOutboundUplink":true}},
+            "outbounds":[tunnel,{"tag":"via","protocol":"socks",
+                "settings":{"address":"127.0.0.1","port":gateway.local_addrs()[0].addr.port()}}]
+        }));
+        local.start().await.unwrap();
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = origin.local_addr().unwrap().to_string().parse().unwrap();
+        let stream = local.dial_tcp_outbound("tunnel", target).await.unwrap();
+        tokio::join!(echo_tcp(origin, 1), expect_echo(stream, b"UDP redirect"));
+        assert!(
+            local
+                .stats()
+                .unwrap()
+                .get("outbound>>>via>>>traffic>>>uplink")
+                .unwrap()
+                .value()
+                >= 1200
+        );
+        local.shutdown().await.unwrap();
+        gateway.shutdown().await.unwrap();
+        remote.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn finalmask_hysteria_carries_vless_udp_over_masked_quic() {
     timeout(LIMIT, async {
         let key = key();

@@ -242,10 +242,17 @@ pub(super) struct Client {
     pinned: SyncMutex<Option<xmux::Running>>,
 }
 
+#[derive(Clone, Default)]
+pub(super) struct Route {
+    pub(super) front: Option<Destination>,
+    pub(super) tag: Option<String>,
+    pub(super) dialer: Option<Arc<dyn crate::DialerProxy>>,
+}
+
 struct Shared {
     identity: Arc<MemoryStreamConfig>,
     config: Arc<MemoryStreamConfig>,
-    front: Option<Destination>,
+    route: Route,
     permits: Arc<Semaphore>,
     role: Role,
     manager: SyncMutex<xmux::Manager>,
@@ -256,13 +263,19 @@ struct Shared {
 impl Client {
     pub(super) async fn new(
         identity: Arc<MemoryStreamConfig>,
-        front: Option<Destination>,
+        route: Option<Route>,
         concurrency: usize,
         pool: &Pool,
         role: Role,
         urls: &[Uri],
     ) -> Result<Self> {
-        let front = identity.destination()?.or(front);
+        let mut route = route.unwrap_or_default();
+        if let Some(tag) = &route.tag
+            && route.dialer.is_none()
+        {
+            return Err(TransportError::UnsupportedDialerProxy(tag.clone()));
+        }
+        route.front = identity.destination()?.or(route.front);
         let mut config = identity.clone();
         let use_h3 = h3_enabled(&config)?;
         if config.security_type == SecurityType::None {
@@ -279,7 +292,7 @@ impl Client {
         let shared = Shared {
             identity,
             config,
-            front,
+            route,
             permits: Arc::new(Semaphore::new(concurrency)),
             role,
             manager: SyncMutex::new(pool.manager(role == Role::DriveMedia)),
@@ -302,7 +315,8 @@ impl Client {
         pools.retain(|entry| entry.strong_count() > 0);
         let cached = pools.iter().filter_map(Weak::upgrade).find(|entry| {
             Arc::ptr_eq(&entry.identity, &shared.identity)
-                && entry.front == shared.front
+                && entry.route.front == shared.route.front
+                && entry.route.tag == shared.route.tag
                 && entry.role == role
         });
         let shared = cached.unwrap_or_else(|| {
@@ -332,11 +346,13 @@ impl Shared {
             CancellationToken::new(),
         );
         ctx.timeout = TIMEOUT;
+        ctx.dialer_proxy.clone_from(&self.route.tag);
+        ctx.proxy_dialer.clone_from(&self.route.dialer);
         Ok(ctx)
     }
 
     fn apply_front(&self, ctx: &mut DialContext) {
-        if let Some(front) = &self.front {
+        if let Some(front) = &self.route.front {
             ctx.destination.address = front.address.clone();
             if front.port.get() != 0 {
                 ctx.destination.port = front.port;

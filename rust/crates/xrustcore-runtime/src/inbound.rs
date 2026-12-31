@@ -647,8 +647,13 @@ impl Component for Listeners {
             }
             for outbound in &table.outbounds {
                 if let crate::dispatch::OutboundHandler::WireGuard(client) = &outbound.handler {
-                    client
-                        .start(&dispatcher, &self.log, &self.cancel, &outbound.traffic)
+                    outbound
+                        .dispatch(client.start(
+                            &dispatcher,
+                            &self.log,
+                            &self.cancel,
+                            &outbound.traffic,
+                        ))
                         .await
                         .map_err(|error| format!("outbound {:?}: {error}", outbound.tag))?;
                 }

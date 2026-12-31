@@ -32,7 +32,8 @@ use super::{
     client::{encode_socks5_handshake, perform_socks5_handshake},
     decode_udp_packet, encode_udp_packet,
 };
-use crate::{ProxyError, timed};
+use crate::{ProxyError, timed, udp::PacketSocket};
+use xrustcore_transport::finalmask::PacketIo;
 
 /// SOCKS5 UDP ASSOCIATE client owning the UDP relay socket and TCP control
 /// connection.
@@ -44,7 +45,7 @@ use crate::{ProxyError, timed};
 /// connection is only held open and dropped/closed by [`Self::close`],
 /// [`Self::shutdown`] or `Drop`.
 pub struct Socks5UdpClient<S> {
-    socket: Option<UdpSocket>,
+    socket: Option<PacketSocket>,
     control: Mutex<Option<S>>,
     relay_addr: SocketAddr,
 }
@@ -67,7 +68,7 @@ impl<S> Socks5UdpClient<S> {
         self.socket.is_none()
     }
 
-    fn socket(&self) -> io::Result<&UdpSocket> {
+    fn socket(&self) -> io::Result<&PacketSocket> {
         self.socket.as_ref().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotConnected, "SOCKS5 UDP client is closed")
         })
@@ -308,6 +309,57 @@ pub async fn connect_socks5_udp_with_timeout<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    let (socket, relay_addr) = timed(timeout, "SOCKS5 handshake", async {
+        let reply = associate(&mut stream, config).await?;
+        let relay_addr = resolve_relay_addr(&reply, proxy_addr).await?;
+        let socket = bind_wildcard(relay_addr).await?;
+        Ok((socket, relay_addr))
+    })
+    .await?;
+
+    Ok(Socks5UdpClient {
+        socket: Some(PacketSocket::Plain(socket)),
+        control: Mutex::new(Some(stream)),
+        relay_addr,
+    })
+}
+
+/// Dial the relay through the outbound's own UDP FinalMask and socket
+/// settings. Keep the logical server address for wildcard BND replies.
+pub async fn connect_socks5_udp_with_dialer<S, F>(
+    mut stream: S,
+    config: &Socks5ClientConfig,
+    server: &Destination,
+    dial: impl FnOnce(Destination) -> F,
+) -> Result<Socks5UdpClient<S>, ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    F: Future<Output = Result<PacketIo, ProxyError>>,
+{
+    let socket = timed(config.timeout, "SOCKS5 handshake", async {
+        let reply = associate(&mut stream, config).await?;
+        if reply.port.get() == 0 {
+            return Err(SocksError::UdpReply("bound port is zero").into());
+        }
+        let address = match reply.address {
+            Address::Ipv4(ip) if ip.is_unspecified() => server.address.clone(),
+            Address::Ipv6(ip) if ip.is_unspecified() => server.address.clone(),
+            addr => addr,
+        };
+        dial(Destination::new(Network::Udp, address, reply.port).map_err(SocksError::from)?).await
+    })
+    .await?;
+    Ok(Socks5UdpClient {
+        relay_addr: socket.peer_addr()?,
+        socket: Some(PacketSocket::Masked(socket)),
+        control: Mutex::new(Some(stream)),
+    })
+}
+
+async fn associate<S: AsyncRead + AsyncWrite + Unpin + Send>(
+    stream: &mut S,
+    config: &Socks5ClientConfig,
+) -> Result<SocksReply, ProxyError> {
     let wildcard = Destination::new(
         Network::Udp,
         Address::Ipv4(Ipv4Addr::UNSPECIFIED),
@@ -320,17 +372,5 @@ where
     };
     let handshake = encode_socks5_handshake(config, &request)?;
 
-    let (socket, relay_addr) = timed(timeout, "SOCKS5 handshake", async {
-        let reply = perform_socks5_handshake(&mut stream, &handshake).await?;
-        let relay_addr = resolve_relay_addr(&reply, proxy_addr).await?;
-        let socket = bind_wildcard(relay_addr).await?;
-        Ok((socket, relay_addr))
-    })
-    .await?;
-
-    Ok(Socks5UdpClient {
-        socket: Some(socket),
-        control: Mutex::new(Some(stream)),
-        relay_addr,
-    })
+    perform_socks5_handshake(stream, &handshake).await
 }

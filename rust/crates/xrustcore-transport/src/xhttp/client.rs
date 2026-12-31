@@ -635,14 +635,6 @@ impl Xhttp {
                 raw::validate_base(&ctx.stream_config)?;
             }
             if cfg.h3 {
-                let dialer_proxy = ctx
-                    .dialer_proxy
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| ctx.stream_config.dialer_proxy());
-                if let Some(tag) = dialer_proxy {
-                    return Err(TransportError::UnsupportedDialerProxy(tag.to_owned()));
-                }
                 ctx.destination = quic::udp(&ctx.destination)?;
             }
         }

@@ -45,7 +45,9 @@ use xrustcore_proxy::{
         Shadowsocks2022ClientConfig, Shadowsocks2022Error, Shadowsocks2022UdpClient,
         connect_shadowsocks_2022_with_config,
     },
-    socks::{Socks5ClientConfig, connect_socks5, connect_socks5_udp},
+    socks::{
+        Socks5ClientConfig, connect_socks5, connect_socks5_udp, connect_socks5_udp_with_dialer,
+    },
     trojan::{TrojanClientConfig, connect_trojan, connect_trojan_udp},
     udp::{UdpConnector, UdpSession},
     vless::{
@@ -67,8 +69,8 @@ use xrustcore_proxy::{
 use xrustcore_router::{HealthSnapshot, OutboundHealth, RouteContext, RouteResult, Router};
 use xrustcore_session::{Content, Inbound, Outbound as SessionOutbound};
 use xrustcore_transport::{
-    DialContext, DialerProxy, MemoryStreamConfig, StreamAddr, TransportError, TransportRegistry,
-    TransportSettings, finalmask::PacketIo,
+    DialContext, DialerProxy, MemoryStreamConfig, ProxyDatagram, StreamAddr, TransportError,
+    TransportRegistry, TransportSettings, finalmask::PacketIo,
 };
 
 use crate::{
@@ -94,6 +96,15 @@ const MAX_LOOPBACK_HOPS: usize = 64;
 
 type UdpConnectFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<Box<dyn UdpSession>>, ProxyError>> + Send + 'a>>;
+
+// A tagged carrier has no inbound source or first packet. A loopback
+// handler can still route it, deferring sniffing until the first send.
+#[derive(Default)]
+struct UdpRoute<'a> {
+    source: Option<SocketAddr>,
+    payload: Option<&'a [u8]>,
+    hop: usize,
+}
 
 pub(crate) enum OutboundHandler {
     Freedom {
@@ -199,7 +210,7 @@ impl HysteriaOutbound {
             .resolve_endpoint(&self.server, self.strategy)
             .await?;
         ctx.hysteria_datagram = datagram;
-        dispatcher.dial_transport(ctx).await
+        dispatcher.dial_transport(ctx, &connector.logger).await
     }
 }
 
@@ -455,6 +466,9 @@ impl MasqueOutbound {
             );
             ctx.resolved_addr = resolved;
             ctx.timeout = self.establish_timeout;
+            connector
+                .dispatcher
+                .attach_proxy(&mut ctx, &connector.logger);
             let connect = MasqueClientTunnel::connect_with_reject(
                 &ctx,
                 &self.remote_dns,
@@ -768,19 +782,9 @@ impl ShadowsocksOutbound {
             network: Network::Udp,
             ..self.server.clone()
         };
-        let mut ctx = DialContext::new(server, self.stream.clone(), connector.cancel.clone());
-        ctx.resolved_addr = connector
-            .dispatcher
-            .resolve_endpoint(&ctx.destination, self.strategy)
+        let socket = connector
+            .connect_packet(self.stream.clone(), server, self.strategy)
             .await?;
-        let socket = self
-            .stream
-            .finalmask
-            .udp_chain()
-            .map_err(io::Error::other)?
-            .dial(&ctx, ctx.destination.clone())
-            .await
-            .map_err(io::Error::other)?;
         let client = match &self.client {
             ShadowsocksClient::Legacy(client) => ShadowsocksPacketClient::Legacy(
                 ShadowsocksUdpClient::with_packet_io(socket, client.clone()),
@@ -950,7 +954,7 @@ impl VlessOutbound {
                 .take(
                     &connector.cancel,
                     connector.logger.clone(),
-                    self.background_dial(&connector.dispatcher, None),
+                    self.background_dial(&connector.dispatcher, &connector.logger, None),
                 )
                 .await;
         }
@@ -962,6 +966,7 @@ impl VlessOutbound {
     fn background_dial(
         &self,
         dispatcher: &Arc<Dispatcher>,
+        logger: &Arc<RuntimeLogger>,
         budget: Option<Duration>,
     ) -> impl Fn() -> futures_util::future::BoxFuture<'static, Result<BoxStream, ProxyError>>
     + Send
@@ -969,6 +974,7 @@ impl VlessOutbound {
     + 'static
     + use<> {
         let dispatcher = Arc::downgrade(dispatcher);
+        let logger = logger.clone();
         let server = self.server.clone();
         let mut stream = self.stream.clone();
         if let Some(TransportSettings::Typed(settings)) = &stream.transport_settings
@@ -982,11 +988,13 @@ impl VlessOutbound {
                 Some(TransportSettings::Typed(TypedMessage::pack(&settings)));
         }
         let strategy = self.strategy;
+        let scope = DialScope::capture();
         move || {
             let dispatcher = dispatcher.upgrade();
+            let logger = logger.clone();
             let mut ctx =
                 DialContext::new(server.clone(), stream.clone(), CancellationToken::new());
-            Box::pin(async move {
+            Box::pin(scope.clone().run(async move {
                 let dispatcher =
                     dispatcher.ok_or_else(|| io::Error::from(io::ErrorKind::Interrupted))?;
                 ctx.timeout = budget.unwrap_or(dispatcher.dial_timeout);
@@ -994,10 +1002,10 @@ impl VlessOutbound {
                     .resolve_transport_endpoint(&ctx, strategy)
                     .await?;
                 let cancel = ctx.cancel.clone().drop_guard();
-                let stream = dispatcher.open_transport(ctx).await?;
+                let stream = dispatcher.open_transport(ctx, &logger).await?;
                 cancel.disarm();
                 Ok(stream)
-            })
+            }))
         }
     }
 
@@ -1159,10 +1167,10 @@ impl Outbound {
             return;
         };
         let Some(pool) = &vless.warm else { return };
-        pool.start(
-            logger,
-            vless.background_dial(dispatcher, Some(WARM_TIMEOUT)),
-        );
+        let dial = DIALER_PROXY_CHAIN.sync_scope(vec![self.tag.clone()], || {
+            vless.background_dial(dispatcher, &logger, Some(WARM_TIMEOUT))
+        });
+        pool.start(logger, dial);
     }
 
     pub(crate) fn close_preconnects(&self) {
@@ -1189,23 +1197,101 @@ impl Outbound {
 }
 
 tokio::task_local! {
-    static DIALER_PROXY_CHAIN: StdMutex<Vec<String>>;
+    // Scoped to the handler future, including the first (routed) outbound.
+    // Check before entering a handler that may already hold a pool lock.
+    static DIALER_PROXY_CHAIN: Vec<String>;
+}
+
+// Tokio task locals do not cross spawn boundaries. A deferred dial needs
+// both guards, including when a DNS upstream itself uses a tagged transport.
+#[derive(Clone)]
+pub(crate) struct DialScope {
+    chain: Vec<String>,
+    upstream: bool,
+}
+
+impl DialScope {
+    pub(crate) fn capture() -> Self {
+        Self {
+            chain: DIALER_PROXY_CHAIN
+                .try_with(Clone::clone)
+                .unwrap_or_default(),
+            upstream: is_upstream_query(),
+        }
+    }
+
+    pub(crate) async fn run<F: Future>(self, future: F) -> F::Output {
+        let dial = DIALER_PROXY_CHAIN.scope(self.chain, future);
+        if self.upstream {
+            crate::dns::UPSTREAM_QUERY.scope((), dial).await
+        } else {
+            dial.await
+        }
+    }
 }
 
 struct DispatcherDialerProxy {
-    dispatcher: Arc<Dispatcher>,
+    dispatcher: std::sync::Weak<Dispatcher>,
+    logger: Arc<RuntimeLogger>,
+    scope: DialScope,
 }
 
-struct DialerProxyGuard(String);
+impl DispatcherDialerProxy {
+    // Each redirect enters another full transport/handler stack. Poll it
+    // on a fresh task so even the maximum chain fits a Tokio worker stack.
+    // Dropping the JoinSet aborts an unfinished dial on timeout/cancellation.
+    async fn redirect<T: Send + 'static>(
+        &self,
+        dial: impl Future<Output = Result<T, ProxyError>> + Send + 'static,
+    ) -> Result<T, TransportError> {
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(self.scope.clone().run(dial));
+        Ok(tasks
+            .join_next()
+            .await
+            .expect("one redirect task")?
+            .map_err(io::Error::other)?)
+    }
 
-impl Drop for DialerProxyGuard {
-    fn drop(&mut self) {
-        let _ = DIALER_PROXY_CHAIN.try_with(|chain| {
-            let mut chain = chain.lock().unwrap_or_else(|error| error.into_inner());
-            if let Some(index) = chain.iter().rposition(|tag| tag == &self.0) {
-                chain.remove(index);
-            }
-        });
+    fn handler(
+        &self,
+        tag: &str,
+        cancel: Option<CancellationToken>,
+    ) -> Result<(RoutedConnector, Arc<Outbound>), TransportError> {
+        if self.scope.chain.iter().any(|active| active == tag) {
+            return Err(TransportError::Io(io::Error::other(format!(
+                "dialerProxy cycle detected at outbound {tag:?}"
+            ))));
+        }
+        if self.scope.chain.len() >= 16 {
+            return Err(TransportError::InvalidConfig("dialerProxy chain too deep"));
+        }
+        let dispatcher = self
+            .dispatcher
+            .upgrade()
+            .ok_or_else(|| io::Error::other("there is no outbound manager for dialerProxy"))?;
+        let table = dispatcher.routing.snapshot();
+        let outbound = table.tagged(tag).cloned().ok_or_else(|| {
+            TransportError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("there is no outbound handler for dialerProxy {tag:?}"),
+            ))
+        })?;
+        let cancel = cancel.unwrap_or_else(|| dispatcher.cancel.child_token());
+        let connector = RoutedConnector {
+            dispatcher,
+            sniffing: Arc::new(Sniffing::default()),
+            inbound: Inbound {
+                name: "dialerProxy".into(),
+                ..Inbound::default()
+            },
+            original_destination: None,
+            user: Arc::default(),
+            inbound_traffic: Traffic::disabled(),
+            logger: self.logger.clone(),
+            cancel,
+        };
+        Ok((connector, outbound))
     }
 }
 
@@ -1217,47 +1303,76 @@ impl DialerProxy for DispatcherDialerProxy {
         destination: Destination,
         cancel: CancellationToken,
     ) -> Result<BoxStream, TransportError> {
-        let cycle = DIALER_PROXY_CHAIN
-            .try_with(|chain| {
-                let mut chain = chain.lock().unwrap_or_else(|error| error.into_inner());
-                if chain.iter().any(|active| active == tag) {
-                    true
-                } else {
-                    chain.push(tag.to_owned());
-                    false
+        let (connector, outbound) = self.handler(tag, Some(cancel))?;
+        self.redirect(async move { connector.connect_tagged(destination, &outbound).await })
+            .await
+    }
+
+    async fn dial_proxy_udp(
+        &self,
+        tag: &str,
+        destination: Destination,
+        _cancel: CancellationToken,
+    ) -> Result<Box<dyn ProxyDatagram>, TransportError> {
+        // The calling dial budget bounds establishment. Like Go's
+        // WithoutCancel, a pooled QUIC carrier outlives its first caller.
+        let (connector, outbound) = self.handler(tag, None)?;
+        let stop = connector.cancel.clone();
+        let session = self
+            .redirect(async move {
+                connector
+                    .connect_udp_selected(
+                        connector.inbound.clone(),
+                        destination.clone(),
+                        destination,
+                        &outbound,
+                        UdpRoute::default(),
+                    )
+                    .await
+            })
+            .await?;
+        Ok(Box::new(RedirectedUdp { session, stop }))
+    }
+}
+
+struct RedirectedUdp {
+    session: Option<Box<dyn UdpSession>>,
+    stop: CancellationToken,
+}
+
+#[async_trait]
+impl ProxyDatagram for RedirectedUdp {
+    async fn send(&self, packet: &[u8]) -> io::Result<()> {
+        if let Some(session) = &self.session {
+            session.send(packet).await.map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+
+    async fn recv(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.stop
+            .run_until_cancelled(async {
+                match &self.session {
+                    Some(session) => session
+                        .recv_from(buffer)
+                        .await
+                        .map(|p| p.0)
+                        .map_err(io::Error::other),
+                    None => std::future::pending().await, // blackhole
                 }
             })
-            .unwrap_or(false);
-        if cycle {
-            return Err(TransportError::Io(io::Error::other(format!(
-                "dialerProxy cycle detected at outbound {tag:?}"
-            ))));
-        }
-        let _guard = DialerProxyGuard(tag.to_owned());
-        let table = self.dispatcher.routing.snapshot();
-        let outbound = table.tagged(tag).cloned().ok_or_else(|| {
-            TransportError::Io(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("there is no outbound handler for dialerProxy {tag:?}"),
-            ))
-        })?;
-        let connector = RoutedConnector {
-            dispatcher: self.dispatcher.clone(),
-            sniffing: Arc::new(Sniffing::default()),
-            inbound: Inbound {
-                name: "dialerProxy".into(),
-                ..Inbound::default()
-            },
-            original_destination: None,
-            user: Arc::default(),
-            inbound_traffic: Traffic::disabled(),
-            logger: Arc::new(RuntimeLogger::default()),
-            cancel,
-        };
-        connector
-            .connect_tagged(destination, outbound.as_ref())
             .await
-            .map_err(|error| TransportError::Io(io::Error::other(error)))
+            .unwrap_or_else(|| Err(io::ErrorKind::Interrupted.into()))
+    }
+}
+
+impl Outbound {
+    pub(crate) async fn dispatch<F: Future>(&self, future: F) -> F::Output {
+        let mut chain = DIALER_PROXY_CHAIN
+            .try_with(Clone::clone)
+            .unwrap_or_default();
+        chain.push(self.tag.clone());
+        DIALER_PROXY_CHAIN.scope(chain, future).await
     }
 }
 
@@ -1524,7 +1639,27 @@ impl Dispatcher {
         self.resolve_endpoint(&ctx.destination, strategy).await
     }
 
-    async fn open_transport(self: &Arc<Self>, ctx: DialContext) -> io::Result<BoxStream> {
+    pub(crate) fn attach_proxy(
+        self: &Arc<Self>,
+        ctx: &mut DialContext,
+        logger: &Arc<RuntimeLogger>,
+    ) {
+        // Downloads, deferred dials and reconnects may have their own
+        // sockopt and may execute in another task. Capture the ancestry,
+        // but do not keep the dispatcher alive through a cached transport.
+        ctx.proxy_dialer = Some(Arc::new(DispatcherDialerProxy {
+            dispatcher: Arc::downgrade(self),
+            logger: logger.clone(),
+            scope: DialScope::capture(),
+        }));
+    }
+
+    async fn open_transport(
+        self: &Arc<Self>,
+        mut ctx: DialContext,
+        logger: &Arc<RuntimeLogger>,
+    ) -> io::Result<BoxStream> {
+        self.attach_proxy(&mut ctx, logger);
         if ctx.stream_config.protocol_name == "xhttp" {
             let dispatcher = self.clone();
             return self
@@ -1542,29 +1677,10 @@ impl Dispatcher {
     async fn dial_transport(
         self: &Arc<Self>,
         mut ctx: DialContext,
+        logger: &Arc<RuntimeLogger>,
     ) -> Result<BoxStream, ProxyError> {
         ctx.timeout = self.dial_timeout;
-        if !ctx
-            .dialer_proxy
-            .as_deref()
-            .is_some_and(|tag| !tag.is_empty())
-            && ctx.stream_config.dialer_proxy().is_none()
-        {
-            return Ok(self.open_transport(ctx).await?);
-        }
-        ctx.proxy_dialer = Some(Arc::new(DispatcherDialerProxy {
-            dispatcher: self.clone(),
-        }));
-        let scoped = DIALER_PROXY_CHAIN.try_with(|_| ()).is_ok();
-        let future = self.open_transport(ctx);
-        let stream = if scoped {
-            future.await
-        } else {
-            DIALER_PROXY_CHAIN
-                .scope(StdMutex::new(Vec::new()), future)
-                .await
-        };
-        Ok(stream?)
+        Ok(self.open_transport(ctx, logger).await?)
     }
 
     /// Select the named outbound directly for libXray forced-outbound probes.
@@ -1595,7 +1711,11 @@ impl Dispatcher {
             logger,
             cancel,
         };
-        connector.connect_tagged(target, &outbound).await
+        // Keep the full loopback/transport future out of the public
+        // dial_tcp_outbound future's layout in downstream crates.
+        let dial: futures_util::future::BoxFuture<'_, _> =
+            Box::pin(connector.connect_tagged(target, &outbound));
+        dial.await
     }
 
     pub(crate) fn close_reverse_portals(&self) {
@@ -1756,10 +1876,10 @@ impl RoutedConnector {
                 Some(SocketAddr::new(ip, source.port.get()))
             });
         }
-        self.dispatcher.dial_transport(ctx).await
+        self.dispatcher.dial_transport(ctx, &self.logger).await
     }
 
-    // UDP uses the system packet socket under FinalMask, independently of
+    // UDP uses the packet dialer under FinalMask, independently of
     // the stream carrier configured for TCP.
     pub(crate) async fn connect_packet(
         &self,
@@ -1770,6 +1890,8 @@ impl RoutedConnector {
         let resolved = self.dispatcher.resolve_endpoint(&target, strategy).await?;
         let mut ctx = DialContext::new(target, stream.clone(), self.cancel.clone());
         ctx.resolved_addr = resolved;
+        ctx.timeout = self.dispatcher.dial_timeout;
+        self.dispatcher.attach_proxy(&mut ctx, &self.logger);
         Ok(stream
             .finalmask
             .udp_chain()
@@ -1952,6 +2074,31 @@ impl RoutedConnector {
             .await
     }
 
+    async fn select_outbound(
+        &self,
+        context: RouteContext<'_>,
+    ) -> Result<Arc<Outbound>, ProxyError> {
+        let outbound = self
+            .dispatcher
+            .select(context, self.level(), &self.logger)
+            .await
+            .ok_or_else(|| io::Error::other("no outbound selected"))?;
+        // A tagged loopback re-enters routing rather than handler(). Check
+        // before waiting on a pool lock held by the original carrier dial.
+        if self.inbound.name == "dialerProxy"
+            && DIALER_PROXY_CHAIN
+                .try_with(|chain| chain.contains(&outbound.tag))
+                .unwrap_or(false)
+        {
+            return Err(io::Error::other(format!(
+                "dialerProxy cycle detected at outbound {:?}",
+                outbound.tag
+            ))
+            .into());
+        }
+        Ok(outbound)
+    }
+
     async fn connect_routed_with_payload(
         &self,
         mut original: Destination,
@@ -1979,11 +2126,7 @@ impl RoutedConnector {
                 ..RouteContext::default()
             }
             .with_target(&target);
-            let outbound = connector
-                .dispatcher
-                .select(context, connector.level(), &connector.logger)
-                .await
-                .ok_or_else(|| io::Error::other("no outbound selected"))?;
+            let outbound = connector.select_outbound(context).await?;
             if let OutboundHandler::Loopback {
                 inbound_tag,
                 sniffing,
@@ -2019,8 +2162,13 @@ impl RoutedConnector {
             if early && let Some(reply) = reply.take() {
                 reply.await?;
             }
-            let stream = connector
-                .connect_outbound(&original, target, &outbound, payload.as_mut())
+            let stream = outbound
+                .dispatch(connector.connect_outbound(
+                    &original,
+                    target,
+                    &outbound,
+                    payload.as_mut(),
+                ))
                 .await?;
             let mut stream = match connector.user.get() {
                 Some(user) => user.traffic.wrap(stream),
@@ -2055,11 +2203,12 @@ impl RoutedConnector {
             } else {
                 None
             };
-            return connector
-                .connect_routed_with_payload(target, sniffed, "", None, None, 1)
+            return outbound
+                .dispatch(connector.connect_routed_with_payload(target, sniffed, "", None, None, 1))
                 .await;
         }
-        self.connect_outbound(&target, target.clone(), outbound, None)
+        outbound
+            .dispatch(self.connect_outbound(&target, target.clone(), outbound, None))
             .await
     }
 
@@ -2443,7 +2592,7 @@ impl UdpConnector for RoutedConnector {
         target: Destination,
         payload: &[u8],
     ) -> Result<Option<Box<dyn UdpSession>>, ProxyError> {
-        self.connect_udp_with_payload_at(source, target, payload, 0)
+        self.connect_udp_with_payload_at(Some(source), target, payload, 0)
             .await
     }
 }
@@ -2451,7 +2600,7 @@ impl UdpConnector for RoutedConnector {
 impl RoutedConnector {
     async fn connect_udp_with_payload_at(
         &self,
-        source: SocketAddr,
+        source: Option<SocketAddr>,
         target: Destination,
         payload: &[u8],
         hop: usize,
@@ -2468,7 +2617,7 @@ impl RoutedConnector {
 
     fn connect_udp_with_payload_boxed<'a>(
         &'a self,
-        source: SocketAddr,
+        source: Option<SocketAddr>,
         target: Destination,
         payload: &'a [u8],
         hop: usize,
@@ -2482,13 +2631,13 @@ impl RoutedConnector {
         original: Destination,
         sniffed: Option<Sniffed>,
     ) -> Result<Option<Box<dyn UdpSession>>, ProxyError> {
-        self.connect_udp_routed_inner(source, original, sniffed, None, 0)
+        self.connect_udp_routed_inner(Some(source), original, sniffed, None, 0)
             .await
     }
 
     fn connect_udp_routed_boxed<'a>(
         &'a self,
-        source: SocketAddr,
+        source: Option<SocketAddr>,
         original: Destination,
         sniffed: Option<Sniffed>,
         payload: Option<&'a [u8]>,
@@ -2499,7 +2648,7 @@ impl RoutedConnector {
 
     async fn connect_udp_routed_inner(
         &self,
-        source: SocketAddr,
+        source: Option<SocketAddr>,
         original: Destination,
         sniffed: Option<Sniffed>,
         payload: Option<&[u8]>,
@@ -2511,13 +2660,13 @@ impl RoutedConnector {
             ));
         }
         let mut inbound = self.routed_inbound();
-        if !is_upstream_query() {
+        if !is_upstream_query()
+            && let Some(source) = source
+        {
             inbound.source = Some(crate::inbound::endpoint(Network::Udp, source));
         }
-        let global_id =
-            crate::vless_udp::xudp_global_id(&inbound.name, source, &self.dispatcher.xudp_base_key);
         let operation = async {
-            let (mut target, session, content) = self.route_targets(&original, sniffed, "");
+            let (target, session, content) = self.route_targets(&original, sniffed, "");
             let context = RouteContext {
                 inbound: Some(&inbound),
                 user: self.email(),
@@ -2527,12 +2676,45 @@ impl RoutedConnector {
                 ..RouteContext::default()
             }
             .with_target(&target);
-            let outbound = self
-                .dispatcher
-                .select(context, self.level(), &self.logger)
-                .await
-                .ok_or_else(|| io::Error::other("no outbound selected"))?;
-            let outbound = outbound.as_ref();
+            let outbound = self.select_outbound(context).await?;
+            self.connect_udp_selected(
+                inbound,
+                original,
+                target,
+                &outbound,
+                UdpRoute {
+                    source,
+                    payload,
+                    hop,
+                },
+            )
+            .await
+        };
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "UDP dial cancelled").into()),
+            result = timeout(DialOptions::default().connect_timeout, operation) =>
+                result.map_err(|_| ProxyError::Timeout("UDP dial"))?,
+        }
+    }
+
+    async fn connect_udp_selected(
+        &self,
+        inbound: Inbound,
+        original: Destination,
+        mut target: Destination,
+        outbound: &Outbound,
+        route: UdpRoute<'_>,
+    ) -> Result<Option<Box<dyn UdpSession>>, ProxyError> {
+        let UdpRoute {
+            source,
+            payload,
+            hop,
+        } = route;
+        let global_id = source.map_or([0; 8], |source| {
+            crate::vless_udp::xudp_global_id(&inbound.name, source, &self.dispatcher.xudp_base_key)
+        });
+        outbound.dispatch(async {
             let udp_policy = match &outbound.handler {
                 OutboundHandler::Freedom { policy, .. } => Some(*policy),
                 OutboundHandler::Vless(vless) => Some(vless.policy),
@@ -2564,7 +2746,7 @@ impl RoutedConnector {
                             source,
                             target,
                             hop + 1,
-                            is_upstream_query(),
+                            DialScope::capture(),
                         )) as Box<dyn UdpSession>));
                     }
                     let sniffed = connector.sniff_fake_dns(&target).or_else(|| {
@@ -2747,6 +2929,8 @@ impl RoutedConnector {
                             socket,
                             traffic: outbound.traffic.clone(),
                             reply_source,
+                            logical_source: (domain_target && stream.dialer_proxy().is_some() && reply_source.is_none())
+                                .then_some(target),
                             firewall: firewall.clone(),
                             default_rule,
                             noise,
@@ -2923,6 +3107,11 @@ impl RoutedConnector {
                                     proxy.strategy,
                                 )
                                 .await?;
+                            if proxy.stream.dialer_proxy().is_some() || !proxy.stream.finalmask.udp.is_empty() {
+                                return connect_socks5_udp_with_dialer(stream, client, &proxy.server, |relay| {
+                                    self.connect_packet(proxy.stream.clone(), relay, proxy.strategy)
+                                }).await;
+                            }
                             let proxy_addr = match stream.peer_addr() {
                                 Ok(Some(StreamAddr::Ip(addr))) => addr,
                                 _ => proxy_server_socket_addr(&proxy.server).await?,
@@ -3025,13 +3214,7 @@ impl RoutedConnector {
                 });
             }
             Ok(session)
-        };
-        tokio::select! {
-            biased;
-            () = self.cancel.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "UDP dial cancelled").into()),
-            result = timeout(DialOptions::default().connect_timeout, operation) =>
-                result.map_err(|_| ProxyError::Timeout("UDP dial"))?,
-        }
+        }).await
     }
 }
 
@@ -3039,10 +3222,10 @@ impl RoutedConnector {
 /// outbound is selected lazily on the first send.
 struct PendingLoopbackUdp {
     connector: RoutedConnector,
-    source: SocketAddr,
+    source: Option<SocketAddr>,
     target: Destination,
     hop: usize,
-    upstream: bool,
+    scope: DialScope,
     session: OnceCell<Result<Box<dyn UdpSession>, Arc<ProxyError>>>,
     ready: Notify,
 }
@@ -3050,17 +3233,17 @@ struct PendingLoopbackUdp {
 impl PendingLoopbackUdp {
     fn new(
         connector: RoutedConnector,
-        source: SocketAddr,
+        source: Option<SocketAddr>,
         target: Destination,
         hop: usize,
-        upstream: bool,
+        scope: DialScope,
     ) -> Self {
         Self {
             connector,
             source,
             target,
             hop,
-            upstream,
+            scope,
             session: OnceCell::new(),
             ready: Notify::new(),
         }
@@ -3104,11 +3287,7 @@ impl PendingLoopbackUdp {
                     payload,
                     self.hop,
                 );
-                let session = if self.upstream {
-                    crate::dns::UPSTREAM_QUERY.scope((), connect).await
-                } else {
-                    connect.await
-                };
+                let session = self.scope.clone().run(connect).await;
                 session
                     .and_then(|session| {
                         session.ok_or_else(|| {
@@ -3397,6 +3576,7 @@ struct FreedomUdp {
     socket: PacketIo,
     traffic: Traffic,
     reply_source: Option<SocketAddr>,
+    logical_source: Option<Destination>,
     firewall: Arc<Firewall>,
     default_rule: Option<&'static FirewallRule>,
     noise: Option<NoiseState>,
@@ -3430,5 +3610,16 @@ impl UdpSession for FreedomUdp {
             self.traffic.read(size);
             return Ok((size, self.reply_source.unwrap_or(source)));
         }
+    }
+
+    async fn recv_from(&self, buffer: &mut [u8]) -> Result<(usize, Destination), ProxyError> {
+        let (size, source) = self.recv(buffer).await?;
+        // Never expose the packet adapter's virtual peer in a SOCKS or
+        // XUDP header when DNS is delegated to the tagged handler.
+        let source = self
+            .logical_source
+            .clone()
+            .unwrap_or_else(|| crate::inbound::endpoint(Network::Udp, source));
+        Ok((size, source))
     }
 }

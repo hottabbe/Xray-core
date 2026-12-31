@@ -58,14 +58,6 @@ fn socket_addr(addr: Option<crate::StreamAddr>) -> Option<SocketAddr> {
 
 async fn connect_inner(ctx: &DialContext) -> Result<MasqueConn, TransportError> {
     let settings = Settings::parse(&ctx.stream_config)?;
-    if let Some(tag) = ctx
-        .dialer_proxy
-        .as_deref()
-        .filter(|tag| !tag.is_empty())
-        .or_else(|| ctx.stream_config.dialer_proxy())
-    {
-        return Err(TransportError::UnsupportedDialerProxy(tag.to_owned()));
-    }
     let identity = match &settings.warp {
         Some(warp_settings) => Some(warp::client_identity(warp_settings)?),
         None => None,

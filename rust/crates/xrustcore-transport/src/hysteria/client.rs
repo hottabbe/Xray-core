@@ -20,14 +20,6 @@ pub(super) struct Client {
 impl StreamDialer for Hysteria {
     async fn dial(&self, mut ctx: DialContext) -> Result<BoxStream, TransportError> {
         with_budget(&ctx.cancel.clone(), ctx.timeout, async {
-            if let Some(tag) = ctx
-                .dialer_proxy
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or_else(|| ctx.stream_config.dialer_proxy())
-            {
-                return Err(TransportError::UnsupportedDialerProxy(tag.to_owned()));
-            }
             ctx.destination = quic::udp(&ctx.destination)?;
             let slot = self.0.slot(&ctx).await;
             let client = {

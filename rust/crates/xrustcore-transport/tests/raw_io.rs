@@ -24,6 +24,66 @@ use xrustcore_transport::{
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+struct PendingProxy;
+
+#[xrustcore_core::async_trait]
+impl xrustcore_transport::DialerProxy for PendingProxy {
+    async fn dial_proxy(
+        &self,
+        _: &str,
+        _: Destination,
+        _: CancellationToken,
+    ) -> Result<BoxStream, TransportError> {
+        panic!("UDP dial used TCP hook")
+    }
+
+    async fn dial_proxy_udp(
+        &self,
+        tag: &str,
+        target: Destination,
+        _: CancellationToken,
+    ) -> Result<Box<dyn xrustcore_transport::ProxyDatagram>, TransportError> {
+        assert_eq!(tag, "override");
+        assert_eq!(target.to_string(), "udp:[::1]:443");
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn udp_redirect_requires_hook_and_obeys_deadline_and_cancel() {
+    use xrustcore_transport::raw::dial_udp;
+    let mut ctx = DialContext::new(
+        "udp:proxy.test:443".parse().unwrap(),
+        Arc::new(MemoryStreamConfig {
+            sockopt: Some(SocketConfig {
+                dialer_proxy: "configured".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        CancellationToken::new(),
+    );
+    assert!(
+        matches!(dial_udp(ctx.clone()).await, Err(TransportError::UnsupportedDialerProxy(tag)) if tag == "configured")
+    );
+    ctx.dialer_proxy = Some("override".into());
+    ctx.proxy_dialer = Some(Arc::new(PendingProxy));
+    ctx.resolved_addr = Some(Ipv6Addr::LOCALHOST.into());
+    ctx.timeout = TEST_TIMEOUT;
+    assert!(matches!(
+        dial_udp(ctx.clone()).await,
+        Err(TransportError::TimedOut(TEST_TIMEOUT))
+    ));
+    let cancel = ctx.cancel.clone();
+    let task = tokio::spawn(dial_udp(ctx));
+    tokio::task::yield_now().await;
+    cancel.cancel();
+    assert!(matches!(
+        task.await.unwrap(),
+        Err(TransportError::Cancelled)
+    ));
+}
+
 fn tcp_addr(addr: &StreamAddr) -> SocketAddr {
     match addr {
         StreamAddr::Ip(addr) => *addr,

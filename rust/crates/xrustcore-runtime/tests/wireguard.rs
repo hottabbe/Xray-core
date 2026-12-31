@@ -280,9 +280,16 @@ async fn runtime_tcp_udp_ipv6_multiple_peers_vless_finalmask_and_stats() {
         );
         local["dns"] = json!({"hosts":{"localhost":"127.0.0.1"}});
         let local = start(local).await;
-        let mut wg_client = client(3, 1, bind.addr);
+        // Only the tagged outbound knows the second client's physical
+        // endpoint. The WireGuard mask must wrap the redirected packets.
+        let mut wg_client = client(3, 1, "127.0.0.1:9");
         wg_client["streamSettings"] = mask;
-        let other = start(config(json!([socks(0)]), json!([wg_client]))).await;
+        wg_client["streamSettings"]["sockopt"] = json!({"dialerProxy":"echo"});
+        let other = start(config(
+            json!([socks(0)]),
+            json!([wg_client, freedom(bind.addr.port())]),
+        ))
+        .await;
         let proxy = local.local_addrs()[0].addr;
         let vless = local.local_addrs()[1].addr;
         let large = (0..384 * 1024).map(|i| (i % 251) as u8).collect::<Vec<_>>();

@@ -96,7 +96,7 @@ impl Api {
 
     pub(super) async fn new(
         memory: Arc<MemoryStreamConfig>,
-        front: Option<xrustcore_net::Destination>,
+        front: Option<service::Route>,
         pool: &service::Pool,
         form: Bytes,
     ) -> Result<Self> {

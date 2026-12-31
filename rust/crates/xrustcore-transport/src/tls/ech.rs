@@ -65,7 +65,14 @@ pub(super) async fn client(
         return Ok((None, None));
     }
     let source = std::mem::take(&mut tls.ech_config_list);
-    let keepalive = resolver_options(tls.ech_socket_settings.take())?;
+    let mut options = tls.ech_socket_settings.take();
+    let proxy = options.as_mut().and_then(|opts| {
+        ctx.proxy_dialer
+            .as_ref()
+            .filter(|_| !opts.dialer_proxy.is_empty())
+            .map(|hook| (hook.as_ref(), std::mem::take(&mut opts.dialer_proxy)))
+    });
+    let keepalive = resolver_options(options)?;
     config::validate(tls)?;
     if tls.max_version == "1.2" || source.len() > 90_000 {
         return Err(UNSUPPORTED);
@@ -75,7 +82,7 @@ pub(super) async fn client(
             .then(|| ctx.destination.address.to_string());
         let default = destination.as_deref().unwrap_or(&tls.server_name);
         let (name, server) = source.split_once('+').unwrap_or((default, &source));
-        let (list, ttl) = dns::lookup(name, server, keepalive).await?;
+        let (list, ttl) = dns::lookup(name, server, keepalive, proxy, &ctx.cancel).await?;
         (
             list,
             Some(Discovery {

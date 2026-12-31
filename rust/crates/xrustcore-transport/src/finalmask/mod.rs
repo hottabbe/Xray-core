@@ -3,6 +3,7 @@
 //! TCP wraps in reverse order; UDP directly walks the wire transforms in
 //! config order on send and in reverse order on receive.
 
+mod base;
 mod custom;
 mod filter;
 mod fragment;
@@ -30,6 +31,7 @@ use crate::{
     TransportError::{self, InvalidMask, UnsupportedSetting},
 };
 
+pub(crate) use base::BaseDialer;
 pub use proto::realm::{Config as RealmConfig, PortMapping};
 pub use proto::sudoku::Config as SudokuConfig;
 pub use proto::turn::{Config as TurnConfig, Server as TurnServer};

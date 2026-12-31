@@ -30,7 +30,7 @@ pub use hysteria::{HysteriaDatagram, HysteriaIdentity, HysteriaValidator};
 pub use registry::{Transport, TransportRegistry};
 pub use stream::{
     AsyncStream, BoxStream, DialContext, DialerProxy, ListenContext, Listener, PrefixedStream,
-    StreamAddr, StreamDialer, StreamListener,
+    ProxyDatagram, StreamAddr, StreamDialer, StreamListener,
 };
 pub use tls::SecurityType;
 use xrustcore_core::DuplicateName;

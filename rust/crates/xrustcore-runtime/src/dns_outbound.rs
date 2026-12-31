@@ -282,8 +282,7 @@ impl DnsOutbound {
     ) -> BoxStream {
         let (stream, worker) = tokio::io::duplex(FRAME_LIMIT + 2);
         let handler = self.clone();
-        let own_link = dns::is_upstream_query();
-        let task = tokio::spawn(async move {
+        let task = tokio::spawn(crate::dispatch::DialScope::capture().run(async move {
             let exchange = async {
                 let (reader, mut writer) = tokio::io::split(worker);
                 let idle = handler.idle;
@@ -298,18 +297,11 @@ impl DnsOutbound {
                 }
                 Ok::<_, io::Error>(())
             };
-            let exchange = async {
-                if own_link {
-                    dns::UPSTREAM_QUERY.scope((), exchange).await
-                } else {
-                    exchange.await
-                }
-            };
             tokio::select! {
                 () = connector.cancel.cancelled() => {}
                 _ = exchange => {}
             }
-        });
+        }));
         Box::new(DnsStream { stream, task })
     }
 
@@ -323,8 +315,7 @@ impl DnsOutbound {
         let (requests, incoming) = mpsc::channel::<Vec<u8>>(UDP_QUEUE);
         let (outgoing, replies) = mpsc::channel(UDP_QUEUE);
         let handler = self.clone();
-        let own_link = dns::is_upstream_query();
-        let task = tokio::spawn(async move {
+        let task = tokio::spawn(crate::dispatch::DialScope::capture().run(async move {
             let exchange = async {
                 let idle = handler.idle;
                 let packets = stream::unfold(incoming, |mut incoming| async move {
@@ -338,18 +329,11 @@ impl DnsOutbound {
                     let _ = outgoing.try_send(response);
                 }
             };
-            let exchange = async {
-                if own_link {
-                    dns::UPSTREAM_QUERY.scope((), exchange).await;
-                } else {
-                    exchange.await;
-                }
-            };
             tokio::select! {
                 () = connector.cancel.cancelled() => {}
                 () = exchange => {}
             }
-        });
+        }));
         Box::new(DnsDatagrams {
             requests,
             replies: Mutex::new(replies),

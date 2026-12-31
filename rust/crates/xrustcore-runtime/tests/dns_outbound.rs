@@ -328,6 +328,26 @@ async fn tcp_hijack_through_tcp_dns_server_and_idle_shutdown() {
 }
 
 #[tokio::test]
+async fn dns_direct_udp_redirect_uses_the_named_outbound() {
+    let udp = MockUdp::start().await;
+    let mut value = config(json!({
+        "network":"udp","address":"127.0.0.1","port":9,
+        "rules":[{"action":"direct","qType":UNKNOWN.0}]
+    }));
+    value["outbounds"][1]["streamSettings"] = json!({"sockopt":{"dialerProxy":"dns-wire"}});
+    value["outbounds"].as_array_mut().unwrap().push(json!({
+        "tag":"dns-wire","protocol":"freedom","settings":{
+            "redirect":udp.addr.to_string(),"firewall":[{"action":"allow"}]
+        }
+    }));
+    let (runtime, addr) = start(value).await;
+    let request = query("opaque.test", UNKNOWN, 123);
+    query_udp(&udp_client(addr).await, &request, RCode::NO_ERROR).await;
+    assert_eq!(*udp.seen.lock().unwrap(), vec![request]);
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn direct_rewrite_bridges_both_networks_without_repacking() {
     let udp = MockUdp::start().await;
     let (runtime, addr) = start(config(json!({

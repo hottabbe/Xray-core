@@ -275,6 +275,75 @@ async fn go_interop_reality_auto() {
 }
 
 #[tokio::test]
+async fn missing_download_dialer_proxy_fails_when_dialed() {
+    let mut stream = stream_json("auto");
+    stream["xhttpSettings"]["downloadSettings"] = json!({
+        "network":"xhttp","address":"localhost","port":443,
+        "sockopt":{"dialerProxy":"missing"}
+    });
+    let local = runtime(json!({"outbounds":[{
+        "tag":"outer","protocol":"freedom","streamSettings":stream
+    }]}));
+    local.start().await.unwrap();
+    let error = local
+        .dial_tcp_outbound("outer", "127.0.0.1:12345".parse().unwrap())
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.contains("dialerProxy") && error.contains("missing"),
+        "{error}"
+    );
+    local.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn http3_download_dialer_proxy_explicit_and_penetrating() {
+    timeout(WAIT, async {
+        let (mut incoming, mut up) = tls_pair("h3");
+        incoming["network"] = json!("xhttp");
+        incoming["xhttpSettings"] = stream_json("auto")["xhttpSettings"].clone();
+        let (remote, addr) = server(incoming, false).await;
+        up["network"] = json!("xhttp");
+        up["xhttpSettings"] = stream_json("stream-up")["xhttpSettings"].clone();
+        for penetrate in [false, true] {
+            let mut download = up.clone();
+            download["address"] = json!("download.invalid");
+            download["port"] = json!(addr.port());
+            download["sockopt"] =
+                json!({"dialerProxy": if penetrate { "missing" } else { "redirect" }});
+            let mut stream = up.clone();
+            if penetrate {
+                stream["sockopt"] = json!({"dialerProxy":"redirect", "penetrate":true});
+            }
+            stream["xhttpSettings"]["downloadSettings"] = download;
+            let mut tunnel = outbound(addr);
+            tunnel["streamSettings"] = stream;
+            // Only the tagged handler knows how to reach download.invalid.
+            let local = runtime(json!({
+                "inbounds":[inbound("local", "socks")],
+                "outbounds":[tunnel,{"tag":"redirect","protocol":"freedom",
+                    "settings":{"redirect":addr.to_string(),"firewall":[{"action":"allow"}]}}]
+            }));
+            local.start().await.unwrap();
+            let origin = listener().await;
+            let target = origin.local_addr().unwrap().to_string().parse().unwrap();
+            let (client, reply) = socks_dial(local.local_addrs()[0].addr, target).await;
+            assert_eq!(reply, Socks5ReplyCode::Success);
+            tokio::join!(
+                echo(origin, 1),
+                round_trip(client, b"download via tagged UDP")
+            );
+            local.shutdown().await.unwrap();
+        }
+        remote.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn http3_separate_xmux_and_quic_params() {
     timeout(WAIT, async {
         let (mut incoming, mut up) = tls_pair("h3");
@@ -309,7 +378,6 @@ fn invalid_nested_endpoint_security_and_typed_payload_fail_at_load() {
         ("network", json!("httpupgrade"), "network xhttp"),
         ("address", Value::Null, "address and port"),
         ("port", json!(0), "address and port"),
-        ("sockopt", json!({"dialerProxy":"missing"}), "dialerProxy"),
         (
             "xhttpSettings",
             json!({"headers":{"X-Test":"\r\nbad"}}),

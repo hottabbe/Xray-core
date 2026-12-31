@@ -86,7 +86,7 @@ impl Settings {
     pub(super) async fn open(
         self,
         memory: Arc<MemoryStreamConfig>,
-        front: Option<xrustcore_net::Destination>,
+        front: Option<service::Route>,
     ) -> Result<DriveStorage> {
         Ok(DriveStorage {
             api: api::Api::new(memory, front, &self.pool, self.form).await?,

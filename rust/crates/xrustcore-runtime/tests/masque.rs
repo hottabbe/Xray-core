@@ -550,6 +550,35 @@ async fn h3_e2e_socks_http_large_parallel_half_close_and_udp() {
 }
 
 #[tokio::test]
+async fn dialer_proxy_fronts_masque_h2_and_h3() {
+    timeout(Duration::from_secs(30), async {
+        for alpn in ["h2", "h3"] {
+            let (redirect, tcp_echo, udp_echo) = spawn_echoes().await;
+            let key = key();
+            let server = start(server_config(&key, &[alpn], redirect)).await;
+            let addr = address_of(&server, "masque");
+            let mut config = client_config(addr, &key, &[alpn], "secret");
+            config["outbounds"][0]["settings"]["address"] = json!("proxy-only.invalid");
+            config["outbounds"][0]["streamSettings"]["sockopt"] = json!({"dialerProxy":"via"});
+            config["outbounds"].as_array_mut().unwrap().push(json!({
+                "tag":"via","protocol":"freedom",
+                "settings":{"redirect":addr.to_string(),"firewall":[{"action":"allow"}]}
+            }));
+            let client = start(config).await;
+            let target = destination("203.0.113.10:80".parse().unwrap());
+            let stream = socks_connect(address_of(&client, "socks"), target).await;
+            expect_echo(stream, b"redirected MASQUE").await;
+            client.shutdown().await.unwrap();
+            server.shutdown().await.unwrap();
+            tcp_echo.abort();
+            udp_echo.abort();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn wrong_password_is_rejected() {
     timeout(LIMIT, async {
         let (redirect, tcp_echo, udp_echo) = spawn_echoes().await;

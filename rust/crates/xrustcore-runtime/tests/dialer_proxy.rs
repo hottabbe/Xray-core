@@ -4,12 +4,13 @@ use rcgen::generate_simple_self_signed;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpStream, UdpSocket},
     task::JoinSet,
     time::timeout,
 };
 use xrustcore_config::ConfigValue;
 use xrustcore_net::Destination;
+use xrustcore_proxy::socks::{decode_udp_packet, encode_udp_packet};
 use xrustcore_proxy::{ProxyError, Socks5ClientConfig, connect_socks5};
 use xrustcore_runtime::Runtime;
 
@@ -66,6 +67,174 @@ async fn via_socks(addr: SocketAddr, target: Destination) -> Result<TcpStream, P
         target,
     )
     .await
+}
+
+#[tokio::test]
+async fn udp_redirect_preserves_domains_boundaries_masks_and_counters() {
+    bounded(async {
+        let control = listener().await;
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let runtime = start_config(json!({
+            "inbounds":[{"protocol":"dokodemo-door","listen":"127.0.0.1","port":0,
+                "settings":{"network":"udp","address":"only-at-proxy.invalid","port":1234}}],
+            "stats":{}, "policy":{"system":{"statsOutboundUplink":true}},
+            "outbounds":[
+                {"tag":"outer","protocol":"freedom","settings":{"firewall":[{"action":"block"}]},
+                 "streamSettings":{"sockopt":{"dialerProxy":"relay"},
+                    "udpMasks":[{"type":"header-custom","settings":{
+                        "client":[{"type":"str","packet":"query"}],
+                        "server":[{"type":"str","packet":"reply"}]}}]}},
+                {"tag":"relay","protocol":"socks","streamSettings":{"sockopt":{"dialerProxy":"wire"}},
+                 "settings":{"address":"127.0.0.1","port":control.local_addr().unwrap().port()}},
+                {"tag":"wire","protocol":"freedom","settings":{"firewall":[{"action":"allow"}]}}
+            ],
+            "routing":{"rules":[{"network":"udp","outboundTag":"outer"}]}
+        }))
+        .await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(runtime.local_addrs()[0].addr).await.unwrap();
+        let exchange = async {
+            for packet in [b"one".as_slice(), b"second"] {
+                client.send(packet).await.unwrap();
+                let mut buf = [0; 64];
+                let n = client.recv(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], packet);
+            }
+        };
+        let proxy = async {
+            let (mut stream, _) = control.accept().await.unwrap();
+            let mut hello = [0; 3];
+            stream.read_exact(&mut hello).await.unwrap();
+            assert_eq!(hello, [5, 1, 0]);
+            stream.write_all(&[5, 0]).await.unwrap();
+            let mut request = [0; 10];
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, [5, 3, 0, 1, 0, 0, 0, 0, 0, 0]);
+            stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1]).await.unwrap();
+            stream
+                .write_u16(relay.local_addr().unwrap().port())
+                .await
+                .unwrap();
+            for expected in [b"queryone".as_slice(), b"querysecond"] {
+                let mut buf = [0; 128];
+                let (n, peer) = relay.recv_from(&mut buf).await.unwrap();
+                let (dest, data) = decode_udp_packet(&buf[..n]).unwrap();
+                assert_eq!(dest.to_string(), "udp:only-at-proxy.invalid:1234");
+                assert_eq!(data, expected);
+                let mut wire = Vec::new();
+                encode_udp_packet(
+                    &dest,
+                    &[b"reply".as_slice(), &data[5..]].concat(),
+                    &mut wire,
+                )
+                .unwrap();
+                relay.send_to(&wire, peer).await.unwrap();
+            }
+        };
+        tokio::join!(exchange, proxy);
+        let stats = runtime.stats().unwrap();
+        assert_eq!(
+            stats
+                .get("outbound>>>outer>>>traffic>>>uplink")
+                .unwrap()
+                .value(),
+            9
+        );
+        assert_eq!(
+            stats
+                .get("outbound>>>relay>>>traffic>>>uplink")
+                .unwrap()
+                .value(),
+            19
+        );
+        // The second redirect carries both the 13-byte TCP handshake
+        // and the SOCKS-encapsulated UDP packets.
+        let header = 3 + 2 + "only-at-proxy.invalid".len() + 2;
+        assert_eq!(
+            stats.get("outbound>>>wire>>>traffic>>>uplink").unwrap().value(),
+            (13 + 19 + 2 * header) as i64
+        );
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn mkcp_udp_redirect_reports_missing_handler_and_cross_transport_cycle() {
+    bounded(async {
+        for (tag, reason) in [("missing", "no outbound handler"), ("socks", "cycle")] {
+            let runtime = start_config(json!({"outbounds":[
+                {"tag":"outer","protocol":"freedom",
+                 "streamSettings":{"network":"mkcp","sockopt":{"dialerProxy":tag}}},
+                {"tag":"socks","protocol":"socks","settings":{"address":"127.0.0.1","port":9},
+                 "streamSettings":{"sockopt":{"dialerProxy":"outer"}}}
+            ]}))
+            .await;
+            let error = runtime
+                .dial_tcp_outbound("outer", "127.0.0.1:9".parse().unwrap())
+                .await
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                error.contains("dialerProxy") && error.contains(reason),
+                "{error}"
+            );
+            runtime.shutdown().await.unwrap();
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn tagged_loopback_cannot_reenter_the_dialing_transport_pool() {
+    bounded(async {
+        let runtime = start_config(json!({
+            "outbounds":[
+                {"tag":"outer","protocol":"freedom","streamSettings":{
+                    "network":"xhttp","sockopt":{"dialerProxy":"loop"}
+                }},
+                {"tag":"loop","protocol":"loopback","settings":{"inboundTag":"again"}}
+            ],
+            "routing":{"rules":[{"inboundTag":["again"],"outboundTag":"outer"}]}
+        }))
+        .await;
+        let error = runtime
+            .dial_tcp_outbound("outer", "127.0.0.1:9".parse().unwrap())
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("dialerProxy cycle") && error.contains("outer"),
+            "{error}"
+        );
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn mkcp_udp_redirect_bounds_nested_tagged_sessions() {
+    bounded(async {
+        let mut outbounds = (0..18)
+            .map(|i| {
+                json!({"tag":format!("hop{i}"),"protocol":"freedom",
+                "streamSettings":{"sockopt":{"dialerProxy":format!("hop{}", i + 1)}}})
+            })
+            .collect::<Vec<_>>();
+        outbounds[0]["streamSettings"]["network"] = json!("mkcp");
+        let runtime = start_config(json!({"outbounds":outbounds})).await;
+        let error = runtime
+            .dial_tcp_outbound("hop0", "127.0.0.1:9".parse().unwrap())
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("dialerProxy chain too deep"), "{error}");
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
 }
 
 #[tokio::test]

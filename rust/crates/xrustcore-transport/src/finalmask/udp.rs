@@ -11,13 +11,13 @@ use tokio::{
     sync::{Mutex, mpsc},
     time::Instant,
 };
-use xrustcore_net::{Address, Destination, DialOptions, ListenOptions, Network};
+use xrustcore_net::{Address, Destination, ListenOptions, Network};
 use xrustcore_proto::Name;
 use xrustcore_util::PlatformEnv;
 
 use super::{
-    FinalMask, InvalidMask, TransportError, UDP_READ_SIZE, UDP_SIZE, UnsupportedSetting,
-    check_chain,
+    BaseDialer, FinalMask, InvalidMask, TransportError, UDP_READ_SIZE, UDP_SIZE,
+    UnsupportedSetting, check_chain,
     custom::Prefix,
     delay,
     filter::Filter,
@@ -29,7 +29,7 @@ use super::{
     sudoku::{MAX_WIRE, Sudoku},
     turn, unpack, xdns, xicmp,
 };
-use crate::{DialContext, raw};
+use crate::DialContext;
 
 enum Stage {
     Filter(Filter),
@@ -360,15 +360,7 @@ impl UdpChain {
         if dest.network != Network::Udp {
             return Err(TransportError::UnsupportedNetwork(dest.network));
         }
-        if let Some(tag) = ctx
-            .dialer_proxy
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| ctx.stream_config.dialer_proxy())
-        {
-            return Err(TransportError::UnsupportedDialerProxy(tag.to_owned()));
-        }
-        let socket_options = raw::dial_socket_options(ctx.stream_config.sockopt.as_ref())?;
+        let options = BaseDialer::new(ctx)?;
         if let Some(ip) = ctx.resolved_addr {
             if !matches!(dest.address, Address::Domain(_)) {
                 return Err(TransportError::InvalidConfig(
@@ -380,13 +372,6 @@ impl UdpChain {
         if let Some(hop) = &self.hop {
             hop.initial(&mut dest)?;
         }
-        let options = DialOptions {
-            connect_timeout: ctx.timeout,
-            address_family: ctx.address_family,
-            domain_strategy: ctx.resolve_strategy,
-            socket: socket_options,
-            ..DialOptions::default()
-        };
         if let Some(plan) = self.tunnel.take() {
             let conn = match plan {
                 TunnelPlan::Dns(plan) => plan.dial(&dest, &options).await?,
@@ -396,6 +381,11 @@ impl UdpChain {
             return Ok(self.attach(Socket::Tunnel(conn), peer));
         }
         if let Some(plan) = self.realm.take() {
+            if ctx.proxy_tag().is_some() {
+                // REALM sends to multiple STUN servers and punch candidates
+                // from the same local port. A connected link cannot do that.
+                return Err(UnsupportedSetting("REALM requires direct UDP access"));
+            }
             let (socket, peer, meta) = plan.dial().await?;
             self.stages.push(Stage::Punch(meta));
             return Ok(self.attach(Socket::Fixed(socket), Some(peer)));
@@ -404,13 +394,30 @@ impl UdpChain {
             let peer = match &dest.address {
                 Address::Ipv4(ip) => SocketAddr::new((*ip).into(), dest.port.get()),
                 Address::Ipv6(ip) => SocketAddr::new((*ip).into(), dest.port.get()),
+                // A redirected link has no resolved peer IP to put in
+                // XOR-PEER-ADDRESS. Go's TURN resolvePeer falls back to DNS.
+                Address::Domain(host) if ctx.proxy_tag().is_some() => {
+                    xrustcore_net::system_lookup(host, dest.port.get())
+                        .await?
+                        .into_iter()
+                        .next()
+                        .ok_or(InvalidMask("unresolved TURN peer"))?
+                }
                 Address::Domain(_) => options.dial_udp(&dest).await?.peer_addr()?,
                 Address::Unix(_) => return Err(InvalidMask("invalid TURN destination")),
             };
-            let conn = plan.dial(&ctx.stream_config, peer, &options).await?;
+            let conn = plan.dial(ctx, peer, &options).await?;
             return Ok(self.attach(Socket::Turn(conn), Some(peer)));
         }
-        let socket = options.dial_udp(&dest).await?;
+        self.dial_base(&dest, options).await
+    }
+
+    pub(crate) async fn dial_base(
+        self,
+        dest: &Destination,
+        options: BaseDialer,
+    ) -> Result<PacketIo, TransportError> {
+        let socket = options.dial_udp(dest).await?;
         let peer = socket.peer_addr()?;
         let socket = Socket::client(socket, self.hop.as_ref(), options);
         Ok(self.attach(socket, Some(peer)))
@@ -495,12 +502,12 @@ pub struct PacketIo {
 
 pub(super) type Packet = (Bytes, SocketAddr);
 
-/// DNS resolvers and ICMP echo have no single writable UDP fd. Use a
+/// DNS resolvers, proxy links and ICMP echo have no single writable UDP fd. Use a
 /// bounded queue as the readiness boundary for both Tokio and Quinn.
 pub(super) struct Tunnel {
     pub(super) local: SocketAddr,
-    peer: Option<SocketAddr>,
-    limit: usize,
+    pub(super) peer: Option<SocketAddr>,
+    sizes: std::ops::RangeInclusive<usize>,
     tx: mpsc::Sender<Packet>,
     pub(super) inbox: Inbox,
     task: tokio::task::JoinHandle<()>,
@@ -516,7 +523,7 @@ impl Tunnel {
     pub(super) fn spawn<F, Fut>(
         local: SocketAddr,
         peer: Option<SocketAddr>,
-        limit: usize,
+        sizes: std::ops::RangeInclusive<usize>,
         run: F,
     ) -> Self
     where
@@ -529,7 +536,7 @@ impl Tunnel {
         Self {
             local,
             peer,
-            limit,
+            sizes,
             tx,
             inbox,
             task,
@@ -537,7 +544,7 @@ impl Tunnel {
     }
 
     fn packet(&self, data: &[u8], peer: Option<SocketAddr>) -> io::Result<Packet> {
-        if data.is_empty() || data.len() > self.limit {
+        if !self.sizes.contains(&data.len()) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let addr = self.peer.or(peer).ok_or(io::ErrorKind::NotConnected)?;
@@ -552,7 +559,15 @@ impl Tunnel {
         Ok(data.len())
     }
 
-    fn try_send(&self, data: &[u8], peer: SocketAddr) -> io::Result<usize> {
+    pub(super) async fn writable(&self) -> io::Result<()> {
+        self.tx
+            .reserve()
+            .await
+            .map(drop)
+            .map_err(|_| io::ErrorKind::NotConnected.into())
+    }
+
+    pub(super) fn try_send(&self, data: &[u8], peer: SocketAddr) -> io::Result<usize> {
         self.tx
             .try_send(self.packet(data, Some(peer))?)
             .map_err(|e| match e {
@@ -616,15 +631,11 @@ impl PacketIo {
     }
 
     pub(crate) async fn writable(&self) -> io::Result<()> {
-        if let Socket::Tunnel(c) = &self.socket {
-            return c
-                .tx
-                .reserve()
-                .await
-                .map(drop)
-                .map_err(|_| io::ErrorKind::NotConnected.into());
+        match &self.socket {
+            Socket::Tunnel(c) => c.writable().await,
+            Socket::Turn(c) => c.socket().writable().await,
+            socket => socket.physical()?.writable().await,
         }
-        self.socket.physical()?.writable().await
     }
 
     // Quinn polls synchronously. validate_quic() excludes delayed stages

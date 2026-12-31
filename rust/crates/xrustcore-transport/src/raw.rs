@@ -159,12 +159,7 @@ pub(crate) async fn dial_tuned(
     sockopt: Option<&SocketConfig>,
     tune: impl FnOnce(&tokio::net::TcpStream),
 ) -> Result<BoxStream, TransportError> {
-    let proxy_tag = ctx
-        .dialer_proxy
-        .as_deref()
-        .filter(|tag| !tag.is_empty())
-        .or_else(|| ctx.stream_config.dialer_proxy())
-        .map(str::to_owned);
+    let proxy_tag = ctx.proxy_tag().map(str::to_owned);
     if let Some(tag) = &proxy_tag
         && ctx.proxy_dialer.is_none()
     {

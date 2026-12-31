@@ -26,7 +26,6 @@ use std::{
 
 use bytes::Bytes;
 use xrustcore_core::async_trait;
-use xrustcore_net::Destination;
 use xrustcore_proto::{
     Name,
     xray::transport::internet::{finalmask::noise, xdrive::Config},
@@ -136,9 +135,6 @@ impl Backend {
         };
         let c: Config = message.unpack()?;
         raw::validate_security(memory)?;
-        if let Some(tag) = memory.dialer_proxy() {
-            return Err(TransportError::UnsupportedDialerProxy(tag.to_owned()));
-        }
         let pool = service::Pool::parse(c.xmux)?;
         let params = Params::new(&c);
         let backend = match c.service.as_str() {
@@ -199,14 +195,22 @@ impl Backend {
 
     async fn open(
         memory: &Arc<MemoryStreamConfig>,
-        front: Option<&Destination>,
+        ctx: Option<&DialContext>,
     ) -> Result<(Opened, Params)> {
         let (backend, params) = Self::parse(memory)?;
         // Go Dial uses the outbound destination as the default front
         // for cloud services. Host, signing authority and TLS name stay put.
-        let front = front
-            .filter(|_| matches!(backend, Self::S3(_) | Self::Drive(_)))
-            .cloned();
+        let front = ctx.map(|ctx| service::Route {
+            front: matches!(backend, Self::S3(_) | Self::Drive(_)).then(|| {
+                let mut front = ctx.destination.clone();
+                if let Some(ip) = ctx.resolved_addr {
+                    front.address = ip.into();
+                }
+                front
+            }),
+            tag: ctx.proxy_tag().map(str::to_owned),
+            dialer: ctx.proxy_dialer.clone(),
+        });
         let store = match backend {
             #[cfg(unix)]
             Self::Local(root) => Opened::Wal(Arc::new(local::Local::open(root).await?)),
@@ -224,14 +228,7 @@ impl Backend {
 impl StreamDialer for Xdrive {
     async fn dial(&self, ctx: DialContext) -> Result<BoxStream> {
         with_budget(&ctx.cancel, ctx.timeout, async {
-            if let Some(tag) = ctx.dialer_proxy.as_ref().filter(|s| !s.is_empty()) {
-                return Err(TransportError::UnsupportedDialerProxy(tag.clone()));
-            }
-            let mut front = ctx.destination;
-            if let Some(ip) = ctx.resolved_addr {
-                front.address = ip.into();
-            }
-            let (store, params) = Backend::open(&ctx.stream_config, Some(&front)).await?;
+            let (store, params) = Backend::open(&ctx.stream_config, Some(&ctx)).await?;
             let id = random_id()?;
             let stamp = SystemTime::now()
                 .duration_since(UNIX_EPOCH)

@@ -113,6 +113,7 @@ struct Entry<T> {
     destination: Destination,
     resolved: Option<IpAddr>,
     proxy_source: Option<SocketAddr>,
+    proxy_tag: Option<String>,
     family: AddressFamilyPreference,
     strategy: DomainStrategy,
     slot: Arc<Mutex<T>>,
@@ -125,6 +126,11 @@ pub(crate) struct Endpoints<T>(Mutex<VecDeque<Entry<T>>>);
 
 impl<T: Default> Endpoints<T> {
     pub(crate) async fn slot(&self, ctx: &DialContext) -> Arc<Mutex<T>> {
+        // A previous caller's cached carrier must not mask a missing
+        // embedder hook. Let the physical dial report the configuration error.
+        if ctx.proxy_tag().is_some() && ctx.proxy_dialer.is_none() {
+            return Arc::default();
+        }
         let config = Arc::downgrade(&ctx.stream_config);
         let mut entries = self.0.lock().await;
         entries.retain(|entry| entry.config.strong_count() != 0);
@@ -135,6 +141,7 @@ impl<T: Default> Endpoints<T> {
                     && entry.destination == ctx.destination
                     && entry.resolved == ctx.resolved_addr
                     && entry.proxy_source == ctx.proxy_source
+                    && entry.proxy_tag.as_deref() == ctx.proxy_tag()
                     && entry.family == ctx.address_family
                     && entry.strategy == ctx.resolve_strategy
             })
@@ -147,6 +154,7 @@ impl<T: Default> Endpoints<T> {
             destination: ctx.destination.clone(),
             resolved: ctx.resolved_addr,
             proxy_source: ctx.proxy_source,
+            proxy_tag: ctx.proxy_tag().map(str::to_owned),
             family: ctx.address_family,
             strategy: ctx.resolve_strategy,
             slot: Arc::default(),

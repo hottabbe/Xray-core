@@ -1830,12 +1830,13 @@ fn parse_stream(
     }
     if let Some(socket) = &mut stream.sockopt {
         // Build emits this default whenever a text config has sockopt.
-        if socket.happy_eyeballs
-            == Some(HappyEyeballsConfig {
-                interleave: 1,
-                max_concurrent_try: 4,
-                ..HappyEyeballsConfig::default()
-            })
+        if (!inbound && !socket.dialer_proxy.is_empty())
+            || socket.happy_eyeballs
+                == Some(HappyEyeballsConfig {
+                    interleave: 1,
+                    max_concurrent_try: 4,
+                    ..HappyEyeballsConfig::default()
+                })
         {
             socket.happy_eyeballs = None;
         }

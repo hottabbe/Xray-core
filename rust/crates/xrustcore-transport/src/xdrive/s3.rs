@@ -167,7 +167,7 @@ impl Settings {
     pub(super) async fn open(
         self,
         memory: Arc<MemoryStreamConfig>,
-        front: Option<xrustcore_net::Destination>,
+        front: Option<service::Route>,
     ) -> Result<S3Storage> {
         let client = service::Client::new(
             memory,

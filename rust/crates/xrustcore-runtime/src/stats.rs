@@ -164,8 +164,24 @@ struct CountedUdp {
 
 #[async_trait]
 impl UdpSession for CountedUdp {
+    fn rejection(&self) -> Option<&'static str> {
+        self.session.rejection()
+    }
+
     async fn send(&self, payload: &[u8]) -> Result<(), ProxyError> {
         self.session.send(payload).await?;
+        self.traffic.written(payload.len());
+        Ok(())
+    }
+
+    // Keep a target-aware SOCKS or XUDP link on the same association.
+    // Opening a second carrier with the same global ID evicts the first.
+    fn supports_target_change(&self) -> bool {
+        self.session.supports_target_change()
+    }
+
+    async fn send_to(&self, target: &Destination, payload: &[u8]) -> Result<(), ProxyError> {
+        self.session.send_to(target, payload).await?;
         self.traffic.written(payload.len());
         Ok(())
     }

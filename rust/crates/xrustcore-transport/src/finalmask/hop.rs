@@ -9,10 +9,10 @@ use std::{
 };
 
 use tokio::{net::UdpSocket, sync::watch, time::Instant};
-use xrustcore_net::{Destination, DialOptions, Network, Port};
+use xrustcore_net::{Destination, Network, Port};
 use xrustcore_util::fill_random;
 
-use super::{InvalidMask, TransportError, proto::udphop::Config, range};
+use super::{BaseDialer, InvalidMask, TransportError, base::BaseUdp, proto::udphop::Config, range};
 
 struct Prefix {
     ip: IpAddr,
@@ -128,26 +128,27 @@ impl Hop {
         next: &mut Option<Instant>,
     ) -> io::Result<()> {
         if next.is_some_and(|t| t <= Instant::now()) {
-            let mut peer = match socket {
-                Socket::Fixed(s) => s.peer_addr()?,
-                Socket::Rotating(pair, _) => pair.borrow().0.peer_addr()?,
+            let mut dest = match socket {
+                Socket::Fixed(s) => endpoint(s.peer_addr()?)?,
+                Socket::Rotating(pair, _) => match pair.borrow().0.as_ref() {
+                    BaseUdp::Direct(s) => endpoint(s.peer_addr()?)?,
+                    BaseUdp::Proxy(_, dest) => dest.clone(),
+                },
                 _ => return Err(io::ErrorKind::InvalidInput.into()),
             };
             if self.remote {
-                let (ip, port) = self.choose()?;
-                if let Some(ip) = ip {
-                    peer.set_ip(ip);
-                }
-                if let Some(port) = port {
-                    peer.set_port(port);
-                }
+                self.initial(&mut dest)?;
             }
             match socket {
-                Socket::Fixed(s) => s.connect(peer).await?,
+                Socket::Fixed(s) => {
+                    let ip = match dest.address {
+                        xrustcore_net::Address::Ipv4(ip) => ip.into(),
+                        xrustcore_net::Address::Ipv6(ip) => ip.into(),
+                        _ => return Err(io::ErrorKind::InvalidInput.into()),
+                    };
+                    s.connect(SocketAddr::new(ip, dest.port.get())).await?;
+                }
                 Socket::Rotating(pair, options) => {
-                    let dest =
-                        Destination::new(Network::Udp, peer.ip().into(), Port::new(peer.port()))
-                            .map_err(io::Error::other)?;
                     let new = options.dial_udp(&dest).await.map_err(io::Error::other)?;
                     pair.send_modify(|(cur, prev)| {
                         *prev = Some(std::mem::replace(cur, Arc::new(new)))
@@ -161,24 +162,35 @@ impl Hop {
     }
 }
 
+fn endpoint(peer: SocketAddr) -> io::Result<Destination> {
+    Destination::new(Network::Udp, peer.ip().into(), Port::new(peer.port()))
+        .map_err(io::Error::other)
+}
+
 // A reader already waiting on the old port must also start polling the new
 // one. As in Go, keep the previous port until the next local rotation.
-type Pair = (Arc<UdpSocket>, Option<Arc<UdpSocket>>);
+type Pair = (Arc<BaseUdp>, Option<Arc<BaseUdp>>);
 
 pub(super) enum Socket {
     Fixed(UdpSocket),
-    Rotating(watch::Sender<Pair>, DialOptions),
+    Rotating(watch::Sender<Pair>, Box<BaseDialer>),
     Turn(super::turn::Conn),
     Realm(super::realm::Listener),
     Tunnel(super::udp::Tunnel),
 }
 
 impl Socket {
-    pub(super) fn client(socket: UdpSocket, hop: Option<&Hop>, options: DialOptions) -> Self {
-        if hop.is_some_and(|h| h.local) {
-            Self::Rotating(watch::Sender::new((Arc::new(socket), None)), options)
+    pub(super) fn client(socket: BaseUdp, hop: Option<&Hop>, options: BaseDialer) -> Self {
+        if hop.is_some_and(|h| h.local || (h.remote && matches!(socket, BaseUdp::Proxy(..)))) {
+            Self::Rotating(
+                watch::Sender::new((Arc::new(socket), None)),
+                Box::new(options),
+            )
         } else {
-            Self::Fixed(socket)
+            match socket {
+                BaseUdp::Direct(s) => Self::Fixed(s),
+                BaseUdp::Proxy(t, _) => Self::Tunnel(t),
+            }
         }
     }
 
@@ -195,9 +207,10 @@ impl Socket {
     pub(super) fn physical(&self) -> io::Result<&UdpSocket> {
         match self {
             Self::Fixed(s) => Ok(s),
-            Self::Turn(c) => Ok(c.socket()),
             Self::Realm(c) => Ok(&c.socket),
-            Self::Rotating(..) | Self::Tunnel(_) => Err(io::ErrorKind::Unsupported.into()),
+            Self::Rotating(..) | Self::Tunnel(_) | Self::Turn(_) => {
+                Err(io::ErrorKind::Unsupported.into())
+            }
         }
     }
 
@@ -232,18 +245,16 @@ impl Socket {
         };
         loop {
             let (cur, prev) = sockets.borrow_and_update().clone();
-            let result = tokio::select! {
+            tokio::select! {
                 _ = sockets.changed() => continue,
-                ready = cur.readable() => { ready?; cur.try_recv_from(data) }
-                ready = async {
-                    match prev {
-                        Some(s) => s.readable().await.map(|_| s),
-                        None => std::future::pending().await,
+                result = std::future::poll_fn(|cx| {
+                    for socket in std::iter::once(&cur).chain(prev.as_ref()) {
+                        if let std::task::Poll::Ready(result) = socket.poll_recv_from(cx, data) {
+                            return std::task::Poll::Ready(result);
+                        }
                     }
-                } => ready?.try_recv_from(data),
-            };
-            if !matches!(&result,Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
-                return result;
+                    std::task::Poll::Pending
+                }) => return result,
             }
         }
     }

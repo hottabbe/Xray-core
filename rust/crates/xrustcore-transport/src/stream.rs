@@ -99,7 +99,15 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
     }
 }
 
-/// Redirects the physical TCP connection of a transport through a named
+/// A connected, packet-preserving link to a single UDP destination.
+/// A reader and a writer can operate concurrently.
+#[async_trait]
+pub trait ProxyDatagram: Send + Sync {
+    async fn send(&self, packet: &[u8]) -> io::Result<()>;
+    async fn recv(&self, buffer: &mut [u8]) -> io::Result<usize>;
+}
+
+/// Redirects the physical connection of a transport through a named
 /// outbound, matching Go `sockopt.dialerProxy` / `internet.DialSystem`.
 #[async_trait]
 pub trait DialerProxy: Send + Sync {
@@ -111,6 +119,16 @@ pub trait DialerProxy: Send + Sync {
         destination: Destination,
         cancel: CancellationToken,
     ) -> Result<BoxStream, TransportError>;
+
+    /// UDP equivalent of `dial_proxy`. TCP-only embedders fail closed.
+    async fn dial_proxy_udp(
+        &self,
+        tag: &str,
+        _destination: Destination,
+        _cancel: CancellationToken,
+    ) -> Result<Box<dyn ProxyDatagram>, TransportError> {
+        Err(TransportError::UnsupportedDialerProxy(tag.to_owned()))
+    }
 }
 
 #[derive(Clone)]
@@ -139,6 +157,13 @@ pub struct DialContext {
 }
 
 impl DialContext {
+    pub(crate) fn proxy_tag(&self) -> Option<&str> {
+        self.dialer_proxy
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.stream_config.dialer_proxy())
+    }
+
     pub fn new(
         destination: Destination,
         stream_config: Arc<MemoryStreamConfig>,

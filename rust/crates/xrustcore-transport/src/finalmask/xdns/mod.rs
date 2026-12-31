@@ -13,6 +13,7 @@ use std::{
     time::Duration,
 };
 
+use super::BaseDialer;
 use bytes::Bytes;
 use tokio::{
     net::UdpSocket,
@@ -21,7 +22,7 @@ use tokio::{
     time::{self, Instant},
 };
 use xrustcore_dns::wire::{Message, Question};
-use xrustcore_net::{Address, Destination, DialOptions};
+use xrustcore_net::{Address, Destination};
 use xrustcore_util::fill_random;
 
 use super::{
@@ -78,7 +79,7 @@ impl Plan {
     pub(super) async fn dial(
         self,
         dest: &Destination,
-        options: &DialOptions,
+        options: &BaseDialer,
     ) -> Result<Tunnel, TransportError> {
         let mut id = [0; 8];
         fill_random(&mut id)?;
@@ -125,7 +126,7 @@ impl Plan {
         Ok(Tunnel::spawn(
             local,
             Some(peer),
-            self.uplink,
+            1..=self.uplink,
             move |rx, out| async move {
                 let _workers = workers;
                 client.run(rx, out, responses).await;
@@ -137,7 +138,7 @@ impl Plan {
         Ok(Tunnel::spawn(
             socket.local_addr()?,
             None,
-            UDP_SIZE,
+            1..=UDP_SIZE,
             move |rx, out| {
                 Server {
                     domains: self.domains,

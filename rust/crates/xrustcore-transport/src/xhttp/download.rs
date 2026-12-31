@@ -109,12 +109,11 @@ impl Download {
         }
         if !browser && let Some(opts) = &mut memory.sockopt {
             take_xff(opts);
-            if !opts.dialer_proxy.is_empty() {
-                return Err(TransportError::UnsupportedDialerProxy(
-                    opts.dialer_proxy.clone(),
-                ));
-            }
-            if opts.happy_eyeballs.is_some() || opts.address_port_strategy != 0 || opts.v6only {
+            if opts.happy_eyeballs.is_some_and(|h| {
+                h.try_delay_ms != 0 && h.max_concurrent_try != 0 && opts.dialer_proxy.is_empty()
+            }) || opts.address_port_strategy != 0
+                || opts.v6only
+            {
                 return Err(UnsupportedSetting("XHTTP downloadSettings sockopt"));
             }
             DomainStrategy::try_from(opts.domain_strategy)
@@ -150,6 +149,8 @@ impl Download {
         if self.browser {
             return Ok(ctx);
         }
+        // The hook is shared; the tag belongs to this leg's effective sockopt.
+        ctx.proxy_dialer.clone_from(&parent.proxy_dialer);
         ctx.proxy_source = parent.proxy_source;
         restrict_proxy_source(&mut ctx);
         if let Some(opts) = &self.memory.sockopt

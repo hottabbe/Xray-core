@@ -254,7 +254,7 @@ async fn doh_client(addr: SocketAddr, ca: Vec<u8>, protocol: &str) {
         .unwrap()
         .dial(
             &"udp:remote.invalid:53".parse().unwrap(),
-            &DialOptions::default(),
+            &BaseDialer::default(),
         )
         .await
         .unwrap();

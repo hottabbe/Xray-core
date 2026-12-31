@@ -295,7 +295,7 @@ impl Client {
             } else {
                 let socket = tokio::select! {
                     () = cancel.cancelled() => return Err(io::Error::from(io::ErrorKind::Interrupted).into()),
-                    result = timeout(self.handshake, self.dial_peer(dispatcher, destination.clone(), &cancel)) =>
+                    result = timeout(self.handshake, self.dial_peer(dispatcher, logger, destination.clone(), &cancel)) =>
                         result.map_err(|_| ProxyError::Timeout("WireGuard endpoint dial"))??,
                 };
                 let remote = socket.peer_addr()?;
@@ -360,7 +360,8 @@ impl Client {
 
     async fn dial_peer(
         &self,
-        dispatcher: &Dispatcher,
+        dispatcher: &Arc<Dispatcher>,
+        logger: &Arc<RuntimeLogger>,
         destination: Destination,
         cancel: &CancellationToken,
     ) -> Result<PacketIo, ProxyError> {
@@ -371,6 +372,7 @@ impl Client {
         };
         let mut ctx = DialContext::new(destination, self.stream.clone(), cancel.clone());
         ctx.timeout = self.handshake;
+        dispatcher.attach_proxy(&mut ctx, logger);
         ctx.resolved_addr = dispatcher
             .resolve_endpoint(&ctx.destination, strategy)
             .await?;

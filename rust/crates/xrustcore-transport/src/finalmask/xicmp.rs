@@ -316,9 +316,12 @@ mod linux;
 fn open(state: State, peer: Option<SocketAddr>, dgram: bool) -> Result<Tunnel, TransportError> {
     let pair = linux::Pair::open(dgram, peer.is_none())?;
     let limit = UDP_SIZE - if peer.is_some() { 16 } else { 8 };
-    Ok(Tunnel::spawn(local(peer), peer, limit, move |rx, out| {
-        run(pair, state, rx, out)
-    }))
+    Ok(Tunnel::spawn(
+        local(peer),
+        peer,
+        1..=limit,
+        move |rx, out| run(pair, state, rx, out),
+    ))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -437,7 +440,7 @@ mod tests {
         let mock = Mock(tx, tokio::sync::Mutex::new(rx));
         let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
         let state = State::client(vec![peer.ip()], true, peer).unwrap();
-        let sock = Tunnel::spawn(local(Some(peer)), Some(peer), 4080, |q, out| {
+        let sock = Tunnel::spawn(local(Some(peer)), Some(peer), 1..=4080, |q, out| {
             run(mock, state, q, out)
         });
         tokio::time::timeout(Duration::from_secs(2), async {

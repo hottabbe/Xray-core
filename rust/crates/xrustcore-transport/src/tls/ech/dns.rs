@@ -16,7 +16,7 @@ use xrustcore_net::{Address, Destination, DialOptions, Network, Port, TcpKeepAli
 use xrustcore_util::{padding::h2_base62_pad, random_between};
 use xrustcore_utls::{ClientHelloParams, ClientHelloSpec, build_client_hello};
 
-use crate::{TransportError, http_common::headers, tls::config};
+use crate::{BoxStream, DialerProxy, TransportError, http_common::headers, tls::config};
 
 const INVALID: TransportError =
     TransportError::InvalidConfig("invalid ECH DNS response or endpoint");
@@ -25,6 +25,8 @@ pub(super) async fn lookup(
     domain: &str,
     server: &str,
     keepalive: TcpKeepAliveConfig,
+    proxy: Option<(&dyn DialerProxy, String)>,
+    cancel: &xrustcore_session::CancellationToken,
 ) -> Result<(Vec<u8>, Duration), TransportError> {
     let uri: Uri = server.parse().map_err(|_| INVALID)?;
     let host = uri.host().ok_or(INVALID)?;
@@ -62,10 +64,17 @@ pub(super) async fn lookup(
             let mut id = [0; 2];
             getrandom::fill(&mut id).map_err(|_| INVALID)?;
             query.header.id = u16::from_be_bytes(id);
-            let socket = options.dial_udp(&dest).await?;
-            socket.send(&query.to_bytes().map_err(|_| INVALID)?).await?;
+            let request = query.to_bytes().map_err(|_| INVALID)?;
             let mut bytes = vec![0; 4097];
-            let n = socket.recv(&mut bytes).await?;
+            let n = if let Some((hook, tag)) = proxy {
+                let link = hook.dial_proxy_udp(&tag, dest, cancel.clone()).await?;
+                link.send(&request).await?;
+                link.recv(&mut bytes).await?
+            } else {
+                let socket = options.dial_udp(&dest).await?;
+                socket.send(&request).await?;
+                socket.recv(&mut bytes).await?
+            };
             if n > 4096 {
                 return Err(INVALID);
             }
@@ -82,7 +91,10 @@ pub(super) async fn lookup(
             }]),
         });
         let query = Bytes::from(query.to_bytes().map_err(|_| INVALID)?);
-        let tcp = options.dial_tcp_with_keepalive(&dest, keepalive).await?;
+        let tcp: BoxStream = match proxy {
+            Some((hook, tag)) => hook.dial_proxy(&tag, dest, cancel.clone()).await?,
+            None => Box::new(options.dial_tcp_with_keepalive(&dest, keepalive).await?),
+        };
         if uri.scheme_str() == Some("h2c") {
             return doh(tcp, &uri, query).await;
         }

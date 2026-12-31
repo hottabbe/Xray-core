@@ -14,18 +14,19 @@ use hyper::client::conn::{http1, http2};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
     sync::{Mutex, mpsc},
     task::{JoinHandle, JoinSet},
     time::{Instant, timeout},
 };
-use xrustcore_net::{Address, Destination, DialOptions, Network, Port};
+use xrustcore_net::{Address, Destination, Network, Port};
 use xrustcore_proto::TypedMessage;
 use xrustcore_session::CancellationToken;
 
 use super::super::XdnsResolver;
 use super::{InvalidMask, MAX_DELAY, TransportError, UDP_SIZE};
-use crate::{DialContext, MemoryStreamConfig, SecurityType, quic, tls};
+use crate::{
+    BoxStream, DialContext, MemoryStreamConfig, SecurityType, finalmask::BaseDialer, quic, tls,
+};
 
 const PROFILE: quic::Profile = quic::Profile::Xhttp { keep_alive: None };
 
@@ -89,7 +90,7 @@ pub(super) fn validate(resolvers: &[XdnsResolver]) -> Result<(), TransportError>
 
 pub(super) async fn start(
     workers: &mut JoinSet<()>,
-    options: &DialOptions,
+    options: &BaseDialer,
     c: XdnsResolver,
     index: usize,
     incoming: Answers,
@@ -152,7 +153,7 @@ pub(super) async fn start(
 }
 
 struct Pool {
-    options: DialOptions,
+    options: BaseDialer,
     ctx: DialContext,
     uri: Option<Uri>,
     h3: bool,
@@ -172,7 +173,7 @@ impl Drop for Driver {
 }
 
 enum Conn {
-    Tcp(TcpStream),
+    Tcp(BoxStream),
     H1(http1::SendRequest<Body>, Driver),
     Shared(Mux),
 }
@@ -220,7 +221,7 @@ impl Pool {
         let stream = self.options.dial_tcp(&self.ctx.destination).await?;
         let stream = tls::Client::prepare(&self.ctx)
             .await?
-            .connect(Box::new(stream))
+            .connect(stream)
             .await?;
         if stream.tls_info().and_then(|i| i.alpn) == Some(b"h2") {
             let (sender, conn) = http2::handshake(TokioExecutor::new(), TokioIo::new(stream))

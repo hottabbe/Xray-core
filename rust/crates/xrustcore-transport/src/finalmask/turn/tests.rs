@@ -1,5 +1,6 @@
 use super::*;
 use crate::{DialContext, FinalMask, raw};
+use tokio::net::UdpSocket;
 use tokio::time::{advance, pause, resume};
 use xrustcore_proto::TypedMessage;
 use xrustcore_session::CancellationToken;

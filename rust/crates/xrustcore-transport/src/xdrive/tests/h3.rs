@@ -17,6 +17,50 @@ use xrustcore_proto::xray::transport::internet::{
 
 use super::*;
 
+struct StorageProxy {
+    server: std::net::SocketAddr,
+    dials: AtomicUsize,
+}
+
+struct Connected(tokio::net::UdpSocket);
+
+#[xrustcore_core::async_trait]
+impl crate::ProxyDatagram for Connected {
+    async fn send(&self, packet: &[u8]) -> io::Result<()> {
+        self.0.send(packet).await.map(|_| ())
+    }
+
+    async fn recv(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.0.recv(buffer).await
+    }
+}
+
+#[xrustcore_core::async_trait]
+impl crate::DialerProxy for StorageProxy {
+    async fn dial_proxy(
+        &self,
+        _: &str,
+        _: xrustcore_net::Destination,
+        _: CancellationToken,
+    ) -> Result<BoxStream, TransportError> {
+        panic!("unexpected TCP dial")
+    }
+
+    async fn dial_proxy_udp(
+        &self,
+        tag: &str,
+        dest: xrustcore_net::Destination,
+        _: CancellationToken,
+    ) -> Result<Box<dyn crate::ProxyDatagram>, TransportError> {
+        assert_eq!(tag, "storage");
+        assert_eq!(dest.to_string(), format!("udp:{}", self.server));
+        self.dials.fetch_add(1, Relaxed);
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        socket.connect(self.server).await?;
+        Ok(Box::new(Connected(socket)))
+    }
+}
+
 #[derive(Default)]
 struct Objects {
     keys: BTreeMap<String, Bytes>,
@@ -198,7 +242,16 @@ async fn parallel_template_wal_over_h3_rotates_and_releases_leases() {
         let run = async {
             let registry = TransportRegistry::new();
             let mut listener = registry.listen(bind(&c)).await.unwrap();
-            let clients = futures_util::future::join_all((0..4).map(|_| registry.dial(dial(&c)))).await;
+            let proxy = Arc::new(StorageProxy { server: addr, dials: AtomicUsize::new(0) });
+            let clients = futures_util::future::join_all((0..4).map(|i| {
+                let mut ctx = dial(&c);
+                if i == 0 {
+                    ctx.dialer_proxy = Some("storage".into());
+                    ctx.proxy_dialer = Some(proxy.clone());
+                }
+                registry.dial(ctx)
+            })).await;
+            assert!(proxy.dials.load(Relaxed) > 0);
             let mut exchanges = JoinSet::new();
             for client in clients {
                 let server = listener.accept().await.unwrap();

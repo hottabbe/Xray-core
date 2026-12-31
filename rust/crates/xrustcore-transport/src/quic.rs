@@ -21,14 +21,14 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 use xrustcore_core::async_trait;
-use xrustcore_net::{Address, Destination, DialOptions, Network};
+use xrustcore_net::{Address, Destination, Network};
 use xrustcore_proto::xray::transport::internet::{QuicParams, tls::Config as TlsConfig};
 use xrustcore_session::CancellationToken;
 
 use crate::{
     DialContext, ListenContext, Listener, MemoryStreamConfig, StreamAddr, TransportError,
     TransportError::{InvalidConfig, UnsupportedSetting},
-    finalmask::{PacketIo, UdpChain},
+    finalmask::{BaseDialer, PacketIo, UdpChain},
     http_common::Accepted,
     raw, tls,
 };
@@ -495,13 +495,13 @@ impl Setup {
     pub(crate) async fn connect_resolver(
         self,
         ctx: &DialContext,
-        options: &DialOptions,
+        options: &BaseDialer,
     ) -> Result<Connected, TransportError> {
         self.connect_with(ctx, |masks, dest| async move {
             if !masks.is_empty() {
                 return Err(InvalidConfig("unexpected resolver masks"));
             }
-            masks.wrap_client(options.dial_udp(&dest).await?)
+            masks.dial_base(&dest, options.clone()).await
         })
         .await
     }

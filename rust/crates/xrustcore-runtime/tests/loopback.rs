@@ -483,6 +483,66 @@ async fn loopback_config_defaults_balancer_and_sniffing_exclusions() {
 }
 
 #[tokio::test]
+async fn udp_dialer_proxy_loopback_routes_the_first_packet_through_lua() {
+    timeout(LIMIT, async {
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("route.lua");
+        std::fs::write(
+            &script,
+            r#"
+function HandleRoute(ctx, inboundTag, sourcePort, targetPort, localPort, domain, network, protocol)
+    if inboundTag == "door" then return "outer" end
+    if inboundTag == "sniffed" and domain == "www.google.com" and protocol == "quic" then
+        return "wire"
+    end
+    return "drop"
+end
+"#,
+        )
+        .unwrap();
+        let runtime = build_runtime(json!({
+            "inbounds":[{"tag":"door","listen":"127.0.0.1","port":0,"protocol":"dokodemo-door",
+                "settings":{"network":"udp","address":"127.0.0.1","port":443}}],
+            "outbounds":[
+                {"tag":"drop","protocol":"blackhole"},
+                {"tag":"outer","protocol":"freedom","streamSettings":{"sockopt":{"dialerProxy":"loop"}}},
+                {"tag":"loop","protocol":"loopback","settings":{"inboundTag":"sniffed",
+                    "sniffing":{"enabled":true,"destOverride":["quic"]}}},
+                {"tag":"wire","protocol":"freedom","settings":{"redirect":echo.local_addr().unwrap().to_string()}}
+            ],
+            "routing":{"script":script.to_string_lossy()},
+            "stats":{}, "policy":{"system":{"statsOutboundUplink":true,"statsOutboundDownlink":true}}
+        }));
+        runtime.start().await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(runtime.local_addrs()[0].addr).await.unwrap();
+        let wire = quic_vector("TestSniffQUIC");
+        let mut buffer = vec![0; 8192];
+        for packet in [wire.as_slice(), b"second"] {
+            client.send(packet).await.unwrap();
+            let (n, peer) = echo.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(&buffer[..n], packet);
+            echo.send_to(packet, peer).await.unwrap();
+            let n = client.recv(&mut buffer).await.unwrap();
+            assert_eq!(&buffer[..n], packet);
+        }
+        let stats = runtime.stats().unwrap().snapshot();
+        for tag in ["outer", "wire"] {
+            for direction in ["uplink", "downlink"] {
+                assert_eq!(
+                    stats[&format!("outbound>>>{tag}>>>traffic>>>{direction}")],
+                    (wire.len() + b"second".len()) as i64
+                );
+            }
+        }
+        runtime.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn udp_loopback_sniffing_routes_quic_and_supports_pending_first_datagram() {
     let wire = quic_vector("TestSniffQUIC");
     timeout(LIMIT, async {

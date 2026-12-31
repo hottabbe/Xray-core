@@ -16,19 +16,19 @@ use bytes::Bytes;
 use md5::{Digest, Md5};
 use ring::hmac;
 use tokio::{
-    net::UdpSocket,
     sync::{Notify, OnceCell, mpsc},
     time::{Instant, sleep_until, timeout, timeout_at},
 };
-use xrustcore_net::{Address, Destination, DialOptions, Network, Port};
+use xrustcore_net::{Address, Destination, Network, Port};
 
 use super::{
-    InvalidMask, TransportError, UnsupportedSetting,
+    BaseDialer, InvalidMask, TransportError, UnsupportedSetting,
+    base::BaseUdp,
     proto::turn::{Config, Server},
     stun::{Builder, ERROR, Message, SUCCESS},
     udp::{Inbox, Packet},
 };
-use crate::MemoryStreamConfig;
+use crate::{DialContext, MemoryStreamConfig};
 
 #[cfg(test)]
 mod tests;
@@ -131,14 +131,14 @@ impl Plan {
 
     pub(super) async fn dial(
         self,
-        owner: &Arc<MemoryStreamConfig>,
+        ctx: &DialContext,
         peer: SocketAddr,
-        options: &DialOptions,
+        options: &BaseDialer,
     ) -> Result<Conn, TransportError> {
         if peer.port() == 0 || peer.ip().is_unspecified() {
             return Err(InvalidMask("invalid TURN peer"));
         }
-        let entry = Entry::acquire(owner, peer, self.config.clone())?;
+        let entry = Entry::acquire(ctx, peer, self.config.clone())?;
         let shared = entry
             .link
             .get_or_try_init(|| async {
@@ -205,6 +205,7 @@ impl Plan {
 // index cannot keep credentials or sockets alive past the idle deadline.
 struct Entry {
     owner: Weak<MemoryStreamConfig>,
+    tag: Option<String>,
     peer: SocketAddr,
     config: Config,
     link: OnceCell<Arc<Link>>,
@@ -212,19 +213,20 @@ struct Entry {
 
 impl Entry {
     fn acquire(
-        owner: &Arc<MemoryStreamConfig>,
+        ctx: &DialContext,
         peer: SocketAddr,
         config: Config,
     ) -> Result<Arc<Self>, TransportError> {
         static POOL: Mutex<Vec<Weak<Entry>>> = Mutex::new(Vec::new());
-        let owner = Arc::downgrade(owner);
+        let owner = Arc::downgrade(&ctx.stream_config);
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         pool.retain(|e| e.strong_count() > 0);
-        if let Some(e) = pool
-            .iter()
-            .filter_map(Weak::upgrade)
-            .find(|e| e.owner.ptr_eq(&owner) && e.peer == peer && e.config == config)
-        {
+        if let Some(e) = pool.iter().filter_map(Weak::upgrade).find(|e| {
+            e.owner.ptr_eq(&owner)
+                && e.tag.as_deref() == ctx.proxy_tag()
+                && e.peer == peer
+                && e.config == config
+        }) {
             return Ok(e);
         }
         if pool.len() >= 256 {
@@ -232,6 +234,7 @@ impl Entry {
         }
         let e = Arc::new(Self {
             owner,
+            tag: ctx.proxy_tag().map(str::to_owned),
             peer,
             config,
             link: OnceCell::new(),
@@ -242,7 +245,7 @@ impl Entry {
 }
 
 struct Link {
-    socket: Arc<UdpSocket>,
+    socket: Arc<BaseUdp>,
     local: SocketAddr,
     peer: SocketAddr,
     channel: AtomicBool,
@@ -289,7 +292,7 @@ impl Conn {
     pub(super) fn local_addr(&self) -> SocketAddr {
         self.link.local
     }
-    pub(super) fn socket(&self) -> &UdpSocket {
+    pub(super) fn socket(&self) -> &BaseUdp {
         &self.link.socket
     }
 
@@ -348,7 +351,7 @@ struct Auth {
 }
 
 struct Control {
-    socket: Arc<UdpSocket>,
+    socket: Arc<BaseUdp>,
     server: Server,
     peer: SocketAddr,
     auth: Option<Auth>,
@@ -360,7 +363,7 @@ struct Control {
 impl Control {
     async fn open(
         server: &Server,
-        options: &DialOptions,
+        options: &BaseDialer,
         plan: &Plan,
         peer: SocketAddr,
     ) -> Result<(Self, SocketAddr), TransportError> {
