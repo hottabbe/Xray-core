@@ -53,7 +53,7 @@ use xrustcore_proxy::{
         connect_vless,
         encryption::{Client, EncryptionError},
         mux::connect_vless_mux_optimistic,
-        reverse::{INTERNAL_DOMAIN, PublicPortal, ReverseUdpSocket},
+        reverse::{INTERNAL_DOMAIN, ReverseUdpSocket},
         vision::Flow,
         xudp::connect_vless_xudp,
     },
@@ -2058,7 +2058,7 @@ impl RoutedConnector {
                         local: inbound.local.clone(),
                     });
                     match portal
-                        .open_udp_session(target.clone(), Some(global_id), endpoints)
+                        .open_udp_session(&outbound.tag, target.clone(), Some(global_id), endpoints)
                         .await
                     {
                         Ok(socket) => {

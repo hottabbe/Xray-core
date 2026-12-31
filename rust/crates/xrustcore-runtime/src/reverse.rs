@@ -23,7 +23,7 @@ use xrustcore_proxy::{
         encryption::Client,
         reverse::{
             IntranetConfig, IntranetDispatcher, IntranetHandle, IntranetWorker, PublicPortal,
-            ReverseError, ReverseRequest, ReverseSessionStream,
+            ReverseError, ReverseRequest, ReverseSessionStream, ReverseUdpSocket,
         },
     },
 };
@@ -116,6 +116,42 @@ impl ReversePortal {
         {
             portal.close();
         }
+    }
+
+    pub(crate) async fn open_udp_session(
+        &self,
+        tag: &str,
+        target: Destination,
+        global_id: Option<[u8; 8]>,
+        endpoints: Option<FrameEndpoints>,
+    ) -> Result<ReverseUdpSocket, ProxyError> {
+        let mut candidates: Vec<_> = self
+            .accounts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(|account| {
+                let stats = account.portal.stats();
+                (stats.workers != 0).then(|| (stats, account.portal.clone()))
+            })
+            .collect();
+        candidates.sort_by_key(|(stats, _)| {
+            (
+                stats.workers == stats.draining_workers,
+                stats.active_sessions,
+            )
+        });
+        let mut error = ReverseError::NoWorkers(tag.to_owned()).into();
+        for (_, portal) in candidates {
+            match portal
+                .open_udp_session(target.clone(), global_id, endpoints.clone())
+                .await
+            {
+                Ok(socket) => return Ok(socket),
+                Err(failure) => error = failure,
+            }
+        }
+        Err(error)
     }
 
     pub(crate) async fn open_stream(
