@@ -179,7 +179,7 @@ impl Server {
                             Ok::<_, TransportError>(Some((req, identity)))
                         } else {
                             if let Ok(_permit) = self.covers.try_acquire() {
-                                self.settings.masq.serve(req, &mut stream, link.quic.conn.remote_address().ip()).await?;
+                                self.settings.masq.serve(req, stream, link.quic.conn.remote_address().ip()).await?;
                             }
                             Ok(None)
                         }

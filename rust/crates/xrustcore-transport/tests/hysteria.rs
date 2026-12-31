@@ -916,6 +916,11 @@ async fn invalid_settings_rejected_before_io() {
             ..settings("right")
         },
         Config {
+            masq_type: "string".into(),
+            masq_string_headers: [("bad name".into(), "valid value".into())].into(),
+            ..settings("right")
+        },
+        Config {
             masq_type: "proxy".into(),
             masq_url: "file:///etc".into(),
             ..settings("right")
@@ -998,7 +1003,10 @@ async fn h3(
             stream.send_data(body).await.unwrap();
         }
         stream.finish().await.unwrap();
-        let resp = stream.recv_response().await.unwrap();
+        let mut resp = stream.recv_response().await.unwrap();
+        while resp.status().is_informational() {
+            resp = stream.recv_response().await.unwrap();
+        }
         let mut bytes = vec![];
         while let Some(mut chunk) = stream.recv_data().await.unwrap() {
             bytes.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
@@ -1074,7 +1082,14 @@ async fn h3_auth_headers_and_string_masquerade() {
             masq_type: "String".into(),
             masq_string: "cover page".into(),
             masq_string_status_code: 418,
-            masq_string_headers: [("X-Cover".into(), "yes".into())].into(),
+            masq_string_headers: [
+                ("x-cover".into(), "yes".into()),
+                ("X-Cover".into(), "replaced".into()),
+                ("Content-Type".into(), "application/custom".into()),
+                ("Content-Length".into(), "10".into()),
+                ("Connection".into(), "close".into()),
+            ]
+            .into(),
             ..settings("secret")
         });
         server.quic_params = Some(QuicParams {
@@ -1097,6 +1112,10 @@ async fn h3_auth_headers_and_string_masquerade() {
             let resp = h3(addr, &client, req.body(Bytes::new()).unwrap()).await;
             assert_eq!(resp.status(), 418);
             assert_eq!(resp.headers()["x-cover"], "yes");
+            assert_eq!(resp.headers().get_all("x-cover").iter().count(), 1);
+            assert_eq!(resp.headers()["content-type"], "application/custom");
+            assert_eq!(resp.headers()["content-length"], "10");
+            assert!(!resp.headers().contains_key("connection"));
             assert_eq!(resp.body(), b"cover page");
             assert!(!resp.headers().contains_key("hysteria-udp"));
         }
@@ -1242,20 +1261,23 @@ async fn file_masquerade_stays_beneath_root() {
 }
 
 #[tokio::test]
-async fn proxy_masquerade_forwards_post_to_fixed_origin() {
+async fn proxy_masquerade_forwards_put_to_fixed_origin() {
     timeout(LIMIT, async {
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin_addr = origin.local_addr().unwrap();
         let (server, client) = pair(Config {
             masq_type: "proxy".into(),
-            masq_url: format!("http://{origin_addr}/base?a=b"),
+            masq_url: format!("http://{origin_addr}/base//?a=b"),
             masq_url_x_forwarded: true,
             masq_url_rewrite_host: true,
             ..settings("secret")
         });
         let listener = TransportRegistry::new().listen(bind(server)).await.unwrap();
-        let req = Request::post("https://example.test/page?x=y")
+        let req = Request::put("https://example.test//page?x=y")
             .header("x-forwarded-for", "fake")
+            .header("content-length", "7")
+            .header("connection", "x-hop")
+            .header("x-hop", "remove me")
             .body(Bytes::from_static(b"content"))
             .unwrap();
         let serve = async {
@@ -1265,14 +1287,15 @@ async fn proxy_masquerade_forwards_post_to_fixed_origin() {
                 bytes.push(socket.read_u8().await.unwrap());
             }
             let req = String::from_utf8(bytes).unwrap();
-            assert!(req.starts_with("POST /base/page?a=b&x=y HTTP/1.1\r\n"));
+            assert!(req.starts_with("PUT /base///page?a=b&x=y HTTP/1.1\r\n"));
             assert!(req.contains(&format!("host: {origin_addr}\r\n")));
             assert!(req.contains("x-forwarded-host: example.test\r\n"));
             assert!(req.contains("x-forwarded-for: 127.0.0.1\r\n"));
             assert!(!req.contains("fake"));
+            assert!(!req.contains("x-hop"));
             socket
                 .write_all(
-                    b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\nConnection: close, x-hop\r\nX-Hop: no\r\n\r\nok",
                 )
                 .await
                 .unwrap();
@@ -1281,6 +1304,291 @@ async fn proxy_masquerade_forwards_post_to_fixed_origin() {
         assert_eq!(resp.status(), 201);
         assert_eq!(resp.body(), b"ok");
         assert!(!resp.headers().contains_key("connection"));
+        assert!(!resp.headers().contains_key("x-hop"));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn proxy_masquerade_streams_request_and_response() {
+    timeout(LIMIT, async {
+        const CHUNK: usize = 32 * 1024;
+        const COUNT: usize = 160;
+        let payload = Bytes::from(vec![b'x'; CHUNK]);
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let (server, client) = pair(Config {
+            masq_type: "proxy".into(),
+            masq_url: format!("http://{origin_addr}"),
+            ..settings("secret")
+        });
+        let listener = TransportRegistry::new().listen(bind(server)).await.unwrap();
+        let (_endpoint, conn) = quic(ip(listener.local_addr()), &client).await;
+        let (_driver, mut sender) = h3::client::new(h3_quinn::Connection::new(conn))
+            .await
+            .unwrap();
+        let (request_started, read_started) = tokio::sync::oneshot::channel();
+        let (response_started, continue_response) = tokio::sync::oneshot::channel();
+        let exchange = async {
+            let mut stream = sender
+                .send_request(
+                    Request::post("https://example.test/stream")
+                        .header("content-length", CHUNK * COUNT)
+                        .body(())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            stream.send_data(payload.clone()).await.unwrap();
+            // The origin must receive DATA before it can read the entire upload.
+            read_started.await.unwrap();
+            for _ in 1..COUNT {
+                stream.send_data(payload.clone()).await.unwrap();
+            }
+            stream.finish().await.unwrap();
+            let response = stream.recv_response().await.unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(
+                response.headers()["content-length"],
+                (CHUNK * COUNT).to_string()
+            );
+            let first = stream.recv_data().await.unwrap().unwrap();
+            let mut received = first.remaining();
+            // The origin waits for this acknowledgement before sending the rest.
+            response_started.send(()).unwrap();
+            while let Some(data) = stream.recv_data().await.unwrap() {
+                received += data.remaining();
+            }
+            assert_eq!(received, CHUNK * COUNT);
+        };
+        let serve = async {
+            let (mut socket, _) = origin.accept().await.unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(socket.read_u8().await.unwrap());
+            }
+            let mut buf = vec![0; CHUNK];
+            socket.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, payload);
+            request_started.send(()).unwrap();
+            for _ in 1..COUNT {
+                socket.read_exact(&mut buf).await.unwrap();
+                assert_eq!(buf, payload);
+            }
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                        CHUNK * COUNT
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            socket.write_all(&payload).await.unwrap();
+            continue_response.await.unwrap();
+            for _ in 1..COUNT {
+                socket.write_all(&payload).await.unwrap();
+            }
+        };
+        tokio::join!(exchange, serve);
+        drop(origin);
+        let request = Request::get("https://example.test/")
+            .body(Bytes::new())
+            .unwrap();
+        assert_eq!(
+            h3(ip(listener.local_addr()), &client, request)
+                .await
+                .status(),
+            502
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn proxy_masquerade_unix_rewrites_url_and_reuses_origin_connection() {
+    timeout(LIMIT, async {
+        let dir = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
+        let path = dir.path().join("cover origin.sock");
+        let origin = tokio::net::UnixListener::bind(&path).unwrap();
+        let escaped = path.to_str().unwrap().replace(' ', "%20");
+        for (url, rewrite) in [
+            (format!("unix://ignored{escaped}?not=forwarded"), true),
+            (format!("{escaped}?not=forwarded"), false),
+        ] {
+            let (server, client) = pair(Config {
+                masq_type: "proxy".into(),
+                masq_url: url,
+                masq_url_rewrite_host: rewrite,
+                masq_url_x_forwarded: rewrite,
+                ..settings("secret")
+            });
+            let listener = TransportRegistry::new().listen(bind(server)).await.unwrap();
+            let cover = async {
+                for method in ["DELETE", "OPTIONS"] {
+                    let body = if method == "DELETE" {
+                        Bytes::from_static(b"test")
+                    } else {
+                        Bytes::new()
+                    };
+                    let req = Request::builder()
+                        .method(method)
+                        .uri("https://cover.example:443/a%2Fb//?q=x%20y")
+                        .header("forwarded", "fake")
+                        .header("x-forwarded-host", "fake")
+                        .body(body)
+                        .unwrap();
+                    let resp = h3(ip(listener.local_addr()), &client, req).await;
+                    assert_eq!(resp.status(), 202);
+                    assert_eq!(resp.headers()["x-origin"], "unix");
+                    assert_eq!(resp.body(), b"hello");
+                }
+            };
+            let serve = async {
+                let (mut socket, _) = origin.accept().await.unwrap();
+                for method in ["DELETE", "OPTIONS"] {
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(socket.read_u8().await.unwrap());
+                    }
+                    let request = String::from_utf8(request).unwrap();
+                    assert!(request.starts_with(&format!("{method} /a%2Fb//?q=x%20y HTTP/1.1\r\n")));
+                    assert!(!request.contains("fake"));
+                    if method == "DELETE" {
+                        assert!(request.contains("\r\ntransfer-encoding: chunked\r\n"));
+                        let mut body = [0; 14];
+                        socket.read_exact(&mut body).await.unwrap();
+                        assert_eq!(&body, b"4\r\ntest\r\n0\r\n\r\n");
+                    }
+                    if rewrite {
+                        assert!(request.contains("\r\nhost: localhost\r\n"));
+                        assert!(request.contains("\r\nx-forwarded-host: cover.example:443\r\n"));
+                        assert!(request.contains("\r\nx-forwarded-proto: https\r\n"));
+                        assert!(request.contains("\r\nx-forwarded-for: 127.0.0.1\r\n"));
+                    } else {
+                        assert!(request.contains("\r\nhost: cover.example:443\r\n"));
+                        assert!(!request.contains("forwarded"));
+                    }
+                    socket
+                        .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 5\r\nX-Origin: unix\r\n\r\nhello")
+                        .await
+                        .unwrap();
+                }
+            };
+            tokio::join!(cover, serve);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn proxy_masquerade_https_honors_insecure_origin_setting() {
+    timeout(LIMIT, async {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let material = generate_simple_self_signed(vec!["origin.test".into()]).unwrap();
+        #[allow(deprecated)]
+        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![material.cert.der().clone()],
+            rustls_pki_types::PrivatePkcs8KeyDer::from(material.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+        for insecure in [false, true] {
+            let (server, client) = pair(Config {
+                masq_type: "proxy".into(),
+                masq_url: format!("https://{origin_addr}/"),
+                masq_url_insecure: insecure,
+                ..settings("secret")
+            });
+            let listener = TransportRegistry::new().listen(bind(server)).await.unwrap();
+            let req = Request::get("https://cover.example/")
+                .body(Bytes::new())
+                .unwrap();
+            let serve = async {
+                let (socket, _) = origin.accept().await.unwrap();
+                let accepted = acceptor.accept(socket).await;
+                if !insecure {
+                    assert!(accepted.is_err());
+                    return;
+                }
+                let mut socket = accepted.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await
+                    .unwrap();
+            };
+            let (_, response) = tokio::join!(serve, h3(ip(listener.local_addr()), &client, req));
+            if insecure {
+                assert_eq!(response.status(), 200);
+                assert_eq!(response.body(), b"ok");
+            } else {
+                assert_eq!(response.status(), 502);
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn string_masquerade_normalizes_response_framing() {
+    timeout(LIMIT, async {
+        for (code, expected, length, wire_length, expected_body) in [
+            (0, 200, "invalid", Some("5"), &b"hello"[..]),
+            (103, 200, "05", Some("05"), &b"hello"[..]),
+            (703, 703, "1", Some("5"), &b"hello"[..]),
+            (204, 204, "5", None, &b""[..]),
+            (304, 304, "9", Some("9"), &b""[..]),
+        ] {
+            let (server, client) = pair(Config {
+                masq_type: "string".into(),
+                masq_string: "hello".into(),
+                masq_string_status_code: code,
+                masq_string_headers: [
+                    ("Content-Length".into(), length.into()),
+                    ("X-Large".into(), "a".repeat(17_000)),
+                ]
+                .into(),
+                ..settings("secret")
+            });
+            let listener = TransportRegistry::new().listen(bind(server)).await.unwrap();
+            for method in ["GET", "HEAD"] {
+                let req = Request::builder()
+                    .method(method)
+                    .uri("https://cover.example/")
+                    .body(Bytes::new())
+                    .unwrap();
+                let resp = h3(ip(listener.local_addr()), &client, req).await;
+                assert_eq!(resp.status(), expected);
+                assert_eq!(resp.headers()["x-large"].len(), 17_000);
+                assert_eq!(
+                    resp.headers()
+                        .get("content-length")
+                        .map(|v| v.to_str().unwrap()),
+                    wire_length
+                );
+                assert_eq!(
+                    resp.body(),
+                    if method == "HEAD" { b"" } else { expected_body }
+                );
+            }
+        }
     })
     .await
     .unwrap();
