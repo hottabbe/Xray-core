@@ -37,6 +37,12 @@ dependencies are not pulled into XRustCore's dependency graph.
 - `src/connection/streams/{mod,recv,state}.rs`, `src/connection/datagrams.rs`
   and `src/config/transport.rs`: optional `receive_window_limits` for RTT-based
   credit growth and `datagram_send_queue_limit` for frame-count backpressure.
+- `src/connection/streams/{mod,state}.rs`: allocate remote stream slots on
+  first frame or accept, including implicitly opened streams, instead of
+  preallocating and iterating up to the configured limit. Track touched IDs
+  in ranges to preserve closed streams and cap cumulative MAX_STREAMS at
+  2^60. This permits Go-sized incoming stream limits without proportional
+  handshake memory or CPU cost.
 - `src/config/mod.rs`, `src/endpoint.rs`: `send_stateless_resets(false)`
   disables responses to unknown connections. Peer resets are still accepted.
 - `src/config/mod.rs`, `src/connection/mod.rs`: opt-in `direct_rebinding`
@@ -48,7 +54,9 @@ dependencies are not pulled into XRustCore's dependency graph.
   undo. `src/endpoint.rs` reports TLS
   initialization errors instead of unwrapping in the client adapter.
 
-Only the Hysteria transport opts in. See also `../rustls/PATCH.md`.
+Hysteria, XHTTP and MASQUE opt into receive window tuning. Lazy stream
+allocation applies to all connections. The other profile switches are
+Hysteria-specific. See also `../rustls/PATCH.md`.
 For upgrades compare `src/` and `Cargo.toml` against the pinned archive, reapply
 these changes and check `cargo tree -i quinn-proto` for a single resolved copy.
 From `rust/`, run `cargo test -p xrustcore-transport --lib quic::` and

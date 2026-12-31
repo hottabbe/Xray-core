@@ -17,6 +17,7 @@ use crate::{
     coding::BufMutExt,
     connection::stats::FrameStats,
     frame::{self, FrameStruct, StreamMetaVec},
+    range_set::RangeSet,
     transport_parameters::TransportParameters,
 };
 
@@ -68,9 +69,12 @@ impl StreamRecv {
 #[allow(unreachable_pub)] // fuzzing only
 pub struct StreamsState {
     pub(super) side: Side,
-    // Set of streams that are currently open, or could be immediately opened by the peer
+    // Only streams actually touched by a frame or accepted by the application.
     pub(super) send: FxHashMap<StreamId, Option<Box<Send>>>,
     pub(super) recv: FxHashMap<StreamId, Option<StreamRecv>>,
+    // Includes closed streams so late frames cannot recreate them. Contiguous
+    // runs cost one entry, irrespective of the advertised MAX_STREAMS limit.
+    materialized_remote: [RangeSet; 2],
     pub(super) free_recv: Vec<StreamRecv>,
     pub(super) next: [u64; 2],
     /// Maximum number of locally-initiated streams that may be opened over the lifetime of the
@@ -154,10 +158,11 @@ impl StreamsState {
         receive_window: VarInt,
         stream_receive_window: VarInt,
     ) -> Self {
-        let mut this = Self {
+        Self {
             side,
             send: FxHashMap::default(),
             recv: FxHashMap::default(),
+            materialized_remote: Default::default(),
             free_recv: Vec::new(),
             next: [0, 0],
             max: [0, 0],
@@ -188,15 +193,7 @@ impl StreamsState {
             initial_max_stream_data_bidi_remote: 0u32.into(),
             receive_window_shrink_debt: 0,
             data_blocked_limit: None,
-        };
-
-        for dir in Dir::iter() {
-            for i in 0..this.max_remote[dir as usize] {
-                this.insert(true, StreamId::new(!side, dir, i));
-            }
         }
-
-        this
     }
 
     pub(crate) fn set_params(&mut self, params: &TransportParameters) {
@@ -206,10 +203,11 @@ impl StreamsState {
         self.max[Dir::Bi as usize] = params.initial_max_streams_bidi.into();
         self.max[Dir::Uni as usize] = params.initial_max_streams_uni.into();
         self.received_max_data(params.initial_max_data);
-        for i in 0..self.max_remote[Dir::Bi as usize] {
-            let id = StreamId::new(!self.side, Dir::Bi, i);
-            if let Some(s) = self.send.get_mut(&id).and_then(|s| s.as_mut()) {
-                s.max_data = params.initial_max_stream_data_bidi_local.into();
+        for (id, stream) in &mut self.send {
+            if id.initiator() != self.side {
+                if let Some(s) = stream {
+                    s.max_data = params.initial_max_stream_data_bidi_local.into();
+                }
             }
         }
     }
@@ -218,11 +216,8 @@ impl StreamsState {
     /// to be open, and notify the peer if the window has moved
     fn ensure_remote_streams(&mut self, dir: Dir) {
         let new_count = self.max_concurrent_remote_count[dir as usize]
-            .saturating_sub(self.allocated_remote_count[dir as usize]);
-        for i in 0..new_count {
-            let id = StreamId::new(!self.side, dir, self.max_remote[dir as usize] + i);
-            self.insert(true, id);
-        }
+            .saturating_sub(self.allocated_remote_count[dir as usize])
+            .min(MAX_STREAM_COUNT.saturating_sub(self.max_remote[dir as usize]));
         self.allocated_remote_count[dir as usize] += new_count;
         self.max_remote[dir as usize] += new_count;
     }
@@ -392,6 +387,9 @@ impl StreamsState {
     /// Process incoming `STOP_SENDING` frame
     #[allow(unreachable_pub)] // fuzzing only
     pub fn received_stop_sending(&mut self, id: StreamId, error_code: VarInt) {
+        if id.initiator() != self.side && id.index() < self.max_remote[id.dir() as usize] {
+            self.materialize_remote(id);
+        }
         let max_send_data = self.max_send_data(id);
         let stream = match self
             .send
@@ -957,6 +955,7 @@ impl StreamsState {
             if id.index() >= limit {
                 return Err(TransportError::STREAM_LIMIT_ERROR(""));
             }
+            self.materialize_remote(id);
         }
         Ok(())
     }
@@ -999,6 +998,15 @@ impl StreamsState {
         }
         self.receive_window = receive_window;
         expanded
+    }
+
+    pub(super) fn materialize_remote(&mut self, id: StreamId) {
+        let dir = id.dir() as usize;
+        if id.index() >= self.next_reported_remote[dir]
+            && self.materialized_remote[dir].insert_one(id.index())
+        {
+            self.insert(true, id);
+        }
     }
 
     pub(super) fn insert(&mut self, remote: bool, id: StreamId) {
@@ -2137,7 +2145,7 @@ mod tests {
         for _ in 0..2 {
             client.set_max_concurrent(Dir::Uni, 200u32.into());
             client.set_max_concurrent(Dir::Bi, 201u32.into());
-            assert_eq!(client.recv.len(), 200 + 201);
+            assert!(client.recv.is_empty());
             assert_eq!(client.max_remote[Dir::Uni as usize], 200);
             assert_eq!(client.max_remote[Dir::Bi as usize], 201);
         }

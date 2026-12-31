@@ -47,7 +47,7 @@ fn fail_closed_for_invalid_tls_and_quic_options() {
             ..Default::default()
         },
         QuicParams {
-            init_stream_receive_window: 16384,
+            init_stream_receive_window: 16383,
             max_stream_receive_window: 32768,
             ..Default::default()
         },
@@ -232,6 +232,7 @@ async fn small_windows_congestion_and_packet_upload_rotation() {
                 congestion: congestion.into(),
                 brutal_up: 4_000_000,
                 init_stream_receive_window: 16384,
+                max_stream_receive_window: 32768,
                 init_conn_receive_window: 16384,
                 max_conn_receive_window: 32768,
                 max_incoming_streams: 8,

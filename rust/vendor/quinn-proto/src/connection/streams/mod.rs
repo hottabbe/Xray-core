@@ -108,12 +108,15 @@ impl<'a> Streams<'a> {
         }
 
         let x = self.state.next_reported_remote[dir as usize];
+        let id = StreamId::new(!self.state.side, dir, x);
+        // A higher stream ID may have implicitly opened this one.
+        self.state.materialize_remote(id);
         self.state.next_reported_remote[dir as usize] = x + 1;
         if dir == Dir::Bi {
             self.state.send_streams += 1;
         }
 
-        Some(StreamId::new(!self.state.side, dir, x))
+        Some(id)
     }
 
     #[cfg(fuzzing)]

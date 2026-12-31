@@ -28,7 +28,7 @@ use xrustcore_session::CancellationToken;
 
 use crate::{
     DialContext, ListenContext, Listener, MemoryStreamConfig, StreamAddr, TransportError,
-    TransportError::{InvalidConfig, UnsupportedSetting},
+    TransportError::InvalidConfig,
     finalmask::{BaseDialer, PacketIo, UdpChain},
     http_common::Accepted,
     raw, tls,
@@ -57,6 +57,7 @@ struct Settings {
     debug: congestion::DebugFlags,
     profile: Profile,
     params: QuicParams,
+    incoming: Option<VarInt>,
     stream_window: VarInt,
     max_stream_window: VarInt,
     initial_window: VarInt,
@@ -66,8 +67,8 @@ struct Settings {
 fn window(n: u64, default: u64) -> Result<VarInt, TransportError> {
     match n {
         0 => VarInt::from_u64(default),
-        16_384..=1_073_741_824 => VarInt::from_u64(n),
-        _ => return Err(InvalidConfig("QUIC receive window outside 16 KiB..=1 GiB")),
+        16_384.. => VarInt::from_u64(n),
+        _ => return Err(InvalidConfig("QUIC receive window below 16 KiB")),
     }
     .map_err(|_| InvalidConfig("invalid QUIC window"))
 }
@@ -75,16 +76,18 @@ fn window(n: u64, default: u64) -> Result<VarInt, TransportError> {
 impl Settings {
     fn new(mut q: QuicParams, profile: Profile) -> Result<Self, TransportError> {
         congestion::validate(&q)?;
-        if !matches!(q.max_idle_timeout, 0 | 4..=120)
-            || !matches!(q.keep_alive_period, 0 | 2..=60)
-            || !matches!(q.max_incoming_streams, 0 | 8..=65536)
+        if !matches!(q.max_idle_timeout, 0 | 4..=120) || !matches!(q.keep_alive_period, 0 | 2..=60)
         {
-            return Err(InvalidConfig(
-                "invalid QUIC timeout, keepalive or incoming stream limit",
-            ));
+            return Err(InvalidConfig("invalid QUIC timeout or keepalive"));
         }
-        let (stream, initial, max) = match profile {
-            Profile::Hysteria => (8, 20, 20),
+        const MAX_STREAMS: i64 = 1 << 60;
+        let incoming = match q.max_incoming_streams {
+            0 => None,
+            n @ 8..=MAX_STREAMS => Some(VarInt::from_u64(n as u64).unwrap()),
+            _ => return Err(InvalidConfig("invalid QUIC incoming stream limit")),
+        };
+        let (stream, stream_max, initial, max) = match profile {
+            Profile::Hysteria => (8, 8, 20, 20),
             Profile::Xhttp { .. } => {
                 match q.congestion.as_str() {
                     "" => q.congestion = "bbr".into(),
@@ -93,7 +96,7 @@ impl Settings {
                     }
                     _ => {}
                 }
-                (2, 3, 15)
+                (2, 6, 3, 15)
             }
             Profile::Masque { .. } => {
                 // MASQUE treats "brutal" as BBR; only "force-brutal" uses the
@@ -102,53 +105,20 @@ impl Settings {
                     "" | "brutal" => q.congestion = "bbr".into(),
                     _ => {}
                 }
-                (6, 3, 15)
+                (2, 6, 3, 15)
             }
         };
-        let hysteria = matches!(profile, Profile::Hysteria);
-        let (stream_window, max_stream_window) = if hysteria {
-            // Go sets the initial credits independently. A smaller tuning
-            // ceiling prevents further growth, never reduces the initial grant.
-            (
-                window(q.init_stream_receive_window, stream << 20)?,
-                window(q.max_stream_receive_window, stream << 20)?,
-            )
-        } else {
-            if q.init_stream_receive_window != 0
-                && q.max_stream_receive_window != 0
-                && q.init_stream_receive_window != q.max_stream_receive_window
-            {
-                return Err(UnsupportedSetting("QUIC variable stream window"));
-            }
-            let fixed = window(
-                q.init_stream_receive_window
-                    .max(q.max_stream_receive_window),
-                stream << 20,
-            )?;
-            (fixed, fixed)
-        };
-        let max = window(q.max_conn_receive_window, max << 20)?;
-        let initial_window = window(
-            q.init_conn_receive_window,
-            if hysteria {
-                initial << 20
-            } else {
-                max.into_inner().min(initial << 20)
-            },
-        )?;
-        if !hysteria && q.max_conn_receive_window != 0 && initial_window > max {
-            return Err(InvalidConfig(
-                "QUIC initial connection window exceeds maximum",
-            ));
-        }
+        // quic-go populates each default independently. A smaller tuning
+        // ceiling prevents growth but never reduces the initial wire credit.
         Ok(Self {
             debug: congestion::DebugFlags::default(),
             profile,
+            incoming,
+            stream_window: window(q.init_stream_receive_window, stream << 20)?,
+            max_stream_window: window(q.max_stream_receive_window, stream_max << 20)?,
+            initial_window: window(q.init_conn_receive_window, initial << 20)?,
+            window: window(q.max_conn_receive_window, max << 20)?,
             params: q,
-            stream_window,
-            max_stream_window,
-            initial_window,
-            window: max,
         })
     }
 
@@ -267,6 +237,11 @@ impl Settings {
         let mut t = TransportConfig::default();
         t.stream_receive_window(self.stream_receive_window_for(server))
             .receive_window(self.initial_receive_window(server))
+            .receive_window_limits(
+                self.max_stream_window
+                    .max(self.stream_receive_window_for(server)),
+                self.max_receive_window(server),
+            )
             .max_idle_timeout(Some(VarInt::from_u32(self.idle(server) * 1000).into()))
             .keep_alive_interval(self.keep_alive(server))
             .enable_segmentation_offload(!q.disable_gso);
@@ -274,22 +249,12 @@ impl Settings {
             Profile::Hysteria => {
                 t.quic_go_packetization(self.chrome(server))
                     .initial_rtt(Duration::from_millis(100))
-                    .receive_window_limits(
-                        self.max_stream_window
-                            .max(self.stream_receive_window_for(server)),
-                        self.max_receive_window(server),
-                    )
                     .initial_mtu(self.initial_mtu_for(server))
                     .datagram_receive_buffer_size(Some(256 * 1024))
                     .datagram_send_queue_limit(32)
                     .datagram_send_buffer_size(256 * 1024);
                 if server {
-                    let limit = if q.max_incoming_streams == 0 {
-                        1024
-                    } else {
-                        q.max_incoming_streams as u32
-                    };
-                    t.max_concurrent_bidi_streams(limit.into());
+                    t.max_concurrent_bidi_streams(self.incoming.unwrap_or(1024u32.into()));
                 } else if self.chrome(server) {
                     t.max_concurrent_bidi_streams(100u32.into())
                         .max_concurrent_uni_streams(103u32.into());
@@ -301,31 +266,26 @@ impl Settings {
                 t.datagram_receive_buffer_size(None);
                 if self.chrome(server) {
                     t.initial_mtu(1250)
-                        .stream_receive_window((6u32 << 20).into())
-                        .receive_window((15u32 << 20).into())
                         .max_concurrent_bidi_streams(100u32.into())
                         .max_concurrent_uni_streams(103u32.into());
                 } else {
-                    let limit = if server && q.max_incoming_streams == 0 {
-                        100
-                    } else {
-                        q.max_incoming_streams as u32
-                    };
+                    let default = if server { 100u32 } else { 0 };
                     t.initial_mtu(1280)
-                        .max_concurrent_bidi_streams(limit.into());
+                        .max_concurrent_bidi_streams(self.incoming.unwrap_or(default.into()));
                 }
             }
             Profile::Masque { .. } => {
                 t.initial_mtu(1350)
                     .datagram_receive_buffer_size(Some(256 * 1024))
                     .datagram_send_buffer_size(1024 * 1024);
-                let limit = if server && q.max_incoming_streams > 0 {
-                    q.max_incoming_streams as u32
+                // Go's dialer sets MaxIncomingStreams = -1; neither role
+                // overrides MaxIncomingUniStreams (HTTP/3 control streams).
+                let limit = if server {
+                    self.incoming.unwrap_or(100u32.into())
                 } else {
-                    100
+                    0u32.into()
                 };
-                t.max_concurrent_bidi_streams(limit.into())
-                    .max_concurrent_uni_streams(limit.into());
+                t.max_concurrent_bidi_streams(limit);
             }
         }
         if q.disable_path_mtu_discovery
@@ -433,29 +393,13 @@ impl Connected {
             .and_then(|d| d.downcast::<HandshakeData>().ok())
             .filter(|data| data.protocol.as_deref() == Some(b"h3"))
             .ok_or(InvalidConfig("QUIC did not negotiate h3"))?;
-        let link = Self {
+        Ok(Self {
             conn,
             rate,
             local,
             sni: data.server_name,
             settings,
-        };
-        if matches!(
-            link.settings.profile,
-            Profile::Xhttp { .. } | Profile::Masque { .. }
-        ) {
-            link.expand_window();
-        }
-        Ok(link)
-    }
-
-    fn expand_window(&self) {
-        let server = self.conn.side().is_server();
-        let initial = self.settings.initial_receive_window(server);
-        let target = self.settings.max_receive_window(server);
-        if target > initial {
-            self.conn.set_receive_window(target);
-        }
+        })
     }
 
     pub(crate) fn brutal_down(&self) -> u64 {

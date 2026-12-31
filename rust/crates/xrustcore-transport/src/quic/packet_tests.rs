@@ -530,14 +530,88 @@ fn loss_timer_contributes_one_sample_without_another_ack() {
 }
 
 #[test]
+fn http3_go_receive_credit_and_large_stream_limits_on_wire() {
+    let profiles = [
+        Profile::Masque {
+            keep_alive: None,
+            connection_id_len: None,
+        },
+        Profile::Xhttp { keep_alive: None },
+    ];
+    for profile in profiles {
+        for (initial, maximum, limit, credit) in [
+            (16_384, 24_576, 65_537, 16_384),
+            (0, 16_384, 1 << 60, 2 << 20),
+            (32_768, 16_384, 1 << 33, 32_768),
+        ] {
+            let settings = Settings::new(
+                QuicParams {
+                    init_stream_receive_window: initial,
+                    max_stream_receive_window: maximum,
+                    max_incoming_streams: limit,
+                    ..Default::default()
+                },
+                profile,
+            )
+            .unwrap();
+            let transport = settings.transport(true, &Arc::new(Rate::default()));
+            let (mut client, mut server, now, _) = pair(Arc::try_unwrap(transport).unwrap());
+            let mut params = Vec::new();
+            client
+                .conn
+                .crypto_session()
+                .transport_parameters()
+                .unwrap()
+                .unwrap()
+                .write(&mut params);
+            let tlvs = super::parameters::decode_tlvs(&params).unwrap();
+            for (id, expected) in [
+                (4, 3 << 20),
+                (5, credit),
+                (6, credit),
+                (7, credit),
+                (8, limit as u64),
+                (9, 100),
+            ] {
+                let (_, value) = tlvs.iter().find(|(ty, _)| *ty == id).unwrap();
+                assert_eq!(
+                    VarInt::decode(&mut &value[..]).unwrap().into_inner(),
+                    expected
+                );
+            }
+
+            // Opening the second stream implicitly opens the first. Its
+            // unallocated halves must still work when accepted out of order.
+            let first = client.conn.streams().open(Dir::Bi).unwrap();
+            let second = client.conn.streams().open(Dir::Bi).unwrap();
+            client.conn.send_stream(second).write(b"x").unwrap();
+            client.deliver(now, &mut server);
+            assert_eq!(server.conn.streams().accept(Dir::Bi), Some(first));
+            server.conn.send_stream(first).write(b"y").unwrap();
+            assert_eq!(server.conn.streams().accept(Dir::Bi), Some(second));
+        }
+    }
+}
+
+#[test]
 fn advertised_credit_tracks_consumption_rtt_and_both_limits() {
     for fast in [false, true] {
-        let mut transport = TransportConfig::default();
-        transport
-            .stream_receive_window(16_384u32.into())
-            .receive_window(16_384u32.into())
-            .receive_window_limits(24_576u32.into(), 35_000u32.into());
-        let (mut client, mut server, now, _) = pair(transport);
+        let settings = Settings::new(
+            QuicParams {
+                init_stream_receive_window: 16_384,
+                max_stream_receive_window: 24_576,
+                init_conn_receive_window: 16_384,
+                max_conn_receive_window: 35_000,
+                ..Default::default()
+            },
+            Profile::Masque {
+                keep_alive: None,
+                connection_id_len: None,
+            },
+        )
+        .unwrap();
+        let transport = settings.transport(true, &Arc::new(Rate::default()));
+        let (mut client, mut server, now, _) = pair(Arc::try_unwrap(transport).unwrap());
         let id = client.conn.streams().open(Dir::Bi).unwrap();
         let data = [1; 40_000];
         assert_eq!(client.conn.send_stream(id).write(&data).unwrap(), 16_384);
