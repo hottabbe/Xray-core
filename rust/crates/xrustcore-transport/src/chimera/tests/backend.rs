@@ -556,8 +556,8 @@ async fn fragmented_full_or_resume_recovers_after_a_rejected_or_cancelled_ticket
             ..config()
         };
         let mut ctx = dial(endpoint.local_addr().unwrap(), cfg, c);
-        // The small offer fits route12d's 16-record limit. Adding the ticket
-        // crosses it, even though zero delay merges all records into one write.
+        // Route12 caps the configured maxSplit to 16 records; the ticket offer
+        // must still be discarded after a failed or cancelled handshake.
         fragment_hello(&mut ctx, 10, 128);
         let client = HttpClient::prepare(&ctx).await.unwrap();
         for attempt in 0..5 {
@@ -570,7 +570,7 @@ async fn fragmented_full_or_resume_recovers_after_a_rejected_or_cancelled_ticket
             let parsed = xrustcore_utls::parse_client_hello(&hello).unwrap();
             let ticket = !parsed.extension(35).unwrap().is_empty();
             assert_eq!(ticket, attempt % 2 == 1, "attempt {attempt}");
-            assert_eq!((wire.len() - hello.len()) / 5 > 16, ticket);
+            assert_eq!((wire.len() - hello.len()) / 5, 16);
             if attempt == 1 {
                 drop(tcp);
                 assert!(socket.await.is_err());
