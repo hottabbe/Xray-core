@@ -1140,6 +1140,7 @@ mod tests {
         stop_xray().unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn run_xray_uses_registered_listener_controller() {
         use std::sync::atomic::{AtomicUsize, Ordering};

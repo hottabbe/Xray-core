@@ -4,13 +4,14 @@
 //! and translate them into the process-wide hooks used by `xrustcore-net`,
 //! `xrustcore-dns` and the runtime TUN attachment path.
 
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
     future::Future,
     io::{self, Read},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
-    os::fd::OwnedFd,
     path::Path,
     pin::Pin,
     sync::{Arc, Mutex, OnceLock},
@@ -29,6 +30,7 @@ use xrustcore_net::{
 };
 
 /// Duplicates an application-owned TUN descriptor for a runtime inbound.
+#[cfg(unix)]
 pub trait TunFdProvider: Send + Sync {
     fn duplicate_tun_fd(&self, raw_fd: i32) -> Result<OwnedFd, String>;
 }
@@ -46,6 +48,7 @@ struct HookState {
     process_finder: Option<ProcessFindCallback>,
     process_finder_sdk_version: i32,
     previous_resolver: Option<Option<Arc<dyn SystemResolver>>>,
+    #[cfg(unix)]
     tun_fd_provider: Option<Arc<dyn TunFdProvider>>,
 }
 
@@ -59,10 +62,12 @@ fn with_state<R>(f: impl FnOnce(&mut HookState) -> R) -> R {
     f(&mut guard)
 }
 
+#[cfg(unix)]
 pub fn set_tun_fd_provider(provider: Option<Arc<dyn TunFdProvider>>) {
     with_state(|state| state.tun_fd_provider = provider);
 }
 
+#[cfg(unix)]
 pub(crate) fn tun_fd_provider() -> Option<Arc<dyn TunFdProvider>> {
     with_state(|state| state.tun_fd_provider.clone())
 }
@@ -605,8 +610,10 @@ mod tests {
 
     use xrustcore_dns::wire::{Header, Message, Record, RecordClass, RecordData, RecordType};
 
+    #[cfg(unix)]
     struct Provider(Arc<AtomicBool>);
 
+    #[cfg(unix)]
     impl TunFdProvider for Provider {
         fn duplicate_tun_fd(&self, raw_fd: i32) -> Result<OwnedFd, String> {
             self.0.store(true, Ordering::SeqCst);
@@ -638,6 +645,7 @@ mod tests {
         register_process_finder(None, 0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn dialer_and_listener_controllers_are_wired_into_net() {
         let _lock = crate::xray::test_lock();
@@ -709,6 +717,7 @@ mod tests {
         assert!(xrustcore_net::find_process("tcp", "127.0.0.1", 1234, "127.0.0.1", 80).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn tun_provider_is_stored() {
         let _lock = crate::xray::test_lock();
@@ -856,20 +865,24 @@ mod tests {
             IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)),
             443
         )));
-        assert!(protected.load(Ordering::SeqCst) > 0);
+        assert_eq!(protected.load(Ordering::SeqCst) > 0, cfg!(unix));
 
-        let refused = Arc::new(AtomicBool::new(false));
-        let refused_sink = refused.clone();
-        let deny: ProtectFd = Arc::new(move |_| {
-            refused_sink.store(true, Ordering::SeqCst);
-            false
-        });
-        set_dns(deny, &server.to_string()).unwrap();
-        let error = crate::executor::block_on(xrustcore_net::system_lookup("refused.example", 443))
-            .unwrap()
-            .unwrap_err();
-        assert!(error.to_string().contains("protect DNS connection failed"));
-        assert!(refused.load(Ordering::SeqCst));
+        #[cfg(unix)]
+        {
+            let refused = Arc::new(AtomicBool::new(false));
+            let refused_sink = refused.clone();
+            let deny: ProtectFd = Arc::new(move |_| {
+                refused_sink.store(true, Ordering::SeqCst);
+                false
+            });
+            set_dns(deny, &server.to_string()).unwrap();
+            let error =
+                crate::executor::block_on(xrustcore_net::system_lookup("refused.example", 443))
+                    .unwrap()
+                    .unwrap_err();
+            assert!(error.to_string().contains("protect DNS connection failed"));
+            assert!(refused.load(Ordering::SeqCst));
+        }
 
         reset_dns();
         assert!(xrustcore_net::system_resolver().is_none());
