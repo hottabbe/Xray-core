@@ -1091,6 +1091,11 @@ async fn relay_udp_flow(
     idle_timeout: Duration,
     cancel: &CancellationToken,
 ) {
+    // The engine uses its default idle timeout for a zero-valued policy;
+    // the runtime still treats an explicit zero as immediate expiry.
+    if idle_timeout.is_zero() {
+        return;
+    }
     let uplink = async {
         let mut datagram = first;
         loop {
