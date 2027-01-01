@@ -183,6 +183,18 @@ impl<S, N> Stream<S, N> {
         self.output.raw && !self.output.closing && !self.failed
     }
 
+    /// Direct has crossed the record boundary and all authenticated
+    /// plaintext has been returned. Incoming never buffers raw read-ahead.
+    pub fn is_raw_reader(&self) -> bool {
+        self.raw_read && self.available == 0 && !self.eof && !self.failed
+    }
+
+    /// Only expose the full carrier after *both* directions have switched.
+    /// The transport can then forward I/O through its usual accounting layer.
+    pub fn direct_io_mut(&mut self) -> Option<&mut S> {
+        (self.is_raw_reader() && self.is_raw_writer()).then_some(&mut self.io)
+    }
+
     /// Opt in only on the TLS 1.3 layer immediately below VLESS Vision.
     /// `Incoming` reads exact record sizes, so the only read-ahead to drain
     /// on a handoff is the remaining authenticated application plaintext.

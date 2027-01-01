@@ -48,7 +48,7 @@ impl Plan {
             count: 0,
             peer,
             local,
-            reader,
+            reader: Some(reader),
             writer: Writer::Idle(writer),
         }))
     }
@@ -121,6 +121,7 @@ type Half = WriteHalf<BoxStream>;
 enum Writer {
     Idle(Half),
     Busy(JoinHandle<io::Result<Half>>),
+    Joined(BoxStream),
     Failed,
 }
 
@@ -129,7 +130,7 @@ struct Fragment {
     count: u64,
     peer: Option<StreamAddr>,
     local: Option<StreamAddr>,
-    reader: ReadHalf<BoxStream>,
+    reader: Option<ReadHalf<BoxStream>>,
     writer: Writer,
 }
 
@@ -142,14 +143,25 @@ impl Drop for Fragment {
 }
 
 impl Fragment {
-    fn ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<&mut Half>> {
+    fn ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<&mut (dyn AsyncWrite + Unpin)>> {
         if let Writer::Busy(task) = &mut self.writer {
             let result = ready!(Pin::new(task).poll(cx));
             self.writer = Writer::Failed;
-            self.writer = Writer::Idle(result??);
+            let writer = result??;
+            // Only a completed finite plan is transparent. In particular
+            // packets_from == 0 also encodes the unbounded all-packets case.
+            if self.plan.hello()
+                || (self.plan.0.packets_from != 0 && self.count >= self.plan.0.packets_to as u64)
+            {
+                let reader = self.reader.take().ok_or(io::ErrorKind::BrokenPipe)?;
+                self.writer = Writer::Joined(reader.unsplit(writer));
+            } else {
+                self.writer = Writer::Idle(writer);
+            }
         }
         match &mut self.writer {
             Writer::Idle(w) => Poll::Ready(Ok(w)),
+            Writer::Joined(w) => Poll::Ready(Ok(w)),
             _ => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
         }
     }
@@ -202,11 +214,36 @@ impl AsyncRead for Fragment {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.reader).poll_read(cx, buf)
+        if let Writer::Joined(stream) = &mut self.writer {
+            return Pin::new(stream).poll_read(cx, buf);
+        }
+        Pin::new(self.reader.as_mut().ok_or(io::ErrorKind::BrokenPipe)?).poll_read(cx, buf)
     }
 }
 
 impl AsyncStream for Fragment {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn splice_socket(&self, direction: crate::SpliceDirection) -> Option<&tokio::net::TcpStream> {
+        let Writer::Joined(io) = &self.writer else {
+            return None;
+        };
+        io.splice_socket(direction)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn poll_splice(
+        &mut self,
+        cx: &mut Context<'_>,
+        pipe: &crate::SplicePipe,
+        direction: crate::SpliceDirection,
+        limit: usize,
+    ) -> Poll<io::Result<usize>> {
+        match &mut self.writer {
+            Writer::Joined(io) => io.poll_splice(cx, pipe, direction, limit),
+            _ => Poll::Ready(Err(io::ErrorKind::Unsupported.into())),
+        }
+    }
+
     fn peer_addr(&self) -> io::Result<Option<StreamAddr>> {
         Ok(self.peer.clone())
     }
@@ -248,6 +285,48 @@ mod tests {
             max_split_min: 3,
             max_split_max: 3,
             ..Default::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    async fn only_completed_finite_plans_can_forward_splice() {
+        use crate::SpliceDirection::{Read, Write};
+        use tokio::{
+            io::AsyncReadExt,
+            net::{TcpListener, TcpStream},
+        };
+        for (packets_from, packets_to) in [(0, 0), (1, 2)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let socket = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let plan = Arc::new(
+                Plan::new(Config {
+                    packets_from,
+                    packets_to,
+                    ..config()
+                })
+                .unwrap(),
+            );
+            let mut stream = plan.wrap(Box::new(socket)).unwrap();
+            for i in 1..=2 {
+                stream.write_all(b"abcdefgh").await.unwrap();
+                assert!(stream.splice_socket(Write).is_none());
+                stream.flush().await.unwrap();
+                for direction in [Read, Write] {
+                    assert_eq!(
+                        stream.splice_socket(direction).is_some(),
+                        packets_to == 2 && i == 2
+                    );
+                }
+            }
+            stream.write_all(b"end").await.unwrap();
+            stream.shutdown().await.unwrap();
+            let mut data = Vec::new();
+            peer.read_to_end(&mut data).await.unwrap();
+            assert_eq!(data, b"abcdefghabcdefghend");
         }
     }
 

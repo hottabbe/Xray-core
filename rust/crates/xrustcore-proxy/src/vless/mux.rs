@@ -339,11 +339,14 @@ where
     ))
 }
 
+pub(super) type ResponseIo<S> =
+    tokio::io::Join<ResponseReader<tokio::io::ReadHalf<S>>, tokio::io::WriteHalf<S>>;
+
 pub(super) fn with_pending_response<S>(
     stream: S,
     budget: Duration,
     start_budget: Option<Duration>,
-) -> impl AsyncRead + AsyncWrite + Unpin + Send
+) -> ResponseIo<S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {

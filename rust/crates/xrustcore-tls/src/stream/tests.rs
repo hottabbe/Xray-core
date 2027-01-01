@@ -14,6 +14,7 @@ async fn vision_drains_plaintext_before_raw_and_keeps_reverse_records() {
         .await
         .unwrap();
     assert!(client.key_update(true).await.is_err());
+    assert!(client.direct_io_mut().is_none());
     client.write_all(b"raw").await.unwrap();
     client.shutdown().await.unwrap();
     let mut head = [0; 7];
@@ -25,6 +26,8 @@ async fn vision_drains_plaintext_before_raw_and_keeps_reverse_records() {
         .await
         .unwrap();
     let mut tail = buf.filled().to_vec();
+    assert!(!server.is_raw_reader());
+    assert!(server.direct_io_mut().is_none());
     server.read_to_end(&mut tail).await.unwrap();
     assert_eq!(tail, b"residualraw");
     // KeyUpdate in the protected direction cannot inject a reply into raw.
@@ -35,6 +38,34 @@ async fn vision_drains_plaintext_before_raw_and_keeps_reverse_records() {
     client.read_exact(&mut data).await.unwrap();
     assert_eq!(&data, b"still protected");
     assert!(!client.output.reply);
+}
+
+#[tokio::test]
+async fn full_carrier_requires_two_handoffs_and_no_plaintext() {
+    let (a, b) = duplex(256);
+    let mut client = stream(a, true).with_vision_direct(true);
+    let mut server = stream(b, false).with_vision_direct(true);
+    client.write_all(b"payload").await.unwrap();
+    std::future::poll_fn(|cx| direct::poll_flush(&mut client, cx))
+        .await
+        .unwrap();
+    std::future::poll_fn(|cx| direct::poll_flush(&mut server, cx))
+        .await
+        .unwrap();
+    assert_eq!(server.read_u8().await.unwrap(), b'p');
+    let mut dst = [0; 1];
+    let mut buf = ReadBuf::new(&mut dst);
+    std::future::poll_fn(|cx| direct::poll_read(&mut server, cx, &mut buf))
+        .await
+        .unwrap();
+    assert_eq!(buf.filled(), b"a");
+    assert!(server.direct_io_mut().is_none());
+    let mut tail = [0; 5];
+    server.read_exact(&mut tail).await.unwrap();
+    assert_eq!(&tail, b"yload");
+    assert!(server.direct_io_mut().is_some());
+    server.shutdown().await.unwrap();
+    assert!(server.direct_io_mut().is_none());
 }
 
 #[tokio::test]

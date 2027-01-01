@@ -1,5 +1,5 @@
 //! Bidirectional TCP relay used by SOCKS with adaptive copy buffers and
-//! optional Linux splice on the downlink.
+//! optional Linux splice once a direction becomes a raw byte stream.
 
 use std::{
     future::poll_fn,
@@ -38,21 +38,22 @@ pub(crate) const MAX_BUFFER: usize = 64 * 1024;
 const MAX_SPLICE: usize = 1 << 20;
 const IO_BUDGET: u32 = 64;
 
-/// Inbound stream adapter with optional kernel splice support on writes.
+/// Stream adapter with optional directional kernel splice support.
 pub(crate) trait RelayStream: AsyncRead + AsyncWrite + Unpin + Send {
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn can_splice_write(&self) -> bool {
+    fn can_splice(&self, _direction: SpliceDirection) -> bool {
         false
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn poll_splice_write(
+    fn transfer(
         &mut self,
         _cx: &mut Context<'_>,
         _pipe: &SplicePipe,
+        _direction: SpliceDirection,
         _limit: usize,
-    ) -> Option<Poll<io::Result<usize>>> {
-        None
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Err(io::ErrorKind::Unsupported.into()))
     }
 }
 
@@ -103,23 +104,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> RelayStream for PlainIo<S> {}
 
 impl RelayStream for BoxStream {
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn can_splice_write(&self) -> bool {
-        self.splice_socket(SpliceDirection::Write).is_some()
+    fn can_splice(&self, direction: SpliceDirection) -> bool {
+        self.splice_socket(direction).is_some()
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn poll_splice_write(
+    fn transfer(
         &mut self,
         cx: &mut Context<'_>,
         pipe: &SplicePipe,
+        direction: SpliceDirection,
         limit: usize,
-    ) -> Option<Poll<io::Result<usize>>> {
-        self.splice_socket(SpliceDirection::Write)?;
-        Some(self.poll_splice(cx, pipe, SpliceDirection::Write, limit))
+    ) -> Poll<io::Result<usize>> {
+        self.poll_splice(cx, pipe, direction, limit)
     }
 }
 
-/// Read-prefix wrapper that keeps the inner stream's write-side splice.
+/// Read-prefix wrapper. Never splice past bytes consumed by sniffing.
 pub(crate) struct RelayPrefixed<R> {
     prefix: Vec<u8>,
     offset: usize,
@@ -190,26 +191,36 @@ impl<R: AsyncWrite + Unpin> AsyncWrite for RelayPrefixed<R> {
 
 impl<R: RelayStream> RelayStream for RelayPrefixed<R> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn can_splice_write(&self) -> bool {
-        self.inner.can_splice_write()
+    fn can_splice(&self, direction: SpliceDirection) -> bool {
+        (direction == SpliceDirection::Write || self.prefix.is_empty())
+            && self.inner.can_splice(direction)
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn poll_splice_write(
+    fn transfer(
         &mut self,
         cx: &mut Context<'_>,
         pipe: &SplicePipe,
+        direction: SpliceDirection,
         limit: usize,
-    ) -> Option<Poll<io::Result<usize>>> {
-        self.inner.poll_splice_write(cx, pipe, limit)
+    ) -> Poll<io::Result<usize>> {
+        self.inner.transfer(cx, pipe, direction, limit)
     }
 }
 
-enum BufferedState {
+enum Transfer {
     Running {
         buffer: Vec<u8>,
         pos: usize,
         cap: usize,
+        copied: u64,
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        allow_splice: bool,
+    },
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    Splice {
+        pipe: SplicePipe,
+        pending: usize,
         copied: u64,
     },
     Flush(u64),
@@ -217,37 +228,32 @@ enum BufferedState {
     Done(u64),
 }
 
-impl BufferedState {
-    fn new() -> Self {
+impl Transfer {
+    fn new(initial: usize) -> Self {
         Self::Running {
-            buffer: vec![0u8; INITIAL_BUFFER],
+            buffer: vec![0u8; initial],
             pos: 0,
             cap: 0,
             copied: 0,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            allow_splice: true,
         }
     }
 
-    fn with_pending(mut buffer: Vec<u8>, cap: usize, copied: u64) -> Self {
-        if buffer.len() < INITIAL_BUFFER {
-            buffer.resize(INITIAL_BUFFER, 0);
-        }
-        Self::Running {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn fallback(pipe: &SplicePipe, pending: usize, copied: u64) -> io::Result<Self> {
+        // A failed destination transfer can leave data removed from the
+        // source. Drain exactly that suffix before resuming ordinary reads.
+        let mut buffer = vec![0; pending.max(INITIAL_BUFFER)];
+        pipe.drain(&mut buffer[..pending])?;
+        Ok(Self::Running {
             buffer,
             pos: 0,
-            cap,
+            cap: pending,
             copied,
-        }
+            allow_splice: false,
+        })
     }
-}
-
-enum Downlink {
-    Buffered(BufferedState),
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    Splice {
-        pipe: Option<SplicePipe>,
-        pending: usize,
-        copied: u64,
-    },
 }
 
 pub(crate) async fn copy_bidirectional<C>(
@@ -257,25 +263,19 @@ pub(crate) async fn copy_bidirectional<C>(
 where
     C: RelayStream,
 {
-    let mut uplink = BufferedState::new();
-    let mut downlink = Downlink::Buffered(BufferedState::new());
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    if target.splice_socket(SpliceDirection::Read).is_some() && client.can_splice_write() {
-        downlink = Downlink::Splice {
-            pipe: None,
-            pending: 0,
-            copied: 0,
-        };
-    }
+    // Keep the first uplink block intact for protocol detection. Short
+    // replies usually fit in 2 KiB; the downlink grows on full reads.
+    let mut uplink = Transfer::new(INITIAL_BUFFER);
+    let mut downlink = Transfer::new(2048);
     poll_fn(|cx| {
         let mut budget = IO_BUDGET;
-        let up = poll_buffered(cx, &mut uplink, client, target, &mut budget);
+        let up = poll_direction(cx, &mut uplink, client, target, &mut budget);
         let up = match up {
             Poll::Ready(Ok(n)) => Some(n),
             Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
             Poll::Pending => None,
         };
-        let down = poll_downlink(cx, &mut downlink, target, client, &mut budget);
+        let down = poll_direction(cx, &mut downlink, target, client, &mut budget);
         let down = match down {
             Poll::Ready(Ok(n)) => Some(n),
             Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
@@ -289,29 +289,50 @@ where
     .await
 }
 
-fn poll_buffered<R, W>(
+fn poll_direction<R, W>(
     cx: &mut Context<'_>,
-    state: &mut BufferedState,
+    state: &mut Transfer,
     reader: &mut R,
     writer: &mut W,
     budget: &mut u32,
 ) -> Poll<io::Result<u64>>
 where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
+    R: RelayStream,
+    W: RelayStream,
 {
     loop {
         match state {
-            BufferedState::Running {
+            Transfer::Running {
                 buffer,
                 pos,
                 cap,
                 copied,
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                allow_splice,
             } => {
                 if *cap == 0 {
                     if *budget == 0 {
                         cx.waker().wake_by_ref();
                         return Poll::Pending;
+                    }
+                    // A long-lived relay can become eligible *after* the
+                    // handshake. Promote only at a drained boundary and avoid
+                    // allocating pipes for short or idle connections.
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    if *allow_splice
+                        && *copied >= MAX_BUFFER as u64
+                        && reader.can_splice(SpliceDirection::Read)
+                        && writer.can_splice(SpliceDirection::Write)
+                    {
+                        if let Ok(pipe) = SplicePipe::new() {
+                            *state = Transfer::Splice {
+                                pipe,
+                                pending: 0,
+                                copied: *copied,
+                            };
+                            continue;
+                        }
+                        *allow_splice = false;
                     }
                     let filled = {
                         let mut read_buf = ReadBuf::new(buffer);
@@ -328,7 +349,7 @@ where
                     };
                     *budget = budget.saturating_sub(1);
                     if filled == 0 {
-                        *state = BufferedState::Flush(*copied);
+                        *state = Transfer::Flush(*copied);
                         continue;
                     }
                     *cap = filled;
@@ -370,78 +391,49 @@ where
                     Poll::Pending => return Poll::Pending,
                 }
             }
-            BufferedState::Flush(copied) => match Pin::new(&mut *writer).poll_flush(cx) {
+            Transfer::Flush(copied) => match Pin::new(&mut *writer).poll_flush(cx) {
                 Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Ready(Ok(())) => {
-                    *state = BufferedState::Shutdown(*copied);
+                    *state = Transfer::Shutdown(*copied);
                     continue;
                 }
                 Poll::Pending => return Poll::Pending,
             },
-            BufferedState::Shutdown(copied) => match Pin::new(&mut *writer).poll_shutdown(cx) {
+            Transfer::Shutdown(copied) => match Pin::new(&mut *writer).poll_shutdown(cx) {
                 Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Ready(Ok(())) => {
-                    *state = BufferedState::Done(*copied);
+                    *state = Transfer::Done(*copied);
                     continue;
                 }
                 Poll::Pending => return Poll::Pending,
             },
-            BufferedState::Done(copied) => return Poll::Ready(Ok(*copied)),
-        }
-    }
-}
-
-fn poll_downlink<C>(
-    cx: &mut Context<'_>,
-    state: &mut Downlink,
-    source: &mut BoxStream,
-    sink: &mut C,
-    budget: &mut u32,
-) -> Poll<io::Result<u64>>
-where
-    C: RelayStream,
-{
-    loop {
-        match state {
-            Downlink::Buffered(buffered) => {
-                return poll_buffered(cx, buffered, source, sink, budget);
-            }
+            Transfer::Done(copied) => return Poll::Ready(Ok(*copied)),
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            Downlink::Splice {
+            Transfer::Splice {
                 pipe,
                 pending,
                 copied,
             } => {
-                if pipe.is_none() {
-                    match SplicePipe::new() {
-                        Ok(created) => *pipe = Some(created),
-                        Err(_) => {
-                            *state = Downlink::Buffered(BufferedState::new());
-                            continue;
-                        }
-                    }
-                }
                 if *pending == 0 {
                     if *budget == 0 {
                         cx.waker().wake_by_ref();
                         return Poll::Pending;
                     }
-                    let Some(active) = pipe.as_ref() else {
-                        *state = Downlink::Buffered(BufferedState::new());
+                    if !reader.can_splice(SpliceDirection::Read) {
+                        *state = Transfer::fallback(pipe, 0, *copied)?;
                         continue;
-                    };
-                    match source.poll_splice(cx, active, SpliceDirection::Read, MAX_SPLICE) {
+                    }
+                    match reader.transfer(cx, pipe, SpliceDirection::Read, MAX_SPLICE) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Err(error)) if splice_unsupported(&error) => {
-                            *state = Downlink::Buffered(BufferedState::new());
+                            *state = Transfer::fallback(pipe, 0, *copied)?;
                             continue;
                         }
                         Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                         Poll::Ready(Ok(0)) => {
-                            let done = *copied;
-                            *state = Downlink::Buffered(BufferedState::Flush(done));
+                            *state = Transfer::Flush(*copied);
                             continue;
                         }
                         Poll::Ready(Ok(n)) => {
@@ -450,44 +442,21 @@ where
                         }
                     }
                 }
-                if !sink.can_splice_write() {
-                    let Some(active) = pipe.as_ref() else {
-                        *state = Downlink::Buffered(BufferedState::new());
-                        continue;
-                    };
-                    let amount = *pending;
-                    let mut buffer = vec![0u8; amount.max(INITIAL_BUFFER)];
-                    if let Err(error) = active.drain(&mut buffer[..amount]) {
-                        return Poll::Ready(Err(error));
-                    }
-                    let done = *copied;
-                    *pending = 0;
-                    *state = Downlink::Buffered(BufferedState::with_pending(buffer, amount, done));
+                if !writer.can_splice(SpliceDirection::Write) {
+                    *state = Transfer::fallback(pipe, *pending, *copied)?;
                     continue;
                 }
-                let Some(active) = pipe.as_ref() else {
-                    *state = Downlink::Buffered(BufferedState::new());
-                    continue;
-                };
-                match sink.poll_splice_write(cx, active, *pending) {
-                    Some(Poll::Pending) => return Poll::Pending,
-                    Some(Poll::Ready(Err(error))) if splice_unsupported(&error) => {
-                        let amount = *pending;
-                        let mut buffer = vec![0u8; amount.max(INITIAL_BUFFER)];
-                        if let Err(error) = active.drain(&mut buffer[..amount]) {
-                            return Poll::Ready(Err(error));
-                        }
-                        let done = *copied;
-                        *pending = 0;
-                        *state =
-                            Downlink::Buffered(BufferedState::with_pending(buffer, amount, done));
+                match writer.transfer(cx, pipe, SpliceDirection::Write, *pending) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(error)) if splice_unsupported(&error) => {
+                        *state = Transfer::fallback(pipe, *pending, *copied)?;
                         continue;
                     }
-                    Some(Poll::Ready(Err(error))) => return Poll::Ready(Err(error)),
-                    Some(Poll::Ready(Ok(0))) => {
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Ready(Ok(0)) => {
                         return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
                     }
-                    Some(Poll::Ready(Ok(n))) => {
+                    Poll::Ready(Ok(n)) => {
                         charge_budget(budget, n);
                         *pending -= n;
                         *copied = copied.saturating_add(n as u64);
@@ -495,18 +464,6 @@ where
                             cx.waker().wake_by_ref();
                             return Poll::Pending;
                         }
-                    }
-                    None => {
-                        let amount = *pending;
-                        let mut buffer = vec![0u8; amount.max(INITIAL_BUFFER)];
-                        if let Err(error) = active.drain(&mut buffer[..amount]) {
-                            return Poll::Ready(Err(error));
-                        }
-                        let done = *copied;
-                        *pending = 0;
-                        *state =
-                            Downlink::Buffered(BufferedState::with_pending(buffer, amount, done));
-                        continue;
                     }
                 }
             }
@@ -526,4 +483,128 @@ fn splice_unsupported(error: &io::Error) -> bool {
         error.kind(),
         io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied
     )
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod tests {
+    use super::*;
+    use crate::vless::policy::PolicyTimeoutStream;
+    use std::time::Duration;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+
+    async fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (b, _) = listener.accept().await.unwrap();
+        (a, b)
+    }
+
+    struct Endpoint {
+        io: TcpStream,
+        spliced: [usize; 2],
+        refused: bool,
+    }
+
+    impl AsyncRead for Endpoint {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.io).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for Endpoint {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.io).poll_write(cx, data)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.io).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.io).poll_shutdown(cx)
+        }
+    }
+
+    impl RelayStream for Endpoint {
+        fn can_splice(&self, _: SpliceDirection) -> bool {
+            true
+        }
+
+        fn transfer(
+            &mut self,
+            cx: &mut Context<'_>,
+            pipe: &SplicePipe,
+            direction: SpliceDirection,
+            limit: usize,
+        ) -> Poll<io::Result<usize>> {
+            let writing = direction == SpliceDirection::Write;
+            if writing && self.spliced[1] > 0 {
+                self.refused = true;
+                return Poll::Ready(Err(io::ErrorKind::Unsupported.into()));
+            }
+            let limit = if writing { 1 } else { limit };
+            let n = std::task::ready!(self.io.poll_splice(cx, pipe, direction, limit))?;
+            self.spliced[usize::from(writing)] += n;
+            Poll::Ready(Ok(n))
+        }
+    }
+
+    #[tokio::test]
+    async fn late_splice_preserves_prefix_half_close_and_partial_pipe_fallback() {
+        let (mut client, io) = pair().await;
+        let (socket, mut peer) = pair().await;
+        let prefix = vec![37; 2 * MAX_BUFFER + 3];
+        let mut source = RelayPrefixed::new(
+            prefix.clone(),
+            Endpoint {
+                io,
+                spliced: [0; 2],
+                refused: false,
+            },
+        );
+        let mut target: BoxStream =
+            Box::new(PolicyTimeoutStream::new(socket, PolicyTimeouts::default()));
+        let payload: Vec<_> = (0..5 * MAX_BUFFER).map(|i| (i % 251) as u8).collect();
+        let request = [&prefix[..], &payload].concat();
+        let exchange = async {
+            let mut response = Vec::new();
+            client.write_all(&payload).await.unwrap();
+            client.shutdown().await.unwrap();
+            client.read_to_end(&mut response).await.unwrap();
+            assert_eq!(response, payload);
+        };
+        let reply = async {
+            let mut received = Vec::new();
+            peer.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, request);
+            peer.write_all(&payload).await.unwrap();
+            peer.shutdown().await.unwrap();
+        };
+        let (result, (), ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                copy_bidirectional(&mut source, &mut target),
+                exchange,
+                reply
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            result.unwrap(),
+            (request.len() as u64, payload.len() as u64)
+        );
+        assert_eq!(source.inner.spliced, [payload.len(), 1]);
+        assert!(source.inner.refused);
+    }
 }

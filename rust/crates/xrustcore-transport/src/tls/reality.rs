@@ -320,10 +320,23 @@ impl AsyncStream for RealityStream<BoxStream> {
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn splice_socket(&self, direction: crate::SpliceDirection) -> Option<&tokio::net::TcpStream> {
-        if direction == crate::SpliceDirection::Write && self.is_raw_writer() {
+        if self.is_raw_reader() && self.is_raw_writer() {
             return self.get_ref().splice_socket(direction);
         }
         None
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn poll_splice(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        pipe: &crate::SplicePipe,
+        direction: crate::SpliceDirection,
+        limit: usize,
+    ) -> std::task::Poll<io::Result<usize>> {
+        self.direct_io_mut()
+            .ok_or(io::ErrorKind::Unsupported)?
+            .poll_splice(cx, pipe, direction, limit)
     }
 
     fn peer_addr(&self) -> io::Result<Option<StreamAddr>> {

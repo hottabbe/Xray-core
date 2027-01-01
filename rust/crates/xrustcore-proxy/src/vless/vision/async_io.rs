@@ -5,7 +5,7 @@
 //! follows Go `VisionReader`/`VisionWriter` wire semantics while operating on
 //! arbitrary asynchronous read/write chunks:
 //!
-//! * writes are chunked to at most [`BUFFER_SIZE`] bytes, filtered for TLS
+//! * framed writes are chunked to at most [`BUFFER_SIZE`] bytes, filtered for TLS
 //!   ClientHello/ServerHello, wrapped in Vision padding blocks
 //!   (`Continue`/`End`/`Direct`) and write the user UUID in the first block;
 //! * reads unpadding streaming chunks, feed decoded bytes to [`TlsFilter`],
@@ -214,6 +214,21 @@ where
     /// Number of encoded bytes waiting to be written to the underlying stream.
     pub fn pending_write_len(&self) -> usize {
         self.out_buf.len().saturating_sub(self.out_offset)
+    }
+
+    /// The switch request itself can be pending even with both byte queues
+    /// empty. Stay on ordinary I/O until *both* handoffs have completed.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn direct_drained(&self) -> bool {
+        !self.carrier
+            && self.is_reader_direct()
+            && self.is_writer_direct()
+            && !self.switch_read
+            && self.switch_at.is_none()
+            && self.pending_read_len() == 0
+            && self.pending_write_len() == 0
+            && !self.read_eof
+            && !self.write_closed
     }
 }
 
@@ -427,7 +442,9 @@ where
                     this.read_buf = Vec::new();
                     this.read_filter = TlsFilter::new();
                 }
-                let count = dst.remaining().min(BUFFER_SIZE);
+                let count = dst
+                    .remaining()
+                    .min(if this.carrier { BUFFER_SIZE } else { 16 * 1024 });
                 let mut buf = ReadBuf::new(dst.initialize_unfilled_to(count));
                 ready!(Pin::new(&mut this.io).poll_read(cx, &mut buf))?;
                 let read = buf.filled().len();
@@ -490,7 +507,19 @@ where
         if this.writer.direct_active() {
             return Pin::new(&mut this.io).poll_write(cx, src);
         }
-        let count = src.len().min(BUFFER_SIZE);
+        // After End and the final filter packet this is an unframed byte
+        // stream. Let a full TLS plaintext record through per poll without
+        // changing padded block boundaries or waiting for more input.
+        let limit = if !this.carrier
+            && !this.is_padding()
+            && !this.state.writer_direct_copy(this.is_client)
+            && this.state.number_of_packet_to_filter <= 0
+        {
+            16 * 1024
+        } else {
+            BUFFER_SIZE
+        };
+        let count = src.len().min(limit);
         this.encode_write(&src[..count])?;
         if let Poll::Ready(Err(error)) = this.drain_out(cx) {
             this.out_buf.clear();
@@ -676,6 +705,34 @@ mod tests {
             let output = xtls_unpadding(&mut TrafficState::new(id), &received, client);
             assert_eq!(output.events, [super::super::UnpadEvent::End]);
             assert_eq!(output.content, [b"one".as_slice(), &data].concat());
+        }
+    }
+
+    #[tokio::test]
+    async fn only_unframed_end_can_accept_full_tls_records() {
+        for carrier in [false, true] {
+            let (inner, mut wire) = duplex(4 * BUFFER_SIZE);
+            let id = [1; 16];
+            let mut io = VisionStream::new(inner, id, TestSeed::new([0, 1, 0, 1]), true);
+            io.carrier = carrier;
+            io.state.number_of_packet_to_filter = 1;
+            io.write_all(b"end").await.unwrap();
+            assert!(!io.is_padding());
+            let data = vec![42; 2 * BUFFER_SIZE + 1];
+            let n = io.write(&data).await.unwrap();
+            assert_eq!(
+                n,
+                if carrier {
+                    BUFFER_SIZE
+                } else {
+                    2 * BUFFER_SIZE
+                }
+            );
+            io.shutdown().await.unwrap();
+            let mut received = Vec::new();
+            wire.read_to_end(&mut received).await.unwrap();
+            let output = xtls_unpadding(&mut TrafficState::new(id), &received, true);
+            assert_eq!(output.content, [b"end".as_slice(), &data[..n]].concat());
         }
     }
 

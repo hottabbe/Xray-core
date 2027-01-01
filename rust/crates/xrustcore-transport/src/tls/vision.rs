@@ -3,21 +3,24 @@
 //! `into_inner()` alone loses bytes: rustls' private deframer can already
 //! contain the next (inner TLS) record. From the start of the handshake give
 //! rustls at most one record at a time. `wants_read()` stops it at pending
-//! plaintext. Coalesced bytes stay in our BufReader, including partial headers.
+//! plaintext. Coalesced bytes stay in our read buffer, including partial headers.
 
 use std::{
     io,
     pin::Pin,
     task::{Context, Poll, ready},
 };
-use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, BufReader, ReadBuf};
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, ReadBuf};
 use tokio_rustls::TlsStream;
 use xrustcore_tls::direct::Handoff;
 
 use super::{AsyncStream, BoxStream, StreamAddr, TlsInfo};
 
 pub(super) struct Gate<S> {
-    io: BufReader<S>,
+    io: S,
+    input: Vec<u8>,
+    start: usize,
+    end: usize,
     header: [u8; 5],
     filled: usize,
     remaining: usize,
@@ -28,13 +31,37 @@ pub(super) struct Gate<S> {
 impl<S: AsyncRead> Gate<S> {
     pub(super) fn new(io: S) -> Self {
         Self {
-            io: BufReader::new(io),
+            io,
+            input: vec![0; 4096],
+            start: 0,
+            end: 0,
             header: [0; 5],
             filled: 0,
             remaining: 0,
             raw_read: false,
             raw_write: false,
         }
+    }
+
+    fn buffered(&self) -> &[u8] {
+        &self.input[self.start..self.end]
+    }
+}
+
+impl<S: AsyncRead + Unpin> Gate<S> {
+    fn poll_raw(&mut self, cx: &mut Context<'_>, dst: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let n = self.buffered().len().min(dst.remaining());
+        dst.put_slice(&self.buffered()[..n]);
+        self.start += n;
+        if self.start == self.end && !self.input.is_empty() {
+            self.input = Vec::new();
+            self.start = 0;
+            self.end = 0;
+        }
+        if n == 0 {
+            return Pin::new(&mut self.io).poll_read(cx, dst);
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -48,8 +75,21 @@ impl<S: AsyncRead + Unpin> AsyncRead for Gate<S> {
         if dst.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        let mut io = Pin::new(&mut this.io);
-        let bytes = ready!(io.as_mut().poll_fill_buf(cx))?;
+        if this.raw_read {
+            return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
+        }
+        if this.start == this.end {
+            // Amortize syscalls on busy protected streams. Don't retain a
+            // full-size record buffer for short handshakes or after Direct.
+            if this.end == this.input.len() && this.end < 32 * 1024 {
+                this.input.resize(this.end * 2, 0);
+            }
+            let mut input = ReadBuf::new(&mut this.input);
+            ready!(Pin::new(&mut this.io).poll_read(cx, &mut input))?;
+            this.start = 0;
+            this.end = input.filled().len();
+        }
+        let bytes = &this.input[this.start..this.end];
         let available = bytes.len().min(dst.remaining());
         let mut n = 0;
         if this.remaining == 0 {
@@ -67,7 +107,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Gate<S> {
         this.remaining -= body;
         n += body;
         dst.put_slice(&bytes[..n]);
-        io.consume(n);
+        this.start += n;
         Poll::Ready(Ok(()))
     }
 }
@@ -120,7 +160,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Secured<S> {
         // First return the rest of the authenticated plaintext (Go input),
         // then the buffered wire prefix (rawInput), then the socket.
         if gate.raw_read && session.wants_read() {
-            Pin::new(&mut gate.io).poll_read(cx, dst)
+            gate.poll_raw(cx, dst)
         } else {
             // tokio-rustls 0.26.6 AsyncRead loops across records and can
             // try decrypting the raw tail *in this same poll*. Consume one
@@ -181,24 +221,49 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Secured<S> {
 
 impl AsyncStream for Secured<BoxStream> {
     fn tcp_socket(&self) -> Option<&tokio::net::TcpStream> {
-        self.0.get_ref().0.io.get_ref().tcp_socket()
+        self.0.get_ref().0.io.tcp_socket()
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn splice_socket(&self, direction: crate::SpliceDirection) -> Option<&tokio::net::TcpStream> {
-        let gate = self.0.get_ref().0;
-        if direction == crate::SpliceDirection::Write && gate.raw_write {
-            return gate.io.get_ref().splice_socket(direction);
+        let (gate, session) = self.0.get_ref();
+        match direction {
+            // Same boundary as poll_read, plus any raw read-ahead in
+            // the gate. Never splice over authenticated residual plaintext.
+            crate::SpliceDirection::Read
+                if gate.raw_write
+                    && gate.raw_read
+                    && session.wants_read()
+                    && gate.buffered().is_empty() => {}
+            crate::SpliceDirection::Write if gate.raw_write => {}
+            _ => return None,
         }
-        None
+        gate.io.splice_socket(direction)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn poll_splice(
+        &mut self,
+        cx: &mut Context<'_>,
+        pipe: &crate::SplicePipe,
+        direction: crate::SpliceDirection,
+        limit: usize,
+    ) -> Poll<io::Result<usize>> {
+        self.splice_socket(direction)
+            .ok_or(io::ErrorKind::Unsupported)?;
+        self.0
+            .get_mut()
+            .0
+            .io
+            .poll_splice(cx, pipe, direction, limit)
     }
 
     fn peer_addr(&self) -> io::Result<Option<StreamAddr>> {
-        self.0.get_ref().0.io.get_ref().peer_addr()
+        self.0.get_ref().0.io.peer_addr()
     }
 
     fn local_addr(&self) -> io::Result<Option<StreamAddr>> {
-        self.0.get_ref().0.io.get_ref().local_addr()
+        self.0.get_ref().0.io.local_addr()
     }
 
     fn tls_info(&self) -> Option<TlsInfo<'_>> {
@@ -232,7 +297,7 @@ mod tests {
                 }
                 assert_eq!(out, record);
             }
-            assert_eq!(gate.io.buffer(), raw);
+            assert_eq!(gate.buffered(), raw);
         }
     }
 
@@ -278,14 +343,16 @@ mod tests {
         let mut prefix = [0; 7];
         server.read_exact(&mut prefix).await.unwrap();
         assert_eq!(&prefix, b"Direct:");
-        assert_eq!(server.0.get_ref().0.io.buffer(), raw);
+        assert_eq!(server.0.get_ref().0.buffered(), raw);
         let mut dst = [0; 2];
         let mut buf = ReadBuf::new(&mut dst);
         poll_fn(|cx| direct::poll_read(&mut server, cx, &mut buf))
             .await
             .unwrap();
         let mut rest = buf.filled().to_vec();
+        assert_eq!(server.0.get_ref().0.buffered(), raw);
         server.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(server.0.get_ref().0.input.capacity(), 0);
         assert_eq!(rest, [b"and residual".as_slice(), &raw].concat());
         // Reverse is still protected. With a *large* destination AsyncRead
         // must not try to decrypt the adjacent raw record in the same poll.

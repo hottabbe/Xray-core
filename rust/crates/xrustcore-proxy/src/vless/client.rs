@@ -30,6 +30,8 @@ use super::{
 use crate::{DEFAULT_HANDSHAKE_TIMEOUT, ProxyError, timed};
 
 pub use super::mux::{VlessMuxClient, connect_vless_mux, connect_vless_mux_with_options};
+mod outbound;
+pub use outbound::connect_vless_outbound;
 
 /// Client configuration for a VLESS TCP connection.
 #[derive(Clone, Debug)]
@@ -296,7 +298,7 @@ where
 /// When `empty_padding` is set, write the Vision request header and an empty
 /// Continue block together. Plain requests are unchanged.
 pub async fn connect_vless_with_flow_optimistic_and_padding<S>(
-    mut stream: S,
+    stream: S,
     config: &VlessClientConfig,
     target: Destination,
     response_start_timeout: Duration,
@@ -304,6 +306,29 @@ pub async fn connect_vless_with_flow_optimistic_and_padding<S>(
 ) -> Result<VlessStream<impl AsyncRead + AsyncWrite + Unpin + Send + use<S>>, ProxyError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    optimistic_tcp(
+        stream,
+        config,
+        target,
+        response_start_timeout,
+        empty_padding,
+        std::convert::identity,
+    )
+    .await
+}
+
+async fn optimistic_tcp<S, T>(
+    mut stream: S,
+    config: &VlessClientConfig,
+    target: Destination,
+    response_start_timeout: Duration,
+    empty_padding: bool,
+    wrap: impl FnOnce(super::mux::ResponseIo<S>) -> T,
+) -> Result<VlessStream<T>, ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    T: AsyncRead + AsyncWrite + Unpin,
 {
     let (flow, header) = tcp_request(config, target)?;
     let padded = flow.is_vision() && empty_padding;
@@ -315,7 +340,7 @@ where
         config.handshake_timeout,
         Some(response_start_timeout),
     );
-    let mut stream = wrap_tcp_flow(stream, config, flow);
+    let mut stream = wrap_tcp_flow(wrap(stream), config, flow);
     if padded && let VlessStream::Vision(vision) = &mut stream {
         vision.buffer_request_header(&header);
         timed(

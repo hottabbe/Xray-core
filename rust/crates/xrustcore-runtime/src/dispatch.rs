@@ -57,7 +57,7 @@ use xrustcore_proxy::{
     udp::{UdpConnector, UdpSession},
     vless::{
         VlessClientConfig,
-        client::{connect_vless_udp_optimistic, connect_vless_with_flow_optimistic_and_padding},
+        client::{connect_vless_outbound, connect_vless_udp_optimistic},
         connect_vless,
         encryption::{Client, EncryptionError},
         mux::connect_vless_mux_optimistic,
@@ -1281,26 +1281,12 @@ impl VlessOutbound {
                 result => return result,
             };
         }
-        let peer = stream.peer_addr().ok().flatten();
-        let local = stream.local_addr().ok().flatten();
         let response_timeout = if self.flow.is_vision() {
             self.response_start_timeout
         } else {
             self.client.handshake_timeout
         };
-        let stream = connect_vless_with_flow_optimistic_and_padding(
-            stream,
-            &self.client,
-            target,
-            response_timeout,
-            !has_payload,
-        )
-        .await?;
-        Ok(Box::new(ProxyOutboundStream {
-            inner: stream,
-            peer,
-            local,
-        }))
+        connect_vless_outbound(stream, &self.client, target, response_timeout, !has_payload).await
     }
 }
 
