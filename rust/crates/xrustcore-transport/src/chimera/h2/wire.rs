@@ -521,7 +521,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Wire<S> {
         if n == this.deliver.len() {
             // An empty Bytes can still hold the input allocation. Release
             // it now so the next reserve can reclaim consumed capacity.
-            this.deliver.clear();
+            this.deliver = Bytes::new();
         } else {
             this.deliver.advance(n);
         }
