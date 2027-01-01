@@ -32,6 +32,8 @@ use xrustcore_transport::{
 
 #[path = "vless/chimera.rs"]
 mod chimera;
+#[path = "vless/chimera_bench.rs"]
+mod chimera_bench;
 #[path = "vless/encryption.rs"]
 mod encryption;
 #[path = "vless/fallback.rs"]

@@ -1,0 +1,45 @@
+=== Chimera dev-only benchmark ===
+build: release=true debug_assertions=false
+host: arch=x86_64 kernel=7.0.0-48-generic available_parallelism=6 tokio_workers=4
+transport: network=chimera mode=stream-one tls=https13 traffic_profile=max-chat alpn=h2
+params: ns=[1, 8, 64, 256] repeats=5 payload=64B bulk_mib=32 bulk_repeats=3 warmup=3 seed=1 timeout_ms=30000
+env: CHIMERA_BENCH_NS CHIMERA_BENCH_REPEATS CHIMERA_BENCH_PAYLOAD CHIMERA_BENCH_BULK_MIB CHIMERA_BENCH_BULK_REPEATS CHIMERA_BENCH_WARMUP CHIMERA_BENCH_SEED CHIMERA_BENCH_MODE CHIMERA_BENCH_PROFILE CHIMERA_BENCH_TIMEOUT_MS CHIMERA_BENCH_OUT
+verify: chimera transport confirmed by debug log (stage=chimera status=ok, protocol=chimera, mode=stream-one)
+cold_start: ttfb_ms=4.950 total_ms=4.974
+rss_cpu: start rss_kib=32600 hwm_kib=32600 cpu_ticks=1 cpu_s=0.010
+rss_cpu: after_warmup rss_kib=33652 hwm_kib=34024 cpu_ticks=4 cpu_s=0.040
+--- concurrent short requests (fresh SOCKS+VLESS+Chimera stream per request, warmed h2 pool) ---
+series n=1 run=1 ok=1 err=0 p50_ms=4.871 p95_ms=4.871 p99_ms=4.871 total_p50_ms=4.878 total_p95_ms=4.878 total_p99_ms=4.878 wall_ms=5.015
+series n=1 run=2 ok=1 err=0 p50_ms=4.194 p95_ms=4.194 p99_ms=4.194 total_p50_ms=4.202 total_p95_ms=4.202 total_p99_ms=4.202 wall_ms=4.731
+series n=1 run=3 ok=1 err=0 p50_ms=3.058 p95_ms=3.058 p99_ms=3.058 total_p50_ms=3.062 total_p95_ms=3.062 total_p99_ms=3.062 wall_ms=3.168
+series n=1 run=4 ok=1 err=0 p50_ms=4.522 p95_ms=4.522 p99_ms=4.522 total_p50_ms=4.534 total_p95_ms=4.534 total_p99_ms=4.534 wall_ms=4.775
+series n=1 run=5 ok=1 err=0 p50_ms=4.348 p95_ms=4.348 p99_ms=4.348 total_p50_ms=4.369 total_p95_ms=4.369 total_p99_ms=4.369 wall_ms=5.570
+summary n=1 p50_med_ms=4.348 [3.058,4.871] p95_med_ms=4.348 [3.058,4.871] p99_med_ms=4.348 [3.058,4.871] wall_med_ms=4.775 [3.168,5.570] ok=5 errors=0
+series n=8 run=1 ok=8 err=0 p50_ms=14.257 p95_ms=15.553 p99_ms=15.553 total_p50_ms=14.269 total_p95_ms=15.569 total_p99_ms=15.569 wall_ms=18.025
+series n=8 run=2 ok=8 err=0 p50_ms=11.016 p95_ms=16.125 p99_ms=16.125 total_p50_ms=11.019 total_p95_ms=16.139 total_p99_ms=16.139 wall_ms=17.871
+series n=8 run=3 ok=8 err=0 p50_ms=6.187 p95_ms=8.566 p99_ms=8.566 total_p50_ms=6.199 total_p95_ms=8.578 total_p99_ms=8.578 wall_ms=9.694
+series n=8 run=4 ok=8 err=0 p50_ms=6.223 p95_ms=9.247 p99_ms=9.247 total_p50_ms=6.235 total_p95_ms=9.259 total_p99_ms=9.259 wall_ms=9.579
+series n=8 run=5 ok=8 err=0 p50_ms=9.930 p95_ms=12.934 p99_ms=12.934 total_p50_ms=9.935 total_p95_ms=12.939 total_p99_ms=12.939 wall_ms=13.526
+summary n=8 p50_med_ms=9.930 [6.187,14.257] p95_med_ms=12.934 [8.566,16.125] p99_med_ms=12.934 [8.566,16.125] wall_med_ms=13.526 [9.579,18.025] ok=40 errors=0
+series n=64 run=1 ok=64 err=0 p50_ms=27.529 p95_ms=32.131 p99_ms=35.501 total_p50_ms=27.539 total_p95_ms=32.143 total_p99_ms=35.512 wall_ms=37.445
+series n=64 run=2 ok=64 err=0 p50_ms=70.765 p95_ms=74.356 p99_ms=75.161 total_p50_ms=70.776 total_p95_ms=74.372 total_p99_ms=75.168 wall_ms=81.302
+series n=64 run=3 ok=64 err=0 p50_ms=21.678 p95_ms=22.578 p99_ms=23.326 total_p50_ms=21.685 total_p95_ms=22.583 total_p99_ms=23.338 wall_ms=24.131
+series n=64 run=4 ok=64 err=0 p50_ms=25.393 p95_ms=28.998 p99_ms=31.628 total_p50_ms=25.404 total_p95_ms=29.010 total_p99_ms=31.643 wall_ms=32.870
+series n=64 run=5 ok=64 err=0 p50_ms=10.136 p95_ms=10.771 p99_ms=10.853 total_p50_ms=10.139 total_p95_ms=10.775 total_p99_ms=10.857 wall_ms=11.453
+summary n=64 p50_med_ms=25.393 [10.136,70.765] p95_med_ms=28.998 [10.771,74.356] p99_med_ms=31.628 [10.853,75.161] wall_med_ms=32.870 [11.453,81.302] ok=320 errors=0
+series n=256 run=1 ok=256 err=0 p50_ms=81.864 p95_ms=96.069 p99_ms=289.633 total_p50_ms=81.871 total_p95_ms=96.077 total_p99_ms=289.637 wall_ms=292.395
+series n=256 run=2 ok=256 err=0 p50_ms=53.978 p95_ms=77.898 p99_ms=280.160 total_p50_ms=53.990 total_p95_ms=77.913 total_p99_ms=280.174 wall_ms=286.572
+series n=256 run=3 ok=256 err=0 p50_ms=80.689 p95_ms=100.255 p99_ms=103.049 total_p50_ms=80.703 total_p95_ms=100.262 total_p99_ms=103.060 wall_ms=107.422
+series n=256 run=4 ok=256 err=0 p50_ms=99.128 p95_ms=120.648 p99_ms=121.869 total_p50_ms=99.140 total_p95_ms=120.655 total_p99_ms=121.881 wall_ms=124.171
+series n=256 run=5 ok=256 err=0 p50_ms=60.195 p95_ms=68.821 p99_ms=72.079 total_p50_ms=60.206 total_p95_ms=68.830 total_p99_ms=72.091 wall_ms=74.829
+summary n=256 p50_med_ms=80.689 [53.978,99.128] p95_med_ms=96.069 [68.821,120.648] p99_med_ms=121.869 [72.079,289.633] wall_med_ms=124.171 [74.829,292.395] ok=1280 errors=0
+rss_cpu: after_latency rss_kib=112240 hwm_kib=112496 cpu_ticks=258 cpu_s=2.580
+--- bulk echo throughput (single stream, both directions) ---
+bulk run=1 bytes_each_way=33554432 time_s=0.2381 mib_per_s_each_way=134.38
+bulk run=2 bytes_each_way=33554432 time_s=0.1280 mib_per_s_each_way=250.03
+bulk run=3 bytes_each_way=33554432 time_s=0.2370 mib_per_s_each_way=135.00
+bulk_summary: mib_per_s_each_way_med=135.00 [134.3820943115963..250.02646959913702]
+rss_cpu: after_bulk rss_kib=142644 hwm_kib=143612 cpu_ticks=436 cpu_s=4.360
+process: rss_start_kib=32600 rss_peak_hwm_kib=143612 rss_after_bulk_kib=142644 rss_delta_kib=110044
+process_cpu: total_cpu_s=4.350 latency_phase_cpu_s=2.540 latency_phase_wall_s=1.165 latency_cpu_util_pct=218.1 bulk_phase_cpu_s=1.780 bulk_phase_wall_s=0.603 bulk_cpu_util_pct=295.1
+limits: whole-process RSS/CPU includes local+remote runtimes and echo; CPU assumes USER_HZ=100; single-process loopback; no UDP/mux/Route12/breaker coverage
