@@ -7,6 +7,35 @@ use http_body_util::BodyExt;
 use hyper::body::{Body as HttpBody, Bytes};
 use std::io::{self, Write};
 
+pub fn redirect_location<B>(response: &Response<B>) -> Option<HeaderValue> {
+    matches!(response.status().as_u16(), 301..=303 | 307 | 308)
+        .then(|| response.headers().get(header::LOCATION))
+        .flatten()
+        .filter(|value| !value.is_empty())
+        .cloned()
+}
+
+/// Read up to 2 KiB of a small or unknown-size redirect body so its socket
+/// can be reused. Larger responses are simply closed.
+pub async fn drain_redirect<B>(mut body: B)
+where
+    B: HttpBody<Data = Bytes> + Unpin,
+{
+    const LIMIT: u64 = 2048;
+    if body.size_hint().exact().is_some_and(|size| size > LIMIT) {
+        return;
+    }
+    let mut remaining = LIMIT;
+    while let Some(Ok(frame)) = body.frame().await {
+        if let Ok(data) = frame.into_data() {
+            remaining = remaining.saturating_sub(data.len() as u64);
+            if remaining == 0 {
+                break;
+            }
+        }
+    }
+}
+
 /// Match Go's automatic gzip negotiation on HTTP/2. Decode a response only
 /// when the transport inserted the header; a caller-supplied value opts out.
 pub fn request_gzip(method: &Method, headers: &mut HeaderMap) -> bool {

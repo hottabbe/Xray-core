@@ -14,6 +14,17 @@ use super::*;
 const LIMIT: Duration = Duration::from_secs(3);
 
 #[test]
+fn url_backslash_is_path_data_and_cannot_replace_the_host() {
+    let base = parse_url(r"https://origin.test/path\file?q=\raw").unwrap();
+    assert_eq!(base.path(), "/path%5Cfile");
+    assert_eq!(base.query(), Some(r"q=\raw"));
+    let next = resolve_location(&base, &HeaderValue::from_static(r"\\other.test\file")).unwrap();
+    assert_eq!(next.host_str(), Some("origin.test"));
+    assert_eq!(next.path(), "/%5C%5Cother.test%5Cfile");
+    assert!(resolve_location(&base, &HeaderValue::from_static(r"//other.test\file")).is_err());
+}
+
+#[test]
 fn redirect_strips_sensitive_headers_after_leaving_the_original_domain() {
     let initial = Url::parse("https://user:pass@example.com/first").unwrap();
     let subdomain = Url::parse("https://sub.example.com/second").unwrap();
@@ -195,6 +206,170 @@ async fn authenticated_connect_proxy_negotiates_and_verifies_origin_http2() {
     drop(client);
     proxy.abort();
     origin.abort();
+}
+
+#[tokio::test]
+async fn refused_http2_stream_replays_post_body() {
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(cert.cert.der().clone()).unwrap();
+    #[allow(deprecated, reason = "use the workspace ring TLS provider")]
+    let provider = rustls::crypto::ring::default_provider();
+    let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+
+    timeout_at(Instant::now() + 2 * LIMIT, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = parse_url(&format!("https://{}/", listener.local_addr().unwrap())).unwrap();
+        let (finished, close) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let tls = TlsAcceptor::from(Arc::new(config))
+                .accept(socket)
+                .await
+                .unwrap();
+            let mut connection = ::h2::server::handshake(tls).await.unwrap();
+            let (first, mut rejected) = connection.accept().await.unwrap().unwrap();
+            assert_eq!(first.method(), Method::POST);
+            rejected.send_reset(::h2::Reason::REFUSED_STREAM);
+            drop(first);
+            drop(rejected);
+            let (request, mut response) = connection.accept().await.unwrap().unwrap();
+            assert_eq!(request.method(), Method::POST);
+            let exchange = async {
+                let mut body = request.into_body();
+                let mut data = Vec::new();
+                while let Some(chunk) = body.data().await {
+                    data.extend_from_slice(&chunk.unwrap());
+                }
+                assert_eq!(data, b"replay me");
+                response
+                    .send_response(http::Response::new(()), true)
+                    .unwrap();
+            };
+            tokio::pin!(exchange);
+            tokio::select! {
+                () = &mut exchange => {}
+                _ = connection.accept() => panic!("unexpected third request"),
+            }
+            tokio::select! {
+                _ = close => {}
+                request = connection.accept() => assert!(request.is_none(), "unexpected third request"),
+            }
+        });
+        let client = HttpClient::with_connector(
+            LIMIT,
+            Connector::new(LIMIT, None, ProxyConfig::default()).with_roots(roots),
+        );
+        let response = client
+            .send(
+                url,
+                Method::POST,
+                HeaderMap::new(),
+                Some(Bytes::from_static(b"replay me")),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        finished.send(()).unwrap();
+        peer.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn connect_proxy_reports_the_response_reason() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxies =
+        ProxyConfig::with_proxy("", &format!("http://{}", listener.local_addr().unwrap()));
+    let peer = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        assert!(
+            read_head(&mut socket)
+                .await
+                .starts_with("CONNECT origin.test:443 ")
+        );
+        socket
+            .write_all(b"HTTP/1.1 407 VPN login required\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    let client = HttpClient::with_connector(LIMIT, Connector::new(LIMIT, None, proxies));
+    let result = client
+        .send(
+            parse_url("https://origin.test/").unwrap(),
+            Method::GET,
+            HeaderMap::new(),
+            None,
+            false,
+        )
+        .await;
+    let error = result.err().expect("CONNECT must fail").to_string();
+    assert!(error.ends_with("VPN login required"), "{error}");
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn socks_proxy_encodes_mapped_ipv4_and_rejects_empty_auth_username() {
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = proxy.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        let (mut peer, _) = proxy.accept().await.unwrap();
+        let mut greeting = [0; 4];
+        peer.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [5, 2, 0, 2]);
+        peer.write_all(&[5, 2]).await.unwrap();
+        assert!(
+            peer.read_u8().await.is_err(),
+            "empty username must not be sent"
+        );
+
+        let (mut peer, _) = proxy.accept().await.unwrap();
+        let mut greeting = [0; 3];
+        peer.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [5, 1, 0]);
+        peer.write_all(&[5, 0]).await.unwrap();
+        let mut request = [0; 10];
+        peer.read_exact(&mut request).await.unwrap();
+        assert_eq!(request, [5, 1, 0, 1, 192, 0, 2, 1, 0, 80]);
+        peer.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80])
+            .await
+            .unwrap();
+        assert!(read_head(&mut peer).await.starts_with("GET /direct "));
+        peer.write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    for (scheme, auth) in [("socks5h", ":password@"), ("socks5", "")] {
+        let proxies = ProxyConfig::with_proxy(&format!("{scheme}://{auth}{addr}"), "");
+        let client = HttpClient::with_connector(LIMIT, Connector::new(LIMIT, None, proxies));
+        let result = client
+            .send(
+                parse_url("http://[::ffff:192.0.2.1]/direct").unwrap(),
+                Method::GET,
+                HeaderMap::new(),
+                None,
+                false,
+            )
+            .await;
+        if auth.is_empty() {
+            assert_eq!(result.unwrap().status(), StatusCode::NO_CONTENT);
+        } else {
+            let error = result.err().expect("invalid SOCKS credentials").to_string();
+            assert!(error.ends_with("invalid username/password"), "{error}");
+        }
+    }
+    peer.await.unwrap();
 }
 
 #[tokio::test]

@@ -1,16 +1,20 @@
-use std::{
-    io,
-    net::IpAddr,
-    sync::{Arc, OnceLock},
-};
+#[cfg(test)]
+use std::sync::Arc;
+use std::{io, net::IpAddr, sync::OnceLock};
 
 use http::Uri;
 use url::Url;
 
 #[derive(Clone, Default)]
-pub(super) struct ProxyConfig(Option<Arc<Environment>>);
+pub(super) enum ProxyConfig {
+    #[default]
+    Disabled,
+    Process,
+    #[cfg(test)]
+    Test(Arc<Environment>),
+}
 
-struct Environment {
+pub(super) struct Environment {
     http: Option<Url>,
     https: Option<Url>,
     no_proxy: Vec<Bypass>,
@@ -20,12 +24,16 @@ struct Environment {
 impl ProxyConfig {
     #[cfg(test)]
     pub(super) fn with_proxy(http: &str, https: &str) -> Self {
-        Self(Some(Arc::new(Environment::new(http, https, "", false))))
+        Self::Test(Arc::new(Environment::new(http, https, "", false)))
     }
 
     pub(super) fn from_env() -> Self {
-        static ENV: OnceLock<Arc<Environment>> = OnceLock::new();
-        let env = ENV.get_or_init(|| {
+        Self::Process
+    }
+
+    fn process_environment() -> &'static Environment {
+        static ENV: OnceLock<Environment> = OnceLock::new();
+        ENV.get_or_init(|| {
             let get = |upper, lower| {
                 std::env::var(upper)
                     .ok()
@@ -33,21 +41,23 @@ impl ProxyConfig {
                     .or_else(|| std::env::var(lower).ok())
                     .unwrap_or_default()
             };
-            Arc::new(Environment::new(
+            Environment::new(
                 &get("HTTP_PROXY", "http_proxy"),
                 &get("HTTPS_PROXY", "https_proxy"),
                 &get("NO_PROXY", "no_proxy"),
                 !std::env::var("REQUEST_METHOD")
                     .unwrap_or_default()
                     .is_empty(),
-            ))
-        });
-        Self(Some(env.clone()))
+            )
+        })
     }
 
     pub(super) fn select(&self, uri: &Uri) -> io::Result<Option<&Url>> {
-        let Some(env) = &self.0 else {
-            return Ok(None);
+        let env = match self {
+            Self::Disabled => return Ok(None),
+            Self::Process => Self::process_environment(),
+            #[cfg(test)]
+            Self::Test(env) => env,
         };
         let proxy = match uri.scheme_str() {
             Some("http") => {
@@ -127,8 +137,14 @@ impl Bypass {
         if let Some((ip, prefix)) = raw.split_once('/') {
             let ip = ip.parse::<IpAddr>().ok()?;
             let prefix = prefix.parse::<u8>().ok()?;
-            return (prefix <= if ip.is_ipv4() { 32 } else { 128 })
-                .then_some(Self::Cidr(ip, prefix));
+            if prefix > if ip.is_ipv4() { 32 } else { 128 } {
+                return None;
+            }
+            let network = match (ip, ip.to_canonical()) {
+                (IpAddr::V6(_), ip @ IpAddr::V4(_)) if prefix >= 96 => Self::Cidr(ip, prefix - 96),
+                _ => Self::Cidr(ip, prefix),
+            };
+            return Some(network);
         }
         let (host, port) = match raw.rsplit_once(':') {
             Some((host, port)) if !host.contains(':') || host.ends_with(']') => (
@@ -146,7 +162,7 @@ impl Bypass {
         }
         let host = host.strip_prefix("*.").map_or(host, |_| &host[1..]);
         let include_host = !host.starts_with('.');
-        let host = host.trim_start_matches('.');
+        let host = host.strip_prefix('.').unwrap_or(host);
         if host.is_empty() {
             return None;
         }
@@ -178,7 +194,8 @@ impl Bypass {
                 include_host,
                 port: wanted_port,
             } => {
-                wanted_port.is_none_or(|p| p == port)
+                ip.is_none()
+                    && wanted_port.is_none_or(|p| p == port)
                     && (host.ends_with(suffix) || *include_host && host == &suffix[1..])
             }
         }
@@ -192,12 +209,12 @@ mod tests {
     #[test]
     fn go_proxy_environment_matching() {
         let env = |cgi| {
-            ProxyConfig(Some(Arc::new(Environment::new(
+            ProxyConfig::Test(Arc::new(Environment::new(
                 "proxy.test:3128",
                 "https://proxy.test",
                 ".example.test,host.test:443,192.0.2.0/24,[2001:db8::1]:80",
                 cgi,
-            ))))
+            )))
         };
         for endpoint in [
             "http://localhost:9000",
@@ -243,5 +260,14 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn mapped_cidrs_bypass_ipv4_but_dns_suffixes_do_not() {
+        let env = Environment::new("proxy.test:3128", "", "::ffff:192.0.2.0/120,.88", false);
+        for uri in ["http://192.0.2.8", "http://[::ffff:192.0.2.8]"] {
+            assert!(env.bypass(&uri.parse().unwrap()), "{uri}");
+        }
+        assert!(!env.bypass(&"http://198.51.100.88".parse().unwrap()));
     }
 }

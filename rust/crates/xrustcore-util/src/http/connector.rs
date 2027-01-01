@@ -97,7 +97,10 @@ impl Connector {
             let proxy_port = match proxy.scheme() {
                 "http" => 80,
                 "https" => 443,
-                "socks5" | "socks5h" => 1080,
+                "socks5" => 1080,
+                "socks5h" => proxy
+                    .port()
+                    .ok_or_else(|| io::Error::other("missing port for socks5h proxy"))?,
                 scheme => {
                     return Err(io::Error::other(format!(
                         "unsupported proxy scheme {scheme:?}"
@@ -298,7 +301,18 @@ async fn proxy_connect(stream: Io, proxy: &Url, host: &str, port: u16) -> io::Re
     let exchange = async {
         let mut response = sender.send_request(request).await.map_err(http_error)?;
         if response.status() != StatusCode::OK {
-            return Err(io::Error::other(response.status().to_string()));
+            let reason = response
+                .extensions()
+                .get::<hyper::ext::ReasonPhrase>()
+                .map(|reason| String::from_utf8_lossy(reason.as_bytes()))
+                .unwrap_or_else(|| {
+                    response
+                        .status()
+                        .canonical_reason()
+                        .unwrap_or_default()
+                        .into()
+                });
+            return Err(io::Error::other(reason.into_owned()));
         }
         hyper::upgrade::on(&mut response).await.map_err(http_error)
     };
@@ -317,6 +331,9 @@ async fn proxy_connect(stream: Io, proxy: &Url, host: &str, port: u16) -> io::Re
 
 async fn socks_connect(stream: &mut Io, proxy: &Url, host: &str, port: u16) -> io::Result<()> {
     use percent_encoding::percent_decode_str;
+    if port == 0 {
+        return Err(io::Error::other("port number out of range 0"));
+    }
     let auth = basic_auth(proxy).is_some();
     stream
         .write_all(if auth { &[5, 2, 0, 2] } else { &[5, 1, 0] })
@@ -329,6 +346,9 @@ async fn socks_connect(stream: &mut Io, proxy: &Url, host: &str, port: u16) -> i
             let name: Vec<_> = percent_decode_str(proxy.username()).collect();
             let password: Vec<_> =
                 percent_decode_str(proxy.password().unwrap_or_default()).collect();
+            if name.is_empty() || name.len() > 255 || password.len() > 255 {
+                return Err(io::Error::other("invalid username/password"));
+            }
             let mut request = vec![1];
             append_socks_string(&mut request, &name)?;
             append_socks_string(&mut request, &password)?;
@@ -345,7 +365,11 @@ async fn socks_connect(stream: &mut Io, proxy: &Url, host: &str, port: u16) -> i
         }
     }
     let mut request = vec![5, 1, 0];
-    match host.trim_matches(['[', ']']).parse::<IpAddr>() {
+    match host
+        .trim_matches(['[', ']'])
+        .parse::<IpAddr>()
+        .map(|ip| ip.to_canonical())
+    {
         Ok(IpAddr::V4(ip)) => {
             request.push(1);
             request.extend_from_slice(&ip.octets());

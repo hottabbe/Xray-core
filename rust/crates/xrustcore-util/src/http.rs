@@ -8,6 +8,7 @@ pub mod resolver;
 mod tests;
 
 use std::{
+    borrow::Cow,
     error::Error as _,
     io::{self, Write},
     sync::{
@@ -46,7 +47,7 @@ pub fn split_unix_url(raw: &str) -> (String, Option<String>) {
 /// control characters or accepting invalid percent escapes in the URL path.
 pub fn parse_url(raw: &str) -> io::Result<Url> {
     validate_url_text(raw)?;
-    Url::parse(raw).map_err(io::Error::other)
+    Url::parse(&escape_path_backslashes(raw)).map_err(io::Error::other)
 }
 
 fn validate_url_text(raw: &str) -> io::Result<()> {
@@ -57,15 +58,17 @@ fn validate_url_text(raw: &str) -> io::Result<()> {
     }
     let (main, fragment) = raw.split_once('#').unwrap_or((raw, ""));
     let path = main.split_once('?').map_or(main, |(path, _)| path);
-    if let Some((scheme, rest)) = path.split_once(':')
+    let authority = if let Some((scheme, rest)) = path.split_once(':')
         && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
     {
-        let host = rest
-            .strip_prefix("//")
-            .unwrap_or_default()
-            .split('/')
-            .next()
-            .unwrap_or_default();
+        Some(rest.strip_prefix("//").unwrap_or_default())
+    } else if !path.starts_with("///") {
+        path.strip_prefix("//")
+    } else {
+        None
+    };
+    if let Some(authority) = authority {
+        let host = authority.split('/').next().unwrap_or_default();
         if host.is_empty() || host.contains(['\\', ' ']) {
             return Err(io::Error::other("http: no valid Host in request URL"));
         }
@@ -83,6 +86,19 @@ fn validate_url_text(raw: &str) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn escape_path_backslashes(raw: &str) -> Cow<'_, str> {
+    let path_end = raw.find(['?', '#']).unwrap_or(raw.len());
+    let (path, suffix) = raw.split_at(path_end);
+    if !path.contains('\\') {
+        return Cow::Borrowed(raw);
+    }
+    // net/url treats backslashes in a path as data. The WHATWG URL parser
+    // would otherwise turn them into slashes, potentially changing authority.
+    let mut escaped = path.replace('\\', "%5C");
+    escaped.push_str(suffix);
+    Cow::Owned(escaped)
 }
 
 /// A pooled HTTP client. The timeout covers dialing, redirects and body reads.
@@ -175,10 +191,10 @@ impl HttpClient {
             {
                 return Ok(response);
             }
+            let next = resolve_location(&url, location.expect("checked Location"))?;
             if hop == 9 {
                 return Err(io::Error::other("stopped after 10 redirects"));
             }
-            let next = resolve_location(&url, location.expect("checked Location"))?;
             if matches!(status, 301..=303) {
                 if method != Method::GET && method != Method::HEAD {
                     method = Method::GET;
@@ -223,7 +239,7 @@ impl HttpClient {
             Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE
         ) || headers.contains_key("idempotency-key")
             || headers.contains_key("x-idempotency-key");
-        let mut retry = idempotent;
+        let mut retry = true;
         // HTTP/2 drops the Connection header; a pool-disabled client still
         // gives Request.Close its single-use connection behavior.
         let client = if close {
@@ -235,7 +251,13 @@ impl HttpClient {
             let (request, gzip) =
                 self.request(url, method, headers.clone(), body.clone(), close)?;
             match client.request(request).await {
-                Err(error) if retry && stale_connection(&error) => retry = false,
+                Err(error)
+                    if retry
+                        && (refused_h2_stream(&error)
+                            || idempotent && stale_connection(&error)) =>
+                {
+                    retry = false;
+                }
                 Err(error) => return Err(http_error(error)),
                 Ok(response) => {
                     if let Some(used) = response.extensions().get::<ConnectionUsed>() {
@@ -445,6 +467,19 @@ struct BodyBuffer {
 #[derive(Clone, Default)]
 struct ConnectionUsed(Arc<AtomicBool>);
 
+fn refused_h2_stream(error: &hyper_util::client::legacy::Error) -> bool {
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        if let Some(error) = error.downcast_ref::<::h2::Error>() {
+            return error.is_remote()
+                && error.is_reset()
+                && error.reason() == Some(::h2::Reason::REFUSED_STREAM);
+        }
+        cause = error.source();
+    }
+    false
+}
+
 fn stale_connection(error: &hyper_util::client::legacy::Error) -> bool {
     let Some(connection) = error.connect_info() else {
         return false;
@@ -529,7 +564,10 @@ fn same_domain_or_subdomain(initial: &Url, next: &Url) -> bool {
 pub fn resolve_location(url: &Url, location: &HeaderValue) -> io::Result<Url> {
     let location = location.to_str().map_err(http_error)?;
     validate_url_text(location)
-        .and_then(|()| url.join(location).map_err(http_error))
+        .and_then(|()| {
+            url.join(&escape_path_backslashes(location))
+                .map_err(http_error)
+        })
         .map_err(|error| {
             io::Error::other(format!(
                 "failed to parse Location header {location:?}: {error}"

@@ -46,9 +46,16 @@ impl Config {
     }
 
     pub fn chromium_doh() -> Self {
+        Self::browser_doh(Browser::Chromium)
+    }
+
+    pub fn browser_doh(browser: Browser) -> Self {
         Self {
-            read_idle_timeout: Some(CHROMIUM_READ_IDLE_TIMEOUT),
-            ..Self::new(Browser::Chromium)
+            read_idle_timeout: Some(match browser {
+                Browser::Firefox => Duration::from_secs(58),
+                _ => CHROMIUM_READ_IDLE_TIMEOUT,
+            }),
+            ..Self::new(browser)
         }
     }
 
