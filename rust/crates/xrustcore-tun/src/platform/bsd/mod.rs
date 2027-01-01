@@ -12,7 +12,6 @@ use crate::IpPrefix;
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
 use std::sync::Arc;
 
-mod monitor;
 mod resolver;
 mod routes;
 pub(super) use resolver::Resolver;

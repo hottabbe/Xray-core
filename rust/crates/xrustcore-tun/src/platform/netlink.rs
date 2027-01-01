@@ -7,12 +7,16 @@ use std::{
     io,
     net::IpAddr,
     os::fd::{AsFd, AsRawFd, OwnedFd},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use nix::{
     errno::Errno,
+    libc,
     poll::{PollFd, PollFlags, PollTimeout, poll},
     sys::socket::{
         AddressFamily as NixAddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType,
@@ -20,7 +24,10 @@ use nix::{
     },
 };
 
-use super::routing::{AddressFamily, InterfaceInfo, NetworkControl, RouteInfo, SystemRoute};
+use super::{
+    monitor::Monitor,
+    routing::{AddressFamily, InterfaceInfo, NetworkControl, RouteInfo, SystemRoute},
+};
 
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
@@ -521,6 +528,10 @@ struct LinuxSocket {
 
 impl LinuxSocket {
     fn open() -> io::Result<Self> {
+        Self::open_groups(0)
+    }
+
+    fn open_groups(groups: u32) -> io::Result<Self> {
         let fd = socket(
             NixAddressFamily::Netlink,
             SockType::Raw,
@@ -528,7 +539,7 @@ impl LinuxSocket {
             SockProtocol::NetlinkRoute,
         )
         .map_err(io::Error::from)?;
-        bind(fd.as_raw_fd(), &NetlinkAddr::new(0, 0)).map_err(io::Error::from)?;
+        bind(fd.as_raw_fd(), &NetlinkAddr::new(0, groups)).map_err(io::Error::from)?;
         Ok(Self { fd })
     }
 
@@ -659,7 +670,7 @@ impl LinuxSocket {
 
 /// Linux rtnetlink backend implementing [`NetworkControl`].
 pub(super) struct LinuxNetlink {
-    socket: LinuxSocket,
+    socket: Mutex<LinuxSocket>,
 }
 
 impl std::fmt::Debug for LinuxNetlink {
@@ -671,15 +682,23 @@ impl std::fmt::Debug for LinuxNetlink {
 impl LinuxNetlink {
     pub(super) fn new() -> io::Result<Self> {
         Ok(Self {
-            socket: LinuxSocket::open()?,
+            socket: Mutex::new(LinuxSocket::open()?),
         })
+    }
+
+    fn socket(&self) -> MutexGuard<'_, LinuxSocket> {
+        // The monitor and runtime share this request socket. Only the owner
+        // of a request may read its replies from the kernel.
+        self.socket
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
     }
 
     fn links(&self) -> io::Result<Vec<InterfaceInfo>> {
         let sequence = next_seq();
         let request = encode_dump_links(sequence);
         let mut links = Vec::new();
-        self.socket
+        self.socket()
             .dump(&request, sequence, RTM_NEWLINK, |payload| {
                 if let Some(link) = parse_link(payload)? {
                     links.push(link);
@@ -694,13 +713,13 @@ impl NetworkControl for LinuxNetlink {
     fn add_route(&self, route: &SystemRoute) -> io::Result<()> {
         let sequence = next_seq();
         let message = encode_route_message(route, true, sequence);
-        self.socket.request(&message, sequence)
+        self.socket().request(&message, sequence)
     }
 
     fn delete_route(&self, route: &SystemRoute) -> io::Result<()> {
         let sequence = next_seq();
         let message = encode_route_message(route, false, sequence);
-        self.socket.request(&message, sequence)
+        self.socket().request(&message, sequence)
     }
 
     fn interface_by_name(&self, name: &str) -> io::Result<InterfaceInfo> {
@@ -721,7 +740,7 @@ impl NetworkControl for LinuxNetlink {
         let sequence = next_seq();
         let request = encode_dump_routes(family, sequence);
         let mut routes = Vec::new();
-        self.socket
+        self.socket()
             .dump(&request, sequence, RTM_NEWROUTE, |payload| {
                 if let Some(route) = parse_route(payload, family)? {
                     routes.push(route);
@@ -730,6 +749,15 @@ impl NetworkControl for LinuxNetlink {
             })?;
         Ok(routes)
     }
+
+    fn watch_routes(
+        &self,
+        refresh: Box<dyn Fn(io::Result<()>) + Send>,
+    ) -> io::Result<Option<Box<dyn Send + Sync>>> {
+        let groups = libc::RTMGRP_LINK | libc::RTMGRP_IPV4_ROUTE | libc::RTMGRP_IPV6_ROUTE;
+        let socket = LinuxSocket::open_groups(groups as u32)?;
+        Ok(Some(Box::new(Monitor::spawn(socket.fd, refresh)?)))
+    }
 }
 
 #[cfg(test)]
@@ -737,6 +765,60 @@ mod tests {
     use super::*;
     use crate::IpPrefix;
     use std::net::Ipv6Addr;
+
+    #[tokio::test]
+    #[ignore = "requires Linux iproute2, /dev/net/tun and CAP_NET_ADMIN in an isolated netns"]
+    async fn watches_kernel_route_and_link_changes() {
+        use std::{process::Command, sync::mpsc};
+
+        let tun = crate::NativeTun::create("xrtmwatch", 1400, &[], true).unwrap();
+        let control = super::super::system_network_control().unwrap();
+        let link = control.interface_by_name("xrtmwatch").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let watcher = control.clone();
+        let monitor = control
+            .watch_routes(Box::new(move |event| {
+                let state = event.and_then(|()| {
+                    let link = watcher.interface_by_name("xrtmwatch")?;
+                    let routes = watcher.routes(AddressFamily::Ipv4)?;
+                    let has_route = routes
+                        .iter()
+                        .any(|route| route.ifindex == link.index && route.prefix_len == 32);
+                    Ok((link.up, has_route))
+                });
+                let _ = tx.send(state);
+            }))
+            .unwrap()
+            .unwrap();
+        let wait_for = |expected| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let state = rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap()
+                    .unwrap();
+                if state == expected {
+                    break;
+                }
+            }
+        };
+        wait_for((true, false));
+        let route = route("198.18.170.1/32", link.index);
+        control.add_route(&route).unwrap();
+        wait_for((true, true));
+        control.delete_route(&route).unwrap();
+        wait_for((true, false));
+        assert!(
+            Command::new("ip")
+                .args(["link", "set", "dev", "xrtmwatch", "down"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        wait_for((false, false));
+        drop(monitor);
+        drop(tun);
+    }
 
     fn route(prefix: &str, ifindex: u32) -> SystemRoute {
         SystemRoute::new(prefix.parse::<IpPrefix>().unwrap(), ifindex)

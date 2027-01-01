@@ -43,6 +43,9 @@ pub use bsd::gateway_pair;
 #[cfg(target_os = "linux")]
 mod netlink;
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+mod monitor;
+
 pub use dns::{CommandRunner, SystemCommandRunner, SystemDns, resolvectl_args, system_dns_addrs};
 #[cfg(target_os = "linux")]
 pub use netlink::BoundRoutes;

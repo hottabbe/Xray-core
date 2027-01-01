@@ -1,5 +1,4 @@
-//! AF_ROUTE is a change notification source only. Re-read the table rather
-//! than decoding OS/version-dependent rt_msghdr layouts.
+//! Route and link notifications trigger a fresh table read.
 
 use std::{
     io,
@@ -38,7 +37,10 @@ impl Monitor {
         Self::spawn(fd, refresh)
     }
 
-    fn spawn(fd: OwnedFd, refresh: Box<dyn Fn(io::Result<()>) + Send>) -> io::Result<Self> {
+    pub(super) fn spawn(
+        fd: OwnedFd,
+        refresh: Box<dyn Fn(io::Result<()>) + Send>,
+    ) -> io::Result<Self> {
         let (stop, wake) = UnixStream::pair()?;
         let worker = thread::Builder::new()
             .name("tun-routes".into())

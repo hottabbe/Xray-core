@@ -426,7 +426,9 @@ impl NetworkControl for Control {
         &self,
         refresh: Box<dyn Fn(io::Result<()>) + Send>,
     ) -> io::Result<Option<Box<dyn Send + Sync>>> {
-        Ok(Some(Box::new(super::monitor::Monitor::start(refresh)?)))
+        Ok(Some(Box::new(super::super::monitor::Monitor::start(
+            refresh,
+        )?)))
     }
 }
 
