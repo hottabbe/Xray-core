@@ -13,6 +13,88 @@ use super::*;
 
 const LIMIT: Duration = Duration::from_secs(3);
 
+#[test]
+fn redirect_strips_sensitive_headers_after_leaving_the_original_domain() {
+    let initial = Url::parse("https://user:pass@example.com/first").unwrap();
+    let subdomain = Url::parse("https://sub.example.com/second").unwrap();
+    let other = Url::parse("https://example.com.other.test/third").unwrap();
+    let original = HeaderMap::from_iter([
+        (
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer example"),
+        ),
+        (header::COOKIE, HeaderValue::from_static("a=b")),
+        (
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/dns-message"),
+        ),
+        (
+            header::ACCEPT,
+            HeaderValue::from_static("application/dns-message"),
+        ),
+    ]);
+    let mut strip_sensitive = false;
+    let same_domain = redirect_headers(
+        &original,
+        &initial,
+        &initial,
+        &subdomain,
+        &mut strip_sensitive,
+        false,
+    )
+    .unwrap();
+    assert_eq!(same_domain[header::REFERER], "https://example.com/first");
+    assert_eq!(same_domain[header::AUTHORIZATION], "Bearer example");
+    assert_eq!(same_domain[header::COOKIE], "a=b");
+    assert!(same_domain.contains_key(header::CONTENT_TYPE));
+
+    for (prev, next) in [(&subdomain, &other), (&other, &initial)] {
+        let stripped =
+            redirect_headers(&original, &initial, prev, next, &mut strip_sensitive, true).unwrap();
+        assert!(!stripped.contains_key(header::AUTHORIZATION));
+        assert!(!stripped.contains_key(header::COOKIE));
+        assert!(!stripped.contains_key(header::CONTENT_TYPE));
+        assert!(stripped.contains_key(header::ACCEPT));
+    }
+}
+
+#[test]
+fn resolver_only_decodes_and_strips_headers_for_automatically_negotiated_gzip() {
+    let mut request = HeaderMap::new();
+    assert!(!resolver::request_gzip(&Method::HEAD, &mut request));
+    request.insert(header::RANGE, HeaderValue::from_static("bytes=0-9"));
+    assert!(!resolver::request_gzip(&Method::POST, &mut request));
+    request.remove(header::RANGE);
+    request.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+    assert!(!resolver::request_gzip(&Method::POST, &mut request));
+    request.clear();
+    assert!(resolver::request_gzip(&Method::POST, &mut request));
+    assert_eq!(request[header::ACCEPT_ENCODING], "gzip");
+
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(b"answer").unwrap();
+    let compressed = encoder.finish().unwrap();
+    for automatically_negotiated in [true, false] {
+        let mut headers = HeaderMap::from_iter([
+            (header::CONTENT_ENCODING, HeaderValue::from_static("GZIP")),
+            (header::CONTENT_LENGTH, HeaderValue::from(compressed.len())),
+        ]);
+        let mut body = resolver::Body::new(&mut headers, automatically_negotiated, 100);
+        for byte in &compressed {
+            body.push(std::slice::from_ref(byte)).unwrap();
+        }
+        let received = body.finish().unwrap();
+        if automatically_negotiated {
+            assert!(headers.is_empty());
+            assert_eq!(received, b"answer");
+        } else {
+            assert!(headers.contains_key(header::CONTENT_ENCODING));
+            assert!(headers.contains_key(header::CONTENT_LENGTH));
+            assert_eq!(received, compressed);
+        }
+    }
+}
+
 #[tokio::test]
 async fn authenticated_connect_proxy_negotiates_and_verifies_origin_http2() {
     let cert = rcgen::generate_simple_self_signed(vec!["origin.test".into()]).unwrap();

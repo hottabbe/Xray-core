@@ -1,0 +1,102 @@
+//! Streaming HTTP body decoding for resolver clients with a DNS message limit.
+
+use super::{BodyBuffer, BodyLimit, BodySink, oversized};
+use flate2::write::MultiGzDecoder;
+use http::{HeaderMap, HeaderValue, Method, Response, header};
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
+use std::io::{self, Write};
+
+/// Match Go's automatic gzip negotiation on HTTP/2. Decode a response only
+/// when the transport inserted the header; a caller-supplied value opts out.
+pub fn request_gzip(method: &Method, headers: &mut HeaderMap) -> bool {
+    if *method == Method::HEAD
+        || headers.contains_key(header::RANGE)
+        || headers.contains_key(header::ACCEPT_ENCODING)
+    {
+        return false;
+    }
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+    true
+}
+
+pub struct Body {
+    sink: BodySink,
+    wire_bytes: usize,
+    limit: usize,
+}
+
+impl Body {
+    pub fn new(headers: &mut HeaderMap, requested_gzip: bool, limit: usize) -> Self {
+        let buffer = BodyBuffer {
+            bytes: Vec::new(),
+            policy: BodyLimit::Reject(limit),
+        };
+        let sink = if requested_gzip
+            && headers
+                .get(header::CONTENT_ENCODING)
+                .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"gzip"))
+        {
+            // The HTTP implementation still validates framing against the
+            // wire headers. These headers no longer describe the decoded body.
+            headers.remove(header::CONTENT_ENCODING);
+            headers.remove(header::CONTENT_LENGTH);
+            BodySink::Gzip(MultiGzDecoder::new(buffer))
+        } else {
+            BodySink::Plain(buffer)
+        };
+        Self {
+            sink,
+            wire_bytes: 0,
+            limit,
+        }
+    }
+
+    pub fn push(&mut self, data: &[u8]) -> io::Result<()> {
+        self.wire_bytes = self.wire_bytes.saturating_add(data.len());
+        if self.wire_bytes > self.limit {
+            return Err(oversized(self.limit));
+        }
+        match &mut self.sink {
+            BodySink::Plain(buffer) => buffer.write_all(data),
+            BodySink::Gzip(decoder) => decoder.write_all(data),
+        }
+    }
+
+    pub fn finish(self) -> io::Result<Vec<u8>> {
+        match self.sink {
+            BodySink::Plain(buffer) => Ok(buffer.bytes),
+            BodySink::Gzip(decoder) => Ok(decoder.finish()?.bytes),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum BodyError {
+    Read(hyper::Error),
+    Decode(io::Error),
+}
+
+impl From<BodyError> for io::Error {
+    fn from(error: BodyError) -> Self {
+        match error {
+            BodyError::Read(error) => Self::other(error),
+            BodyError::Decode(error) => error,
+        }
+    }
+}
+
+pub async fn read(
+    mut response: Response<Incoming>,
+    requested_gzip: bool,
+    limit: usize,
+) -> Result<Vec<u8>, BodyError> {
+    let mut decoded = Body::new(response.headers_mut(), requested_gzip, limit);
+    let mut incoming = response.into_body();
+    while let Some(frame) = incoming.frame().await {
+        if let Ok(data) = frame.map_err(BodyError::Read)?.into_data() {
+            decoded.push(&data).map_err(BodyError::Decode)?;
+        }
+    }
+    decoded.finish().map_err(BodyError::Decode)
+}

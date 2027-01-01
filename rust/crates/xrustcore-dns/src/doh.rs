@@ -13,7 +13,7 @@ use http::{
     HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri,
     header::{ACCEPT, CONTENT_TYPE, HOST, LOCATION, REFERER},
 };
-use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     body::Incoming,
     client::conn::{http1, http2},
@@ -27,6 +27,7 @@ use url::Url;
 use xrustcore_net::Destination;
 use xrustcore_util::{
     browser::{HeaderTarget, HeaderVariant, try_default_headers},
+    http::resolver::{self, BodyError},
     padding::h2_base62_pad,
     random_between,
 };
@@ -386,6 +387,9 @@ impl DohClient {
         sender: &mut http2::SendRequest<Body>,
         request: Request<Body>,
     ) -> Result<Reply, Failure> {
+        let mut request = request;
+        let method = request.method().clone();
+        let gzip = resolver::request_gzip(&method, request.headers_mut());
         sender
             .ready()
             .await
@@ -394,7 +398,7 @@ impl DohClient {
             .send_request(request)
             .await
             .map_err(|error| Failure::Connection(error.to_string()))?;
-        self.read_response(response).await
+        self.read_response(response, gzip).await
     }
 
     async fn h1_exchange(
@@ -402,6 +406,9 @@ impl DohClient {
         sender: &mut http1::SendRequest<Body>,
         request: Request<Body>,
     ) -> Result<Reply, Failure> {
+        let mut request = request;
+        let method = request.method().clone();
+        let gzip = resolver::request_gzip(&method, request.headers_mut());
         sender
             .ready()
             .await
@@ -410,7 +417,7 @@ impl DohClient {
             .send_request(request)
             .await
             .map_err(|error| Failure::Connection(error.to_string()))?;
-        self.read_response(response).await
+        self.read_response(response, gzip).await
     }
 
     fn request(
@@ -451,7 +458,11 @@ impl DohClient {
         Ok(request)
     }
 
-    async fn read_response(&self, response: Response<Incoming>) -> Result<Reply, Failure> {
+    async fn read_response(
+        &self,
+        response: Response<Incoming>,
+        gzip: bool,
+    ) -> Result<Reply, Failure> {
         let status = response.status();
         if matches!(status.as_u16(), 301..=303 | 307 | 308)
             && let Some(location) = response.headers().get(LOCATION).cloned()
@@ -464,31 +475,18 @@ impl DohClient {
         if status != StatusCode::OK {
             return Err(Failure::Terminal(DnsError::HttpStatus(status.as_u16())));
         }
-        let content_type = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(';').next())
-            .map(str::trim)
-            .is_some_and(|value| value.eq_ignore_ascii_case("application/dns-message"));
-        if !content_type {
-            return Err(Failure::Terminal(DnsError::InvalidContentType));
-        }
-        let collected = Limited::new(response.into_body(), MAX_MESSAGE_SIZE + 1)
-            .collect()
+        // Go checks HTTP status and then passes the body to the DNS parser,
+        // regardless of the advertised media type.
+        resolver::read(response, gzip, MAX_MESSAGE_SIZE)
             .await
-            .map_err(|error| {
-                if error.downcast_ref::<LengthLimitError>().is_some() {
+            .map(Reply::Answer)
+            .map_err(|error| match error {
+                BodyError::Read(error) => Failure::Connection(error.to_string()),
+                BodyError::Decode(error) if error.kind() == io::ErrorKind::FileTooLarge => {
                     Failure::Terminal(DnsError::MessageTooLarge)
-                } else {
-                    Failure::Connection(error.to_string())
                 }
-            })?;
-        let bytes = collected.to_bytes();
-        if bytes.len() > MAX_MESSAGE_SIZE {
-            return Err(Failure::Terminal(DnsError::MessageTooLarge));
-        }
-        Ok(Reply::Answer(bytes.to_vec()))
+                BodyError::Decode(error) => Failure::Terminal(DnsError::Io(error)),
+            })
     }
 }
 

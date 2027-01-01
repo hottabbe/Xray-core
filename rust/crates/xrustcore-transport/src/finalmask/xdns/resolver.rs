@@ -9,8 +9,8 @@ use std::{
 };
 
 use bytes::{Buf, Bytes};
-use http::{Request, Uri, header};
-use http_body_util::{BodyExt, Full, Limited};
+use http::{Method, Request, Uri, header};
+use http_body_util::Full;
 use hyper::client::conn::{http1, http2};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::{
@@ -22,6 +22,7 @@ use tokio::{
 use xrustcore_net::{Address, Destination, Network, Port};
 use xrustcore_proto::TypedMessage;
 use xrustcore_session::CancellationToken;
+use xrustcore_util::http::resolver;
 
 use super::super::XdnsResolver;
 use super::{InvalidMask, MAX_DELAY, TransportError, UDP_SIZE};
@@ -303,10 +304,11 @@ impl Pool {
             .header(header::CONTENT_TYPE, "application/dns-message")
             .header(header::CONTENT_LENGTH, bytes.len());
         if let Conn::Shared(Mux::H3(tx, rate), _) = conn {
-            let req = req
+            let mut req = req
                 .version(http::Version::HTTP_3)
                 .body(())
                 .map_err(io::Error::other)?;
+            let gzip = resolver::request_gzip(&Method::POST, req.headers_mut());
             let mut stream = tx.send_request(req).await?;
             let mut delay = None;
             std::future::poll_fn(|cx| {
@@ -317,20 +319,22 @@ impl Pool {
             .await?;
             stream.send_data(Bytes::from(bytes)).await?;
             stream.finish().await?;
-            let resp = stream.recv_response().await?;
+            let mut resp = stream.recv_response().await?;
             self.status(&resp).await?;
-            let mut reply = Vec::new();
+            let mut reply = resolver::Body::new(resp.headers_mut(), gzip, UDP_SIZE);
             while let Some(mut chunk) = stream.recv_data().await? {
-                if chunk.remaining() > UDP_SIZE - reply.len() {
-                    return Err(io::Error::from(io::ErrorKind::InvalidData).into());
+                while chunk.has_remaining() {
+                    let data = chunk.chunk();
+                    reply.push(data)?;
+                    chunk.advance(data.len());
                 }
-                reply.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
             }
-            return Ok(reply);
+            return Ok(reply.finish()?);
         }
-        let req = req
+        let mut req = req
             .body(Full::new(Bytes::from(bytes)))
             .map_err(io::Error::other)?;
+        let gzip = resolver::request_gzip(&Method::POST, req.headers_mut());
         let resp = match conn {
             Conn::H1(tx, _driver) => {
                 tx.ready().await?;
@@ -344,12 +348,9 @@ impl Pool {
         }
         .map_err(io::Error::other)?;
         self.status(&resp).await?;
-        Ok(Limited::new(resp.into_body(), UDP_SIZE)
-            .collect()
+        Ok(resolver::read(resp, gzip, UDP_SIZE)
             .await
-            .map_err(io::Error::other)?
-            .to_bytes()
-            .to_vec())
+            .map_err(io::Error::from)?)
     }
 
     async fn status<B>(&self, resp: &http::Response<B>) -> Result<(), TransportError> {

@@ -52,6 +52,7 @@ pub enum DnsError {
     HttpStatus(u16),
     #[error("invalid or excessive DNS over HTTPS redirect")]
     HttpRedirect,
+    /// Retained for API compatibility; DoH accepts any response media type.
     #[error("DNS over HTTPS response has an unexpected content type")]
     InvalidContentType,
     #[error("DNS TLS error: {0}")]

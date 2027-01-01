@@ -3,6 +3,7 @@ use bytes::Buf;
 use http::{Request, Response};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use std::io::Write as _;
 use std::sync::Arc;
 use xrustcore_dns::wire::RCode;
 use xrustcore_proto::xray::transport::internet::tls;
@@ -219,13 +220,14 @@ fn doh_response<B>(request: &Request<B>, wire: &[u8]) -> Bytes {
     assert_eq!(request.uri().path_and_query().unwrap(), "/dns-query?test=1");
     assert_eq!(request.headers()["content-type"], "application/dns-message");
     assert_eq!(request.headers()["accept"], "application/dns-message");
+    assert_eq!(request.headers()["accept-encoding"], "gzip");
     let domains = [Domain::new(&domain(16)).unwrap()];
     let req = wire::request(&domains, wire).unwrap();
     assert_eq!(req.payload, b"one");
-    req.response
-        .encode(&domains, b"\xc0\x03two")
-        .unwrap()
-        .into()
+    let reply = req.response.encode(&domains, b"\xc0\x03two").unwrap();
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gzip.write_all(&reply).unwrap();
+    gzip.finish().unwrap().into()
 }
 
 async fn doh_client(addr: SocketAddr, ca: Vec<u8>, protocol: &str) {
@@ -311,7 +313,11 @@ async fn doh_tls_http1_h2_and_h3() {
                     while let Some(mut data) = s.recv_data().await.unwrap() {
                         b.extend_from_slice(&data.copy_to_bytes(data.remaining()));
                     }
-                    s.send_response(Response::new(())).await.unwrap();
+                    let response = Response::builder()
+                        .header("content-encoding", "gzip")
+                        .body(())
+                        .unwrap();
+                    s.send_response(response).await.unwrap();
                     s.send_data(doh_response(&req, &b)).await.unwrap();
                     s.finish().await.unwrap();
                     h3.accept().await
@@ -332,7 +338,12 @@ async fn doh_tls_http1_h2_and_h3() {
                     let service = hyper::service::service_fn(
                         |mut req: Request<hyper::body::Incoming>| async move {
                             let raw = req.body_mut().collect().await.unwrap().to_bytes();
-                            Ok::<_, io::Error>(Response::new(Full::new(doh_response(&req, &raw))))
+                            Ok::<_, io::Error>(
+                                Response::builder()
+                                    .header("content-encoding", "gzip")
+                                    .body(Full::new(doh_response(&req, &raw)))
+                                    .unwrap(),
+                            )
                         },
                     );
                     hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())

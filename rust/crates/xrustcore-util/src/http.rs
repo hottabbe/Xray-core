@@ -2,6 +2,7 @@
 
 mod connector;
 mod proxy;
+pub mod resolver;
 #[cfg(test)]
 mod tests;
 
@@ -176,17 +177,7 @@ impl HttpClient {
             if hop == 9 {
                 return Err(io::Error::other("stopped after 10 redirects"));
             }
-            let location = location
-                .expect("checked Location")
-                .to_str()
-                .map_err(http_error)?;
-            let next = validate_url_text(location)
-                .and_then(|()| url.join(location).map_err(http_error))
-                .map_err(|error| {
-                    io::Error::other(format!(
-                        "failed to parse Location header {location:?}: {error}"
-                    ))
-                })?;
+            let next = resolve_location(&url, location.expect("checked Location"))?;
             if matches!(status, 301..=303) {
                 if method != Method::GET && method != Method::HEAD {
                     method = Method::GET;
@@ -194,39 +185,14 @@ impl HttpClient {
                 body = None;
                 drop_body_headers = true;
             }
-            strip_sensitive |= !same_domain_or_subdomain(&initial_url, &next);
-            headers = original_headers.clone();
-            if strip_sensitive {
-                for name in [
-                    "authorization",
-                    "www-authenticate",
-                    "cookie",
-                    "cookie2",
-                    "proxy-authorization",
-                    "proxy-authenticate",
-                ] {
-                    headers.remove(name);
-                }
-            }
-            if drop_body_headers {
-                for name in [
-                    "content-encoding",
-                    "content-language",
-                    "content-location",
-                    "content-type",
-                ] {
-                    headers.remove(name);
-                }
-            }
-            let downgrade = url.scheme() == "https" && next.scheme() == "http";
-            let referer = headers.get(header::REFERER);
-            if !downgrade && referer.is_none_or(HeaderValue::is_empty) {
-                headers.insert(
-                    header::REFERER,
-                    HeaderValue::from_str(without_credentials(&url).as_str())
-                        .map_err(http_error)?,
-                );
-            }
+            headers = redirect_headers(
+                &original_headers,
+                &initial_url,
+                &url,
+                &next,
+                &mut strip_sensitive,
+                drop_body_headers,
+            )?;
             // Go only drains small redirect bodies so the connection can be reused.
             let size = response.response.body().size_hint().exact();
             match size {
@@ -535,7 +501,7 @@ pub fn without_credentials(url: &Url) -> Url {
     clean
 }
 
-fn basic_auth(url: &Url) -> Option<HeaderValue> {
+pub fn basic_auth(url: &Url) -> Option<HeaderValue> {
     if url.username().is_empty() && url.password().is_none() {
         return None;
     }
@@ -556,6 +522,66 @@ fn same_domain_or_subdomain(initial: &Url, next: &Url) -> bool {
             && next_host
                 .strip_suffix(initial_host)
                 .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+/// Resolves a redirect without silently accepting malformed URL escapes.
+pub fn resolve_location(url: &Url, location: &HeaderValue) -> io::Result<Url> {
+    let location = location.to_str().map_err(http_error)?;
+    validate_url_text(location)
+        .and_then(|()| url.join(location).map_err(http_error))
+        .map_err(|error| {
+            io::Error::other(format!(
+                "failed to parse Location header {location:?}: {error}"
+            ))
+        })
+}
+
+/// Go follows redirects using the initial headers, with sticky removal of
+/// sensitive headers after leaving the initial domain and its subdomains.
+pub fn redirect_headers(
+    original: &HeaderMap,
+    initial: &Url,
+    previous: &Url,
+    next: &Url,
+    strip_sensitive: &mut bool,
+    drop_body_headers: bool,
+) -> io::Result<HeaderMap> {
+    *strip_sensitive |= !same_domain_or_subdomain(initial, next);
+    let mut headers = original.clone();
+    if *strip_sensitive {
+        for name in [
+            "authorization",
+            "www-authenticate",
+            "cookie",
+            "cookie2",
+            "proxy-authorization",
+            "proxy-authenticate",
+        ] {
+            headers.remove(name);
+        }
+    }
+    if drop_body_headers {
+        for name in [
+            "content-encoding",
+            "content-language",
+            "content-location",
+            "content-type",
+        ] {
+            headers.remove(name);
+        }
+    }
+    if !(previous.scheme() == "https" && next.scheme() == "http")
+        && headers
+            .get(header::REFERER)
+            .is_none_or(HeaderValue::is_empty)
+    {
+        let referer = without_credentials(previous);
+        headers.insert(
+            header::REFERER,
+            HeaderValue::from_str(referer.as_str()).map_err(http_error)?,
+        );
+    }
+    Ok(headers)
 }
 
 fn http_error(error: impl std::error::Error) -> io::Error {
@@ -586,5 +612,8 @@ fn timed_out() -> io::Error {
 }
 
 fn oversized(limit: usize) -> io::Error {
-    io::Error::other(format!("input exceeds {limit} bytes"))
+    io::Error::new(
+        io::ErrorKind::FileTooLarge,
+        format!("input exceeds {limit} bytes"),
+    )
 }

@@ -1,4 +1,5 @@
 use std::{
+    io::Write as _,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, Mutex,
@@ -237,6 +238,7 @@ struct DohReply {
     content_type: Option<String>,
     location: Option<String>,
     body: Vec<u8>,
+    gzip: bool,
 }
 
 fn ok_reply(body: Vec<u8>) -> DohReply {
@@ -245,6 +247,7 @@ fn ok_reply(body: Vec<u8>) -> DohReply {
         content_type: Some("application/dns-message".into()),
         location: None,
         body,
+        gzip: false,
     }
 }
 
@@ -254,6 +257,7 @@ fn redirect(status: u16, location: impl Into<String>) -> DohReply {
         content_type: None,
         location: Some(location.into()),
         body: b"redirecting".to_vec(),
+        gzip: false,
     }
 }
 
@@ -336,6 +340,9 @@ async fn doh_service_request(
     }
     if let Some(location) = reply.location {
         builder = builder.header("location", location);
+    }
+    if reply.gzip {
+        builder = builder.header("content-encoding", "GZip");
     }
     builder
         .body(Full::new(Bytes::from(reply.body)))
@@ -1139,6 +1146,7 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
 
 fn check_doh_post_headers(headers: &HeaderMap, body_len: usize) -> String {
     assert_eq!(single_header(headers, "accept"), "application/dns-message");
+    assert_eq!(single_header(headers, "accept-encoding"), "gzip");
     assert_eq!(
         single_header(headers, "content-type"),
         "application/dns-message"
@@ -1381,7 +1389,7 @@ async fn doh_redirects_match_go_header_rules() {
 }
 
 #[tokio::test]
-async fn doh_reports_http_status_content_type_and_body_errors() {
+async fn doh_ignores_mime_and_validates_status_and_streaming_gzip_body() {
     let cert = test_cert(&["127.0.0.1"]);
     let log = Arc::new(DohLog::default());
     let mode = Arc::new(AtomicUsize::new(0));
@@ -1392,22 +1400,16 @@ async fn doh_reports_http_status_content_type_and_body_errors() {
         let valid = reply_for(&query);
         match mode_handler.load(Ordering::SeqCst) {
             1 => DohReply {
-                location: None,
                 status: 503,
-                content_type: Some("application/dns-message".into()),
-                body: valid,
+                ..ok_reply(valid)
             },
             2 => DohReply {
-                location: None,
-                status: 200,
                 content_type: Some("text/plain".into()),
-                body: valid,
+                ..ok_reply(valid)
             },
             3 => DohReply {
-                location: None,
-                status: 200,
                 content_type: None,
-                body: valid,
+                ..ok_reply(valid)
             },
             4 => ok_reply(vec![0; MAX_MESSAGE_SIZE + 1]),
             5 => ok_reply(vec![0; MAX_MESSAGE_SIZE + 100]),
@@ -1432,15 +1434,45 @@ async fn doh_reports_http_status_content_type_and_body_errors() {
                 missing[3] = (missing[3] & 0xf0) | RCode::NX_DOMAIN.0 as u8;
                 ok_reply(missing)
             }
+            11 => DohReply {
+                gzip: true,
+                content_type: None,
+                ..ok_reply([gzip(&valid[..12]), gzip(&valid[12..])].concat())
+            },
+            12 => DohReply {
+                gzip: true,
+                ..ok_reply(b"not gzip".to_vec())
+            },
+            13 => DohReply {
+                gzip: true,
+                ..ok_reply(gzip(&vec![0; MAX_MESSAGE_SIZE + 1]))
+            },
+            14 => DohReply {
+                gzip: true,
+                ..ok_reply([gzip(&valid), vec![0x1f, 0x8b]].concat())
+            },
             _ => ok_reply(valid),
         }
     };
     let server = spawn_https_doh_server(&cert, &[b"h2".as_slice()], handler).await;
     let url = format!("https://127.0.0.1:{}/dns-query", server.addr.port());
-    let cases: [DohErrorCase; 10] = [
+    for mode_value in [2, 3, 11] {
+        mode.store(mode_value, Ordering::SeqCst);
+        let client = client_for(
+            parsed_server(&url, Duration::from_secs(2)),
+            vec![cert.der.clone()],
+        );
+        assert_eq!(
+            client
+                .resolve_ip_with_strategy("mime.test", DomainStrategy::UseIPv4)
+                .await
+                .unwrap(),
+            [IpAddr::V4(IPV4)],
+            "mode {mode_value}",
+        );
+    }
+    let cases: [DohErrorCase; 11] = [
         (1, |error| matches!(error, DnsError::HttpStatus(503))),
-        (2, |error| matches!(error, DnsError::InvalidContentType)),
-        (3, |error| matches!(error, DnsError::InvalidContentType)),
         (4, |error| matches!(error, DnsError::MessageTooLarge)),
         (5, |error| matches!(error, DnsError::MessageTooLarge)),
         (6, |error| matches!(error, DnsError::Truncated)),
@@ -1452,6 +1484,9 @@ async fn doh_reports_http_status_content_type_and_body_errors() {
         (10, |error| {
             matches!(error, DnsError::ResponseCode(RCode::NX_DOMAIN))
         }),
+        (12, |error| matches!(error, DnsError::Io(_))),
+        (13, |error| matches!(error, DnsError::MessageTooLarge)),
+        (14, |error| matches!(error, DnsError::Io(_))),
     ];
     for (mode_value, matches_error) in cases {
         mode.store(mode_value, Ordering::SeqCst);
@@ -1467,6 +1502,12 @@ async fn doh_reports_http_status_content_type_and_body_errors() {
     }
 }
 
+fn gzip(data: &[u8]) -> Vec<u8> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(data).unwrap();
+    encoder.finish().unwrap()
+}
+
 #[tokio::test]
 async fn doh_retries_5xx_times_out_and_caches_answers() {
     let cert = test_cert(&["127.0.0.1"]);
@@ -1479,10 +1520,8 @@ async fn doh_retries_5xx_times_out_and_caches_answers() {
         let index = counter.fetch_add(1, Ordering::SeqCst);
         if index == 0 {
             DohReply {
-                location: None,
                 status: 503,
-                content_type: Some("application/dns-message".into()),
-                body: reply_for(&query),
+                ..ok_reply(reply_for(&query))
             }
         } else {
             ok_reply(reply_for(&query))

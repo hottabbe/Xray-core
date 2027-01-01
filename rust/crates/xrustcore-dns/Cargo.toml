@@ -29,6 +29,7 @@ xrustcore-proto.workspace = true
 xrustcore-util.workspace = true
 
 [dev-dependencies]
+flate2.workspace = true
 rcgen.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
