@@ -146,7 +146,7 @@ Go↔Rust. Точный перечень поддерживаемых возмо
 - [XRustCore CI](https://github.com/hottabbe/Xray-core/actions/workflows/rust.yml):
   форматирование, strict Clippy, MSRV 1.100.0, `cargo-audit`, тесты workspace,
   сборка Linux-пакетов и Go-оракул.
-- [Успешная сборка `59ef57f1` с `oracle=true`](https://github.com/hottabbe/Xray-core/actions/runs/53170108033):
+- [Успешная сборка `3ec98f33` с `oracle=true`](https://github.com/hottabbe/Xray-core/actions/runs/53208043393):
   в артефактах запуска лежат `xrustcore-x86_64-unknown-linux-gnu` и
   `xrustcore-x86_64-unknown-linux-musl` (внутри `tar.gz` и `SHA256SUMS`).
 - В этом запуске Go-оракул прошёл **137/137** конфигов и **39/39**
