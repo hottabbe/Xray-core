@@ -26,7 +26,7 @@ use super::{
     InvalidConfig, MAX_ENTRIES, Result, Storage, UnsupportedSetting, invalid_data, safe_name,
     service::{self, ATTEMPTS, LIST, MAX_HEADER, MAX_PAGES, META, Pool, query},
 };
-use crate::{MemoryStreamConfig, TransportError, http_common::headers};
+use crate::{MemoryStreamConfig, TransportError};
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -274,7 +274,6 @@ impl Template {
                 values.insert("authorization".into(), format!("Basic {encoded}"));
             }
         }
-        headers::defaults(&mut values, headers::Profile::Fetch);
         let mut total = 0;
         for (k, v) in values {
             total += k.len() + v.len();

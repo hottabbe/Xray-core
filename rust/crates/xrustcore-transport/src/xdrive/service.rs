@@ -19,8 +19,8 @@ use std::{
 
 use bytes::Bytes;
 use http::{
-    HeaderMap, Request, Response, StatusCode, Uri, Version,
-    header::{DATE, HOST, RETRY_AFTER},
+    HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri, Version,
+    header::{CONTENT_LENGTH, DATE, HOST, LOCATION, RETRY_AFTER, USER_AGENT},
 };
 use http_body_util::{BodyExt, Full};
 use hyper::{
@@ -37,6 +37,11 @@ use tokio::{
 use xrustcore_net::{Address, Destination, Network, Port};
 use xrustcore_proto::{TypedMessage, xray::transport::internet::tls::Config};
 use xrustcore_session::CancellationToken;
+use xrustcore_util::{
+    browser::{HeaderVariant, try_default_headers},
+    http::{parse_url, redirect_headers, resolve_location},
+};
+use xrustcore_utls::ClientHelloSpec;
 
 use super::{InvalidConfig, Result, invalid_data};
 use crate::{DialContext, MemoryStreamConfig, SecurityType, TransportError, raw, tls};
@@ -263,6 +268,24 @@ struct Shared {
     manager: SyncMutex<xmux::Manager>,
     keep_alive: i64,
     h3: bool,
+    user_agent: &'static str,
+}
+
+fn browser_user_agent(fingerprint: &str) -> &'static str {
+    match ClientHelloSpec::from_fingerprint(fingerprint) {
+        Ok(ClientHelloSpec::Firefox148) => "firefox",
+        Ok(ClientHelloSpec::Safari26_3) => "safari",
+        // Go maps the legacy Firefox and Safari ClientHello IDs to the
+        // same HTTP identity, whether or not TLS supports the old profile.
+        _ => match fingerprint {
+            "hellofirefox_55" | "hellofirefox_56" | "hellofirefox_63" | "hellofirefox_65"
+            | "hellofirefox_99" | "hellofirefox_102" | "hellofirefox_105" | "hellofirefox_120" => {
+                "firefox"
+            }
+            "hellosafari_16_0" => "safari",
+            _ => "chrome",
+        },
+    }
 }
 
 impl Client {
@@ -293,6 +316,12 @@ impl Client {
                 Arc::make_mut(&mut config).security_settings = Some(TypedMessage::pack(&settings));
             }
         }
+        let settings = config
+            .security_settings
+            .as_ref()
+            .map(|message| message.unpack::<Config>())
+            .transpose()?
+            .unwrap_or_default();
         let shared = Shared {
             identity,
             config,
@@ -302,6 +331,7 @@ impl Client {
             manager: SyncMutex::new(pool.manager(role == Role::DriveMedia)),
             keep_alive: pool.keep_alive(),
             h3: use_h3,
+            user_agent: browser_user_agent(&settings.fingerprint),
         };
         for uri in urls {
             if uri.scheme_str() == Some("https") {
@@ -566,6 +596,70 @@ impl Body {
 impl Client {
     pub(super) async fn request(
         &self,
+        mut req: Request<Bytes>,
+        limit: usize,
+    ) -> Result<Response<Bytes>> {
+        let original = req.headers().clone();
+        let initial_uri = req.uri().clone();
+        let mut strip_sensitive = false;
+        let mut drop_body = false;
+        for hop in 0..10 {
+            let response = self.download(req.clone(), limit, None).await?;
+            let location = response.headers().get(LOCATION);
+            if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308)
+                || location.is_none_or(HeaderValue::is_empty)
+            {
+                let (parts, body) = response.into_parts();
+                return Ok(Response::from_parts(parts, body.collect().await?));
+            }
+            if hop == 9 {
+                return Err(invalid_data("stopped after 10 XDrive redirects"));
+            }
+            let bad_url = |err| io::Error::new(io::ErrorKind::InvalidData, err);
+            let initial = parse_url(&initial_uri.to_string()).map_err(bad_url)?;
+            let previous = parse_url(&req.uri().to_string()).map_err(bad_url)?;
+            let mut next = resolve_location(&previous, location.expect("checked Location"))
+                .map_err(bad_url)?;
+            next.set_fragment(None);
+            let uri = next
+                .as_str()
+                .parse()
+                .map_err(|_| invalid_data("invalid XDrive redirect URL"))?;
+            endpoint(&uri)?;
+            if matches!(response.status().as_u16(), 301..=303) {
+                if req.method() != Method::GET && req.method() != Method::HEAD {
+                    *req.method_mut() = Method::GET;
+                }
+                *req.body_mut() = Bytes::new();
+                drop_body = true;
+            }
+            *req.headers_mut() = redirect_headers(
+                &original,
+                &initial,
+                &previous,
+                &next,
+                &mut strip_sensitive,
+                drop_body,
+            )?;
+            *req.uri_mut() = uri;
+            // Release the lease before the next request. Like Go, only
+            // drain small bodies for connection reuse.
+            if response
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+                .is_none_or(|length| length <= 2048)
+            {
+                let mut body = response.into_body();
+                body.remaining = 2048;
+                let _ = body.collect().await;
+            }
+        }
+        unreachable!("the last redirect returns an error")
+    }
+
+    pub(super) async fn request_once(
+        &self,
         req: Request<Bytes>,
         limit: usize,
     ) -> Result<Response<Bytes>> {
@@ -575,7 +669,7 @@ impl Client {
 
     pub(super) async fn download(
         &self,
-        req: Request<Bytes>,
+        mut req: Request<Bytes>,
         limit: usize,
         rescue: Option<Rescue<'_>>,
     ) -> Result<Response<Body>> {
@@ -621,6 +715,26 @@ impl Client {
             Ok::<_, TransportError>(conn)
         })
         .await??;
+        let headers = req.headers_mut();
+        headers
+            .entry(USER_AGENT)
+            .or_insert(HeaderValue::from_static(self.shared.user_agent));
+        try_default_headers(headers, HeaderVariant::Fetch);
+        match headers.get(USER_AGENT) {
+            Some(value) if value.is_empty() => {
+                headers.remove(USER_AGENT);
+            }
+            None => {
+                // The "golang" alias delegates User-Agent to Go's HTTP codec.
+                let default = match &conn.sender {
+                    Sender::H1(_) => "Go-http-client/1.1",
+                    Sender::H2(_) => "Go-http-client/2.0",
+                    Sender::H3(_) => "quic-go HTTP/3",
+                };
+                headers.insert(USER_AGENT, HeaderValue::from_static(default));
+            }
+            _ => {}
+        }
         let measure = media && req.method() == http::Method::GET;
         let response = if let Sender::H3(channel) = &mut conn.sender {
             channel.exchange(req, rescue).await?.map(Incoming::H3)

@@ -7,7 +7,7 @@ use ring::digest::{SHA256, digest};
 use xrustcore_proto::xray::transport::internet::xdrive::S3Config;
 
 use super::{
-    cloud::{Reply, mock, param, reply},
+    cloud::{Reply, assert_chrome_fetch, mock, param, reply},
     *,
 };
 use crate::xdrive::{Backend, Opened};
@@ -46,6 +46,7 @@ struct S3 {
 }
 
 fn handle(s: &mut S3, r: Request<Bytes>) -> Reply {
+    assert_chrome_fetch(r.headers());
     let path = if r.version() == Version::HTTP_2 {
         assert_eq!(r.uri().host(), Some("my-bucket.s3.test"));
         "/v%2F1/"
@@ -223,7 +224,11 @@ async fn s3_objects_etag_retries_escaping_and_error_codes() {
             (404, "<Error><Code>NoSuchBucket</Code></Error>"), (404, "broken"), (403, "denied"),
             (301, ""), (206, "x"), (501, ""),
         ] {
-            state.lock().unwrap().faults.push_back(reply(code, body));
+            let mut response = reply(code, body);
+            if code == 301 {
+                response.headers_mut().insert("location", "./should-not-follow".parse().unwrap());
+            }
+            state.lock().unwrap().faults.push_back(response);
             assert!(matches!(store.get(name, 100).await, Err(TransportError::HttpStatus(s)) if s == code));
         }
         assert!(store.get("../key", 100).await.is_err());

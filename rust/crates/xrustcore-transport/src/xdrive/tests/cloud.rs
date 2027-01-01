@@ -19,6 +19,17 @@ use crate::StreamAddr;
 
 pub(in crate::xdrive) type Reply = Response<UnsyncBoxBody<Bytes, io::Error>>;
 
+pub(in crate::xdrive) fn assert_chrome_fetch(headers: &http::HeaderMap) {
+    use xrustcore_util::browser::{chrome_client_hints, chrome_user_agent};
+
+    assert_eq!(headers["user-agent"], chrome_user_agent());
+    assert_eq!(headers["sec-ch-ua"], chrome_client_hints());
+    assert_eq!(headers["sec-fetch-mode"], "cors");
+    assert_eq!(headers["sec-fetch-dest"], "empty");
+    assert_eq!(headers["sec-fetch-site"], "same-origin");
+    assert_eq!(headers["priority"], "u=1, i");
+}
+
 pub(in crate::xdrive) fn reply(code: u16, body: impl Into<Bytes>) -> Reply {
     Response::builder()
         .status(code)

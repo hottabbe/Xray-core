@@ -344,7 +344,7 @@ impl S3Storage {
             *req.uri_mut() = uri.clone();
             self.settings
                 .sign(&mut req, &payload, OffsetDateTime::now_utc())?;
-            let result = self.client.request(req, limit).await;
+            let result = self.client.request_once(req, limit).await;
             let retry = match &result {
                 Ok(r) if service::retryable(r.status()) => service::retry_after(r.headers(), false),
                 Err(e) if service::transient(e) => Duration::ZERO,

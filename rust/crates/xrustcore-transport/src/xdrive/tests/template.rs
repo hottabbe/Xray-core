@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use xrustcore_proto::xray::transport::internet::tls;
 
+use super::cloud::assert_chrome_fetch;
 use super::*;
 use crate::{StreamAddr, xdrive::Backend};
 
@@ -46,6 +47,7 @@ async fn request(
     let mut store = objects.lock().await;
     let path = parts.uri.path();
     let auth = parts.headers.get("authorization");
+    assert_chrome_fetch(&parts.headers);
     if secure {
         assert_eq!(parts.version, Version::HTTP_2);
         assert_eq!(parts.uri.host(), Some("loop.test"));
@@ -53,9 +55,20 @@ async fn request(
         assert_eq!(parts.version, Version::HTTP_11);
         assert_eq!(parts.headers["host"], "loop.test");
     }
-    if path == "/token" {
+    if matches!(path, "/token" | "/token-final") {
         assert_eq!(parts.method, Method::POST);
         assert_eq!(body, "key=some+%2B%2F");
+        assert_eq!(
+            parts.headers["content-type"],
+            "application/x-www-form-urlencoded"
+        );
+        if path == "/token" {
+            let mut response = reply(307, "");
+            response
+                .headers_mut()
+                .insert("location", "token-final".parse().unwrap());
+            return response;
+        }
         store.tokens += 1;
         if store.tokens == 1 {
             return reply(503, "");
@@ -64,6 +77,14 @@ async fn request(
             200,
             json!({"auth":{"access":"cached","ttl":300}}).to_string(),
         );
+    }
+    if let Some(key) = path.strip_prefix("/signed-step/") {
+        assert!(auth.is_none());
+        let mut response = reply(302, "");
+        response
+            .headers_mut()
+            .insert("location", format!("../signed/{key}").parse().unwrap());
+        return response;
     }
     if let Some(key) = path.strip_prefix("/signed/") {
         assert!(auth.is_none());
@@ -90,7 +111,7 @@ async fn request(
         let scheme = if secure { "https" } else { "http" };
         return reply(
             200,
-            json!({"meta":{"link":format!("{scheme}://loop.test/signed/{key}")}}).to_string(),
+            json!({"meta":{"link":format!("{scheme}://loop.test/signed-step/{key}")}}).to_string(),
         );
     }
     let key = path.strip_prefix("/bucket/").unwrap();

@@ -111,6 +111,7 @@ fn parts(r: &Request<Bytes>) -> (Value, Option<Bytes>) {
 }
 
 pub(super) fn handle(s: &mut Drive, r: Request<Bytes>) -> Reply {
+    crate::xdrive::tests::cloud::assert_chrome_fetch(r.headers());
     assert!(matches!(r.version(), Version::HTTP_2 | Version::HTTP_3));
     let path = r.uri().path();
     if r.uri().host() == Some("media.test") {

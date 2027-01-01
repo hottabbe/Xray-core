@@ -7,7 +7,158 @@ use tokio::time::sleep;
 use xrustcore_proto::xray::transport::internet::splithttp::{RangeConfig, XmuxConfig};
 
 use super::*;
-use crate::xdrive::tests::cloud::{Reply, mock, mock_h3, reply};
+use crate::xdrive::tests::cloud::{Reply, assert_chrome_fetch, mock, mock_h3, reply};
+
+fn redirects(seen: &mut Vec<Request<Bytes>>, req: Request<Bytes>) -> Reply {
+    let (status, location) = match req.uri().path() {
+        "/a/start" => (307, "replay"),
+        "/a/replay" => (308, "../convert"),
+        "/convert" => (302, "//media.test/cross"),
+        "/cross" => (303, "http://www.googleapis.com/back"),
+        "/back" => (301, "/done#ignored"),
+        "/invalid" => (302, "/bad%escape"),
+        "/loop" => (302, "./loop"),
+        _ => (200, ""),
+    };
+    seen.push(req);
+    let mut response = reply(status, "ok");
+    if !location.is_empty() {
+        response
+            .headers_mut()
+            .insert(LOCATION, HeaderValue::from_static(location));
+    }
+    response
+}
+
+async fn redirect_client(fingerprint: &str) -> (Client, Arc<SyncMutex<Vec<Request<Bytes>>>>) {
+    let (mut memory, seen) = mock(
+        xrustcore_proto::xray::transport::internet::xdrive::Config {
+            service: "google-drive".into(),
+            remote_folder: "folder".into(),
+            secrets: vec!["client".into(), "secret".into(), "refresh".into()],
+            ..Default::default()
+        },
+        false,
+        redirects,
+    )
+    .await;
+    if !fingerprint.is_empty() {
+        let memory = Arc::make_mut(&mut memory);
+        memory.security_type = SecurityType::Tls;
+        memory.security_settings = Some(TypedMessage::pack(&Config {
+            fingerprint: fingerprint.into(),
+            ..Default::default()
+        }));
+    }
+    let client = Client::new(
+        memory,
+        Default::default(),
+        1,
+        &Pool::parse(None).unwrap(),
+        Role::Wal,
+        &[],
+    )
+    .await
+    .unwrap();
+    (client, seen)
+}
+
+#[tokio::test]
+async fn ordinary_redirects_replay_convert_and_strip_credentials() {
+    let (client, seen) = redirect_client("").await;
+    let req = Request::post("http://www.googleapis.com/a/start")
+        .header("authorization", "Bearer test")
+        .header("cookie", "session=test")
+        .header("content-type", "application/octet-stream")
+        .body(Bytes::from_static(b"payload"))
+        .unwrap();
+    let response = client.request(req, 2).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 6);
+    for (i, request) in seen.iter().enumerate() {
+        assert_chrome_fetch(request.headers());
+        assert_eq!(
+            request.uri().path(),
+            [
+                "/a/start",
+                "/a/replay",
+                "/convert",
+                "/cross",
+                "/back",
+                "/done"
+            ][i]
+        );
+        if i < 3 {
+            assert_eq!(request.method(), Method::POST);
+            assert_eq!(request.body(), "payload");
+            assert_eq!(
+                request.headers()["content-type"],
+                "application/octet-stream"
+            );
+            assert_eq!(request.headers()["authorization"], "Bearer test");
+            assert_eq!(request.headers()["cookie"], "session=test");
+        } else {
+            assert_eq!(request.method(), Method::GET);
+            assert!(request.body().is_empty());
+            for name in ["authorization", "cookie", "content-type"] {
+                assert!(!request.headers().contains_key(name));
+            }
+        }
+    }
+    assert_eq!(seen[3].headers()["host"], "media.test");
+    assert_eq!(seen[4].headers()["referer"], "http://media.test/cross");
+}
+
+#[tokio::test]
+async fn ordinary_redirects_reject_loops_and_invalid_locations() {
+    let (client, seen) = redirect_client("").await;
+    for path in ["invalid", "loop"] {
+        let req = Request::head(format!("http://www.googleapis.com/{path}"))
+            .body(Bytes::new())
+            .unwrap();
+        let error = client.request(req, 0).await.unwrap_err();
+        assert!(matches!(error, TransportError::Io(e) if e.kind() == io::ErrorKind::InvalidData));
+    }
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 11);
+    assert!(seen.iter().all(|request| request.method() == Method::HEAD));
+}
+
+#[tokio::test]
+async fn browser_fingerprint_and_explicit_headers_on_wire() {
+    let (client, seen) = redirect_client("hellofirefox_auto").await;
+    for agent in [None, Some(""), Some("custom/1.0"), Some("golang")] {
+        let mut req = Request::get("http://www.googleapis.com/done").header("accept", "text/plain");
+        if let Some(agent) = agent {
+            req = req
+                .header(USER_AGENT, agent)
+                .header("sec-fetch-mode", "explicit");
+        }
+        client
+            .request(req.body(Bytes::new()).unwrap(), 2)
+            .await
+            .unwrap();
+    }
+    let seen = seen.lock().unwrap();
+    let default = seen[0].headers();
+    assert_eq!(
+        default[USER_AGENT],
+        xrustcore_util::browser::firefox_user_agent()
+    );
+    assert_eq!(default["sec-fetch-mode"], "cors");
+    assert!(!default.contains_key("sec-ch-ua"));
+    assert!(!seen[1].headers().contains_key(USER_AGENT));
+    assert_eq!(seen[2].headers()[USER_AGENT], "custom/1.0");
+    assert_eq!(seen[3].headers()[USER_AGENT], "Go-http-client/1.1");
+    for request in &seen[1..] {
+        assert_eq!(request.headers()["sec-fetch-mode"], "explicit");
+    }
+    assert!(
+        seen.iter()
+            .all(|request| request.headers()["accept"] == "text/plain")
+    );
+}
 
 const CHUNK: usize = 16 << 10;
 const COUNT: usize = 2048;
