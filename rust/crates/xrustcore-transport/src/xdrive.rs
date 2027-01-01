@@ -6,6 +6,9 @@ mod drive;
 mod listener;
 #[cfg(unix)]
 mod local;
+#[cfg(windows)]
+#[path = "xdrive/local_windows.rs"]
+mod local;
 mod params;
 mod s3;
 mod service;
@@ -103,7 +106,7 @@ fn safe_name(name: &str) -> bool {
 }
 
 enum Backend {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Local(String),
     Template(Box<template::Template>),
     S3(Box<s3::Settings>),
@@ -155,14 +158,12 @@ impl Backend {
                         "security or socket masks on XDrive local",
                     ));
                 }
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 {
                     Self::Local(c.remote_folder)
                 }
-                #[cfg(not(unix))]
-                return Err(UnsupportedSetting(
-                    "XDrive local requires Unix directory handles",
-                ));
+                #[cfg(not(any(unix, windows)))]
+                return Err(UnsupportedSetting("XDrive local requires Unix or Windows"));
             }
             "template" | "s3" | "google-drive" | "Google Drive" => {
                 if service::h3_enabled(memory)? {
@@ -212,7 +213,7 @@ impl Backend {
             })
             .unwrap_or_default();
         let store = match backend {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Local(root) => Opened::Wal(Arc::new(local::Local::open(root).await?)),
             Self::Template(template) => {
                 Opened::Wal(Arc::new(template.open(memory.clone(), route).await?))

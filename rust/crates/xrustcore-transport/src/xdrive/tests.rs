@@ -132,22 +132,22 @@ fn malformed_payloads_paths_and_missing_cloud_settings() {
     assert!(local.validate_xdrive_settings().is_err());
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod local {
     use std::{
         fs,
-        os::unix::fs::{PermissionsExt, symlink},
         path::{Path, PathBuf},
     };
 
+    #[cfg(unix)]
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use tempfile::{TempDir, tempdir};
     use tokio::{task::JoinSet, time::sleep};
 
     use super::*;
-    use crate::{
-        StreamAddr,
-        xdrive::{MAX_SEGMENT, Storage, local::Local},
-    };
+    #[cfg(unix)]
+    use crate::xdrive::{Storage, local::Local};
+    use crate::{StreamAddr, xdrive::MAX_SEGMENT};
 
     fn config(root: &Path) -> Config {
         Config {
@@ -296,14 +296,17 @@ mod local {
             stream.flush().await.unwrap();
             let seg = path.join("000000000.seg");
             assert_eq!(fs::read(&seg).unwrap(), b"one");
-            assert_eq!(
-                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-                0o700
-            );
-            assert_eq!(
-                fs::metadata(&seg).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
+            #[cfg(unix)]
+            {
+                assert_eq!(
+                    fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+                assert_eq!(
+                    fs::metadata(&seg).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
             stream.write_all(b"two").await.unwrap();
             drop(stream);
             let end = path.join("000000002.end");
@@ -478,6 +481,7 @@ mod local {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn storage_errors_and_symlinks_stay_inside_root() {
         timeout(LIMIT, async {
             let (root, c) = setup();
