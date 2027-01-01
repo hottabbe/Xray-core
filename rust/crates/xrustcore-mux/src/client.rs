@@ -9,7 +9,7 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::Notify,
+    sync::{Notify, mpsc},
     task::JoinHandle,
 };
 use xrustcore_net::{Destination, Network};

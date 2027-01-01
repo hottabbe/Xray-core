@@ -303,7 +303,6 @@ pub(crate) enum SessionKind {
     Udp,
 }
 
-#[derive(Clone, Debug)]
 /// Shared, downward-adjustable cap on concurrent logical streams in one
 /// carrier. The client starts it at its local `MuxOptions::max_streams`; a
 /// negotiated server hint may lower it while in-flight streams continue.
@@ -334,6 +333,7 @@ impl StreamLimit {
     }
 }
 
+#[derive(Clone, Debug)]
 pub(crate) struct Limits {
     pub(crate) max_streams: usize,
     pub(crate) stream_queue_capacity: usize,
