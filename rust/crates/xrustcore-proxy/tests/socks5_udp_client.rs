@@ -374,15 +374,22 @@ async fn no_auth_associate_wire_format_echo_targets_packets_and_limits() {
         assert_eq!(source, *target);
     }
 
-    // IPv4 target header is 3 + 1 + 4 + 2 = 10 bytes, so 8182 payload bytes fit
-    // into the 8192-byte SOCKS5 UDP limit and 8183 do not.
-    let max_payload = vec![0xAB; 8182];
+    // The target header is 10 bytes for IPv4 or 22 for IPv6, so the largest
+    // payload fits exactly into the 8192-byte SOCKS5 UDP limit and the next
+    // byte is rejected.
+    let header_len = match target1.address {
+        Address::Ipv4(_) => 10,
+        Address::Ipv6(_) => 22,
+        _ => unreachable!(),
+    };
+    let max_payload_len = 8192 - header_len;
+    let max_payload = vec![0xAB; max_payload_len];
     client.send_to(&target1, &max_payload).await.unwrap();
     let (source, payload) = timeout(WAIT, client.recv_from()).await.unwrap().unwrap();
     assert_eq!(source, target1);
     assert_eq!(payload, max_payload);
     let error = client
-        .send_to(&target1, &vec![0xCD; 8183])
+        .send_to(&target1, &vec![0xCD; max_payload_len + 1])
         .await
         .unwrap_err();
     assert!(
