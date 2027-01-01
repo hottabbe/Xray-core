@@ -141,7 +141,10 @@ fn spawn(
         // interrupts both directions immediately, including blocked requests.
         let drain = async {
             incoming.closed().await;
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            match &driver {
+                Driver::Wal { .. } => tokio::time::sleep(Duration::from_secs(60)).await,
+                Driver::Slots(session) => session.drain_stalled().await,
+            }
         };
         tokio::select! {
             biased;

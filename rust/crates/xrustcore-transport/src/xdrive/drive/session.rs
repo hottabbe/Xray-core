@@ -87,6 +87,7 @@ pub(in crate::xdrive) struct Session {
     credit_poll: tokio::sync::Mutex<()>,
     progress: Notify,
     ack: Notify,
+    close_progress: Notify,
 }
 
 struct CarriedCredit {
@@ -169,6 +170,7 @@ impl Session {
             credit_poll: tokio::sync::Mutex::new(()),
             progress: Notify::new(),
             ack: Notify::new(),
+            close_progress: Notify::new(),
         }
     }
 
@@ -205,6 +207,7 @@ impl Session {
         if *current != old {
             self.receipt.notify_one();
             self.receipt_watch.notify_waiters();
+            self.close_progress.notify_one();
         }
         true
     }
@@ -306,7 +309,14 @@ impl Session {
                 .await;
             }
         }
-        result.map(|()| (seq % lane.depth()) as usize)
+        result.map(|()| {
+            self.close_progress.notify_one();
+            (seq % lane.depth()) as usize
+        })
+    }
+
+    pub(in crate::xdrive) async fn drain_stalled(&self) {
+        while timeout(STALL, self.close_progress.notified()).await.is_ok() {}
     }
 
     fn remember_carrier(&self, seq: i64, credit: Credit) {
@@ -587,11 +597,14 @@ impl Session {
                     Err(e) if super::retry_probe(&e) => true,
                     Err(e) => return Err(e),
                 };
-                if target == seq
-                    && seq == self.head()
-                    && (suspect || self.frontier.load(Relaxed) > seq)
-                {
-                    gap.get_or_insert_with(Instant::now);
+                if target == seq && seq == self.head() {
+                    if suspect || self.frontier.load(Relaxed) > seq || hint.load(Relaxed) == seq {
+                        gap.get_or_insert_with(Instant::now);
+                    } else {
+                        // A healthy idle poll clears a gap started only by
+                        // an outage. Evidence of a successor still fences it.
+                        gap = None;
+                    }
                 }
                 misses = if seq > frontier && seq != head {
                     (misses + 1).min(3)
@@ -729,6 +742,7 @@ impl Session {
                             drained.notify_one();
                             // During graceful drop keep issuing credit until END.
                             let _ = tx.send(bytes).await;
+                            self.close_progress.notify_one();
                         }
                         ReadChunk::Done(result) => return result,
                     }
@@ -1155,6 +1169,25 @@ mod tests {
         assert!(credit.confirms(42) && credit.confirms(44) && credit.confirms(107));
         assert!(!credit.confirms(43));
         assert!(Watermark { x: vec![0; 8], ..m }.credit().is_err());
+    }
+
+    #[tokio::test]
+    async fn drive_graceful_drain_extends_only_while_progress_continues() {
+        let (store, _) = setup_with_delay(config(), |_| Duration::ZERO).await;
+        let session = store.announce("test", "sessions/test", 4).await.unwrap();
+        tokio::time::pause();
+        session.sent.store(1, Relaxed);
+        let start = Instant::now();
+        let receipt = async {
+            sleep(STALL - Duration::from_secs(5)).await;
+            assert!(session.offer(Credit {
+                seq: 0,
+                ..Credit::default()
+            }));
+        };
+        tokio::join!(session.drain_stalled(), receipt);
+        let expected = STALL * 2 - Duration::from_secs(5);
+        assert!((expected..expected + Duration::from_secs(1)).contains(&start.elapsed()));
     }
 
     #[tokio::test]

@@ -37,6 +37,7 @@ pub(super) struct Drive {
     lists: Vec<String>,
     ttl: Option<u64>,
     partial: bool,
+    lost_create: bool,
     pub(super) lost_patch: bool,
     ranges: usize,
     media_ranges: Vec<Option<String>>,
@@ -284,6 +285,9 @@ pub(super) fn handle(s: &mut Drive, r: Request<Bytes>) -> Reply {
                 }
                 md["createdTime"] = json!("2025-01-01T00:00:00Z");
                 s.files.insert(id.clone(), (md, media.unwrap_or_default()));
+                if std::mem::take(&mut s.lost_create) {
+                    return reply(503, "");
+                }
                 json_reply(json!({"id":id}))
             } else {
                 assert!(md.get("name").is_none());
@@ -495,6 +499,43 @@ async fn drive_retry_after_uses_server_clock_and_redirect_strips_bearer() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn drive_redirects_resolve_relative_locations_and_stop_at_provider_boundaries() {
+    let (store, state) = setup(config()).await;
+    let redirect = |location: &str| {
+        let mut response = reply(307, "");
+        response
+            .headers_mut()
+            .insert("location", location.parse().unwrap());
+        response
+    };
+    state.lock().unwrap().faults.extend([
+        redirect("./other?alt=media"),
+        redirect("//media.test/blob#ignored"),
+    ]);
+    assert_eq!(store.media("file", 100).await.unwrap(), "redirected");
+    // The local Drive handler requires the bearer on both same-authority requests.
+    assert_eq!(state.lock().unwrap().calls, 2);
+
+    for location in ["", "http://media.test/blob"] {
+        state.lock().unwrap().faults.push_back(redirect(location));
+        assert!(matches!(
+            store.media("file", 100).await,
+            Err(TransportError::HttpStatus(307))
+        ));
+    }
+    state
+        .lock()
+        .unwrap()
+        .faults
+        .extend((0..10).map(|_| redirect("./file")));
+    assert!(matches!(
+        store.media("file", 100).await,
+        Err(TransportError::HttpStatus(307))
+    ));
+    assert_eq!(state.lock().unwrap().calls, 14);
 }
 
 #[tokio::test]
@@ -755,6 +796,27 @@ async fn range_resume_tags_and_ambiguous_patch_readback() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn drive_replays_a_failed_create_with_the_same_id_then_verifies_media() {
+    let (store, state) = setup(config()).await;
+    state.lock().unwrap().lost_create = true;
+    let binding = Binding {
+        id: "generated-file",
+        name: "sessions~test".into(),
+        parent: Some("folder"),
+    };
+    let data = b"announcement body";
+    store
+        .write(&binding, true, json!({}), Some((data, None)))
+        .await
+        .unwrap();
+    let state = state.lock().unwrap();
+    assert_eq!(state.uploads, 2);
+    assert_eq!(state.files.len(), 1);
+    assert_eq!(state.files[binding.id].1, &data[..]);
+    assert_eq!(state.media_ranges, [None]);
 }
 
 #[tokio::test]

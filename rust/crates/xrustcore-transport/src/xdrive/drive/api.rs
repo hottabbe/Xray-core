@@ -11,7 +11,7 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use http::{
     HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri,
-    header::{AUTHORIZATION, CONTENT_TYPE, LOCATION, RETRY_AFTER},
+    header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -307,7 +307,7 @@ impl Api {
         limit: usize,
         rescue: Option<service::Rescue<'_>>,
     ) -> Result<Response<service::Body>> {
-        for _ in 0..10 {
+        for hop in 0..10 {
             let client = if req.extensions().get::<Priority>().is_some() {
                 &self.priority
             } else if req.extensions().get::<Media>().is_some()
@@ -318,24 +318,28 @@ impl Api {
                 &self.client
             };
             let r = client.download(req.clone(), limit, rescue).await?;
-            if req.method() != Method::GET
-                || !matches!(r.status().as_u16(), 301 | 302 | 303 | 307 | 308)
-            {
+            let Some(location) = service::redirect_location(&r) else {
+                return Ok(r);
+            };
+            if req.method() != Method::GET || hop == 9 {
                 return Ok(r);
             }
-            let url: Uri = r
-                .headers()
-                .get(LOCATION)
-                .and_then(|v| v.to_str().ok()?.parse().ok())
-                .filter(|url: &Uri| url.scheme_str() == Some("https"))
-                .ok_or_else(|| invalid_data("invalid Drive redirect"))?;
+            let (_, next) = service::redirect_url(req.uri(), location)?;
+            if next.scheme() != "https" {
+                return Ok(r);
+            }
+            let url = next
+                .as_str()
+                .parse::<Uri>()
+                .map_err(|_| invalid_data("invalid Drive redirect URL"))?;
             service::endpoint(&url)?;
             if url.authority() != req.uri().authority() {
                 req.headers_mut().remove(AUTHORIZATION);
             }
             *req.uri_mut() = url;
+            service::release_redirect(r).await;
         }
-        Err(invalid_data("too many Drive redirects"))
+        unreachable!("the last redirect returns the response")
     }
 
     pub(super) async fn request(
@@ -346,12 +350,12 @@ impl Api {
         self.attempt(req, limit, ATTEMPTS).await
     }
 
-    pub(super) async fn priority(
+    pub(super) async fn media_object(
         &self,
         mut req: Request<Bytes>,
         limit: usize,
     ) -> Result<Response<Bytes>> {
-        req.extensions_mut().insert(Priority);
+        req.extensions_mut().insert(Media);
         self.request(req, limit).await
     }
 

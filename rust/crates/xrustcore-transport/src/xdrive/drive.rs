@@ -455,7 +455,7 @@ impl DriveStorage {
 
     async fn media(&self, id: &str, limit: usize) -> Result<Bytes> {
         let req = get(format!("{FILES}/{id}?alt=media&supportsAllDrives=true"))?;
-        let r = self.api.request(req, limit).await?;
+        let r = self.api.media_object(req, limit).await?;
         if r.status() != StatusCode::OK {
             return Err(invalid_data("invalid Drive media status"));
         }
@@ -533,15 +533,22 @@ impl DriveStorage {
             .header(CONTENT_TYPE, typ)
             .body(body)
             .map_err(|_| invalid_data("invalid Drive file request"))?;
-        let mut result = if binding.name.ends_with("~w") {
-            self.api.priority(req.clone(), 4096).await
-        } else {
-            self.api.request(req.clone(), 4096).await
-        };
+        let priority = binding.name.ends_with("~w");
+        let mut result = self
+            .api
+            .buffered(req.clone(), 4096, priority, None, service::ATTEMPTS)
+            .await;
         if create && matches!(result, Err(TransportError::HttpStatus(500 | 502..=504))) {
-            // A generated ID fences a single retry of a failed create.
-            sleep(service::backoff(0)).await;
-            result = self.api.attempt(req, 4096, 1).await;
+            // A generated ID fences a single retry of a failed create. A
+            // stalled replay must leave time for readback of that same ID.
+            if let Ok(replay) = timeout(RECONNECT_GRACE / 2, async {
+                sleep(service::backoff(0)).await;
+                self.api.buffered(req, 4096, priority, None, 1).await
+            })
+            .await
+            {
+                result = replay;
+            }
         }
         let error = match result {
             Ok(r) if decode::<File>(r.body()).is_ok_and(|f| f.id == binding.id) => return Ok(()),
