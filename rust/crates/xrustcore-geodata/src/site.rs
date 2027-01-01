@@ -400,8 +400,8 @@ impl SiteBuilder {
                 },
             )?])),
             _ => match build_regex_set(&self.regexes) {
-                Ok(set) => SiteRegexes::Set(set),
-                Err(_) => {
+                Some(set) => SiteRegexes::Set(set),
+                None => {
                     // Validate syntax per pattern first to preserve the
                     // original domain-index error order, then compile each
                     // pattern to distinguish an aggregate-size failure (which
@@ -428,7 +428,7 @@ impl SiteBuilder {
     }
 }
 
-fn build_regex_set(patterns: &[String]) -> Result<RegexSet, regex_automata::meta::BuildError> {
+fn build_regex_set(patterns: &[String]) -> Option<RegexSet> {
     // Mirror regex::RegexSet's UTF-8 syntax, engine limits and match semantics.
     // For large collections of end-anchored expressions, literal prefix
     // extraction is expensive and unnecessary for reverse-anchored searches.
@@ -441,7 +441,10 @@ fn build_regex_set(patterns: &[String]) -> Result<RegexSet, regex_automata::meta
         .nfa_size_limit(Some(10 << 20))
         .hybrid_cache_capacity(2 << 20)
         .auto_prefilter(prefilter);
-    RegexSet::builder().configure(config).build_many(patterns)
+    RegexSet::builder()
+        .configure(config)
+        .build_many(patterns)
+        .ok()
 }
 
 #[derive(Clone, Debug, Default)]
