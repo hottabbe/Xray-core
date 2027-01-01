@@ -93,7 +93,7 @@ impl BaseDialer {
                     let result = link.send(&packet).await;
                     match completion {
                         Completion::Report(done) => {
-                            let _ = done.send(result);
+                            let _ = done.send(result.map(|()| packet.len()));
                         }
                         // Nonblocking callers cannot observe a late error.
                         Completion::Queued { noise: false } if result.is_err() => break,

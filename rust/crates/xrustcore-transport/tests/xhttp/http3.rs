@@ -6,6 +6,64 @@ use xrustcore_transport::tls::{PeerVerification, TlsVersion};
 
 use super::*;
 
+#[tokio::test]
+async fn h3_uses_standalone_custom_scripted_noise_and_client_hop() {
+    use xrustcore_proto::xray::transport::internet::finalmask::{
+        header::custom::{UdpItem, UdpStandaloneConfig},
+        noise, udphop,
+    };
+
+    timeout(LIMIT, async {
+        let script = tempfile::Builder::new().suffix(".lua").tempfile().unwrap();
+        std::fs::write(
+            script.path(),
+            "function HandleNoise(plan) plan:Add('noise', 10) end",
+        )
+        .unwrap();
+        let masks = vec![
+            TypedMessage::pack(&UdpStandaloneConfig {
+                client: vec![UdpItem {
+                    packet: b"handshake".to_vec(),
+                    ..Default::default()
+                }],
+                server: vec![UdpItem {
+                    packet: b"ack".to_vec(),
+                    ..Default::default()
+                }],
+            }),
+            TypedMessage::pack(&noise::Config {
+                script: script.path().to_str().unwrap().into(),
+                ..Default::default()
+            }),
+        ];
+        let (mut server, mut client) = pair(config("stream-one"), "h3");
+        server.finalmask.udp = masks.clone();
+        let mut listener = listen(server).await;
+        let client_masks = &mut Arc::make_mut(&mut client).finalmask.udp;
+        *client_masks = masks;
+        client_masks.push(TypedMessage::pack(&udphop::Config {
+            local: true,
+            interval_min: 5,
+            interval_max: 5,
+            ..Default::default()
+        }));
+        let mut stream = TransportRegistry::new()
+            .dial(dial(tcp(listener.local_addr()), client))
+            .await
+            .unwrap();
+        let mut peer = listener.accept().await.unwrap();
+        stream.write_u8(1).await.unwrap();
+        assert_eq!(peer.read_u8().await.unwrap(), 1);
+        tokio::time::sleep(Duration::from_millis(5100)).await;
+        echo(stream, peer, 32 * 1024, true).await;
+        let addr = tcp(listener.local_addr());
+        listener.close().await;
+        UdpSocket::bind(addr).await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 fn tls_config(memory: &MemoryStreamConfig) -> tls::Config {
     memory.security_settings.as_ref().unwrap().unpack().unwrap()
 }

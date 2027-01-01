@@ -157,10 +157,11 @@ impl Relay {
                 }
                 request = requests.recv() => {
                     let Some((packet, Completion::Report(done))) = request else { return };
+                    let size = packet.0.len();
                     let peer = packet.1;
                     let result = self.send(&mut control, packet).await;
                     let try_bind = bind && result.is_ok() && self.routes.contains_key(&peer);
-                    let _ = done.send(result);
+                    let _ = done.send(result.map(|()| size));
                     if try_bind {
                         self.bind(&mut control, peer).await;
                     }

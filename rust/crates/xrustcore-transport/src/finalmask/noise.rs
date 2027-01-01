@@ -374,10 +374,6 @@ impl Noise {
         })
     }
 
-    pub(super) fn may_delay(&self) -> bool {
-        self.script.is_some() || self.config.items.iter().any(|i| i.delay_max > 0)
-    }
-
     fn suppressed(&self, addr: SocketAddr) -> bool {
         self.reset
             .lock()
@@ -652,18 +648,6 @@ end
         .unwrap();
         assert_eq!(plan.before(addr).unwrap()[0].0, b"once");
         assert!(plan.before(addr).unwrap().is_empty());
-    }
-
-    #[test]
-    fn quic_rejects_scripted_noise_before_sending() {
-        let (_dir, config) = script_config("function HandleNoise(plan) plan:Add('a', 1) end");
-        let chain = crate::FinalMask {
-            udp: vec![xrustcore_proto::TypedMessage::pack(&config)],
-            ..Default::default()
-        }
-        .udp_chain()
-        .unwrap();
-        assert!(chain.validate_quic().is_err());
     }
 
     #[test]

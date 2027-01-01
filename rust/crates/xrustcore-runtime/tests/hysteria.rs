@@ -521,8 +521,11 @@ async fn finalmask_hysteria_carries_vless_udp_over_masked_quic() {
         let key = key();
         let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let masks = json!([
-            {"type":"noise","settings":{"noise":[{"type":"hex","packet":"aabb"}]}},
-            {"type":"salamander","settings":{"password":"loopback-salamander","packetSize":"512-1200"}}
+            {"type":"noise","settings":{"noise":[{"type":"hex","packet":"aabb","delay":10}]}},
+            {"type":"salamander","settings":{"password":"loopback-salamander","packetSize":"512-1200"}},
+            {"type":"header-custom","settings":{"mode":"standalone",
+                "client":[{"type":"str","packet":"hello"}],
+                "server":[{"type":"str","packet":"ack"}]}}
         ]);
         let mut config = server(&key, json!([]), TOKEN);
         config["inbounds"][0]["protocol"] = json!("vless");

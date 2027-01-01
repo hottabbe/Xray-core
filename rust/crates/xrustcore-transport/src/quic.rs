@@ -423,7 +423,6 @@ impl Setup {
         raw::validate_security(memory)?;
         memory.finalmask.tcp_chain()?;
         let masks = memory.finalmask.udp_chain_for(1452)?;
-        masks.validate_quic_masks(matches!(profile, Profile::Hysteria))?;
         let tls = tls::h3_settings(memory)?;
         let mut params = memory.quic_params.clone().unwrap_or_default();
         params.disable_gso |= !masks.is_empty();
@@ -443,7 +442,6 @@ impl Setup {
         raw::validate_security(memory)?;
         memory.finalmask.tcp_chain()?;
         let masks = memory.finalmask.udp_chain_for(1452)?;
-        masks.validate_quic()?;
         let mut params = memory.quic_params.clone().unwrap_or_default();
         params.disable_gso |= !masks.is_empty();
         let settings = Settings::for_stream(params, profile, memory)?;
@@ -511,7 +509,7 @@ impl Setup {
         let rate = Arc::new(Rate::new(self.settings.debug));
         let config = self.settings.client_config(tls, &rate)?;
         let endpoint_config = self.settings.endpoint(false)?;
-        let socket = open(self.masks, dest).await?.into_quic()?;
+        let (socket, _) = open(self.masks, dest).await?.into_quic()?;
         let peer = socket.peer_addr()?;
         let local = socket.local_addr()?;
         let endpoint = Endpoint::new_with_abstract_socket(
@@ -547,11 +545,11 @@ impl Setup {
         });
         let hysteria = matches!(self.settings.profile, Profile::Hysteria);
         config
-            .migration(hysteria)
+            .migration(hysteria || matches!(self.settings.profile, Profile::Xhttp { .. }))
             .direct_rebinding(hysteria)
             .max_incoming(64);
         let endpoint_config = self.settings.endpoint(true)?;
-        let socket = self.masks.listen(&options, &bind).await?;
+        let (socket, carrier_task) = self.masks.listen(&options, &bind).await?.into_quic()?;
         let local = socket.local_addr()?;
         let socket = socket::Socket::new(socket::wrap(socket)?);
         let endpoint = Endpoint::new_with_abstract_socket(
@@ -564,6 +562,7 @@ impl Setup {
             endpoint,
             config,
             socket,
+            carrier_task,
             local,
             settings: self.settings,
             budget: ctx.handshake_timeout,
@@ -575,6 +574,7 @@ pub(crate) struct Bound {
     endpoint: Endpoint,
     config: ServerConfig,
     socket: Arc<socket::Socket>,
+    carrier_task: Option<JoinHandle<()>>,
     local: SocketAddr,
     settings: Arc<Settings>,
     budget: Duration,
@@ -626,6 +626,9 @@ impl Bound {
             self.endpoint.close(0x100u32.into(), b"");
             let _ = timeout(Duration::from_millis(250), self.endpoint.wait_idle()).await;
             self.socket.close();
+            if let Some(task) = self.carrier_task {
+                let _ = task.await;
+            }
         });
         Box::new(QuicListener {
             addr,

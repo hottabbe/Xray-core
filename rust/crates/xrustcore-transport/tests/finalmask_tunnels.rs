@@ -243,7 +243,7 @@ async fn xdns_udp_fragment_poll_and_chain() {
                 assert_eq!(from, addr);
                 assert_eq!(&buf[..n], reply.as_slice());
             }
-            assert!(client.send(&[0; 4089]).await.is_err());
+            assert_eq!(client.send(&[0; 4089]).await.unwrap(), 0);
         }
     })
     .await

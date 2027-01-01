@@ -834,48 +834,24 @@ async fn udp_echo_noise_custom_salamander_and_remote_hop() {
             assert_eq!(peer, addr);
             assert_eq!(&buf[..n], data);
         }
-        assert!(client.send(&buf).await.is_err());
+        assert_eq!(client.send(&buf).await.unwrap(), 0);
     })
     .await
     .unwrap();
 }
 
 #[tokio::test]
-async fn udp_custom_prefix_metadata_uses_local_and_per_datagram_remote_endpoints() {
-    let item = |expr| UdpItem {
-        expr: Some(expr),
+async fn udp_custom_prefix_matches_without_socket_metadata() {
+    let item = |key| UdpItem {
+        expr: Some(pack_metadata("be16", key)),
         ..Default::default()
-    };
-    let request = |port, ip| {
-        expression(
-            "concat",
-            [
-                Value::Expr(pack_metadata("be16", port)),
-                Value::Expr(pack_metadata("be32", ip)),
-            ],
-        )
-    };
-    let response = |port: &str| {
-        expression(
-            "be32",
-            [Value::Expr(expression(
-                "add",
-                [
-                    Value::Expr(expression(
-                        "xor16",
-                        [Value::Metadata(port.into()), Value::U64(0x1234)],
-                    )),
-                    Value::U64(0x10000),
-                ],
-            ))],
-        )
     };
     timeout(LIMIT, async {
         let server = raw::listen_udp(listen(
             true,
             vec![TypedMessage::pack(&UdpConfig {
-                client: vec![item(request("dst_port_u16", "dst_ip4_u32"))],
-                server: vec![item(response("src_port_u16"))],
+                client: vec![item("local_port")],
+                server: vec![item("remote_port")],
             })],
         ))
         .await
@@ -885,35 +861,34 @@ async fn udp_custom_prefix_metadata_uses_local_and_per_datagram_remote_endpoints
             true,
             addr,
             vec![TypedMessage::pack(&UdpConfig {
-                client: vec![item(request("remote_port", "remote_ip4_u32"))],
-                server: vec![item(response("local_port"))],
+                client: vec![item("remote_port")],
+                server: vec![item("local_port")],
             })],
         ))
         .await
         .unwrap();
-        // A second peer observes the exact server prefix and verifies that the
-        // listener uses the current datagram's peer, not the connected client.
         let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let other_port = other.local_addr().unwrap().port();
+        let other_addr = other.local_addr().unwrap();
         let mut buf = [0; 32];
         client.send(b"meta").await.unwrap();
-        let (n, peer) = server.recv_from(&mut buf).await.unwrap();
-        assert_eq!(peer, client.local_addr().unwrap());
-        assert_eq!(&buf[..n], b"meta");
-        server.send_to(b"echo", peer).await.unwrap();
-        let (n, peer) = client.recv_from(&mut buf).await.unwrap();
-        assert_eq!(peer, addr);
-        assert_eq!(&buf[..n], b"echo");
+        assert!(
+            timeout(Duration::from_millis(50), server.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
+        server
+            .send_to(b"echo", client.local_addr().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            timeout(Duration::from_millis(50), client.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
 
-        let mut request = addr.port().to_be_bytes().to_vec();
-        request.extend_from_slice(&[127, 0, 0, 1]);
-        request.extend_from_slice(b"other");
-        other.send_to(&request, addr).await.unwrap();
-        let (n, peer) = server.recv_from(&mut buf).await.unwrap();
-        assert_eq!(&buf[..n], b"other");
-        server.send_to(b"echo", peer).await.unwrap();
+        server.send_to(b"echo", other_addr).await.unwrap();
         let (n, _) = other.recv_from(&mut buf).await.unwrap();
-        let prefix = (0x10000 + u32::from(other_port ^ 0x1234)).to_be_bytes();
+        let prefix = other_addr.port().to_be_bytes();
         assert_eq!(&buf[..n], [&prefix[..], b"echo"].concat());
     })
     .await
@@ -937,17 +912,19 @@ async fn udp_custom_ipv6_exposes_ports_but_not_ipv4_metadata() {
         let client = raw::dial_udp(dial(true, addr, vec![mask("be32", "remote_ip4_u32")]))
             .await
             .unwrap();
-        let err = client.send(b"meta").await.unwrap_err();
+        assert_eq!(client.send(b"meta").await.unwrap(), 0);
+        let mut wire = [0; 32];
         assert!(
-            err.to_string()
-                .ends_with("unknown metadata: remote_ip4_u32")
+            timeout(Duration::from_millis(50), server.recv_from(&mut wire))
+                .await
+                .is_err()
         );
 
         let client = raw::dial_udp(dial(true, addr, vec![mask("be16", "remote_port")]))
             .await
             .unwrap();
-        client.send(b"meta").await.unwrap();
-        let mut wire = [0; 32];
+        assert_eq!(client.send(&[0; 4095]).await.unwrap(), 0);
+        assert_eq!(client.send(b"meta").await.unwrap(), 4);
         let (n, _) = server.recv_from(&mut wire).await.unwrap();
         assert_eq!(
             &wire[..n],
@@ -1008,34 +985,34 @@ async fn udp_custom_standalone_writes_metadata_then_plain_payload() {
 
 #[tokio::test]
 async fn udp_custom_standalone_layers_application_and_wire_masks() {
-    let config = |request_port, response_port| {
+    let config = || {
         let standalone = TypedMessage::pack(&UdpStandaloneConfig {
             client: vec![UdpItem {
-                expr: Some(pack_metadata("be16", request_port)),
+                packet: b"hello".to_vec(),
                 save: "request".into(),
                 ..Default::default()
             }],
-            server: vec![
-                UdpItem {
-                    var: "request".into(),
-                    ..Default::default()
-                },
-                UdpItem {
-                    expr: Some(pack_metadata("be16", response_port)),
-                    ..Default::default()
-                },
-            ],
+            server: vec![UdpItem {
+                var: "request".into(),
+                ..Default::default()
+            }],
         });
-        vec![prefix(), standalone, salamander()]
+        let inner = TypedMessage::pack(&UdpStandaloneConfig {
+            client: vec![UdpItem {
+                packet: b"inner".to_vec(),
+                ..Default::default()
+            }],
+            server: vec![UdpItem {
+                packet: b"ack".to_vec(),
+                ..Default::default()
+            }],
+        });
+        vec![prefix(), standalone, salamander(), inner]
     };
     timeout(LIMIT, async {
-        let server = raw::listen_udp(listen(true, config("local_port", "remote_port")))
-            .await
-            .unwrap();
+        let server = raw::listen_udp(listen(true, config())).await.unwrap();
         let addr = server.local_addr().unwrap();
-        let client = raw::dial_udp(dial(true, addr, config("remote_port", "local_port")))
-            .await
-            .unwrap();
+        let client = raw::dial_udp(dial(true, addr, config())).await.unwrap();
         let mut buf = [0; 32];
         let (sent, packet) = tokio::join!(client.send(b"meta"), server.recv_from(&mut buf));
         assert_eq!(sent.unwrap(), 4);
@@ -1044,6 +1021,113 @@ async fn udp_custom_standalone_layers_application_and_wire_masks() {
         server.send_to(b"echo", peer).await.unwrap();
         let (n, _) = client.recv_from(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"echo");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn udp_standalone_propagates_inner_encoding_drop_count() {
+    let masks = vec![
+        TypedMessage::pack(&UdpStandaloneConfig {
+            client: vec![UdpItem {
+                packet: b"hello".to_vec(),
+                ..Default::default()
+            }],
+            server: vec![UdpItem {
+                packet: b"ack".to_vec(),
+                ..Default::default()
+            }],
+        }),
+        prefix(),
+    ];
+    timeout(LIMIT, async {
+        let server = raw::listen_udp(listen(true, masks.clone())).await.unwrap();
+        let client = raw::dial_udp(dial(true, server.local_addr().unwrap(), masks))
+            .await
+            .unwrap();
+        let mut buf = [0; 32];
+        let ((), packet) = tokio::join!(
+            async {
+                assert_eq!(client.send(&[0; 4096]).await.unwrap(), 0);
+                assert_eq!(client.send(b"data").await.unwrap(), 4);
+            },
+            server.recv_from(&mut buf)
+        );
+        assert_eq!(&buf[..packet.unwrap().0], b"data");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn repeated_gecko_reassembles_both_layers() {
+    let masks: Vec<_> = ["outer", "inner"]
+        .into_iter()
+        .map(|password| {
+            TypedMessage::pack(&salamander::GeckoConfig {
+                password: password.into(),
+                ..Default::default()
+            })
+        })
+        .collect();
+    timeout(LIMIT, async {
+        let server = raw::listen_udp(listen(true, masks.clone())).await.unwrap();
+        let client = raw::dial_udp(dial(true, server.local_addr().unwrap(), masks))
+            .await
+            .unwrap();
+        let packet = [0xc0; 1200];
+        assert_eq!(client.send(&packet).await.unwrap(), packet.len());
+        let mut received = [0; 1200];
+        assert_eq!(
+            server.recv_from(&mut received).await.unwrap().0,
+            packet.len()
+        );
+        assert_eq!(received, packet);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_noise_has_independent_order_and_delay() {
+    let mask = |packet: &[u8], delay| {
+        TypedMessage::pack(&noise::Config {
+            items: vec![noise::Item {
+                packet: packet.to_vec(),
+                delay_min: delay,
+                delay_max: delay,
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    };
+    timeout(LIMIT, async {
+        let raw = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let masks = vec![mask(b"outer", 30), mask(b"inner", 20)];
+        let client = raw::dial_udp(dial(true, raw.local_addr().unwrap(), masks))
+            .await
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        tokio::join!(
+            async {
+                client.send(b"data").await.unwrap();
+                client.send(b"again").await.unwrap();
+            },
+            async {
+                let mut buf = [0; 16];
+                for (want, millis) in [
+                    (&b"inner"[..], 0),
+                    (b"outer", 20),
+                    (b"data", 50),
+                    (b"again", 50),
+                ] {
+                    let (n, _) = raw.recv_from(&mut buf).await.unwrap();
+                    assert_eq!(&buf[..n], want);
+                    assert_eq!(start.elapsed(), Duration::from_millis(millis));
+                }
+            }
+        );
     })
     .await
     .unwrap();

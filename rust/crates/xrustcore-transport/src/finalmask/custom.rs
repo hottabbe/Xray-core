@@ -524,7 +524,7 @@ impl Prefix {
     ) -> Result<()> {
         let seq = if client { &self.client } else { &self.server };
         let addr = (addr, if client { None } else { endpoints.local });
-        if seq.len > 0 && buf.len() + seq.len > UDP_SIZE {
+        if buf.len() + seq.len > UDP_SIZE {
             return Err(InvalidMask("custom datagram exceeds 4096 bytes"));
         }
         let mut ctx = EvalContext {
@@ -541,14 +541,14 @@ impl Prefix {
         &self,
         client: bool,
         addr: SocketAddr,
-        endpoints: Endpoints,
+        local: Option<SocketAddr>,
         data: &[u8],
     ) -> Option<usize> {
         let seq = if client { &self.server } else { &self.client };
-        let addr = (addr, if client { None } else { endpoints.local });
+        let addr = (addr, if client { None } else { local });
         let mut ctx = EvalContext {
-            endpoints,
             vars: self.vars(addr),
+            ..Default::default()
         };
         seq.check(data, &mut ctx).ok()?;
         self.store(addr, ctx.vars);
@@ -578,13 +578,11 @@ impl Standalone {
         if packet.len() != self.client.len {
             return Ok(None);
         }
-        let mut ctx = EvalContext {
-            endpoints,
-            ..Default::default()
-        };
+        let mut ctx = EvalContext::default();
         if self.client.check(packet, &mut ctx).is_err() {
             return Ok(None);
         }
+        ctx.endpoints = endpoints;
         self.server.generate(&mut ctx).map(Some)
     }
 
@@ -597,7 +595,7 @@ impl Standalone {
         Tunnel::spawn_proxy(local, peer, move |mut requests, inbox| async move {
             struct Pending {
                 vars: Vars,
-                writes: Vec<(Bytes, oneshot::Sender<io::Result<()>>)>,
+                writes: Vec<(Bytes, oneshot::Sender<io::Result<usize>>)>,
             }
             let mut pending = HashMap::<SocketAddr, Pending>::new();
             let mut ready = HashMap::<SocketAddr, Instant>::new();
@@ -609,19 +607,20 @@ impl Standalone {
                 tokio::select! {
                     packet = socket.recv_from(&mut wire) => {
                         let Ok((n, from)) = packet else { break };
-                        if n == self.server.len && let Some(wait) = pending.get(&from) {
+                        let key = peer.unwrap_or(from);
+                        if n == self.server.len && let Some(wait) = pending.get(&key) {
                             let mut ctx = EvalContext {
-                                endpoints: socket.endpoints(from),
                                 vars: wait.vars.clone(),
+                                ..Default::default()
                             };
                             if self.server.check(&wire[..n], &mut ctx).is_ok() {
-                                let wait = pending.remove(&from).unwrap();
+                                let wait = pending.remove(&key).unwrap();
                                 if ready.len() < 256 {
-                                    ready.insert(from, Instant::now());
+                                    ready.insert(key, Instant::now());
                                 }
                                 for (data, done) in wait.writes {
                                     if !done.is_closed() {
-                                        let _ = done.send(socket.send_to(&data, from).await.map(|_| ()));
+                                        let _ = done.send(socket.send_to(&data, key).await);
                                     }
                                 }
                                 continue;
@@ -638,7 +637,7 @@ impl Standalone {
                         }
                         ready.retain(|_, t| t.elapsed() < UDP_STATE_TTL);
                         if ready.contains_key(&peer) {
-                            let _ = done.send(socket.send_to(&payload, peer).await.map(|_| ()));
+                            let _ = done.send(socket.send_to(&payload, peer).await);
                             continue;
                         }
                         pending.retain(|_, p| {

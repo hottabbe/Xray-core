@@ -24,7 +24,7 @@ use super::{
     filter::Filter,
     header::Headers,
     hop::{Hop, Socket},
-    noise::{Burst, Noise},
+    noise::Noise,
     proto, realm,
     salamander::Gecko,
     sudoku::{MAX_WIRE, Sudoku},
@@ -52,7 +52,7 @@ pub struct UdpChain {
     tunnel: Option<TunnelPlan>,
     // The standalone handshake is sent through the socket-facing stages
     // only. Application datagrams also pass through these outer stages.
-    standalone: Option<(Standalone, Box<UdpChain>)>,
+    standalone: Vec<(Standalone, UdpChain)>,
     burst: bool,
     limited: bool,
     wide: bool,
@@ -82,27 +82,28 @@ impl FinalMask {
     fn udp_chain_for_env(&self, mtu: usize, env: &PlatformEnv) -> Result<UdpChain, TransportError> {
         check_chain(&self.udp)?;
         let name = proto::header::custom::UdpStandaloneConfig::full_name();
-        let Some(index) = self.udp.iter().position(|m| m.r#type == name) else {
-            return self.compile_udp(&self.udp, mtu, env).map(|(plan, _)| plan);
-        };
-        let (outer, size) = self.compile_udp(&self.udp[..index], mtu, env)?;
-        if outer.hop.is_some()
-            || outer.turn.is_some()
-            || outer.realm.is_some()
-            || outer.tunnel.is_some()
-        {
-            return Err(InvalidMask(
-                "socket-owning masks must follow standalone custom UDP",
-            ));
+        let mut masks = self.udp.as_slice();
+        let mut size = mtu;
+        let mut layers = Vec::new();
+        while let Some(index) = masks.iter().position(|m| m.r#type == name) {
+            let (outer, bound) = self.compile_udp(&masks[..index], size, env)?;
+            if outer.hop.is_some()
+                || outer.turn.is_some()
+                || outer.realm.is_some()
+                || outer.tunnel.is_some()
+            {
+                return Err(InvalidMask(
+                    "socket-owning masks must follow standalone custom UDP",
+                ));
+            }
+            let standalone = Standalone::new(unpack(&masks[index])?)?;
+            size = bound.max(standalone.handshake_size());
+            layers.push((standalone, outer));
+            masks = &masks[index + 1..];
         }
-        let standalone = Standalone::new(unpack(&self.udp[index])?)?;
-        let rest = &self.udp[index + 1..];
-        if rest.iter().any(|m| m.r#type == name) {
-            return Err(UnsupportedSetting("nested standalone custom UDP masks"));
-        }
-        let (mut inner, _) = self.compile_udp(rest, size.max(standalone.handshake_size()), env)?;
-        inner.standalone = Some((standalone, Box::new(outer)));
-        Ok(inner)
+        let (mut plan, _) = self.compile_udp(masks, size, env)?;
+        plan.standalone = layers;
+        Ok(plan)
     }
 
     fn compile_udp(
@@ -117,7 +118,6 @@ impl FinalMask {
         let mut realm = None;
         let mut tunnel = None;
         let mut burst = false;
-        let mut gecko = false;
         let mut limited = false;
         let mut wide = false;
         let mut size = mtu;
@@ -152,17 +152,14 @@ impl FinalMask {
                 stages.push(Stage::Sudoku(Box::new(plan)));
             } else if name == &proto::header::custom::UdpConfig::full_name() {
                 let prefix = Prefix::new(unpack(m)?)?;
-                limited |= prefix.overhead() != 0;
+                limited = true;
                 size += prefix.overhead();
                 if size > UDP_SIZE {
                     return Err(InvalidMask("custom datagram exceeds 4096 bytes"));
                 }
                 stages.push(Stage::Custom(prefix));
             } else if name == &proto::salamander::GeckoConfig::full_name() {
-                if gecko {
-                    return Err(UnsupportedSetting("nested Gecko masks"));
-                }
-                gecko = true;
+                limited = true;
                 let g = Gecko::new(unpack(m)?)?;
                 size = (size + 8).max(g.max);
                 if size > UDP_SIZE {
@@ -170,9 +167,6 @@ impl FinalMask {
                 }
                 stages.push(Stage::Gecko(g));
             } else if name == &proto::noise::Config::full_name() {
-                if burst {
-                    return Err(UnsupportedSetting("multiple noise masks"));
-                }
                 burst = true;
                 let noise = Noise::new(unpack(m)?, env)?;
                 size = size.max(noise.max_size);
@@ -210,7 +204,7 @@ impl FinalMask {
             }
             messages = rest;
         }
-        limited |= gecko || hop.is_some();
+        limited |= hop.is_some();
         if limited && size > if wide { MAX_WIRE } else { UDP_SIZE } {
             return Err(InvalidMask("masked datagram exceeds wire limit"));
         }
@@ -221,7 +215,7 @@ impl FinalMask {
                 turn,
                 realm,
                 tunnel,
-                standalone: None,
+                standalone: Vec::new(),
                 burst,
                 limited,
                 wide,
@@ -229,36 +223,6 @@ impl FinalMask {
             size,
         ))
     }
-}
-
-// Extra datagrams emitted *before* the original, in order, and the delay
-// after each one. The one-to-one fast path never allocates this vector.
-struct Frame {
-    data: Vec<u8>,
-    delay: u64,
-    // Gecko can also produce prelude frames. Only noise is best effort.
-    noise: bool,
-}
-
-fn transform(
-    extra: &mut Vec<Frame>,
-    packet: &mut Vec<u8>,
-    mut apply: impl FnMut(&mut Vec<u8>) -> io::Result<()>,
-) -> io::Result<()> {
-    let mut failure = None;
-    extra.retain_mut(|frame| match apply(&mut frame.data) {
-        Ok(()) => true,
-        Err(error) => {
-            if !frame.noise {
-                failure = Some(error);
-            }
-            false
-        }
-    });
-    if let Some(error) = failure {
-        return Err(error);
-    }
-    apply(packet)
 }
 
 impl UdpChain {
@@ -276,7 +240,7 @@ impl UdpChain {
             && self.turn.is_none()
             && self.realm.is_none()
             && self.tunnel.is_none()
-            && self.standalone.is_none()
+            && self.standalone.is_empty()
     }
 
     /// Validate masks that require a client dial before binding a listener.
@@ -290,125 +254,12 @@ impl UdpChain {
         Ok(())
     }
 
-    pub(crate) fn validate_quic(&self) -> Result<(), TransportError> {
-        self.validate_quic_masks(false)
-    }
-
-    pub(crate) fn validate_quic_masks(&self, allow_hop: bool) -> Result<(), TransportError> {
-        if self.standalone.is_some() {
-            return Err(UnsupportedSetting("QUIC standalone custom UDP"));
-        }
-        if (self.hop.is_some() && !allow_hop)
-            || self
-                .stages
-                .iter()
-                .any(|s| matches!(s,Stage::Noise(n) if n.may_delay()))
-        {
-            return Err(UnsupportedSetting("QUIC udphop, scripted or delayed noise"));
-        }
-        Ok(())
-    }
-
-    fn encode(
-        &self,
-        client: bool,
-        peer: SocketAddr,
-        endpoints: impl Fn() -> Endpoints,
-        packet: &mut Vec<u8>,
-        mut scripted_burst: Option<Burst>,
-    ) -> io::Result<Vec<Frame>> {
-        if self.limited && packet.len() > self.wire_limit() {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let mut extra = Vec::new();
-        for stage in &self.stages {
-            match stage {
-                Stage::Noise(noise) => {
-                    let mut burst: Vec<_> = scripted_burst
-                        .take()
-                        .map_or_else(|| noise.before(peer), Ok)?
-                        .into_iter()
-                        .map(|(data, delay)| Frame {
-                            data,
-                            delay,
-                            noise: true,
-                        })
-                        .collect();
-                    burst.append(&mut extra);
-                    extra = burst;
-                }
-                Stage::Gecko(gecko) => {
-                    let mut frames = Vec::new();
-                    for frame in extra {
-                        let parts = match gecko.encode(&frame.data) {
-                            Err(_) if frame.noise => continue,
-                            result => result?,
-                        };
-                        let count = parts.len();
-                        for (i, p) in parts.into_iter().enumerate() {
-                            frames.push(Frame {
-                                data: p,
-                                delay: if i + 1 == count { frame.delay } else { 0 },
-                                noise: frame.noise,
-                            });
-                        }
-                    }
-                    let mut parts = gecko.encode(packet)?;
-                    *packet = parts.pop().ok_or(io::ErrorKind::InvalidInput)?;
-                    frames.extend(parts.into_iter().map(|data| Frame {
-                        data,
-                        delay: 0,
-                        noise: false,
-                    }));
-                    extra = frames;
-                }
-                Stage::Filter(_) | Stage::Punch(_) => {}
-                Stage::Sudoku(plan) => {
-                    transform(&mut extra, packet, |data| {
-                        *data = plan.encode_datagram(data)?;
-                        Ok(())
-                    })?;
-                }
-                Stage::Headers(headers) => {
-                    transform(&mut extra, packet, |data| headers.seal(data))?;
-                }
-                Stage::Custom(prefix) => {
-                    let endpoints = endpoints();
-                    transform(&mut extra, packet, |data| {
-                        prefix
-                            .prepend(client, peer, endpoints, data)
-                            .map_err(io::Error::other)
-                    })?;
-                }
-            }
-        }
-        if self.limited {
-            transform(&mut extra, packet, |data| {
-                if data.len() > self.wire_limit() {
-                    return Err(io::ErrorKind::InvalidInput.into());
-                }
-                Ok(())
-            })?;
-        }
-        Ok(extra)
-    }
-
-    pub(crate) fn sent(&self, peer: SocketAddr) {
-        if self.burst {
-            for stage in &self.stages {
-                if let Stage::Noise(plan) = stage {
-                    plan.sent(peer);
-                }
-            }
-        }
-    }
-
     pub(super) fn decode(
         &self,
         client: bool,
         peer: SocketAddr,
         original: Option<SocketAddr>,
-        endpoints: impl Fn() -> Endpoints,
+        local: impl Fn() -> Option<SocketAddr>,
         buf: &mut [u8],
         mut n: usize,
     ) -> Option<usize> {
@@ -424,7 +275,7 @@ impl UdpChain {
                     buf.copy_within(h.prefix..h.prefix + n, 0);
                 }
                 Stage::Custom(p) => {
-                    let offset = p.strip(client, peer, endpoints(), &buf[..n])?;
+                    let offset = p.strip(client, peer, local(), &buf[..n])?;
                     buf.copy_within(offset..n, 0);
                     n -= offset;
                 }
@@ -667,9 +518,9 @@ impl UdpChain {
         peer: Option<SocketAddr>,
         client: bool,
     ) -> Result<PacketIo, TransportError> {
-        let standalone = self.standalone.take();
-        let io = self.attach_stages(socket, peer, client);
-        if let Some((plan, outer)) = standalone {
+        let standalone = std::mem::take(&mut self.standalone);
+        let mut io = self.attach_stages(socket, peer, client);
+        for (plan, outer) in standalone.into_iter().rev() {
             let socket = if client {
                 let local = io.local_addr()?;
                 let io = Arc::new(io);
@@ -678,10 +529,9 @@ impl UdpChain {
             } else {
                 Socket::StandaloneServer(Box::new(io), plan)
             };
-            Ok(outer.attach_stages(socket, peer, client))
-        } else {
-            Ok(io)
+            io = outer.attach_stages(socket, peer, client);
         }
+        Ok(io)
     }
 
     fn attach_stages(self, socket: Socket, peer: Option<SocketAddr>, client: bool) -> PacketIo {
@@ -725,7 +575,7 @@ pub(super) enum Receive {
 }
 
 pub(super) enum Completion {
-    Report(oneshot::Sender<io::Result<()>>),
+    Report(oneshot::Sender<io::Result<usize>>),
     Queued { noise: bool },
 }
 
@@ -742,7 +592,7 @@ pub(super) struct Tunnel {
     sizes: std::ops::RangeInclusive<usize>,
     tx: Outbox,
     pub(super) inbox: Inbox,
-    task: tokio::task::JoinHandle<()>,
+    task: tokio::task::AbortHandle,
 }
 
 impl Drop for Tunnel {
@@ -762,7 +612,7 @@ impl Tunnel {
         F: FnOnce(mpsc::Receiver<Packet>, mpsc::Sender<Packet>) -> Fut,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        Self::spawn_with(local, peer, sizes, Outbox::Tunnel, run)
+        Self::spawn_with(local, peer, sizes, Outbox::Tunnel, run).0
     }
 
     pub(super) fn spawn_proxy<F, Fut>(local: SocketAddr, peer: Option<SocketAddr>, run: F) -> Self
@@ -770,7 +620,7 @@ impl Tunnel {
         F: FnOnce(mpsc::Receiver<(Packet, Completion)>, mpsc::Sender<Packet>) -> Fut,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        Self::spawn_with(local, peer, 0..=u16::MAX as usize, Outbox::Proxy, run)
+        Self::spawn_with(local, peer, 0..=u16::MAX as usize, Outbox::Proxy, run).0
     }
 
     fn spawn_with<T, Fut>(
@@ -779,21 +629,24 @@ impl Tunnel {
         sizes: std::ops::RangeInclusive<usize>,
         outbox: fn(mpsc::Sender<T>) -> Outbox,
         run: impl FnOnce(mpsc::Receiver<T>, mpsc::Sender<Packet>) -> Fut,
-    ) -> Self
+    ) -> (Self, tokio::task::JoinHandle<()>)
     where
         Fut: Future<Output = ()> + Send + 'static,
     {
         let (tx, rx) = mpsc::channel(256);
         let (out, inbox) = Inbox::new();
         let task = tokio::spawn(run(rx, out));
-        Self {
-            local,
-            peer,
-            sizes,
-            tx: outbox(tx),
-            inbox,
+        (
+            Self {
+                local,
+                peer,
+                sizes,
+                tx: outbox(tx),
+                inbox,
+                task: task.abort_handle(),
+            },
             task,
-        }
+        )
     }
 
     fn packet(&self, data: &[u8], peer: Option<SocketAddr>) -> io::Result<Packet> {
@@ -807,10 +660,12 @@ impl Tunnel {
     pub(super) async fn send(&self, data: &[u8], peer: Option<SocketAddr>) -> io::Result<usize> {
         let packet = self.packet(data, peer)?;
         match &self.tx {
-            Outbox::Tunnel(tx) => tx
-                .send(packet)
-                .await
-                .map_err(|_| io::ErrorKind::NotConnected)?,
+            Outbox::Tunnel(tx) => {
+                tx.send(packet)
+                    .await
+                    .map_err(|_| io::ErrorKind::NotConnected)?;
+                Ok(data.len())
+            }
             Outbox::Proxy(tx) => {
                 // Await the actual write, including through nested tagged links.
                 // FinalMask decides which errors to ignore and when to start a delay.
@@ -818,10 +673,9 @@ impl Tunnel {
                 tx.send((packet, Completion::Report(done)))
                     .await
                     .map_err(|_| io::ErrorKind::NotConnected)?;
-                result.await.map_err(|_| io::ErrorKind::NotConnected)??;
+                result.await.map_err(|_| io::ErrorKind::NotConnected)?
             }
         }
-        Ok(data.len())
     }
 
     pub(super) async fn writable(&self) -> io::Result<()> {
@@ -887,28 +741,39 @@ impl Inbox {
 }
 
 impl PacketIo {
-    /// Quinn requires synchronous try_send, but rebinding (including a
-    /// tagged proxy dial) is asynchronous. Use the existing bounded carrier
-    /// for UDPHop only. Both physical sockets share a single logical peer:
-    /// replies on the previous port must still reach a zero-CID endpoint.
-    pub(crate) fn into_quic(mut self) -> io::Result<Self> {
-        let Some(hop) = self.masks.hop.take() else {
-            return Ok(self);
-        };
-        let peer = self.peer_addr()?;
+    /// Bridge masks that must await a handshake, a delay, or multiple writes
+    /// to Quinn's synchronous UDP API.
+    pub(crate) fn into_quic(mut self) -> io::Result<(Self, Option<tokio::task::JoinHandle<()>>)> {
+        let hop = self.masks.hop.take();
+        if hop.is_none()
+            && !self.masks.burst
+            && !self
+                .masks
+                .stages
+                .iter()
+                .any(|s| matches!(s, Stage::Gecko(_)))
+            && !matches!(
+                self.socket,
+                Socket::StandaloneClient(..) | Socket::StandaloneServer(..)
+            )
+        {
+            return Ok((self, None));
+        }
+        let peer = self.peer;
+        let client = self.client;
         // This driver owns the timer instead of PacketIo's lazy write-side
         // update, so the previous port expires even on an idle connection.
         let mut next = self.write.get_mut().take();
-        let carrier = Tunnel::spawn(
+        let (carrier, task) = Tunnel::spawn_with(
             self.local_addr()?,
-            Some(peer),
+            peer,
             1..=UDP_SIZE,
+            Outbox::Tunnel,
             move |mut rx, tx| async move {
                 let send = async {
                     loop {
-                        let packet = match next {
-                            None => rx.recv().await,
-                            Some(deadline) => tokio::select! {
+                        let packet = match (&hop, next) {
+                            (Some(hop), Some(deadline)) => tokio::select! {
                                 biased;
                                 _ = tokio::time::sleep_until(deadline) => {
                                     if let Err(error) = hop.update(&self.socket, &mut next).await {
@@ -919,18 +784,24 @@ impl PacketIo {
                                 }
                                 packet = rx.recv() => packet,
                             },
+                            _ => rx.recv().await,
                         };
-                        let Some((data, _)) = packet else { break };
-                        if self.send(&data).await.is_err() {
+                        let Some((data, to)) = packet else { break };
+                        if self.send_to(&data, to).await.is_err() {
                             break;
                         }
                     }
                 };
                 let receive = async {
                     let mut buf = self.wire_buffer();
-                    while let Ok((n, _)) = self.recv_from(&mut buf).await {
+                    while let Ok((n, from)) = self.recv_from(&mut buf).await {
+                        if !(1..=UDP_SIZE).contains(&n) {
+                            continue;
+                        }
+                        // Rotated sockets still represent the same logical
+                        // peer to a client endpoint (including zero-CID QUIC).
                         if tx
-                            .send((Bytes::copy_from_slice(&buf[..n]), peer))
+                            .send((Bytes::copy_from_slice(&buf[..n]), peer.unwrap_or(from)))
                             .await
                             .is_err()
                         {
@@ -944,7 +815,8 @@ impl PacketIo {
                 }
             },
         );
-        Ok(UdpChain::default().attach_stages(Socket::Tunnel(carrier), Some(peer), true))
+        let io = UdpChain::default().attach_stages(Socket::Tunnel(carrier), peer, client);
+        Ok((io, Some(task)))
     }
 
     pub(super) fn endpoints(&self, remote: SocketAddr) -> Endpoints {
@@ -982,31 +854,22 @@ impl PacketIo {
         }
     }
 
-    // Quinn polls synchronously. into_quic wraps rotating sockets first.
+    // The carrier handles all asynchronous and multi-datagram stages.
     pub(crate) fn try_send(&self, peer: SocketAddr, mut data: Vec<u8>) -> io::Result<()> {
-        let extra =
-            self.masks
-                .encode(self.client, peer, || self.endpoints(peer), &mut data, None)?;
-        let write = |bytes: &[u8], noise| -> io::Result<()> {
-            let sent = match &self.socket {
-                Socket::Turn(c) => c.try_send(bytes, noise)?,
-                Socket::Tunnel(c) => c.try_send(bytes, peer, noise)?,
-                socket if self.peer.is_some() => socket.physical()?.try_send(bytes)?,
-                socket => socket.physical()?.try_send_to(bytes, peer)?,
-            };
-            if sent != bytes.len() {
-                return Err(io::ErrorKind::WriteZero.into());
-            }
-            Ok(())
-        };
-        for frame in extra {
-            let result = write(&frame.data, frame.noise);
-            if !frame.noise {
-                result?;
+        for stage in &self.masks.stages {
+            if !self.seal(stage, &mut data, peer, None)? {
+                return Ok(());
             }
         }
-        write(&data, false)?;
-        self.masks.sent(peer);
+        let sent = match &self.socket {
+            Socket::Turn(c) => c.try_send(&data, false)?,
+            Socket::Tunnel(c) => c.try_send(&data, peer, false)?,
+            socket if self.peer.is_some() => socket.physical()?.try_send(&data)?,
+            socket => socket.physical()?.try_send_to(&data, peer)?,
+        };
+        if sent != data.len() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
         Ok(())
     }
 
@@ -1028,7 +891,7 @@ impl PacketIo {
             };
             if let Some(n) =
                 self.masks
-                    .decode(self.client, addr, None, || self.endpoints(addr), buf, n)
+                    .decode(self.client, addr, None, || self.local_addr().ok(), buf, n)
             {
                 return Poll::Ready(Ok((n, addr)));
             }
@@ -1094,16 +957,16 @@ impl PacketIo {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         self.prepare_peer(peer)?;
-        if self.masks.is_empty() {
-            self.write_packet(data, peer, via).await?;
+        let sent = if self.masks.is_empty() {
+            self.write_packet(data, peer, via).await?
         } else {
-            self.encode_and_send(&mut data.to_vec(), peer, via).await?;
-        }
-        Ok(data.len())
+            self.encode_and_send(&mut data.to_vec(), peer, via).await?
+        };
+        Ok(if sent { data.len() } else { 0 })
     }
 
     pub(crate) async fn send_buf(&self, data: &mut Vec<u8>, peer: SocketAddr) -> io::Result<()> {
-        self.encode_and_send(data, peer, None).await
+        self.encode_and_send(data, peer, None).await.map(drop)
     }
 
     async fn encode_and_send(
@@ -1111,7 +974,7 @@ impl PacketIo {
         data: &mut Vec<u8>,
         peer: SocketAddr,
         via: Option<&UdpSocket>,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         let _guard = if self.masks.burst || self.masks.hop.is_some() {
             let mut next = self.write.lock().await;
             if let Some(hop) = &self.masks.hop {
@@ -1121,35 +984,99 @@ impl PacketIo {
         } else {
             None
         };
-        let mut burst = None;
-        if self.masks.burst {
-            for stage in &self.masks.stages {
-                if let Stage::Noise(noise) = stage {
-                    burst = noise.scripted_burst(peer).await;
-                    break;
+        // Gecko can fragment each already-fragmented datagram when nested.
+        // Bound fan-out even for adversarial data in a long chain.
+        let mut budget = 4096;
+        self.send_stages(&self.masks.stages, data, peer, via, &mut budget)
+            .await
+    }
+
+    async fn send_stages(
+        &self,
+        mut stages: &[Stage],
+        data: &mut Vec<u8>,
+        peer: SocketAddr,
+        via: Option<&UdpSocket>,
+        budget: &mut usize,
+    ) -> io::Result<bool> {
+        let mut wrapped = false;
+        while let Some((stage, rest)) = stages.split_first() {
+            match stage {
+                Stage::Noise(noise) => {
+                    let burst = match noise.scripted_burst(peer).await {
+                        Some(burst) => burst,
+                        None => noise.before(peer)?,
+                    };
+                    for (mut packet, millis) in burst {
+                        *budget = budget.checked_sub(1).ok_or(io::ErrorKind::InvalidInput)?;
+                        let _ =
+                            Box::pin(self.send_stages(rest, &mut packet, peer, via, budget)).await;
+                        if *budget == 0 {
+                            return Err(io::ErrorKind::InvalidInput.into());
+                        }
+                        delay(millis).await;
+                    }
+                    // The next noise layer sees these writes first, and
+                    // refreshes its own reset for each of them.
+                    noise.sent(peer);
+                }
+                Stage::Gecko(gecko) => {
+                    if data.len() > UDP_SIZE {
+                        return Err(io::ErrorKind::InvalidInput.into());
+                    }
+                    for mut part in gecko.encode(data)? {
+                        *budget = budget.checked_sub(1).ok_or(io::ErrorKind::InvalidInput)?;
+                        Box::pin(self.send_stages(rest, &mut part, peer, via, budget)).await?;
+                    }
+                    return Ok(true);
+                }
+                Stage::Filter(_) | Stage::Punch(_) => {}
+                _ => {
+                    if !self.seal(stage, data, peer, via)? {
+                        return Ok(wrapped);
+                    }
+                    wrapped = true;
                 }
             }
+            stages = rest;
         }
-        let endpoints = || match via {
-            Some(socket) => Endpoints {
-                local: socket.local_addr().ok(),
-                remote: Some(peer),
-            },
-            None => self.endpoints(peer),
-        };
-        let extra = self
-            .masks
-            .encode(self.client, peer, endpoints, data, burst)?;
-        for frame in extra {
-            let result = self.write_packet(&frame.data, peer, via).await;
-            if !frame.noise {
-                result?;
+        Ok(self.write_packet(data, peer, via).await? || wrapped)
+    }
+
+    fn seal(
+        &self,
+        stage: &Stage,
+        data: &mut Vec<u8>,
+        peer: SocketAddr,
+        via: Option<&UdpSocket>,
+    ) -> io::Result<bool> {
+        let size = data.len();
+        let result = match stage {
+            Stage::Headers(headers) => headers.seal(data),
+            Stage::Custom(prefix) => {
+                let endpoints = via.map_or_else(
+                    || self.endpoints(peer),
+                    |socket| Endpoints {
+                        local: socket.local_addr().ok(),
+                        remote: Some(peer),
+                    },
+                );
+                prefix
+                    .prepend(self.client, peer, endpoints, data)
+                    .map_err(io::Error::other)
             }
-            delay(frame.delay).await;
+            Stage::Sudoku(plan) => {
+                *data = plan.encode_datagram(data)?;
+                return Ok(true);
+            }
+            Stage::Filter(_) | Stage::Punch(_) => return Ok(true),
+            Stage::Gecko(_) | Stage::Noise(_) => return Err(io::ErrorKind::Unsupported.into()),
+        };
+        if let Err(error) = result {
+            tracing::debug!(%error, %peer, size, "FinalMask dropped UDP packet");
+            return Ok(false);
         }
-        self.write_packet(data, peer, via).await?;
-        self.masks.sent(peer);
-        Ok(())
+        Ok(true)
     }
 
     async fn write_packet(
@@ -1157,7 +1084,7 @@ impl PacketIo {
         data: &[u8],
         peer: SocketAddr,
         via: Option<&UdpSocket>,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         let n = match (via, &self.socket) {
             (Some(socket), Socket::Fixed(_)) => {
                 let peer = match peer {
@@ -1178,10 +1105,10 @@ impl PacketIo {
                     .await?
             }
         };
-        if n != data.len() {
+        if n != 0 && n != data.len() {
             return Err(io::ErrorKind::WriteZero.into());
         }
-        Ok(())
+        Ok(n == data.len())
     }
 
     /// Read one decoded datagram with the same recvmsg's original destination.
@@ -1248,7 +1175,6 @@ impl PacketIo {
             // periods. Rotate (and retire the previous port) on the timer
             // too, without cancelling a partially read proxy stream.
             let (n, peer, original) = if let Some(hop) = &self.masks.hop
-                && self.peer.is_none()
                 && let Some(at) = self.write.try_lock().ok().and_then(|guard| *guard)
             {
                 tokio::select! {
@@ -1268,11 +1194,8 @@ impl PacketIo {
                 self.peer.unwrap_or(peer),
                 dst,
                 || match (mode, dst) {
-                    (Receive::Transparent(_), Some(local)) => Endpoints {
-                        local: Some(local),
-                        remote: Some(peer),
-                    },
-                    _ => self.endpoints(peer),
+                    (Receive::Transparent(_), Some(local)) => Some(local),
+                    _ => self.local_addr().ok(),
                 },
                 buf,
                 n,
