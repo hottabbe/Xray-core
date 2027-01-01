@@ -20,11 +20,17 @@ use super::{
 ///   the type of the last record.
 /// * Non-TLS input returns `(0, -1, 0)`.
 pub fn tls_record_end<T: AsRef<[u8]>>(buffers: &[T], skip: i32, typ: u8) -> (i32, i32, u8) {
-    let total: usize = buffers.iter().map(|buffer| buffer.as_ref().len()).sum();
-    let mut bytes = Vec::with_capacity(total);
-    for buffer in buffers {
-        bytes.extend_from_slice(buffer.as_ref());
-    }
+    let mut joined;
+    let bytes = if let [buffer] = buffers {
+        buffer.as_ref()
+    } else {
+        let total = buffers.iter().map(|buffer| buffer.as_ref().len()).sum();
+        joined = Vec::with_capacity(total);
+        for buffer in buffers {
+            joined.extend_from_slice(buffer.as_ref());
+        }
+        &joined
+    };
     let len = bytes.len();
     let mut end: i32 = 0;
     let mut i = usize::try_from(skip.max(0)).unwrap_or(usize::MAX);
@@ -324,6 +330,18 @@ impl VisionWriter {
         buffers: &[Vec<u8>],
         rng: &mut R,
     ) -> Result<WriterPlan, VisionError> {
+        self.plan_write_owned(state, is_uplink, buffers.to_vec(), rng)
+    }
+
+    // The async wrapper already owns its single buffer. Move it into the
+    // transactional planner instead of cloning the payload a second time.
+    pub(super) fn plan_write_owned<R: RandomSource + ?Sized>(
+        &mut self,
+        state: &mut TrafficState,
+        is_uplink: bool,
+        buffers: Vec<Vec<u8>>,
+        rng: &mut R,
+    ) -> Result<WriterPlan, VisionError> {
         let mut work_state = state.clone();
         let mut work_writer = self.clone();
         let plan = work_writer.plan_write_inner(&mut work_state, is_uplink, buffers, rng)?;
@@ -336,7 +354,7 @@ impl VisionWriter {
         &mut self,
         state: &mut TrafficState,
         is_uplink: bool,
-        buffers: &[Vec<u8>],
+        mut mb: Vec<Vec<u8>>,
         rng: &mut R,
     ) -> Result<WriterPlan, VisionError> {
         let switch_before_blocks = take_writer_switch(state, is_uplink);
@@ -345,11 +363,14 @@ impl VisionWriter {
         }
 
         if state.number_of_packet_to_filter > 0 {
-            let refs: Vec<&[u8]> = buffers.iter().map(Vec::as_slice).collect();
-            xtls_filter_tls(state, &refs);
+            if let [buffer] = mb.as_slice() {
+                xtls_filter_tls(state, &[buffer]);
+            } else {
+                let refs: Vec<&[u8]> = mb.iter().map(Vec::as_slice).collect();
+                xtls_filter_tls(state, &refs);
+            }
         }
 
-        let mut mb = buffers.to_vec();
         let mut raw_tail: Vec<Vec<u8>> = Vec::new();
 
         if is_padding(state, is_uplink) {

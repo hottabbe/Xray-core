@@ -242,11 +242,24 @@ where
     }
 
     fn encode_write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let buffers = [bytes.to_vec()];
         let is_uplink = self.is_client;
+        // After End there are no more blocks to plan. Keep the bounded queue
+        // and the protected carrier, including the last TLS filter packet.
+        if !self.is_padding() && !self.state.writer_direct_copy(is_uplink) {
+            if self.state.number_of_packet_to_filter > 0 {
+                super::xtls_filter_tls(&mut self.state, &[bytes]);
+            }
+            self.out_buf.extend_from_slice(bytes);
+            return Ok(());
+        }
         let plan = self
             .writer
-            .plan_write(&mut self.state, is_uplink, &buffers, &mut self.rng)
+            .plan_write_owned(
+                &mut self.state,
+                is_uplink,
+                vec![bytes.to_vec()],
+                &mut self.rng,
+            )
             .map_err(vision_io_error)?;
         self.append_plan(plan);
         Ok(())
@@ -283,7 +296,12 @@ where
             }
         }
         self.out_offset = 0;
-        self.out_buf.clear();
+        if self.writer.direct_active() && !self.out_buf.is_empty() {
+            // Both the protected block and any raw tail have drained.
+            self.out_buf = Vec::new();
+        } else {
+            self.out_buf.clear();
+        }
         Poll::Ready(Ok(()))
     }
 
@@ -376,7 +394,8 @@ where
                 dst.put_slice(&available[..count]);
                 this.pending_offset += count;
                 if this.pending_offset == this.pending.len() {
-                    this.pending.clear();
+                    // The decoder returns a new allocation for each chunk.
+                    this.pending = Vec::new();
                     this.pending_offset = 0;
                 }
                 return Poll::Ready(Ok(()));
@@ -393,6 +412,30 @@ where
                     return Poll::Ready(Ok(()));
                 }
                 return Pin::new(&mut this.io).poll_read(cx, dst);
+            }
+
+            let within_padding = if read_is_uplink {
+                this.state.inbound.within_padding_buffers
+            } else {
+                this.state.outbound.within_padding_buffers
+            };
+            if !within_padding && this.state.number_of_packet_to_filter <= 0 {
+                // End (not Direct): read through the same carrier. Wait for
+                // filtering to finish so a small caller buffer cannot change
+                // the TLS filter's packet boundaries.
+                if !this.read_buf.is_empty() {
+                    this.read_buf = Vec::new();
+                    this.read_filter = TlsFilter::new();
+                }
+                let count = dst.remaining().min(BUFFER_SIZE);
+                let mut buf = ReadBuf::new(dst.initialize_unfilled_to(count));
+                ready!(Pin::new(&mut this.io).poll_read(cx, &mut buf))?;
+                let read = buf.filled().len();
+                if read == 0 {
+                    this.finish_read_eof();
+                }
+                dst.advance(read);
+                return Poll::Ready(Ok(()));
             }
 
             let read = {
@@ -419,6 +462,7 @@ where
             if this.state.reader_direct_copy(read_is_uplink) {
                 this.switch_read = !this.carrier;
                 // Partial TLS records no longer matter after direct switch.
+                this.read_buf = Vec::new();
                 this.read_filter = TlsFilter::new();
             }
         }
@@ -562,7 +606,7 @@ pub fn wrap_with_config<S>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
     #[derive(Default)]
     struct ShortWrites {
@@ -601,6 +645,72 @@ mod tests {
 
         fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             self.poll_flush(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn end_retains_buffered_short_writes_and_last_filter_packet() {
+        for client in [false, true] {
+            let (inner, mut wire) = duplex(32);
+            let id = [1; 16];
+            let mut io = VisionStream::new(inner, id, TestSeed::new([0, 1, 0, 1]), client);
+            io.state.number_of_packet_to_filter = 2;
+            io.write_all(b"one").await.unwrap();
+            assert!(!io.is_padding());
+            assert_eq!(io.state.number_of_packet_to_filter, 1);
+            let mut data = vec![42; BUFFER_SIZE + 1];
+            data[..6].copy_from_slice(&[22, 3, 1, 0, 1, 1]);
+            assert_eq!(io.write(&data).await.unwrap(), BUFFER_SIZE);
+            assert!(io.pending_write_len() > 0);
+            assert!(io.state.is_tls);
+            assert!(!io.is_writer_direct());
+            let mut received = Vec::new();
+            let ((), read) = tokio::join!(
+                async {
+                    io.write_all(&data[BUFFER_SIZE..]).await.unwrap();
+                    io.shutdown().await.unwrap();
+                },
+                wire.read_to_end(&mut received)
+            );
+            read.unwrap();
+            let output = xtls_unpadding(&mut TrafficState::new(id), &received, client);
+            assert_eq!(output.events, [super::super::UnpadEvent::End]);
+            assert_eq!(output.content, [b"one".as_slice(), &data].concat());
+        }
+    }
+
+    #[tokio::test]
+    async fn end_drains_tail_before_reading_into_prefilled_buffer_and_latches_eof() {
+        for client in [false, true] {
+            let (inner, mut wire) = duplex(128);
+            let id = [1; 16];
+            let mut io = VisionStream::new(inner, id, TestSeed::DEFAULT, client);
+            io.state.number_of_packet_to_filter = 2;
+            wire.write_all(&id).await.unwrap();
+            wire.write_all(&[1, 0, 1, 0, 1, 42, 0, 43]).await.unwrap();
+            assert_eq!(io.read_u8().await.unwrap(), 42);
+            assert_eq!(io.pending_read_len(), 1);
+            assert_eq!(io.read_u8().await.unwrap(), 43);
+            assert_eq!(io.state.number_of_packet_to_filter, 1);
+            let packet = [22, 3, 1, 0, 1, 1];
+            wire.write_all(&packet).await.unwrap();
+            for byte in packet {
+                assert_eq!(io.read_u8().await.unwrap(), byte);
+            }
+            assert!(io.state.is_tls);
+            assert!(!io.is_reader_direct());
+            wire.write_all(b"tail").await.unwrap();
+            wire.shutdown().await.unwrap();
+            let mut storage = [0; 8];
+            let mut dst = ReadBuf::new(&mut storage);
+            dst.put_slice(b"ok");
+            for _ in 0..2 {
+                std::future::poll_fn(|cx| Pin::new(&mut io).poll_read(cx, &mut dst))
+                    .await
+                    .unwrap();
+                assert_eq!(dst.filled(), b"oktail");
+            }
+            assert!(io.read_eof);
         }
     }
 
