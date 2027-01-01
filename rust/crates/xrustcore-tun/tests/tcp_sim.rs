@@ -308,6 +308,101 @@ fn zero_window_and_window_update() {
 }
 
 #[test]
+fn zero_window_probe_waits_until_all_outstanding_bytes_are_acked() {
+    let src = addr("10.0.0.1:1001");
+    let dst = addr("10.0.0.2:80");
+    let mut engine = Engine::new(Config::local().seed(31).rto_min(Duration::from_secs(2))).unwrap();
+    engine
+        .input_packet(
+            &tcp_packet(src, dst, 1000, 0, SYN, 4, &[], &[]),
+            Duration::ZERO,
+        )
+        .unwrap();
+    let base = parse_tcp_out(&drain(&mut engine)[0]).seq.wrapping_add(1);
+    engine
+        .input_packet(
+            &tcp_packet(src, dst, 1001, base, ACK, 4, &[], &[]),
+            Duration::from_millis(1),
+        )
+        .unwrap();
+    let stream = engine.accept_tcp().unwrap().stream;
+    stream.try_write(b"abcdmore").unwrap();
+    engine.poll(Duration::from_millis(2));
+    assert_eq!(parse_tcp_out(&drain(&mut engine)[0]).payload, b"abcd");
+
+    let closed = tcp_packet(src, dst, 1001, base, ACK, 0, &[], &[]);
+    let now = Duration::from_millis(3);
+    engine.input_packet(&closed, now).unwrap();
+    engine.poll(now);
+    engine.poll(Duration::from_millis(1100));
+    assert!(drain(&mut engine).is_empty());
+
+    let ack = base.wrapping_add(4);
+    let now = Duration::from_millis(1101);
+    engine
+        .input_packet(&tcp_packet(src, dst, 1001, ack, ACK, 0, &[], &[]), now)
+        .unwrap();
+    engine.poll(now);
+    engine.poll(now + Duration::from_secs(1));
+    let out = drain(&mut engine);
+    assert_eq!(out.len(), 1);
+    let probe = parse_tcp_out(&out[0]);
+    assert_eq!(probe.seq, ack.wrapping_sub(1));
+    assert_eq!(probe.flags, ACK);
+    assert!(probe.payload.is_empty());
+
+    let now = now + Duration::from_millis(1001);
+    engine
+        .input_packet(&tcp_packet(src, dst, 1001, ack, ACK, 4, &[], &[]), now)
+        .unwrap();
+    engine.poll(now);
+    assert_eq!(parse_tcp_out(&drain(&mut engine)[0]).payload, b"more");
+}
+
+#[test]
+fn adaptive_rto_uses_go_tick_rounding_and_caps_backoff() {
+    let src = addr("10.0.0.1:1001");
+    let dst = addr("10.0.0.2:80");
+    let mut engine =
+        Engine::new(Config::local().seed(32).rto_max(Duration::from_millis(600))).unwrap();
+    engine
+        .input_packet(
+            &tcp_packet(src, dst, 1000, 0, SYN, 65535, &[], &[]),
+            Duration::ZERO,
+        )
+        .unwrap();
+    let base = parse_tcp_out(&drain(&mut engine)[0]).seq.wrapping_add(1);
+    engine
+        .input_packet(
+            &tcp_packet(src, dst, 1001, base, ACK, 65535, &[], &[]),
+            Duration::from_millis(125),
+        )
+        .unwrap();
+    let stream = engine.accept_tcp().unwrap().stream;
+    stream.try_write(b"in flight").unwrap();
+    let start = Duration::from_millis(126);
+    engine.poll(start);
+    assert_eq!(parse_tcp_out(&drain(&mut engine)[0]).payload, b"in flight");
+
+    // RTT=125ms and RTTVAR=62.5ms: floor(375/100) + 2 = 5 ticks.
+    // The following retry backs off to the configured upper bound: 6 ticks.
+    for tick in 1..=11 {
+        let deadline = start + Duration::from_millis(100 * tick);
+        assert_eq!(engine.next_deadline(), Some(deadline));
+        engine.poll(deadline);
+        let out = drain(&mut engine);
+        if matches!(tick, 5 | 11) {
+            assert_eq!(out.len(), 1);
+            let retry = parse_tcp_out(&out[0]);
+            assert_eq!(retry.seq, base);
+            assert_eq!(retry.payload, b"in flight");
+        } else {
+            assert!(out.is_empty(), "unexpected send at tick {tick}");
+        }
+    }
+}
+
+#[test]
 fn tcp_idle_is_owned_by_the_relay() {
     let timeout = Duration::from_millis(500);
     let mut sim = LinkSim::new(
@@ -1122,13 +1217,7 @@ fn incoming_handshakes_are_bounded_at_the_go_ceiling() {
 fn delayed_ack_timer_fires_when_reader_is_idle() {
     let src = addr("10.0.0.1:1005");
     let dst = addr("10.0.0.2:80");
-    let mut engine = Engine::new(
-        Config::local()
-            .seed(65)
-            .idle_timeout(None)
-            .delayed_ack(Duration::from_millis(50)),
-    )
-    .unwrap();
+    let mut engine = Engine::new(Config::local().seed(65)).unwrap();
     engine
         .input_packet(
             &tcp_packet(src, dst, 1000, 0, SYN, 0xffff, &[], &[]),
@@ -1152,7 +1241,7 @@ fn delayed_ack_timer_fires_when_reader_is_idle() {
         .unwrap();
     assert!(drain(&mut engine).is_empty(), "ACK must be delayed");
     let deadline = engine.next_deadline().expect("delayed ACK timer");
-    assert_eq!(deadline, Duration::from_millis(52));
+    assert_eq!(deadline, Duration::from_millis(102));
     engine.poll(deadline);
     let out = drain(&mut engine);
     assert_eq!(out.len(), 1);

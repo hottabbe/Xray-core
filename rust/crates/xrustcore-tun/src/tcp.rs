@@ -84,7 +84,11 @@ pub struct TcpOptions {
 }
 
 /// Parses a TCP option list (the bytes between the fixed header and payload).
-pub fn parse_tcp_options(mut options: &[u8]) -> Result<TcpOptions, PacketError> {
+pub fn parse_tcp_options(options: &[u8]) -> Result<TcpOptions, PacketError> {
+    parse_options(options, true)
+}
+
+fn parse_options(mut options: &[u8], strict: bool) -> Result<TcpOptions, PacketError> {
     let mut parsed = TcpOptions::default();
     let mut blocks = Vec::new();
     while let Some(&kind) = options.first() {
@@ -96,54 +100,46 @@ pub fn parse_tcp_options(mut options: &[u8]) -> Result<TcpOptions, PacketError> 
             options = &options[1..];
             continue;
         }
-        if options.len() < 2 {
-            return Err(PacketError::Option);
-        }
-        let len = usize::from(options[1]);
+        let len = options.get(1).copied().map_or(0, usize::from);
         if len < 2 || len > options.len() {
-            return Err(PacketError::Option);
+            if strict {
+                return Err(PacketError::Option);
+            }
+            // Go keeps the options already read and stops at a broken TLV.
+            break;
         }
         let value = &options[2..len];
         match kind {
-            2 => {
-                if len != 4 {
-                    return Err(PacketError::Option);
-                }
-                parsed.mss = Some(u16::from_be_bytes([value[0], value[1]]));
+            2 if len == 4 => {
+                let mss = u16::from_be_bytes([value[0], value[1]]);
+                parsed.mss = Some(if strict {
+                    mss
+                } else {
+                    mss.min(parsed.mss.unwrap_or(mss))
+                });
             }
-            3 => {
-                if len != 3 {
-                    return Err(PacketError::Option);
-                }
+            3 if len == 3 => {
                 parsed.window_scale = Some(value[0]);
             }
-            4 => {
-                if len != 2 {
-                    return Err(PacketError::Option);
-                }
+            4 if len == 2 || !strict => {
                 parsed.sack_permitted = true;
             }
-            5 => {
-                if len < 10 || (len - 2) % 8 != 0 {
-                    return Err(PacketError::Option);
-                }
+            5 if !strict || (len >= 10 && (len - 2) % 8 == 0) => {
                 for block in value.as_chunks::<8>().0 {
                     let left = u32::from_be_bytes([block[0], block[1], block[2], block[3]]);
                     let right = u32::from_be_bytes([block[4], block[5], block[6], block[7]]);
                     blocks.push((left, right));
                 }
             }
-            8 => {
-                if len != 10 {
-                    return Err(PacketError::Option);
-                }
+            8 if len == 10 => {
                 let tsval = u32::from_be_bytes([value[0], value[1], value[2], value[3]]);
                 let tsecr = u32::from_be_bytes([value[4], value[5], value[6], value[7]]);
                 parsed.timestamps = Some((tsval, tsecr));
             }
-            _ => {
-                // Unknown option: skip by its length.
-            }
+            2 | 3 | 4 | 5 | 8 if strict => return Err(PacketError::Option),
+            // Unknown options, and bounded options of unusable length in the
+            // Go stack, are skipped.
+            _ => {}
         }
         options = &options[len..];
     }
@@ -238,6 +234,14 @@ pub struct TcpSegment<'a> {
 
 /// Parses a TCP segment from its transport payload.
 pub fn parse_tcp_segment(data: &[u8]) -> Result<TcpSegment<'_>, PacketError> {
+    parse_segment(data, true)
+}
+
+pub(crate) fn parse_stack_segment(data: &[u8]) -> Result<TcpSegment<'_>, PacketError> {
+    parse_segment(data, false)
+}
+
+fn parse_segment(data: &[u8], strict: bool) -> Result<TcpSegment<'_>, PacketError> {
     if data.len() < TCP_HEADER {
         return Err(PacketError::Truncated);
     }
@@ -249,7 +253,7 @@ pub fn parse_tcp_segment(data: &[u8]) -> Result<TcpSegment<'_>, PacketError> {
         return Err(PacketError::Truncated);
     }
     let options_raw = &data[TCP_HEADER..header_len];
-    let options = parse_tcp_options(options_raw)?;
+    let options = parse_options(options_raw, strict)?;
     Ok(TcpSegment {
         source_port: u16::from_be_bytes([data[0], data[1]]),
         destination_port: u16::from_be_bytes([data[2], data[3]]),

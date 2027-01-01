@@ -14,8 +14,105 @@ fn drain(engine: &mut Engine) -> Vec<Vec<u8>> {
 }
 
 #[test]
+fn sack_retransmits_across_sequence_wrap_and_retries_a_lost_head_once() {
+    let src = addr("10.0.0.1:1234");
+    let dst = addr("10.0.0.2:80");
+    // This seed places the passive ISN five bytes before the sequence wraps.
+    let mut engine = Engine::new(Config::local().seed(0x6b8e_d1c9_e1c4_d1f5)).unwrap();
+    engine
+        .input_packet(
+            &tcp_packet(
+                src,
+                dst,
+                1000,
+                0,
+                SYN,
+                65535,
+                &[2, 4, 0, 1, 4, 2, 0, 0],
+                &[],
+            ),
+            Duration::ZERO,
+        )
+        .unwrap();
+    let synack = parse_tcp_out(&drain(&mut engine)[0]);
+    let base = synack.seq.wrapping_add(1);
+    assert_eq!(base, u32::MAX - 4);
+    engine
+        .input_packet(
+            &tcp_packet(src, dst, 1001, base, ACK, 65535, &[], &[]),
+            Duration::from_millis(10),
+        )
+        .unwrap();
+    let stream = engine.accept_tcp().unwrap().stream;
+    let data: Vec<u8> = (0..96).collect();
+    assert_eq!(stream.try_write(&data).unwrap(), data.len());
+    engine.poll(Duration::from_millis(11));
+    let sent = drain(&mut engine);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(parse_tcp_out(&sent[0]).payload, data[..48], "Go MSS floor");
+    let tail = parse_tcp_out(&sent[1]);
+    let sack = xrustcore_tun::tcp::encode_sack_option(&[(tail.seq, tail.seq + 48)]).unwrap();
+    let duplicate = tcp_packet(src, dst, 1001, base, ACK, 65535, &sack, &[]);
+    for (millis, expected) in [(12, 1), (50, 1), (80, 0)] {
+        engine
+            .input_packet(&duplicate, Duration::from_millis(millis))
+            .unwrap();
+        let out = drain(&mut engine);
+        assert_eq!(out.len(), expected, "at {millis}ms");
+        if let Some(packet) = out.first() {
+            let retransmit = parse_tcp_out(packet);
+            assert_eq!(retransmit.seq, base);
+            assert_eq!(retransmit.payload, data[..48]);
+        }
+    }
+}
+
+#[test]
+fn out_of_order_fin_waits_for_missing_data_inside_the_receive_window() {
+    let src = addr("10.0.0.1:1234");
+    let dst = addr("10.0.0.2:80");
+    let mut engine = Engine::new(Config::local().seed(77).receive_window(32)).unwrap();
+    let peer = u32::MAX - 3;
+    engine
+        .input_packet(
+            &tcp_packet(src, dst, peer - 1, 0, SYN, 65535, &[], &[]),
+            Duration::ZERO,
+        )
+        .unwrap();
+    let base = parse_tcp_out(&drain(&mut engine)[0]).seq.wrapping_add(1);
+    let now = Duration::from_millis(1);
+    engine
+        .input_packet(&tcp_packet(src, dst, peer, base, ACK, 65535, &[], &[]), now)
+        .unwrap();
+    let stream = engine.accept_tcp().unwrap().stream;
+    for fin_seq in [peer.wrapping_add(6), peer.wrapping_add(33)] {
+        engine
+            .input_packet(
+                &tcp_packet(src, dst, fin_seq, base, FIN | ACK, 65535, &[], &[]),
+                now,
+            )
+            .unwrap();
+        assert_eq!(parse_tcp_out(&drain(&mut engine)[0]).ack, peer);
+    }
+    engine
+        .input_packet(
+            &tcp_packet(src, dst, peer, base, ACK, 65535, &[], b"012345"),
+            now,
+        )
+        .unwrap();
+    assert_eq!(
+        parse_tcp_out(&drain(&mut engine)[0]).ack,
+        peer.wrapping_add(7)
+    );
+    let mut read = [0; 8];
+    assert_eq!(stream.try_read(&mut read).unwrap(), 6);
+    assert_eq!(&read[..6], b"012345");
+    assert_eq!(stream.try_read(&mut read).unwrap(), 0);
+}
+
+#[test]
 fn server_handshake_options_and_half_close_go_golden() {
-    let cases: [(&str, &str, &[u8], &[u8]); 4] = [
+    let cases: [(&str, &str, &[u8], &[u8]); 5] = [
         ("10.0.0.1:1234", "10.0.0.2:80", &[], &[2, 4, 5, 0xb4]),
         (
             "10.0.0.1:1234",
@@ -34,6 +131,14 @@ fn server_handshake_options_and_half_close_go_golden() {
             "10.0.0.2:80",
             &[2, 4, 5, 0xb4, 1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 0],
             &[2, 4, 5, 0xb4],
+        ),
+        (
+            "10.0.0.1:1234",
+            "10.0.0.2:80",
+            // Ignore the short MSS, take the SACK and WS, then stop at
+            // the truncated timestamp without throwing away the SYN.
+            &[2, 3, 0, 4, 2, 3, 3, 30, 8, 10, 0, 0],
+            &[2, 4, 5, 0xb4, 1, 1, 4, 2, 1, 3, 3, 5],
         ),
     ];
     for (index, (src, dst, options, expected)) in cases.into_iter().enumerate() {

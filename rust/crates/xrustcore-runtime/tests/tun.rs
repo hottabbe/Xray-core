@@ -645,6 +645,68 @@ async fn udp_full_cone_multiple_destinations_and_stats() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn udp_full_cone_preserves_explicit_socks_reply_source() {
+    use xrustcore_net::{Destination, Network, Port};
+    use xrustcore_proxy::socks::{decode_udp_packet, encode_udp_packet};
+
+    timeout(LIMIT, async {
+        let control = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let control_port = control.local_addr().unwrap().port();
+        let relay_port = relay.local_addr().unwrap().port().to_be_bytes();
+        let target: SocketAddr = "203.0.113.10:53".parse().unwrap();
+        let responder: SocketAddr = "198.51.100.20:5353".parse().unwrap();
+        let proxy = tokio::spawn(async move {
+            let (mut stream, _) = control.accept().await.unwrap();
+            let mut hello = [0; 3];
+            stream.read_exact(&mut hello).await.unwrap();
+            assert_eq!(hello, [5, 1, 0]);
+            stream.write_all(&[5, 0]).await.unwrap();
+            let mut associate = [0; 10];
+            stream.read_exact(&mut associate).await.unwrap();
+            assert_eq!(&associate[..4], &[5, 3, 0, 1]);
+            stream
+                .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, relay_port[0], relay_port[1]])
+                .await
+                .unwrap();
+            let mut buf = [0; 256];
+            let (len, peer) = relay.recv_from(&mut buf).await.unwrap();
+            let (destination, payload) = decode_udp_packet(&buf[..len]).unwrap();
+            assert_eq!(destination.socket_addr(), Some(target));
+            assert_eq!(payload, b"request");
+            let from = Destination::new(
+                Network::Udp,
+                responder.ip().into(),
+                Port::new(responder.port()),
+            )
+            .unwrap();
+            let mut reply = Vec::new();
+            encode_udp_packet(&from, b"reply", &mut reply).unwrap();
+            relay.send_to(&reply, peer).await.unwrap();
+            // Keep the UDP association alive until runtime shutdown.
+            let _ = stream.read(&mut buf).await;
+        });
+        let config = base_config(
+            settings(),
+            json!([{
+                "protocol": "socks",
+                "settings": {"address": "127.0.0.1", "port": control_port}
+            }]),
+        );
+        let harness = Harness::start(config, vec!["10.0.0.2".parse().unwrap()]).await;
+        let socket = harness.client().dial_udp().await.unwrap();
+        socket.send_to(b"request", target).await.unwrap();
+        let (reply, from) = socket.recv_from().await.unwrap();
+        assert_eq!(reply, b"reply");
+        assert_eq!(from, responder);
+        harness.stop().await;
+        proxy.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sniffing_routing_user_level_and_flow_admission() {
     timeout(LIMIT, async {
@@ -1419,10 +1481,13 @@ async fn platform_options_fail_explicitly_without_native_interface_and_bad_fd_en
         );
         assert!(tun.is_closed());
 
+        use std::os::fd::AsRawFd;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket_fd = socket.as_raw_fd().to_string();
         for (key, value, expected) in [
             ("xray.tun.fd", "not-a-number", "invalid xray.tun.fd"),
             ("XRAY_TUN_FD", "2", ">= 3"),
-            ("XRAY_TUN_FD", "77", "requires an attached descriptor"),
+            ("XRAY_TUN_FD", socket_fd.as_str(), "invalid xray.tun.fd"),
         ] {
             let mut config = base_config(settings(), json!([{"protocol": "blackhole"}]));
             config["env"] = json!({key: value});

@@ -25,7 +25,10 @@
 //! SYN-ACK itself is sent immediately when a SYN arrives (as in the Go stack),
 //! subject to `max_handshakes` and `max_accept_backlog`.
 
-#![cfg_attr(not(any(windows, target_os = "freebsd")), forbid(unsafe_code))]
+#![cfg_attr(
+    not(any(windows, target_os = "freebsd", target_os = "linux")),
+    forbid(unsafe_code)
+)]
 #![deny(unsafe_code)]
 
 pub mod checksum;

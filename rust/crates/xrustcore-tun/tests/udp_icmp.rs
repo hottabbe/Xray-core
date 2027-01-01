@@ -264,6 +264,7 @@ fn closed_udp_port_icmp_error_and_hray_reject443() {
             .seed(11),
     )
     .unwrap();
+    let mut ids = Vec::new();
     for _ in 0..2 {
         engine
             .input_packet(
@@ -271,8 +272,11 @@ fn closed_udp_port_icmp_error_and_hray_reject443() {
                 Duration::from_millis(1),
             )
             .unwrap();
-        assert_eq!(drain(&mut engine).len(), 1);
+        let packets = drain(&mut engine);
+        assert_eq!(packets.len(), 1);
+        ids.push(u16::from_be_bytes(packets[0][4..6].try_into().unwrap()));
     }
+    assert_eq!(ids[1], ids[0].wrapping_add(1));
     assert_eq!(events.load(std::sync::atomic::Ordering::SeqCst), 2);
     engine
         .input_packet(
@@ -332,12 +336,10 @@ fn closed_udp_port_icmp_error_and_hray_reject443() {
         assert_eq!(&error.quoted[..header_len], &original[..header_len]);
     }
 
-    // The error can be disabled.
+    // The Go dial-only default drops packets to unbound ports silently.
     let mut engine = Engine::new(
-        Config::local()
-            .accept_incoming(false)
+        Config::remote()
             .address("10.0.0.2".parse::<IpAddr>().unwrap())
-            .icmp_port_unreachable(false)
             .seed(3),
     )
     .unwrap();
@@ -348,6 +350,42 @@ fn closed_udp_port_icmp_error_and_hray_reject443() {
         )
         .unwrap();
     assert!(drain(&mut engine).is_empty());
+}
+
+#[test]
+fn expired_or_closed_udp_flow_does_not_consume_a_replacement_accept_slot() {
+    let mut engine = Engine::new(
+        Config::local()
+            .max_udp_flows(1)
+            .max_accept_backlog(1)
+            .udp_idle_timeout(Duration::from_secs(1)),
+    )
+    .unwrap();
+    let source = addr("10.0.0.2:1234");
+    let first = addr("10.0.0.3:53");
+    let next = addr("10.0.0.4:53");
+    engine
+        .input_packet(&udp_packet(source, first, b"expired"), Duration::ZERO)
+        .unwrap();
+    // Input can win the actor's race with the idle timer.
+    let now = Duration::from_secs(1);
+    engine
+        .input_packet(&udp_packet(source, next, b"new"), now)
+        .unwrap();
+    let old = engine.accept_udp().unwrap();
+    assert_eq!(old.destination, next);
+    assert_eq!(old.flow.try_recv().unwrap().data, b"new");
+    old.flow.close();
+
+    engine
+        .input_packet(&udp_packet(source, first, b"reopened"), now)
+        .unwrap();
+    let active = engine.accept_udp().unwrap();
+    drop(old);
+    engine.poll(now);
+    assert_eq!(engine.udp_flow_count(), 1);
+    assert_eq!(active.destination, first);
+    assert_eq!(active.flow.try_recv().unwrap().data, b"reopened");
 }
 
 #[test]

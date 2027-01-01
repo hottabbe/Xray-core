@@ -857,6 +857,10 @@ impl UdpFlow {
         self.destination
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        self.io.is_closed()
+    }
+
     /// Number of received datagrams waiting to be read.
     pub fn pending_datagrams(&self) -> usize {
         self.io.rx_len()

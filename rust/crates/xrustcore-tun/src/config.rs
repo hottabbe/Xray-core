@@ -33,7 +33,7 @@ pub const DEFAULT_RTO_INITIAL: Duration = Duration::from_millis(300);
 pub const DEFAULT_RTO_MIN: Duration = DEFAULT_RTO_INITIAL;
 pub const DEFAULT_RTO_MAX: Duration = Duration::from_secs(60);
 /// Default delayed-ACK timeout.
-pub const DEFAULT_DELAYED_ACK: Duration = Duration::from_millis(40);
+pub const DEFAULT_DELAYED_ACK: Duration = Duration::from_millis(100);
 /// Default TCP linger before a reset when the peer never sends FIN.
 pub const DEFAULT_LINGER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default zero-window probe interval.
@@ -285,11 +285,13 @@ impl Config {
     /// Remote/tunnel/client defaults: incoming connections disabled by default
     /// (`accept_incoming(false)` can re-enable them for WireGuard/MASQUE
     /// servers), 1 MiB window, TCP timestamps and checksum verification on.
+    /// Unbound UDP ports are silent, as in Go's dial-only stack.
     pub fn remote() -> Self {
         let mut config = Self::local();
         config.mode = Mode::Remote;
         config.accept_incoming = false;
         config.timestamps = true;
+        config.icmp_port_unreachable = false;
         config.receive_window = LARGE_RECEIVE_WINDOW;
         config.max_send_buffer = LARGE_SEND_BUFFER;
         config

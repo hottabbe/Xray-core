@@ -35,7 +35,7 @@ windows-sys = { workspace = true, features = [
 md-5.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "sync", "test-util", "time"] }
 
-# Only the FreeBSD ioctl wrapper and Windows FFI modules opt out.
+# Only narrow platform ioctl, descriptor and Windows FFI modules opt out.
 [lints.rust]
 unsafe_code = "deny"
 unreachable_pub = "warn"

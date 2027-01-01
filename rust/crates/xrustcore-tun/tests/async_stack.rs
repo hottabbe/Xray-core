@@ -295,6 +295,29 @@ async fn tcp_half_close_abort_refused_and_timeout() {
 }
 
 #[tokio::test]
+async fn stack_close_writes_resets_before_stopping_the_device_writer() {
+    let (a, b, ta, tb) = pair(
+        Config::local().address("10.0.0.1".parse().unwrap()),
+        Config::local().address("10.0.0.2".parse().unwrap()),
+    );
+    let p1 = tokio::spawn(pump(ta.clone(), tb.clone()));
+    let p2 = tokio::spawn(pump(tb.clone(), ta.clone()));
+    let _client = a.dial_tcp(addr("10.0.0.2:80")).await.unwrap();
+    let mut server = b.accept_tcp().await.unwrap().stream;
+    timeout(IO_TIMEOUT, a.close()).await.unwrap();
+    let error = timeout(IO_TIMEOUT, server.read(&mut [0u8; 1]))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    b.close().await;
+    ta.close();
+    tb.close();
+    p1.abort();
+    p2.abort();
+}
+
+#[tokio::test]
 async fn udp_async_full_cone_connect_and_idle_expiry() {
     let (client, server, ta, tb) = pair(
         Config::remote()

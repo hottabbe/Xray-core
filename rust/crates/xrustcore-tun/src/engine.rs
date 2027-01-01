@@ -26,7 +26,7 @@ use crate::{
         IncomingTcp, IncomingUdp, StreamIo, TcpStream, UdpFlow, UdpFlowIo, UdpSocket, UdpSocketIo,
         WakeSender,
     },
-    tcp::{TCP_ACK, TCP_RST, TCP_SYN, TcpFlags, parse_tcp_segment},
+    tcp::{TCP_ACK, TCP_RST, TCP_SYN, TcpFlags, parse_stack_segment},
     tcp_conn::{TcpConn, refuse},
     udp::parse_udp_datagram,
     virtio::VirtioNetHdr,
@@ -379,7 +379,7 @@ impl Engine {
         payload: &[u8],
         now: Duration,
     ) -> std::result::Result<(), PacketError> {
-        let seg = parse_tcp_segment(payload)?;
+        let seg = parse_stack_segment(payload)?;
         let remote = SocketAddr::new(source, seg.source_port);
         let local = SocketAddr::new(destination, seg.destination_port);
         let key = (remote, local);
@@ -458,7 +458,13 @@ impl Engine {
             if let (IpAddr::V4(src), IpAddr::V4(dst)) = (source, destination) {
                 let quote = synthetic_quote(version, source, destination, PROTO_UDP, payload);
                 if let Ok(error) = build_icmpv4_port_unreachable(dst, src, &quote) {
-                    self.egress.push_packet(error);
+                    let _ = self.egress.write_ip(
+                        &self.config,
+                        PROTO_ICMP,
+                        destination,
+                        source,
+                        &error[IPV4_HEADER..],
+                    );
                 }
                 if let Some(event) = &self.config.reject_udp_443_event {
                     event.emit();
@@ -481,17 +487,21 @@ impl Engine {
         }
 
         if self.config.accept_incoming {
-            let existing_closed = self
+            let existing_finished = self
                 .flows
                 .get(&remote)
-                .is_some_and(|entry| entry.io.is_closed());
-            if existing_closed && let Some(entry) = self.flows.remove(&remote) {
+                .is_some_and(|entry| entry.io.is_closed() || now >= entry.idle_deadline);
+            if existing_finished && let Some(entry) = self.flows.remove(&remote) {
                 entry.io.close_by_stack();
             }
             if let Some(entry) = self.flows.get_mut(&remote) {
                 let _ = entry.io.push_rx(local, datagram.payload.to_vec());
                 entry.idle_deadline = now + self.config.udp_idle_timeout;
                 return Ok(());
+            }
+            if self.accept_udp.len() >= self.config.max_accept_backlog {
+                self.accept_udp
+                    .retain(|incoming| !incoming.flow.is_closed());
             }
             if self.flows.len() >= self.config.max_udp_flows
                 || self.accept_udp.len() >= self.config.max_accept_backlog
@@ -793,13 +803,21 @@ impl Engine {
 
     /// Returns the next incoming full-cone UDP flow, if any.
     pub fn accept_udp(&mut self) -> Option<IncomingUdp> {
-        self.accept_udp.pop_front()
+        while let Some(incoming) = self.accept_udp.pop_front() {
+            if !incoming.flow.is_closed() {
+                return Some(incoming);
+            }
+        }
+        None
     }
 
     /// Stops the engine: resets active TCP connections, closes sockets/flows
     /// and fails pending accepts. The engine must not be used afterwards.
     pub fn shutdown(&mut self, now: Duration) {
         self.now = now;
+        // Discard ordinary output; only the connection resets are sent on
+        // shutdown, while the packet device is still available.
+        self.egress.clear();
         for (_, mut conn) in self.conns.drain() {
             conn.shutdown(&self.config, &mut self.egress, now);
         }
@@ -817,6 +835,5 @@ impl Engine {
         }
         self.accept_tcp.clear();
         self.accept_udp.clear();
-        self.egress.clear();
     }
 }

@@ -472,6 +472,7 @@ const PACKET_CAPACITY: usize = 1024;
 const OUTPUT_CAPACITY: usize = 1024;
 const MAX_PENDING_OUTPUT: usize = 4096;
 const MAX_PENDING_ACCEPTS: usize = 256;
+const SHUTDOWN_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
 
 struct StackInner {
     cmd_tx: mpsc::Sender<Command>,
@@ -523,6 +524,7 @@ impl Stack {
         let (packet_tx, packet_rx) = mpsc::channel(PACKET_CAPACITY);
         let (out_tx, out_rx): (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) =
             mpsc::channel(OUTPUT_CAPACITY);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<Engine>();
         let (wake_tx, wake_rx) = mpsc::unbounded_channel::<()>();
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (done_tx, _) = watch::channel(false);
@@ -620,7 +622,7 @@ impl Stack {
                     }
                     if failed {
                         let _ = writer_cmd.send(Command::DeviceClosed).await;
-                        break 'writer;
+                        return;
                     }
                 } else {
                     tokio::select! {
@@ -635,13 +637,25 @@ impl Stack {
                                 };
                                 if result.is_err() {
                                     let _ = writer_cmd.send(Command::DeviceClosed).await;
-                                    break 'writer;
+                                    return;
                                 }
                             }
                             None => break 'writer,
                         }
                     }
                 }
+            }
+            if let Ok(mut engine) = shutdown_rx.await {
+                // Reset peers before closing the device, but never let an
+                // unwritable TUN hold up runtime shutdown.
+                let _ = tokio::time::timeout(SHUTDOWN_WRITE_TIMEOUT, async {
+                    while let Some(reset) = engine.poll_transmit() {
+                        if writer_device.write_packet(&reset).await.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .await;
             }
         });
 
@@ -654,6 +668,7 @@ impl Stack {
                 cmd_rx,
                 wake_rx,
                 out_tx,
+                shutdown_tx,
                 cancel_rx,
                 actor_cancel_tx,
                 start,
@@ -763,6 +778,7 @@ async fn run_actor(
     mut cmd_rx: mpsc::Receiver<Command>,
     mut wake_rx: mpsc::UnboundedReceiver<()>,
     out_tx: mpsc::Sender<Vec<u8>>,
+    shutdown_tx: oneshot::Sender<Engine>,
     mut cancel_rx: watch::Receiver<bool>,
     cancel_tx: watch::Sender<bool>,
     start: Instant,
@@ -785,8 +801,6 @@ async fn run_actor(
                     break;
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
-                    engine.shutdown(start.elapsed());
-                    fail_accepts(&mut pending_tcp, &mut pending_udp);
                     break 'outer;
                 }
             }
@@ -806,8 +820,6 @@ async fn run_actor(
             biased;
             changed = cancel_rx.changed() => {
                 if changed.is_err() || *cancel_rx.borrow() {
-                    engine.shutdown(start.elapsed());
-                    fail_accepts(&mut pending_tcp, &mut pending_udp);
                     break 'outer;
                 }
             }
@@ -844,8 +856,6 @@ async fn run_actor(
                         }
                     }
                     Some(Command::DeviceClosed) | None => {
-                        engine.shutdown(start.elapsed());
-                        fail_accepts(&mut pending_tcp, &mut pending_udp);
                         break 'outer;
                     }
                 }
@@ -858,8 +868,6 @@ async fn run_actor(
                         engine.poll(now);
                     }
                     None => {
-                        engine.shutdown(start.elapsed());
-                        fail_accepts(&mut pending_tcp, &mut pending_udp);
                         break 'outer;
                     }
                 }
@@ -878,15 +886,16 @@ async fn run_actor(
                         }
                     }
                     Err(_) => {
-                        engine.shutdown(start.elapsed());
-                        fail_accepts(&mut pending_tcp, &mut pending_udp);
                         break 'outer;
                     }
                 }
             }
         }
     }
+    engine.shutdown(start.elapsed());
+    fail_accepts(&mut pending_tcp, &mut pending_udp);
     let _ = cancel_tx.send(true);
+    let _ = shutdown_tx.send(engine);
 }
 
 fn deliver_accepts(

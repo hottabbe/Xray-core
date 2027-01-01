@@ -75,7 +75,6 @@ pub(crate) struct TcpConn {
     rcv_len: usize,
     rcv_fin: bool,
     rcv_end: Option<u32>,
-    rcv_ends: bool,
     rcv_held: Vec<(u32, Vec<u8>)>,
     rcv_last: u32,
 
@@ -195,7 +194,6 @@ impl TcpConn {
             rcv_len: 0,
             rcv_fin: false,
             rcv_end: None,
-            rcv_ends: false,
             rcv_held: Vec::new(),
             rcv_last: 0,
             snd_una: iss,
@@ -264,19 +262,16 @@ impl TcpConn {
         if self.dead {
             return;
         }
-        if self.established {
-            let seq = self.snd_nxt;
-            let _ = self.emit_segment(
-                config,
-                egress,
-                seq,
-                TcpFlags(TCP_RST | TCP_ACK),
-                &[],
-                &[],
-                now,
-            );
-            self.io.fail(io::ErrorKind::ConnectionAborted);
-        } else if self.connecting {
+        let _ = self.emit_segment(
+            config,
+            egress,
+            self.snd_nxt,
+            TcpFlags(TCP_RST | TCP_ACK),
+            &[],
+            &[],
+            now,
+        );
+        if self.connecting {
             self.io.fail_connect(Error::Cancelled);
         } else {
             self.io.fail(io::ErrorKind::ConnectionAborted);
@@ -442,7 +437,9 @@ impl TcpConn {
                 }
             }
         } else {
-            ordered.extend(merged.into_iter().take(max));
+            // Go reserves the first slot for the most recent block, even
+            // when that block has now been cumulatively acknowledged.
+            ordered.extend(merged.into_iter().take(max - 1));
         }
         ordered.truncate(max);
         ordered
@@ -472,7 +469,7 @@ impl TcpConn {
         let d = now.saturating_sub(sent_at);
         match self.srtt {
             None => {
-                self.srtt = Some(d);
+                self.srtt = (!d.is_zero()).then_some(d);
                 self.rttvar = d / 2;
             }
             Some(srtt) => {
@@ -719,7 +716,7 @@ impl TcpConn {
             {
                 let (start, end) = self.hole(self.snd_una);
                 if start == self.snd_una && start != end {
-                    let end = start.wrapping_add((end - start).min(self.mss as u32));
+                    let end = start.wrapping_add(end.wrapping_sub(start).min(self.mss as u32));
                     self.retransmit(config, egress, start, end, now);
                     self.head_at = None;
                     self.stalled_ticks = 0;
@@ -830,7 +827,7 @@ impl TcpConn {
                 }
                 room = self.cwnd.saturating_sub(flight);
             }
-            let end = start.wrapping_add((end - start).min(room));
+            let end = start.wrapping_add(end.wrapping_sub(start).min(room));
             if start == self.snd_una {
                 self.head_at = Some(now);
                 self.stalled_ticks = 0;
@@ -953,10 +950,10 @@ impl TcpConn {
         }
         let mut immediate = !self.rcv_held.is_empty();
         let seq_offset = seq_diff(seq, self.rcv_nxt).max(0) as usize;
-        let room = self
-            .window
-            .saturating_sub(self.rcv_len)
-            .saturating_sub(seq_offset);
+        let Some(room) = self.advertised_window_bytes().checked_sub(seq_offset) else {
+            self.send_ack(config, egress, now);
+            return;
+        };
         if payload.len() > room {
             payload = &payload[..room];
             fin = false;
@@ -966,7 +963,6 @@ impl TcpConn {
             self.hold(seq, payload);
             if fin {
                 self.rcv_end = Some(seq.wrapping_add(payload.len() as u32));
-                self.rcv_ends = true;
             }
             self.send_ack(config, egress, now);
             return;
@@ -978,12 +974,7 @@ impl TcpConn {
         }
         while !fin && !self.rcv_held.is_empty() && seq_diff(self.rcv_nxt, self.rcv_held[0].0) >= 0 {
             let (held_seq, held_data) = self.rcv_held.remove(0);
-            let before = seq_diff(self.rcv_nxt, held_seq);
-            if before < 0 {
-                self.rcv_held.insert(0, (held_seq, held_data));
-                break;
-            }
-            let before = before as usize;
+            let before = self.rcv_nxt.wrapping_sub(held_seq) as usize;
             if before < held_data.len() {
                 let rest = &held_data[before..];
                 self.io.push_rx(rest);
@@ -991,7 +982,7 @@ impl TcpConn {
                 self.rcv_nxt = self.rcv_nxt.wrapping_add(rest.len() as u32);
             }
         }
-        let finished = fin || (self.rcv_ends && Some(self.rcv_nxt) == self.rcv_end);
+        let finished = fin || Some(self.rcv_nxt) == self.rcv_end;
         if finished {
             self.rcv_fin = true;
             self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
@@ -1020,7 +1011,10 @@ impl TcpConn {
             let remaining = remaining as u32;
             let space = self.space();
             if space == 0 {
-                if self.snd_wnd == 0 && self.persist_deadline.is_none() {
+                if self.snd_wnd == 0
+                    && self.snd_una == self.snd_nxt
+                    && self.persist_deadline.is_none()
+                {
                     self.persist_deadline = Some(now + config.probe_interval);
                 }
                 break;

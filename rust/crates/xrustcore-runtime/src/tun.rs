@@ -29,7 +29,7 @@ use xrustcore_transport::PrefixedStream;
 use xrustcore_tun::NativeTun;
 use xrustcore_tun::{
     Config, DEFAULT_UDP_IDLE_TIMEOUT, IncomingTcp, IncomingUdp, InterfaceRef, IpDevice, IpPrefix,
-    Reject443Event, Stack,
+    LARGE_RECEIVE_WINDOW, LARGE_SEND_BUFFER, Reject443Event, Stack,
 };
 use xrustcore_util::{PlatformEnv, Uuid};
 
@@ -57,6 +57,7 @@ const UDP_BUFFER: usize = 65_535;
 const PACER_CHUNK: usize = 8192;
 const DEFAULT_HANDSHAKE: Duration = Duration::from_secs(16);
 
+#[derive(Clone)]
 pub(crate) struct TunInboundConfig {
     #[cfg(windows)]
     pub(crate) windows: xrustcore_tun::platform::windows::WindowsOptions,
@@ -256,8 +257,7 @@ fn hray_flag<'a>(env: &'a PlatformEnv, name: &str) -> Option<&'a str> {
 pub(crate) struct HrayUplinkPacer {
     pub(crate) kibps: u32,
     rate: f64,
-    burst: f64,
-    state: Mutex<PacerState>,
+    state: tokio::sync::Mutex<PacerState>,
 }
 
 struct PacerState {
@@ -270,8 +270,7 @@ impl HrayUplinkPacer {
         Self {
             kibps,
             rate: f64::from(kibps) * 1024.0,
-            burst: PACER_CHUNK as f64,
-            state: Mutex::new(PacerState {
+            state: tokio::sync::Mutex::new(PacerState {
                 tokens: PACER_CHUNK as f64,
                 last: None,
             }),
@@ -290,7 +289,7 @@ impl HrayUplinkPacer {
     fn refill(&self, state: &mut PacerState, now: Instant) {
         if let Some(last) = state.last {
             let elapsed = now.saturating_duration_since(last).as_secs_f64();
-            state.tokens = (state.tokens + elapsed * self.rate).min(self.burst);
+            state.tokens = (state.tokens + elapsed * self.rate).min(PACER_CHUNK as f64);
         }
         state.last = Some(now);
     }
@@ -306,24 +305,21 @@ impl HrayUplinkPacer {
             ));
         }
         let wanted = bytes as f64;
+        // Go's limiter reserves bytes in arrival order. Keep the FIFO lock
+        // until this read is paid for so a smaller read cannot steal credit.
+        // Canceling the wait leaves the credit available to the next reader.
+        let mut state = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(pacer_canceled()),
+            state = self.state.lock() => state,
+        };
         loop {
-            if cancel.is_cancelled() {
-                return Err(pacer_canceled());
+            self.refill(&mut state, Instant::now());
+            if state.tokens >= wanted {
+                state.tokens -= wanted;
+                return Ok(());
             }
-            let now = Instant::now();
-            let wait = {
-                let mut state = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
-                self.refill(&mut state, now);
-                if state.tokens >= wanted {
-                    state.tokens -= wanted;
-                    return Ok(());
-                }
-                let deficit = wanted - state.tokens;
-                Duration::from_secs_f64((deficit / self.rate).max(0.0))
-            };
+            let wait = Duration::from_secs_f64((wanted - state.tokens) / self.rate);
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Err(pacer_canceled()),
@@ -579,20 +575,17 @@ pub(crate) async fn open(
     dispatcher: &Dispatcher,
     logger: &Arc<RuntimeLogger>,
 ) -> SettingsResult<TunBinding> {
-    // Go's Linux path parses the integer descriptor, calls TUNGETIFF and
-    // duplicates it. Converting a raw integer into `BorrowedFd`/`OwnedFd`
-    // requires unsafe (`from_raw_fd`/`borrow_raw`), and opening
-    // `/proc/self/fd/N` for a TUN character device opens a fresh unattached
-    // `/dev/net/tun` descriptor rather than duplicating the queue. The safe
-    // embedding boundary is `Runtime::attach_tun_fd(OwnedFd)`; validate the
-    // environment flag so invalid values fail with Go-like errors instead of
-    // being ignored.
-    if attachment.is_none()
-        && let Some(raw) = &config.tun_fd_env
-    {
-        validate_tun_fd_env(raw).map_err(|error| format!("inbound {tag:?}: {error}"))?;
+    let inherited_fd = config
+        .tun_fd_env
+        .as_deref()
+        .filter(|_| attachment.is_none())
+        .map(validate_tun_fd_env)
+        .transpose()
+        .map_err(|error| format!("inbound {tag:?}: {error}"))?;
+    #[cfg(not(target_os = "linux"))]
+    if inherited_fd.is_some() {
         return Err(format!(
-            "inbound {tag:?}: xray.tun.fd requires an attached descriptor via Runtime::attach_tun_fd (raw integer descriptors cannot be converted to OwnedFd without unsafe code)"
+            "inbound {tag:?}: xray.tun.fd requires an attached descriptor via Runtime::attach_tun_fd on this platform"
         )
         .into());
     }
@@ -611,14 +604,19 @@ pub(crate) async fn open(
     let mut activated = None;
     #[cfg(not(windows))]
     let activated = None;
-    let device: Arc<dyn IpDevice> = match attachment {
-        Some(TunAttachment::Device(device)) => device,
+    let device: Arc<dyn IpDevice> = match (attachment, inherited_fd) {
+        (Some(TunAttachment::Device(device)), _) => device,
         #[cfg(unix)]
-        Some(TunAttachment::Fd(fd)) => Arc::new(
+        (Some(TunAttachment::Fd(fd)), _) => Arc::new(
             NativeTun::from_owned_fd(fd)
                 .map_err(|error| format!("inbound {tag:?}: attached TUN descriptor: {error}"))?,
         ),
-        None => {
+        #[cfg(target_os = "linux")]
+        (None, Some(fd)) => Arc::new(
+            NativeTun::from_inherited_fd(fd, &config.name)
+                .map_err(|error| format!("inbound {tag:?}: invalid xray.tun.fd {fd}: {error}"))?,
+        ),
+        (None, _) => {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
             {
                 let os = if cfg!(target_os = "linux") {
@@ -680,6 +678,12 @@ pub(crate) async fn open(
         } else {
             config.idle_timeout
         });
+    if device.vnet_hdr_len() != 0 {
+        stack_config = stack_config
+            .receive_window(LARGE_RECEIVE_WINDOW)
+            .max_send_buffer(LARGE_SEND_BUFFER)
+            .egress_gro(true);
+    }
     if config.reject_udp_443 {
         let log = logger.clone();
         stack_config = stack_config.reject_udp_443_event(Reject443Event::new(move || {
@@ -701,7 +705,22 @@ pub(crate) async fn open(
     let platform = if let Some(platform) = activated {
         platform
     } else {
-        match TunPlatform::apply(tag, config, interface, dispatcher, logger).await {
+        let inherited_config = inherited_fd.map(|_| {
+            // Go leaves addresses and routes owned by the inherited Linux
+            // interface's creator, while still allowing per-link system DNS.
+            let mut config = config.clone();
+            config.auto_system_routing_table.clear();
+            config
+        });
+        match TunPlatform::apply(
+            tag,
+            inherited_config.as_ref().unwrap_or(config),
+            interface,
+            dispatcher,
+            logger,
+        )
+        .await
+        {
             Ok(platform) => platform,
             Err(error) => {
                 stack.close().await;
@@ -1035,9 +1054,18 @@ async fn relay_udp_target(
                 }
             }
             result = timeout(idle_timeout, session.recv_from(&mut buffer)) => match result {
-                Ok(Ok((size, _))) => {
+                Ok(Ok((size, from))) => {
                     let payload = buffer[..size.min(buffer.len())].to_vec();
-                    if reply.try_send((payload, destination)).is_err() && reply.is_closed() {
+                    // Outbounds that relay endpoint metadata (e.g. SOCKS or
+                    // XUDP) can reply from a different peer. A local redirect
+                    // or non-IP endpoint still needs a usable IP on the TUN.
+                    let from = from.socket_addr()
+                        .map(|from| SocketAddr::new(from.ip().to_canonical(), from.port()))
+                        .filter(|from| from.port() != 0
+                            && !from.ip().is_unspecified()
+                            && xrustcore_tun::ip::addresses_allowed(from.ip(), source.ip()))
+                        .unwrap_or(destination);
+                    if reply.try_send((payload, from)).is_err() && reply.is_closed() {
                         break;
                     }
                 }
@@ -1331,6 +1359,27 @@ mod tests {
         flow_cancel.cancel();
         assert!(handle.await.unwrap().is_err());
         assert_eq!(Instant::now(), before);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hray_pacer_queues_small_reads_behind_earlier_large_reads() {
+        let cancel = CancellationToken::new();
+        let pacer = Arc::new(HrayUplinkPacer::new(32));
+        pacer.acquire(PACER_CHUNK, &cancel).await.unwrap();
+        let start = Instant::now();
+        let full = {
+            let pacer = pacer.clone();
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                pacer.acquire(PACER_CHUNK, &cancel).await.unwrap();
+                Instant::now() - start
+            })
+        };
+        sleep(Duration::from_millis(100)).await;
+        pacer.acquire(1024, &cancel).await.unwrap();
+        assert_eq!(full.await.unwrap(), Duration::from_millis(250));
+        let elapsed = Instant::now() - start;
+        assert!((Duration::from_millis(281)..=Duration::from_millis(283)).contains(&elapsed));
     }
 
     #[test]

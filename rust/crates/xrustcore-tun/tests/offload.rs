@@ -463,6 +463,46 @@ fn tun_feature_constants_for_memory_device() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn inherited_fd_rejects_non_tun_without_closing_original() {
+    use std::os::fd::AsRawFd;
+
+    let (a, b) = std::os::unix::net::UnixDatagram::pair().unwrap();
+    assert!(NativeTun::from_inherited_fd(a.as_raw_fd(), "").is_err());
+    a.send(b"open").unwrap();
+    let mut buffer = [0; 8];
+    assert_eq!(b.recv(&mut buffer).unwrap(), 4);
+    assert_eq!(&buffer[..4], b"open");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires Linux /dev/net/tun and CAP_NET_ADMIN in an isolated netns"]
+async fn inherited_tun_fd_exposes_interface_without_taking_original_ownership() {
+    use std::os::fd::AsRawFd;
+
+    let mut queues = tokio_tun::TunBuilder::new()
+        .name("xrtun-fd")
+        .up()
+        .build()
+        .unwrap();
+    let tun = queues.pop().unwrap();
+    let fd = tun.as_raw_fd();
+    assert!(NativeTun::from_inherited_fd(fd, "wrong-name").is_err());
+    let adopted = NativeTun::from_inherited_fd(fd, tun.name()).unwrap();
+    assert_eq!(
+        adopted.interface_ref().unwrap(),
+        InterfaceRef {
+            name: tun.name().to_owned(),
+            index: tun.index().unwrap(),
+        }
+    );
+    adopted.close().await;
+    drop(adopted);
+    assert!(NativeTun::from_inherited_fd(fd, "").is_ok());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 #[ignore = "requires Linux /dev/net/tun and CAP_NET_ADMIN"]
 async fn native_tun_offload_and_multiqueue() {
     let name = format!("xroff{}", std::process::id() % 10_000);

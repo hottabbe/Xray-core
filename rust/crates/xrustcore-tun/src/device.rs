@@ -4,10 +4,12 @@
 //! addresses and up state, optionally with `IFF_VNET_HDR`/`TUNSETOFFLOAD`
 //! (TSO/GSO/GRO) and `IFF_MULTI_QUEUE` queues. macOS and FreeBSD create
 //! transient single-queue tunnels. Unix targets can also adopt an
-//! already-open descriptor through [`NativeTun::from_owned_fd`]; obtaining
-//! that descriptor from an environment variable is left to an unsafe-capable
-//! embedding layer, keeping this crate free of raw file descriptor
-//! conversion.
+//! already-open descriptor through [`NativeTun::from_owned_fd`]. Linux can
+//! also duplicate an inherited descriptor before using it as a TUN queue.
+
+#[cfg(target_os = "linux")]
+#[path = "linux_fd.rs"]
+mod linux_fd;
 
 /// Options for native TUN creation (offload and multiqueue are Linux-only).
 ///
@@ -65,6 +67,9 @@ mod native {
 
     use async_trait::async_trait;
     use tokio::sync::watch;
+
+    #[cfg(target_os = "linux")]
+    use std::os::fd::AsRawFd;
 
     use crate::{
         DeviceError, InterfaceRef, IpDevice, IpPrefix, NativeTunOptions, TunPacket,
@@ -286,6 +291,37 @@ mod native {
                     "native TUN descriptor requires a Tokio runtime",
                 ));
             }
+            #[cfg(target_os = "linux")]
+            let interface = super::linux_fd::interface(fd.as_raw_fd(), false).ok();
+            #[cfg(not(target_os = "linux"))]
+            let interface = None;
+            Self::wrap_fd(fd, interface)
+        }
+
+        /// Validates and duplicates an inherited Linux TUN queue. Closing
+        /// this device leaves the original descriptor with its owner.
+        #[cfg(target_os = "linux")]
+        pub fn from_inherited_fd(fd: std::os::fd::RawFd, expected_name: &str) -> io::Result<Self> {
+            if tokio::runtime::Handle::try_current().is_err() {
+                return Err(io::Error::other(
+                    "native TUN descriptor requires a Tokio runtime",
+                ));
+            }
+            let fd = super::linux_fd::duplicate(fd)?;
+            let interface = super::linux_fd::interface(fd.as_raw_fd(), true)?;
+            if !expected_name.is_empty() && expected_name != interface.name {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "TUN device name {} does not match configured name {expected_name}",
+                        interface.name
+                    ),
+                ));
+            }
+            Self::wrap_fd(fd, Some(interface))
+        }
+
+        fn wrap_fd(fd: std::os::fd::OwnedFd, interface: Option<InterfaceRef>) -> io::Result<Self> {
             let queue = tokio_tun::TunQueue::new(fd)?;
             #[cfg(target_os = "linux")]
             let vnet_hdr_len = queue.vnet_hdr_len();
@@ -294,7 +330,7 @@ mod native {
             let (closed, _) = watch::channel(false);
             Ok(Self {
                 inner: Inner::Queue(queue),
-                interface: None,
+                interface,
                 closed,
                 is_closed: AtomicBool::new(false),
                 vnet_len: vnet_hdr_len,
