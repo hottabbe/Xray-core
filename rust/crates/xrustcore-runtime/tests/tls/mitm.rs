@@ -58,11 +58,24 @@ impl Proxy {
         match self {
             Self::Rust(runtime) => runtime.shutdown().await.unwrap(),
             Self::Go(mut child, log) => {
-                child.kill().await.unwrap();
                 if let Some(expected) = expected {
-                    let text = std::fs::read_to_string(log.path()).unwrap();
-                    assert!(text.contains(expected), "{text}");
+                    // Closing the inbound can precede Xray's asynchronous
+                    // dispatcher log. Observe the diagnostic before killing it.
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                    loop {
+                        let text = std::fs::read_to_string(log.path()).unwrap();
+                        if text.contains(expected) {
+                            break;
+                        }
+                        assert!(
+                            tokio::time::Instant::now() < deadline
+                                && child.try_wait().unwrap().is_none(),
+                            "missing {expected}: {text}"
+                        );
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
                 }
+                child.kill().await.unwrap();
             }
         }
     }
