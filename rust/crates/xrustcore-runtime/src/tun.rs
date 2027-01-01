@@ -675,7 +675,6 @@ pub(crate) async fn open(
         // The Go TUN stack runs in Local mode without checksum verification.
         .verify_checksums(false)
         .reject_udp_443(config.reject_udp_443)
-        .idle_timeout((!config.idle_timeout.is_zero()).then_some(config.idle_timeout))
         .udp_idle_timeout(if config.idle_timeout.is_zero() {
             DEFAULT_UDP_IDLE_TIMEOUT
         } else {
@@ -1377,6 +1376,36 @@ mod tests {
         let configured = config(raw, Some(&policy), &PlatformEnv::default(), false).unwrap();
         assert_eq!(configured.uplink_only, Duration::from_secs(2));
         assert_eq!(configured.downlink_only, Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_connection_idle_is_reset_by_traffic() {
+        let cancel = CancellationToken::new();
+        let (mut client, inbound) = tokio::io::duplex(256);
+        let (outbound, mut peer) = tokio::io::duplex(256);
+        let relay = tokio::spawn(async move {
+            relay_tcp(
+                inbound,
+                outbound,
+                Duration::from_secs(2),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                &cancel,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(1500)).await;
+        peer.write_all(b"x").await.unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), b'x');
+        tokio::time::advance(Duration::from_millis(1500)).await;
+        tokio::task::yield_now().await;
+        assert!(!relay.is_finished());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(
+            relay.await.unwrap().unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
     }
 
     #[tokio::test(start_paused = true)]

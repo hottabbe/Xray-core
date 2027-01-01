@@ -497,9 +497,11 @@ fn retransmit_on_sack_loss_and_rto() {
         .unwrap();
     engine.poll(now);
     assert!(drain(&mut engine).is_empty());
-    let next = engine.next_deadline().expect("RTO armed");
-    assert!(next > now);
-    now = next;
+    // The estimated RTO is two 100 ms ticks for this test's small minimum.
+    now = engine.next_deadline().expect("first RTO tick armed");
+    engine.poll(now);
+    assert!(drain(&mut engine).is_empty());
+    now = engine.next_deadline().expect("second RTO tick armed");
     engine.poll(now);
     let out = drain(&mut engine);
     assert_eq!(out.len(), 1);

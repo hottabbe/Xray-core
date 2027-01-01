@@ -1,7 +1,7 @@
 //! Single-owner userspace TCP/IP stack engine.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
     sync::Arc,
     time::Duration,
@@ -139,6 +139,11 @@ pub struct Engine {
     egress: Egress,
     reassembler: Reassembler,
     conns: HashMap<FlowKey, TcpConn>,
+    // Passive opens have no user queues to poll. Index their deadlines so
+    // ordinary packet processing need not scan up to 65,535 waiting SYNs.
+    passive_opens: HashMap<FlowKey, (TcpConn, Duration)>,
+    syn_timers: BTreeSet<(Duration, FlowKey)>,
+    active_opens: usize,
     sockets: HashMap<u16, Arc<UdpSocketIo>>,
     socket_activity: HashMap<u16, Duration>,
     flows: HashMap<SocketAddr, UdpFlowEntry>,
@@ -160,6 +165,9 @@ impl Engine {
             egress: Egress::new(rng),
             reassembler,
             conns: HashMap::new(),
+            passive_opens: HashMap::new(),
+            syn_timers: BTreeSet::new(),
+            active_opens: 0,
             sockets: HashMap::new(),
             socket_activity: HashMap::new(),
             flows: HashMap::new(),
@@ -195,7 +203,7 @@ impl Engine {
     }
 
     pub fn tcp_connection_count(&self) -> usize {
-        self.conns.len()
+        self.conns.len() + self.passive_opens.len()
     }
 
     pub fn udp_flow_count(&self) -> usize {
@@ -340,6 +348,30 @@ impl Engine {
         Ok(count)
     }
 
+    fn take_tcp(&mut self, key: FlowKey) -> Option<TcpConn> {
+        if let Some(conn) = self.conns.remove(&key) {
+            self.active_opens -= usize::from(conn.is_half_open());
+            return Some(conn);
+        }
+        let (conn, deadline) = self.passive_opens.remove(&key)?;
+        self.syn_timers.remove(&(deadline, key));
+        Some(conn)
+    }
+
+    fn store_tcp(&mut self, key: FlowKey, conn: TcpConn) {
+        if conn.dead {
+            return;
+        }
+        if conn.incoming && conn.is_half_open() {
+            let deadline = conn.next_deadline(&self.config).expect("pending SYN timer");
+            self.passive_opens.insert(key, (conn, deadline));
+            self.syn_timers.insert((deadline, key));
+        } else {
+            self.active_opens += usize::from(conn.is_half_open());
+            self.conns.insert(key, conn);
+        }
+    }
+
     fn handle_tcp(
         &mut self,
         source: IpAddr,
@@ -352,7 +384,7 @@ impl Engine {
         let local = SocketAddr::new(destination, seg.destination_port);
         let key = (remote, local);
 
-        if let Some(mut conn) = self.conns.remove(&key) {
+        if let Some(mut conn) = self.take_tcp(key) {
             let outcome = conn.input(&self.config, &mut self.egress, &seg, now);
             if outcome == (crate::tcp_conn::InputOutcome::ReopenSyn) {
                 // Old connection was aborted; fall through to open a new one.
@@ -372,21 +404,19 @@ impl Engine {
                         }
                     }
                 }
-                if !conn.dead {
-                    self.conns.insert(key, conn);
-                }
+                self.store_tcp(key, conn);
                 return Ok(());
             }
         }
 
         let syn_only = seg.flags.bits() & (TCP_SYN | TCP_ACK | TCP_RST) == TCP_SYN;
         if syn_only && self.config.accept_incoming {
-            let half_open = self
-                .conns
-                .values()
-                .filter(|conn| conn.is_half_open())
-                .count();
-            if half_open >= self.config.max_handshakes {
+            if self.passive_opens.len() + self.active_opens
+                >= self
+                    .config
+                    .max_handshakes
+                    .min(crate::DEFAULT_MAX_HANDSHAKES)
+            {
                 return Ok(());
             }
             let id = self.next_conn_id;
@@ -401,7 +431,7 @@ impl Engine {
             let mut conn =
                 TcpConn::new_incoming(io, local, remote, &self.config, self.egress.rng_mut(), now);
             conn.accept_syn(&self.config, &mut self.egress, &seg, now);
-            self.conns.insert(key, conn);
+            self.store_tcp(key, conn);
         } else if !seg.flags.contains(TcpFlags(TCP_RST)) {
             refuse(&self.config, &mut self.egress, local, remote, &seg);
         }
@@ -522,16 +552,14 @@ impl Engine {
         }
         if let Some(error) = parse_icmp_error(payload, icmpv6) {
             if let Some(quoted) = parse_quoted_tcp(error.quoted)
-                && let Some(conn) = self.conns.get_mut(&(quoted.remote, quoted.local))
+                && let Some(mut conn) = self.take_tcp((quoted.remote, quoted.local))
             {
                 if let Some(mtu) = error.mtu() {
                     conn.shrink(&self.config, &mut self.egress, quoted.seq, mtu, now);
                 } else if error.is_unreachable() {
                     conn.unreachable(quoted.seq);
                 }
-                if conn.dead {
-                    self.conns.remove(&(quoted.remote, quoted.local));
-                }
+                self.store_tcp((quoted.remote, quoted.local), conn);
             }
             return Ok(());
         }
@@ -635,21 +663,25 @@ impl Engine {
     }
 
     fn poll_tcp(&mut self, now: Duration) {
-        let keys: Vec<FlowKey> = self.conns.keys().copied().collect();
-        for key in keys {
-            let Some(mut conn) = self.conns.remove(&key) else {
-                continue;
-            };
+        self.conns.retain(|_, conn| {
             conn.poll(&self.config, &mut self.egress, now);
-            if !conn.dead {
-                self.conns.insert(key, conn);
+            if conn.dead {
+                self.active_opens -= usize::from(conn.is_half_open());
             }
+            !conn.dead
+        });
+        while let Some(&(deadline, key)) = self.syn_timers.first()
+            && deadline <= now
+        {
+            let mut conn = self.take_tcp(key).expect("indexed passive open");
+            conn.poll(&self.config, &mut self.egress, now);
+            self.store_tcp(key, conn);
         }
     }
 
     /// Earliest timer deadline, or `None` when nothing is armed.
     pub fn next_deadline(&self) -> Option<Duration> {
-        let mut best: Option<Duration> = None;
+        let mut best = self.syn_timers.first().map(|(deadline, _)| *deadline);
         let mut consider = |candidate: Option<Duration>| {
             if let Some(candidate) = candidate {
                 best = Some(best.map_or(candidate, |current| current.min(candidate)));
@@ -688,7 +720,9 @@ impl Engine {
         for offset in 0..0x8000u32 {
             let port = 0x8000u16 + (((start + offset) & 0x7fff) as u16);
             let local = SocketAddr::new(local_ip, port);
-            if !self.conns.contains_key(&(target, local)) {
+            if !self.conns.contains_key(&(target, local))
+                && !self.passive_opens.contains_key(&(target, local))
+            {
                 chosen = Some(local);
                 break;
             }
@@ -712,7 +746,7 @@ impl Engine {
             now,
         );
         conn.open(&self.config, &mut self.egress, now);
-        self.conns.insert((target, local), conn);
+        self.store_tcp((target, local), conn);
         Ok(TcpStream::from_io(io))
     }
 
@@ -766,12 +800,14 @@ impl Engine {
     /// and fails pending accepts. The engine must not be used afterwards.
     pub fn shutdown(&mut self, now: Duration) {
         self.now = now;
-        let keys: Vec<FlowKey> = self.conns.keys().copied().collect();
-        for key in keys {
-            if let Some(mut conn) = self.conns.remove(&key) {
-                conn.shutdown(&self.config, &mut self.egress, now);
-            }
+        for (_, mut conn) in self.conns.drain() {
+            conn.shutdown(&self.config, &mut self.egress, now);
         }
+        for (_, (mut conn, _)) in self.passive_opens.drain() {
+            conn.shutdown(&self.config, &mut self.egress, now);
+        }
+        self.syn_timers.clear();
+        self.active_opens = 0;
         for (_, socket) in self.sockets.drain() {
             socket.close_by_stack();
         }

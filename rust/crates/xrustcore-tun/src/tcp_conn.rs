@@ -24,6 +24,10 @@ const TCP_START: u32 = 10;
 const TCP_MAX_HELD: usize = 1024;
 const TCP_SMALLEST_MSS: usize = 48;
 const TCP_STAMPS: usize = 12;
+const TCP_TICK: Duration = Duration::from_millis(100);
+const TCP_RETRY_OPEN: Duration = Duration::from_secs(2);
+const TCP_MINUTE_TICKS: u32 = 600;
+const TCP_GIVE_UP_TICKS: u32 = 4 * TCP_MINUTE_TICKS;
 
 #[inline]
 pub(crate) fn seq_diff(a: u32, b: u32) -> i32 {
@@ -99,6 +103,8 @@ pub(crate) struct TcpConn {
 
     rto_deadline: Option<Duration>,
     retransmits: u32,
+    stalled_ticks: u32,
+    lost_ticks: u32,
     syn_retries: u32,
     delayed_ack_deadline: Option<Duration>,
     persist_deadline: Option<Duration>,
@@ -214,6 +220,8 @@ impl TcpConn {
             rto: config.rto_initial,
             rto_deadline: None,
             retransmits: 0,
+            stalled_ticks: 0,
+            lost_ticks: 0,
             syn_retries: 0,
             delayed_ack_deadline: None,
             persist_deadline: None,
@@ -292,11 +300,6 @@ impl TcpConn {
         consider(self.delayed_ack_deadline);
         consider(self.persist_deadline);
         consider(self.linger_deadline);
-        if self.established
-            && let Some(idle) = config.idle_timeout
-        {
-            consider(Some(self.last_activity.saturating_add(idle)));
-        }
         if self.established
             && let Some(keepalive) = config.keepalive
         {
@@ -474,21 +477,22 @@ impl TcpConn {
             }
             Some(srtt) => {
                 let diff = srtt.abs_diff(d);
-                self.rttvar = self.rttvar.mul_f64(0.75) + diff.mul_f64(0.25);
-                self.srtt = Some(srtt.mul_f64(0.875) + d.mul_f64(0.125));
+                self.rttvar = approach(self.rttvar, diff, 4);
+                self.srtt = Some(approach(srtt, d, 8));
             }
         }
-        self.rto = self.base_rto(config);
+        self.rto = self.answer_rto(config);
     }
 
-    fn base_rto(&self, config: &Config) -> Duration {
-        match self.srtt {
-            None => config.rto_initial,
-            Some(srtt) => {
-                let variation = self.rttvar.saturating_mul(4).max(Duration::from_millis(10));
-                (srtt + variation).max(config.rto_min).min(config.rto_max)
-            }
-        }
+    fn answer_rto(&self, config: &Config) -> Duration {
+        let estimate = self
+            .srtt
+            .unwrap_or_default()
+            .saturating_add(self.rttvar.saturating_mul(4));
+        let millis = u64::from(estimate.subsec_millis());
+        (Duration::from_secs(estimate.as_secs()) + Duration::from_millis(millis / 100 * 100))
+            .saturating_add(2 * TCP_TICK)
+            .max(config.rto_min)
     }
 
     fn stamped(&mut self, seg: &TcpSegment<'_>) {
@@ -625,6 +629,10 @@ impl TcpConn {
             self.snd_una = seg.ack;
             self.dup_acks = 0;
             self.retransmits = 0;
+            self.stalled_ticks = 0;
+            if self.snd_fin && self.snd_una == self.snd_nxt {
+                self.rto_deadline = None;
+            }
             // Release acknowledged payload from the user transmit queue.
             let tx_len = self.io.tx_len();
             let advance = seq_diff(self.snd_una, self.snd_base).max(0) as usize;
@@ -644,11 +652,6 @@ impl TcpConn {
                 self.timed = None;
                 self.clocked_at(sent_at, now, config);
             }
-            self.rto_deadline = if self.snd_una == self.snd_nxt {
-                None
-            } else {
-                Some(now + self.rto)
-            };
             let recovering = self.recovering;
             if self.recovering && seq_diff(self.snd_una, self.recover) >= 0 {
                 self.recovering = false;
@@ -695,7 +698,7 @@ impl TcpConn {
             && self.snd_una != self.snd_nxt
             && (!self.sacked.is_empty() || (!self.sack && self.dup_acks >= 3))
         {
-            self.congested(config);
+            self.congested();
             self.lost = self
                 .snd_una
                 .wrapping_add((self.mss as u32).min(self.snd_nxt.wrapping_sub(self.snd_una)));
@@ -704,11 +707,9 @@ impl TcpConn {
             let retransmit_delay = match self.srtt {
                 Some(srtt) => {
                     let rv = (srtt / 4).max(self.rttvar.saturating_mul(4));
-                    (srtt + rv)
-                        .max(config.delayed_ack / 2)
-                        .max(Duration::from_millis(25))
+                    (srtt + rv).max(TCP_TICK / 4)
                 }
-                None => Duration::from_millis(25),
+                None => TCP_TICK / 4,
             };
             if acked == 0
                 && self.srtt.is_some()
@@ -721,6 +722,7 @@ impl TcpConn {
                     let end = start.wrapping_add((end - start).min(self.mss as u32));
                     self.retransmit(config, egress, start, end, now);
                     self.head_at = None;
+                    self.stalled_ticks = 0;
                 }
             }
             self.resend(config, egress, now);
@@ -732,13 +734,9 @@ impl TcpConn {
         if self.snd_wnd > 0 {
             self.persist_deadline = None;
         }
-        // Keep the transmit-side liveness timer alive after partial ACKs.
-        if self.snd_una != self.snd_nxt && self.rto_deadline.is_none() {
-            self.rto_deadline = Some(now + self.rto);
-        }
     }
 
-    fn congested(&mut self, config: &Config) {
+    fn congested(&mut self) {
         let in_flight = self.snd_nxt.wrapping_sub(self.snd_una);
         self.ssthresh = (self.cwnd.min(in_flight) / 2).max(2 * self.mss as u32);
         self.cwnd = self.ssthresh;
@@ -747,7 +745,6 @@ impl TcpConn {
         self.resent = self.snd_una;
         self.timed = None;
         self.head_at = None;
-        self.rto = self.base_rto(config);
     }
 
     fn sack_add(&mut self, mut start: u32, mut end: u32) {
@@ -836,6 +833,7 @@ impl TcpConn {
             let end = start.wrapping_add((end - start).min(room));
             if start == self.snd_una {
                 self.head_at = Some(now);
+                self.stalled_ticks = 0;
             }
             self.retransmit(config, egress, start, end, now);
             self.resent = end;
@@ -1041,11 +1039,8 @@ impl TcpConn {
             let flags = TcpFlags(TCP_ACK | if end_of_write { TCP_PSH } else { 0 });
             let seq = self.snd_nxt;
             let _ = self.emit_segment(config, egress, seq, flags, &[], &bytes, now);
-            let was_idle = self.snd_una == self.snd_nxt;
             self.snd_nxt = self.snd_nxt.wrapping_add(n as u32);
-            if was_idle || self.rto_deadline.is_none() {
-                self.rto_deadline = Some(now + self.rto);
-            }
+            self.rto_deadline.get_or_insert(now + TCP_TICK);
             if self.timed.is_none() {
                 self.timed = Some((self.snd_nxt, now));
             }
@@ -1067,9 +1062,7 @@ impl TcpConn {
             );
             self.snd_fin = true;
             self.snd_nxt = self.snd_nxt.wrapping_add(1);
-            if self.rto_deadline.is_none() {
-                self.rto_deadline = Some(now + self.rto);
-            }
+            self.rto_deadline.get_or_insert(now + TCP_TICK);
             self.io.mark_fin_sent();
         }
         if self.closed_by_user
@@ -1161,23 +1154,38 @@ impl TcpConn {
             self.rto_deadline = None;
             return;
         }
-        if self.retransmits >= config.max_retransmits {
-            self.io.fail(io::ErrorKind::TimedOut);
-            self.dead = true;
+        // Count timer ticks rather than elapsed wall time: a suspended
+        // machine must not spend its loss budget while it cannot send.
+        self.rto_deadline = Some(now + TCP_TICK);
+        self.stalled_ticks = self.stalled_ticks.saturating_add(1);
+        let stalled = TCP_TICK * self.stalled_ticks;
+        let retry = self
+            .answer_rto(config)
+            .max(TCP_RETRY_OPEN)
+            .saturating_mul(1 << (self.lost_ticks / TCP_MINUTE_TICKS));
+        if stalled < self.rto && (self.retransmits == 0 || stalled < retry) {
+            return;
+        }
+        self.lost_ticks = if self.retransmits == 0 {
+            0
+        } else {
+            self.lost_ticks.saturating_add(self.stalled_ticks)
+        };
+        if self.lost_ticks > TCP_GIVE_UP_TICKS {
+            self.abort(Error::Timeout);
             return;
         }
         self.retransmits += 1;
+        self.stalled_ticks = 0;
+        self.rto = self.rto.saturating_mul(2).min(config.rto_max);
         let was_recovering = self.recovering;
         let previous_ssthresh = self.ssthresh;
-        self.congested(config);
+        self.congested();
         if was_recovering {
             self.ssthresh = previous_ssthresh;
         }
         self.cwnd = self.mss as u32;
         self.lost = self.snd_nxt;
-        self.rto = self.rto.saturating_mul(2).min(config.rto_max);
-        self.rto_deadline = Some(now + self.rto);
-        self.timed = None;
         self.resend(config, egress, now);
     }
 
@@ -1216,9 +1224,7 @@ impl TcpConn {
         let end = self.resent;
         let start = self.snd_una;
         self.retransmit(config, egress, start, end, now);
-        if self.rto_deadline.is_none() {
-            self.rto_deadline = Some(now + self.rto);
-        }
+        self.rto_deadline.get_or_insert(now + TCP_TICK);
     }
 
     /// A router reported that the SYN at `seq` could not be delivered.
@@ -1294,24 +1300,6 @@ impl TcpConn {
         if self.dead {
             return;
         }
-        if self.established
-            && let Some(idle) = config.idle_timeout
-            && now.saturating_sub(self.last_activity) >= idle
-        {
-            let seq = self.snd_nxt;
-            let _ = self.emit_segment(
-                config,
-                egress,
-                seq,
-                TcpFlags(TCP_RST | TCP_ACK),
-                &[],
-                &[],
-                now,
-            );
-            self.io.fail(io::ErrorKind::TimedOut);
-            self.dead = true;
-            return;
-        }
         self.timers(config, egress, now);
     }
 
@@ -1345,6 +1333,15 @@ impl TcpConn {
             self.io.fail(error.io_kind());
         }
         self.dead = true;
+    }
+}
+
+fn approach(previous: Duration, sample: Duration, divisor: u32) -> Duration {
+    let step = previous.abs_diff(sample) / divisor;
+    if sample >= previous {
+        previous + step
+    } else {
+        previous - step
     }
 }
 

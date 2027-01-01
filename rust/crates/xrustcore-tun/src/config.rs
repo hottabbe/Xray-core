@@ -22,15 +22,15 @@ pub const DEFAULT_UDP_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_UDP_FLOWS: usize = 1024;
 /// Default maximum established connections waiting for `accept_tcp`/`accept_udp`.
 pub const DEFAULT_MAX_ACCEPT_BACKLOG: usize = 256;
-/// Default maximum half-open incoming TCP handshakes.
-pub const DEFAULT_MAX_HANDSHAKES: usize = 4096;
-/// Default TCP connection idle timeout.
+/// Default and maximum opening count, above which incoming SYNs are dropped.
+pub const DEFAULT_MAX_HANDSHAKES: usize = u16::MAX as usize;
+/// Legacy TCP idle setting. The relay owns TCP idle expiry.
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Default UDP full-cone flow idle timeout.
 pub const DEFAULT_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default initial RTO (matches three 100 ms Go ticks).
 pub const DEFAULT_RTO_INITIAL: Duration = Duration::from_millis(300);
-pub const DEFAULT_RTO_MIN: Duration = Duration::from_millis(100);
+pub const DEFAULT_RTO_MIN: Duration = DEFAULT_RTO_INITIAL;
 pub const DEFAULT_RTO_MAX: Duration = Duration::from_secs(60);
 /// Default delayed-ACK timeout.
 pub const DEFAULT_DELAYED_ACK: Duration = Duration::from_millis(40);
@@ -38,8 +38,9 @@ pub const DEFAULT_DELAYED_ACK: Duration = Duration::from_millis(40);
 pub const DEFAULT_LINGER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default zero-window probe interval.
 pub const DEFAULT_PROBE_INTERVAL: Duration = Duration::from_secs(1);
-/// Default SYN / data retransmission limits.
+/// Default SYN retransmission limit.
 pub const DEFAULT_SYN_RETRIES: u32 = 5;
+/// Legacy established data retry limit; established loss is timed in ticks.
 pub const DEFAULT_MAX_RETRANSMITS: u32 = 12;
 /// TCP window scale advertised by this stack (matches Go `tcpWindowShift`).
 pub const WINDOW_SHIFT: u8 = 5;
@@ -200,8 +201,12 @@ pub struct Config {
     pub max_udp_flows: usize,
     pub max_fragments: usize,
     pub fragment_timeout: Duration,
+    /// Drop new incoming SYNs when this many opens are pending (both
+    /// directions combined). Values above the Go ceiling are capped.
     pub max_handshakes: usize,
     pub max_accept_backlog: usize,
+    /// Retained for callers that pass relay settings through to the stack.
+    /// The TCP engine does not enforce idle expiry.
     pub idle_timeout: Option<Duration>,
     pub udp_idle_timeout: Duration,
     /// Optional idle expiry for dialed UDP sockets (default: never expire; the
@@ -211,6 +216,7 @@ pub struct Config {
     pub rto_min: Duration,
     pub rto_max: Duration,
     pub syn_retries: u32,
+    /// Legacy setting. Established connections use the Go loss budget.
     pub max_retransmits: u32,
     pub delayed_ack: Duration,
     pub linger_timeout: Duration,
@@ -256,7 +262,7 @@ impl Config {
             fragment_timeout: DEFAULT_FRAGMENT_TIMEOUT,
             max_handshakes: DEFAULT_MAX_HANDSHAKES,
             max_accept_backlog: DEFAULT_MAX_ACCEPT_BACKLOG,
-            idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
+            idle_timeout: None,
             udp_idle_timeout: DEFAULT_UDP_IDLE_TIMEOUT,
             udp_socket_idle_timeout: None,
             rto_initial: DEFAULT_RTO_INITIAL,

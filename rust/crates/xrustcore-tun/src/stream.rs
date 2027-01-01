@@ -147,6 +147,9 @@ impl StreamIo {
         if state.error.is_none() {
             state.error = Some(kind);
         }
+        // A terminal TCP error leaves received data readable, but the
+        // connection will never send from this queue again.
+        state.tx = VecDeque::new();
         let rx = state.rx_waker.take();
         let tx = state.tx_waker.take();
         let connect = state.connect_waker.take();

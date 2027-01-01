@@ -308,7 +308,7 @@ fn zero_window_and_window_update() {
 }
 
 #[test]
-fn tcp_idle_timeout_closes_connections() {
+fn tcp_idle_is_owned_by_the_relay() {
     let timeout = Duration::from_millis(500);
     let mut sim = LinkSim::new(
         Engine::new(
@@ -330,15 +330,141 @@ fn tcp_idle_timeout_closes_connections() {
     assert!(sim.run_until(|_| client.connect_result().is_some()));
     assert_eq!(client.connect_result(), Some(Ok(())));
     let incoming = sim.b.accept_tcp().unwrap();
-    let started = sim.now;
-    assert!(sim.run_until(|sim| {
-        sim.a.tcp_connection_count() == 0 && sim.b.tcp_connection_count() == 0
-    }));
-    assert!(sim.now >= started + timeout);
-    let mut buf = [0u8; 4];
-    let error = incoming.stream.try_read(&mut buf).unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-    assert!(client.try_read(&mut buf).is_err());
+    sim.now += Duration::from_secs(300);
+    sim.a.poll(sim.now);
+    sim.b.poll(sim.now);
+    assert!(drain(&mut sim.a).is_empty());
+    assert!(drain(&mut sim.b).is_empty());
+    assert_eq!(client.try_write(b"still open").unwrap(), 10);
+    let mut received = [0; 10];
+    assert!(sim.run_until(|_| incoming.stream.try_read(&mut received).is_ok()));
+    assert_eq!(&received, b"still open");
+}
+
+#[test]
+fn established_loss_retries_in_go_ticks_and_recovers_after_three_minutes() {
+    let peer = addr("10.0.0.1:1234");
+    let local = addr("10.0.0.2:80");
+    let mut engine = Engine::new(Config::local().seed(42)).unwrap();
+    engine
+        .input_packet(
+            &tcp_packet(peer, local, 100, 0, SYN, 8192, &[], &[]),
+            Duration::ZERO,
+        )
+        .unwrap();
+    let seq = parse_tcp_out(&drain(&mut engine)[0]).seq + 1;
+    let start = Duration::from_millis(1);
+    let ack = |engine: &mut Engine, seq, now| {
+        engine
+            .input_packet(&tcp_packet(peer, local, 101, seq, ACK, 8192, &[], &[]), now)
+            .unwrap();
+    };
+    ack(&mut engine, seq, start);
+    let stream = engine.accept_tcp().unwrap().stream;
+    stream.try_write(b"x").unwrap();
+    engine.poll(start);
+    assert_eq!(parse_tcp_out(&drain(&mut engine)[0]).payload, b"x");
+    let mut retries = Vec::new();
+    let mut now = start;
+    for tick in 1..=1861 {
+        now = start + Duration::from_millis(tick * 100);
+        assert_eq!(engine.next_deadline(), Some(now));
+        engine.poll(now);
+        for packet in drain(&mut engine) {
+            let retry = parse_tcp_out(&packet);
+            assert_eq!(retry.seq, seq);
+            assert_eq!(retry.payload, b"x");
+            retries.push(tick);
+        }
+    }
+    assert_eq!(&retries[..5], &[3, 9, 21, 41, 61]);
+    assert_eq!(&retries[31..34], &[601, 621, 661]);
+    assert_eq!(&retries[46..49], &[1181, 1221, 1301]);
+    assert_eq!(&retries[54..], &[1781, 1861]);
+
+    // ACK progress resets the outage budget, but the next segment initially
+    // keeps the backed-off RTO. A new RTT sample restores the short RTO.
+    ack(&mut engine, seq + 1, now);
+    stream.try_write(b"y").unwrap();
+    engine.poll(now);
+    assert_eq!(parse_tcp_out(&drain(&mut engine)[0]).payload, b"y");
+    let tick = Duration::from_millis(100);
+    for _ in 0..10 {
+        now += tick;
+        engine.poll(now);
+        assert!(drain(&mut engine).is_empty());
+    }
+    // Finish this sample after a second, then leave the following segment
+    // unacknowledged. Its first retry uses the newly sampled RTO.
+    ack(&mut engine, seq + 2, now);
+    stream.try_write(b"z").unwrap();
+    engine.poll(now);
+    assert_eq!(parse_tcp_out(&drain(&mut engine)[0]).payload, b"z");
+    let mut retry_at = None;
+    for offset in 1..=60 {
+        engine.poll(now + tick * offset);
+        if !drain(&mut engine).is_empty() {
+            retry_at = Some(offset);
+            break;
+        }
+    }
+    assert_eq!(retry_at, Some(13));
+}
+
+#[test]
+fn established_loss_budget_excludes_suspension_and_aborts_without_rst() {
+    let peer = addr("10.0.0.1:1234");
+    let local = addr("10.0.0.2:80");
+    let mut engine = Engine::new(Config::local().seed(42)).unwrap();
+    engine
+        .input_packet(
+            &tcp_packet(peer, local, 100, 0, SYN, 8192, &[], &[]),
+            Duration::ZERO,
+        )
+        .unwrap();
+    let seq = parse_tcp_out(&drain(&mut engine)[0]).seq + 1;
+    let start = Duration::from_millis(1);
+    engine
+        .input_packet(
+            &tcp_packet(peer, local, 101, seq, ACK, 8192, &[], &[]),
+            start,
+        )
+        .unwrap();
+    let stream = engine.accept_tcp().unwrap().stream;
+    engine
+        .input_packet(
+            &tcp_packet(peer, local, 101, seq, ACK, 8192, &[], b"readable"),
+            start,
+        )
+        .unwrap();
+    stream.try_write(b"x").unwrap();
+    engine.poll(start);
+    drain(&mut engine);
+
+    let after_suspend = start + Duration::from_secs(3600);
+    engine.poll(after_suspend);
+    assert!(drain(&mut engine).is_empty()); // just one tick
+    let mut retries = 0;
+    for tick in 2..2501 {
+        engine.poll(after_suspend + Duration::from_millis((tick - 1) * 100));
+        retries += drain(&mut engine).len();
+        assert_eq!(engine.tcp_connection_count(), 1);
+    }
+    assert_eq!(retries, 59);
+    engine.poll(after_suspend + Duration::from_secs(250));
+    assert!(drain(&mut engine).is_empty());
+    assert_eq!(engine.tcp_connection_count(), 0);
+    let mut received = [0; 8];
+    assert_eq!(stream.try_read(&mut received).unwrap(), received.len());
+    assert_eq!(&received, b"readable");
+    assert_eq!(
+        stream.try_read(&mut [0]).unwrap_err().kind(),
+        std::io::ErrorKind::TimedOut
+    );
+    assert_eq!(
+        stream.try_write(b"x").unwrap_err().kind(),
+        std::io::ErrorKind::TimedOut
+    );
 }
 
 #[test]
@@ -951,6 +1077,45 @@ fn remote_mode_drops_looped_source_and_accept_limits_apply() {
     assert_eq!(accepted.source, p1);
     assert!(engine.accept_tcp().is_none());
     assert_eq!(engine.tcp_connection_count(), 1);
+}
+
+#[test]
+fn incoming_handshakes_are_bounded_at_the_go_ceiling() {
+    let default = Config::local();
+    assert_eq!(default.max_handshakes, 65_535);
+    let mut engine = Engine::new(default.max_handshakes(usize::MAX).syn_retries(0)).unwrap();
+    let dst = addr("10.0.0.2:80");
+    let syn = |engine: &mut Engine, peer| {
+        engine
+            .input_packet(
+                &tcp_packet(peer, dst, 100, 0, SYN, 8192, &[], &[]),
+                Duration::ZERO,
+            )
+            .unwrap();
+        engine.poll(Duration::ZERO);
+        engine.poll_transmit().is_some()
+    };
+    for port in 1..=u16::MAX {
+        assert!(syn(
+            &mut engine,
+            SocketAddr::new("10.0.0.1".parse().unwrap(), port)
+        ));
+    }
+    let one_more = addr("10.0.0.3:1234");
+    assert!(!syn(&mut engine, one_more));
+    assert_eq!(engine.tcp_connection_count(), 65_535);
+    engine
+        .input_packet(
+            &tcp_packet(addr("10.0.0.1:1"), dst, 101, 0, RST, 0, &[], &[]),
+            Duration::ZERO,
+        )
+        .unwrap();
+    assert!(syn(&mut engine, one_more));
+    assert_eq!(engine.tcp_connection_count(), 65_535);
+    engine.poll(engine.next_deadline().unwrap());
+    assert_eq!(engine.tcp_connection_count(), 0);
+    assert!(engine.poll_transmit().is_none());
+    assert!(engine.next_deadline().is_none());
 }
 
 #[test]
