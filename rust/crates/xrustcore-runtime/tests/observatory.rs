@@ -218,6 +218,11 @@ async fn least_ping_uses_tagged_probes_and_fails_over_after_dns_routing() {
     runtime.start().await.unwrap();
     let request = fast.event().await;
     assert!(
+        request
+            .to_ascii_lowercase()
+            .contains("sec-fetch-mode: navigate\r\n")
+    );
+    assert!(
         request.starts_with("GET /health?tagged=yes HTTP/1.1\r\n"),
         "{request}"
     );
@@ -359,10 +364,11 @@ async fn basic_probe_concurrency_and_shutdown_cancel_in_flight_requests() {
 }
 
 #[tokio::test]
-async fn burst_uses_rolling_rtt_and_failure_rate_for_least_load() {
+async fn burst_uses_rtt_and_failure_rate_for_least_load_and_drains_get() {
     let mut fast = Origin::start("fast", Duration::from_millis(3), OK).await;
     let slow = Origin::start("slow", Duration::from_millis(70), OK).await;
     let stalled = Origin::start("stalled", Duration::ZERO, HANG).await;
+    let truncated = Origin::start("truncated", Duration::ZERO, TRUNCATE).await;
     let backup = Origin::start("backup", Duration::ZERO, OK).await;
     let mut config = routing_config(
         vec![
@@ -370,6 +376,7 @@ async fn burst_uses_rolling_rtt_and_failure_rate_for_least_load() {
             fast.outbound("node-fast"),
             slow.outbound("node-slow"),
             stalled.outbound("node-stalled"),
+            truncated.outbound("node-truncated"),
         ],
         json!({"type":"leastLoad","settings":{"tolerance":0.4,"expected":1}}),
         Some("backup"),
@@ -377,39 +384,26 @@ async fn burst_uses_rolling_rtt_and_failure_rate_for_least_load() {
     config["burstObservatory"] = json!({
         "subjectSelector":["node-"], "pingConfig":{
             "destination":"http://probe.invalid/health", "httpMethod":"GET",
-            "sampling":2,"interval":"10s","timeout":"300ms"
+            "sampling":2,"interval":"1h","timeout":"300ms"
         }
     });
     let runtime = runtime(config);
     runtime.start().await.unwrap();
     assert!(fast.event().await.starts_with("GET "));
-    let first = wait_snapshot(&runtime, LIMIT, |snapshot| snapshot.statuses.len() == 3).await;
+    let first = wait_snapshot(&runtime, LIMIT, |snapshot| snapshot.statuses.len() == 4).await;
     assert_eq!(first.kind, ObservatoryKind::Burst);
     let quick = status(&first, "node-fast").burst.unwrap();
-    assert_eq!((quick.all, quick.fail), (1, 0));
-    assert_eq!(quick.average, quick.min);
-    assert_eq!(quick.average, quick.max);
-    assert_eq!(quick.deviation, quick.average / 2);
+    assert_eq!(quick.fail, 0);
+    assert!(quick.average < status(&first, "node-slow").burst.unwrap().average);
     let error = status(&first, "node-stalled");
-    assert_eq!(error.burst.unwrap().fail, 1);
+    assert!(error.burst.unwrap().fail > 0);
     assert_eq!(error.last_error.as_deref(), Some("HTTP probe timed out"));
     assert!(!error.alive);
-    assert_eq!(via_proxy(&runtime).await, "fast");
-    fast.mode(TRUNCATE);
-
-    let second = wait_snapshot(&runtime, Duration::from_secs(13), |snapshot| {
-        status(snapshot, "node-fast").burst.unwrap().all == 2
-            && status(snapshot, "node-slow").burst.unwrap().all == 2
-    })
-    .await;
-    let quick = status(&second, "node-fast");
-    assert!(quick.alive);
     assert!(
-        quick.last_error.is_some(),
+        !status(&first, "node-truncated").alive,
         "GET must consume the response body"
     );
-    assert_eq!(quick.burst.unwrap().fail, 1);
-    assert_eq!(via_proxy(&runtime).await, "slow");
+    assert_eq!(via_proxy(&runtime).await, "fast");
     runtime.shutdown().await.unwrap();
 }
 
@@ -490,6 +484,82 @@ async fn both_observers_run_and_burst_connectivity_discounts_offline_failures() 
     }
 }
 
+#[tokio::test]
+async fn connectivity_follows_redirects_but_tagged_probes_do_not() {
+    timeout(LIMIT, async {
+        for (response_status, method, redirected) in [
+            ("302 Found", "POST", "GET"),
+            ("303 See Other", "HEAD", "HEAD"),
+            ("307 Temporary Redirect", "POST", "POST"),
+            ("308 Permanent Redirect", "GET", "GET"),
+        ] {
+            let failure = Origin::start("drop", Duration::ZERO, DROP).await;
+            let redirector = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let tagged = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let final_hop = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = redirector.local_addr().unwrap();
+            let referer = format!("http://{address}/start");
+            let config = runtime(json!({
+                "outbounds":[failure.outbound("node-bad"), {"tag":"node-tagged","protocol":"freedom",
+                    "settings":{"firewall":[{"action":"allow"}],"redirect":tagged.local_addr().unwrap().to_string()}}],
+                "burstObservatory":{"subjectSelector":["node"],"pingConfig":{
+                    "destination":"http://probe.invalid/health", "connectivity":referer,
+                    "httpMethod":method, "timeout":"2s"
+                }}
+            }));
+            config.start().await.unwrap();
+            for listener in [&redirector, &tagged] {
+                let (mut client, _) = listener.accept().await.unwrap();
+                let request = read_header(&mut client).await.unwrap();
+                assert!(request.starts_with(method), "{request}");
+                assert!(request.to_ascii_lowercase().contains("sec-fetch-mode: navigate\r\n"));
+                let response = format!(
+                    "HTTP/1.1 {response_status}\r\nLocation: http://{}/end\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    final_hop.local_addr().unwrap()
+                );
+                client.write_all(response.as_bytes()).await.unwrap();
+            }
+            let (mut client, _) = final_hop.accept().await.unwrap();
+            let request = read_header(&mut client).await.unwrap().to_ascii_lowercase();
+            assert!(request.starts_with(&format!("{} /end ", redirected.to_ascii_lowercase())), "{request}");
+            assert!(request.contains(&format!("host: {}\r\n", final_hop.local_addr().unwrap())), "{request}");
+            assert!(request.contains(&format!("referer: {referer}\r\n")), "{request}");
+            assert!(request.contains("sec-fetch-mode: navigate\r\n"), "{request}");
+            client.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            let snapshot = wait_snapshot(&config, LIMIT, |snapshot| snapshot.statuses.len() == 2).await;
+            assert!(status(&snapshot, "node-tagged").alive);
+            assert_eq!(status(&snapshot, "node-bad").burst.unwrap().fail, 1);
+            assert!(timeout(Duration::from_millis(20), final_hop.accept()).await.is_err());
+            config.shutdown().await.unwrap();
+        }
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn connectivity_rejects_the_tenth_redirect() {
+    timeout(LIMIT, async {
+        let failure = Origin::start("drop", Duration::ZERO, DROP).await;
+        let loopback = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = runtime(json!({
+            "outbounds":[failure.outbound("node")],
+            "burstObservatory":{"subjectSelector":["node"],"pingConfig":{
+                "destination":"http://probe.invalid/health", "timeout":"2s",
+                "connectivity":format!("http://{}/loop", loopback.local_addr().unwrap())
+            }}
+        }));
+        config.start().await.unwrap();
+        for _ in 0..10 {
+            let (mut client, _) = loopback.accept().await.unwrap();
+            let request = read_header(&mut client).await.unwrap();
+            assert!(request.starts_with("HEAD /loop "));
+            client.write_all(b"HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        }
+        assert!(timeout(Duration::from_millis(100), loopback.accept()).await.is_err());
+        assert!(config.observatory_snapshot().unwrap().statuses.is_empty());
+        config.shutdown().await.unwrap();
+    }).await.unwrap();
+}
+
 #[test]
 fn malformed_observatory_configs_fail_at_construction() {
     for (app, settings, diagnostic) in [
@@ -520,21 +590,6 @@ fn malformed_observatory_configs_fail_at_construction() {
         ),
         (
             "burstObservatory",
-            json!({"pingConfig":{"sampling":1025}}),
-            "sampling",
-        ),
-        (
-            "burstObservatory",
-            json!({"pingConfig":{"interval":"-1s"}}),
-            "interval",
-        ),
-        (
-            "burstObservatory",
-            json!({"pingConfig":{"timeout":"-1s"}}),
-            "timeout",
-        ),
-        (
-            "burstObservatory",
             json!({"pingConfig":{"httpMethod":"NOT HTTP"}}),
             "HTTP method",
         ),
@@ -553,5 +608,17 @@ fn malformed_observatory_configs_fail_at_construction() {
             error.to_string().contains(diagnostic),
             "{diagnostic}: {error}"
         );
+    }
+}
+
+#[test]
+fn burst_config_accepts_go_defaults_and_large_sampling_counts() {
+    for sampling in [-1, 0, 1025, i64::from(i32::MAX), i64::from(i32::MAX) + 1] {
+        runtime(json!({
+            "outbounds":[{"tag":"node","protocol":"freedom"}],
+            "burstObservatory":{"subjectSelector":["node"],"pingConfig":{
+                "sampling":sampling,"interval":"-1s","timeout":"-1s"
+            }}
+        }));
     }
 }

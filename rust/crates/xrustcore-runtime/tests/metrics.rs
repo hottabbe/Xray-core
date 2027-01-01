@@ -12,6 +12,7 @@ use tokio::{
     task::JoinSet,
     time::{sleep, timeout},
 };
+use xrustcore_api::{ApiClient, observatory::GetOutboundStatusRequest};
 use xrustcore_config::ConfigValue;
 use xrustcore_proto::{TypedMessage, xray};
 use xrustcore_runtime::{Runtime, RuntimeError};
@@ -280,6 +281,7 @@ async fn burst_observatory_exports_health_ping_in_nanoseconds() {
         let probe = tokio::spawn(http_origin(origin));
         let runtime = runtime(json!({
             "metrics": {"listen": "127.0.0.1:0"},
+            "api": {"tag": "api", "listen": "127.0.0.1:0", "services": ["ObservatoryService"]},
             "outbounds": [{"tag": "direct", "protocol": "freedom","settings":{"firewall":[{"action":"allow"}]}}],
             "burstObservatory": {"subjectSelector": ["direct"], "pingConfig": {
                 "destination": destination, "interval": "1h", "sampling": 1
@@ -306,6 +308,13 @@ async fn burst_observatory_exports_health_ping_in_nanoseconds() {
         assert_eq!(ping, &json!({
             "all": 1, "min": average, "max": average, "average": average, "deviation": average / 2
         }));
+        let mut api = ApiClient::connect(&runtime.api_addrs()[0].to_string(), LIMIT).await.unwrap();
+        let mut response = api.observatory.get_outbound_status(GetOutboundStatusRequest {})
+            .await.unwrap().into_inner().status.unwrap().status;
+        let status = response.pop().unwrap();
+        assert_eq!((status.last_seen_time, status.last_try_time), (0, 0));
+        assert!(status.last_error_reason.is_empty());
+        assert_eq!(status.health_ping.unwrap().average, average);
         runtime.shutdown().await.unwrap();
     }).await.unwrap();
 }

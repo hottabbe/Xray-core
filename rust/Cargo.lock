@@ -3682,6 +3682,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "data-encoding",
+ "fastrand",
  "flate2",
  "futures-util",
  "gotmpl",

@@ -152,7 +152,7 @@ fn statistics(entry: &Observation, now: Instant, validity: Duration) -> BurstSta
         .iter()
         .filter(|(at, _)| now.saturating_duration_since(*at) <= validity);
     let mut stats = BurstStatistics::default();
-    let mut sum = 0.0;
+    let mut sum = 0u128;
     for (_, sample) in active.clone() {
         stats.all += 1;
         let Some(delay) = sample else {
@@ -165,30 +165,47 @@ fn statistics(entry: &Observation, now: Instant, validity: Duration) -> BurstSta
             stats.min.min(*delay)
         };
         stats.max = stats.max.max(*delay);
-        sum += delay.as_secs_f64();
+        sum += delay.as_nanos();
     }
     let successes = stats.all - stats.fail;
     if successes == 0 {
         return stats;
     }
-    let average = sum / successes as f64;
-    stats.average = Duration::try_from_secs_f64(average).unwrap_or(Duration::MAX);
+    let average = sum / u128::from(successes);
+    stats.average = from_nanos(average);
     stats.deviation = if successes == 1 {
         stats.average / 2
     } else {
         let squared_errors: f64 = active
             .filter_map(|(_, sample)| *sample)
-            .map(|sample| (sample.as_secs_f64() - average).powi(2))
+            .map(|sample| (sample.as_nanos().abs_diff(average) as f64).powi(2))
             .sum();
-        Duration::try_from_secs_f64((squared_errors / successes as f64).sqrt())
-            .unwrap_or(Duration::MAX)
+        from_nanos((squared_errors / successes as f64).sqrt() as u128)
     };
     stats
+}
+
+fn from_nanos(nanos: u128) -> Duration {
+    Duration::new(
+        (nanos / 1_000_000_000) as u64,
+        (nanos % 1_000_000_000) as u32,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn averages_and_deviations_truncate_to_whole_nanoseconds() {
+        let now = Instant::now();
+        let store = ObservationStore::burst(2, Duration::from_secs(1));
+        store.record("node", now, Ok(Duration::from_nanos(1)));
+        store.record("node", now, Ok(Duration::from_nanos(2)));
+        let stats = store.snapshot(now).statuses[0].burst.unwrap();
+        assert_eq!(stats.average, Duration::from_nanos(1));
+        assert_eq!(stats.deviation, Duration::ZERO);
+    }
 
     #[test]
     fn rolling_samples_ignore_expired_and_overwritten_measurements() {

@@ -300,7 +300,7 @@ struct Ping {
     destination: String,
     connectivity: String,
     interval: Duration,
-    sampling: i32,
+    sampling: i64,
     timeout: Duration,
     http_method: String,
 }
@@ -316,7 +316,7 @@ impl Burst {
                 destination: p.destination,
                 connectivity: p.connectivity,
                 interval: p.interval.0,
-                sampling_count: p.sampling,
+                sampling_count: p.sampling as i32,
                 timeout: p.timeout.0,
                 http_method: with_default(&p.http_method, "HEAD").trim().into(),
             }),

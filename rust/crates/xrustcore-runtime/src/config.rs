@@ -452,8 +452,7 @@ impl ObservationApp {
                     timeout: DEFAULT_TIMEOUT,
                     concurrent: config.enable_concurrency,
                     method: ::http::Method::GET,
-                    burst: false,
-                    connectivity: None,
+                    burst: None,
                     observations: Arc::new(ObservationStore::basic()),
                 })
             }),
@@ -465,41 +464,51 @@ impl ObservationApp {
                 };
                 let connectivity = match ping.connectivity.trim() {
                     "" => None,
-                    url => Some(ProbeTarget::parse(url)?),
+                    url => {
+                        let url = xrustcore_util::http::parse_url(url)
+                            .map_err(|error| format!("invalid connectivity probe URL: {error}"))?;
+                        if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+                            return Err("connectivity probe URL requires an HTTP(S) host".into());
+                        }
+                        Some(url)
+                    }
                 };
-                let interval = probe_duration(
-                    ping.interval,
-                    "pingConfig.interval",
-                    Duration::from_secs(60),
-                )?
-                .max(Duration::from_secs(10));
-                let sampling =
-                    match ping.sampling_count {
-                        0 => 10,
-                        count @ 1..=1024 => count as u32,
-                        _ => return Err(
-                            "pingConfig.sampling must be between 1 and 1024 (or zero for default)"
-                                .into(),
-                        ),
-                    };
-                let validity = interval * (sampling * 2);
-                if validity.as_nanos() > i64::MAX as u128 {
-                    return Err("pingConfig.interval × sampling is too large".into());
-                }
-                let method = match ping.http_method.trim() {
-                    "" => ::http::Method::HEAD,
-                    method => method.parse()?,
+                let interval = match ping.interval {
+                    0 => Duration::from_secs(60),
+                    n => Duration::from_nanos(n.max(10_000_000_000) as u64),
+                };
+                let sampling = match ping.sampling_count {
+                    n if n > 0 => n as u32,
+                    _ => 10,
+                };
+                // Go durations are signed nanoseconds. Saturate the cycle
+                // instead of letting an otherwise valid configuration wrap.
+                let cycle = (interval * sampling).min(Duration::from_nanos(i64::MAX as u64));
+                let timeout = match ping.timeout {
+                    n if n > 0 => Duration::from_nanos(n as u64),
+                    _ => DEFAULT_TIMEOUT,
+                };
+                let method = if ping.http_method.is_empty() {
+                    ::http::Method::HEAD
+                } else {
+                    match ping.http_method.trim() {
+                        "" => ::http::Method::GET,
+                        method => method.parse()?,
+                    }
                 };
                 Ok(ProbeConfig {
                     selectors: config.subject_selector,
                     target: ProbeTarget::parse(destination)?,
                     interval,
-                    timeout: probe_duration(ping.timeout, "pingConfig.timeout", DEFAULT_TIMEOUT)?,
+                    timeout,
                     concurrent: true,
                     method,
-                    burst: true,
-                    connectivity,
-                    observations: Arc::new(ObservationStore::burst(sampling as usize, validity)),
+                    burst: Some(crate::observatory::BurstConfig {
+                        sampling,
+                        cycle,
+                        connectivity,
+                    }),
+                    observations: Arc::new(ObservationStore::burst(sampling as usize, cycle * 2)),
                 })
             }),
         }
@@ -1921,10 +1930,39 @@ pub(crate) fn parse_address(address: IpOrDomain) -> SettingsResult<Address> {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
-    use xrustcore_proto::xray::app::policy;
+    use xrustcore_proto::xray::{app::policy, core::app::observatory::burst};
     use xrustcore_util::PlatformEnv;
 
-    use super::{hray_reject_udp_443, policy_timeouts};
+    use super::{ObservationApp, hray_reject_udp_443, policy_timeouts};
+
+    #[test]
+    fn burst_defaults_and_short_intervals_match_go() {
+        for (interval, sampling, timeout, expected_interval, expected_count, expected_timeout) in [
+            (0, 0, 0, 60, 10, 5),
+            (-1, -3, -1, 10, 10, 5),
+            (1, 1025, 2_000_000_000, 10, 1025, 2),
+        ] {
+            let compiled = ObservationApp::Burst(burst::Config {
+                ping_config: Some(burst::HealthPingConfig {
+                    interval,
+                    sampling_count: sampling,
+                    timeout,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .compile()
+            .unwrap();
+            let burst = compiled.burst.unwrap();
+            assert_eq!(burst.sampling, expected_count);
+            assert_eq!(
+                burst.cycle,
+                Duration::from_secs(expected_interval * u64::from(expected_count))
+            );
+            assert_eq!(compiled.timeout, Duration::from_secs(expected_timeout));
+            assert_eq!(compiled.method, ::http::Method::HEAD);
+        }
+    }
 
     #[test]
     fn absent_and_empty_policy_level_one() {

@@ -46,6 +46,28 @@ pub trait HeaderTarget {
     }
 }
 
+impl HeaderTarget for http::HeaderMap {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.get(name)?.to_str().ok()
+    }
+
+    fn has_header(&self, name: &str) -> bool {
+        self.contains_key(name)
+    }
+
+    fn set_header(&mut self, name: &str, value: &str) {
+        self.insert(
+            name.parse::<http::HeaderName>()
+                .expect("browser header name"),
+            value.parse().expect("browser header value"),
+        );
+    }
+
+    fn remove_header(&mut self, name: &str) {
+        self.remove(name);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Browser {
     Chrome,
