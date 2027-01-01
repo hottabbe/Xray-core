@@ -148,7 +148,8 @@ fn resolvconf_applied(runner: &dyn CommandRunner, address: &str) -> io::Result<b
     let mut exclusive = true;
     for line in config.lines() {
         let mut fields = line.split_whitespace();
-        if let (Some("nameserver"), Some(ip)) = (fields.next(), fields.next()) {
+        if let (Some("nameserver"), Some(ip), None) = (fields.next(), fields.next(), fields.next())
+        {
             if ip == address {
                 found = true;
             } else if !ip.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()) {

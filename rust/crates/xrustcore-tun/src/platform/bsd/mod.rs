@@ -277,7 +277,7 @@ mod tests {
             add,
             (
                 "read /etc/resolv.conf",
-                "nameserver ::1\nnameserver 10.0.0.1\n",
+                "nameserver ::1\nnameserver 10.0.0.1\nnameserver 9.9.9.9 ignored\n",
             ),
             (remove, ""),
         ]);
