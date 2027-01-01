@@ -389,6 +389,50 @@ fn expired_or_closed_udp_flow_does_not_consume_a_replacement_accept_slot() {
 }
 
 #[test]
+fn udp_datagrams_that_cannot_fit_never_open_a_flow_or_wait_for_queue_space() {
+    let remote = addr("10.0.0.1:1234");
+    let target = addr("10.0.0.2:53");
+    let mut engine =
+        Engine::new(Config::local().address(target.ip()).max_udp_queue_bytes(4)).unwrap();
+    engine
+        .input_packet(&udp_packet(remote, target, b"large"), Duration::ZERO)
+        .unwrap();
+    assert_eq!(engine.udp_flow_count(), 0);
+    engine
+        .input_packet(&udp_packet(remote, target, b"fits"), Duration::ZERO)
+        .unwrap();
+    let flow = engine.accept_udp().unwrap().flow;
+    assert_eq!(
+        flow.try_send(b"large").unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput,
+    );
+    assert_eq!(flow.try_send(b"fits").unwrap(), 4);
+
+    let socket = engine.dial_udp(Duration::ZERO).unwrap();
+    assert_eq!(
+        socket.try_send_to(b"large", remote).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput,
+    );
+    assert_eq!(socket.try_send_to(b"fits", remote).unwrap(), 4);
+
+    let mut engine = Engine::new(Config::local().address(target.ip())).unwrap();
+    let socket = engine.dial_udp(Duration::ZERO).unwrap();
+    let mut payload = vec![0; 65_507];
+    assert_eq!(
+        socket.try_send_to(&payload, remote).unwrap(),
+        payload.len(),
+        "largest IPv4 UDP payload fits with fragmentation",
+    );
+    payload.push(0);
+    assert_eq!(
+        socket.try_send_to(&payload, remote).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput,
+    );
+    engine.poll(Duration::ZERO);
+    assert!(drain(&mut engine).len() > 1);
+}
+
+#[test]
 fn udp_full_cone_multi_client_fragmentation_and_expiry_v4() {
     let client_a = Engine::new(
         Config::remote()

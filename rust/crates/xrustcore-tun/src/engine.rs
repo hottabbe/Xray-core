@@ -487,6 +487,9 @@ impl Engine {
         }
 
         if self.config.accept_incoming {
+            if datagram.payload.len() > self.config.max_udp_queue_bytes {
+                return Ok(());
+            }
             let existing_finished = self
                 .flows
                 .get(&remote)

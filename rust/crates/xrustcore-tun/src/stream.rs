@@ -15,7 +15,16 @@ use std::{
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::{config::Route, error::Error, udp::UDP_MAX_PAYLOAD};
+use crate::{config::Route, error::Error, ip::IPV4_HEADER, udp::UDP_MAX_PAYLOAD};
+
+fn udp_payload_fits(endpoint: SocketAddr, len: usize, queue_bytes: usize) -> bool {
+    let ip_limit = if endpoint.is_ipv4() {
+        UDP_MAX_PAYLOAD - IPV4_HEADER
+    } else {
+        UDP_MAX_PAYLOAD
+    };
+    len <= ip_limit.min(queue_bytes)
+}
 
 pub(crate) type WakeSender = tokio::sync::mpsc::UnboundedSender<()>;
 
@@ -658,7 +667,7 @@ impl UdpSocketIo {
         data: &[u8],
         target: SocketAddr,
     ) -> Poll<Result<usize, Error>> {
-        if data.len() > UDP_MAX_PAYLOAD {
+        if !udp_payload_fits(target, data.len(), self.max_bytes) {
             return Poll::Ready(Err(Error::Packet(crate::error::PacketError::Length)));
         }
         if let Err(error) = self.validate_target(target) {
@@ -1063,7 +1072,7 @@ impl UdpFlowIo {
         data: &[u8],
         from: SocketAddr,
     ) -> Poll<Result<usize, Error>> {
-        if data.len() > UDP_MAX_PAYLOAD {
+        if !udp_payload_fits(from, data.len(), self.max_bytes) {
             return Poll::Ready(Err(Error::Packet(crate::error::PacketError::Length)));
         }
         if from.port() == 0 {
