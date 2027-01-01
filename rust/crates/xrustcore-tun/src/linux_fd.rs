@@ -3,13 +3,12 @@
 #![allow(unsafe_code)]
 
 use std::{
-    ffi::CStr,
     fs::File,
     io::{self, IoSlice, Read, Write},
-    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    os::fd::{AsRawFd, OwnedFd, RawFd},
 };
 
-use nix::{libc, net::if_::if_nametoindex};
+use nix::libc;
 use tokio::io::unix::AsyncFd;
 
 use crate::{InterfaceRef, TunPacket, VIRTIO_NET_HDR_LEN, VirtioNetHdr};
@@ -95,42 +94,12 @@ impl ExtendedQueue {
     }
 }
 
-pub(super) fn duplicate(fd: RawFd) -> io::Result<OwnedFd> {
-    // SAFETY: F_DUPFD_CLOEXEC takes an integer and returns a fresh descriptor
-    // owned by the caller, or -1. It never takes ownership of `fd`.
-    let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
-    if copy < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `copy` is the freshly allocated descriptor.
-    Ok(unsafe { OwnedFd::from_raw_fd(copy) })
-}
-
 pub(super) fn interface(fd: RawFd, require_no_pi: bool) -> io::Result<(InterfaceRef, bool)> {
-    // SAFETY: ifreq is an array and a C union of POD fields; all zeroes are
-    // valid and initialize the entire output buffer.
-    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
-    // SAFETY: a writable ifreq lives through this TUNGETIFF call.
-    if unsafe { libc::ioctl(fd, libc::TUNGETIFF, &mut request) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the successful TUNGETIFF initialized the flags member.
-    let flags = unsafe { request.ifr_ifru.ifru_flags as u16 };
-    if flags & libc::IFF_TUN as u16 == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected a TUN device",
-        ));
-    }
-    let name_bytes = request.ifr_name.map(|byte| byte.to_ne_bytes()[0]);
-    let name = CStr::from_bytes_until_nul(&name_bytes)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
-        .to_str()
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let (interface, flags) = super::fd::interface(fd)?;
     if require_no_pi {
         // TUNGETIFF can set IFF_NOFILTER, which aliases IFF_NO_PI. Prefer
         // the actual device flags from sysfs when they are available.
-        let flags = std::fs::read_to_string(format!("/sys/class/net/{name}/tun_flags"))
+        let flags = std::fs::read_to_string(format!("/sys/class/net/{}/tun_flags", interface.name))
             .ok()
             .and_then(|value| {
                 let value = value.trim();
@@ -148,13 +117,7 @@ pub(super) fn interface(fd: RawFd, require_no_pi: bool) -> io::Result<(Interface
             ));
         }
     }
-    Ok((
-        InterfaceRef {
-            name: name.to_owned(),
-            index: if_nametoindex(name)?,
-        },
-        flags & libc::IFF_VNET_HDR as u16 != 0,
-    ))
+    Ok((interface, flags & libc::IFF_VNET_HDR as u16 != 0))
 }
 
 #[cfg(test)]
@@ -221,7 +184,8 @@ mod tests {
                 panic!("cannot set header size: {}", io::Error::last_os_error());
             }
             let inherited = NativeTun::from_inherited_fd(fd, tun.name()).unwrap();
-            let adopted = NativeTun::from_owned_fd(duplicate(fd).unwrap()).unwrap();
+            let adopted =
+                NativeTun::from_owned_fd(super::super::fd::duplicate(fd).unwrap()).unwrap();
             assert_eq!(inherited.vnet_hdr_len(), len as usize);
             assert_eq!(adopted.vnet_hdr_len(), len as usize);
             inherited.close().await;

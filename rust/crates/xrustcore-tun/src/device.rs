@@ -4,8 +4,87 @@
 //! addresses and up state, optionally with `IFF_VNET_HDR`/`TUNSETOFFLOAD`
 //! (TSO/GSO/GRO) and `IFF_MULTI_QUEUE` queues. macOS and FreeBSD create
 //! transient single-queue tunnels. Unix targets can also adopt an
-//! already-open descriptor through [`NativeTun::from_owned_fd`]. Linux can
-//! also duplicate an inherited descriptor before using it as a TUN queue.
+//! already-open descriptor through [`NativeTun::from_owned_fd`]. Linux and
+//! Android can also duplicate an application-owned descriptor.
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd"
+))]
+mod fd {
+    #![allow(unsafe_code)]
+
+    use std::{
+        io,
+        os::fd::{FromRawFd, OwnedFd, RawFd},
+    };
+
+    pub(super) fn duplicate(fd: RawFd) -> io::Result<OwnedFd> {
+        // SAFETY: F_DUPFD_CLOEXEC takes an integer and returns a fresh descriptor
+        // owned by the caller, or -1. It never takes ownership of `fd`.
+        let copy = unsafe { nix::libc::fcntl(fd, nix::libc::F_DUPFD_CLOEXEC, 0) };
+        if copy < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `copy` is the freshly allocated descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(copy) })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) fn interface(fd: RawFd) -> io::Result<(crate::InterfaceRef, u16)> {
+        use nix::{libc, net::if_::if_nametoindex};
+        use std::ffi::CStr;
+
+        // SAFETY: ifreq is an array and a C union of POD fields; all zeroes are
+        // valid and initialize the entire output buffer.
+        let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+        // SAFETY: a writable ifreq lives through this TUNGETIFF call.
+        if unsafe { libc::ioctl(fd, libc::TUNGETIFF, &mut request) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the successful TUNGETIFF initialized the flags member.
+        let flags = unsafe { request.ifr_ifru.ifru_flags as u16 };
+        if flags & libc::IFF_TUN as u16 == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a TUN device",
+            ));
+        }
+        let name_bytes = request.ifr_name.map(|byte| byte.to_ne_bytes()[0]);
+        let name = CStr::from_bytes_until_nul(&name_bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+            .to_str()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        Ok((
+            crate::InterfaceRef {
+                name: name.to_owned(),
+                index: if_nametoindex(name)?,
+            },
+            flags,
+        ))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn duplicate_closes_only_its_own_descriptor() {
+        use std::{os::fd::AsRawFd, os::unix::net::UnixDatagram};
+
+        let (owner, peer) = UnixDatagram::pair().unwrap();
+        let copy = duplicate(owner.as_raw_fd()).unwrap();
+        assert_ne!(copy.as_raw_fd(), owner.as_raw_fd());
+        // SAFETY: F_GETFD reads flags on the live descriptor.
+        let flags = unsafe { nix::libc::fcntl(copy.as_raw_fd(), nix::libc::F_GETFD) };
+        assert!(flags >= 0);
+        assert_ne!(flags & nix::libc::FD_CLOEXEC, 0);
+        drop(copy);
+        owner.send(b"still owned").unwrap();
+        assert_eq!(peer.recv(&mut [0; 32]).unwrap(), 11);
+        assert!(duplicate(-1).is_err());
+    }
+}
 
 #[cfg(target_os = "linux")]
 #[path = "linux_fd.rs"]
@@ -68,7 +147,7 @@ mod native {
     use async_trait::async_trait;
     use tokio::sync::watch;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     use std::os::fd::AsRawFd;
 
     use crate::{
@@ -306,7 +385,11 @@ mod native {
                 Ok((interface, false)) => Some(interface),
                 Err(_) => None,
             };
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "android")]
+            let interface = super::fd::interface(fd.as_raw_fd())
+                .ok()
+                .map(|(iface, _)| iface);
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
             let interface = None;
             Self::wrap_fd(fd, interface)
         }
@@ -320,7 +403,7 @@ mod native {
                     "native TUN descriptor requires a Tokio runtime",
                 ));
             }
-            let fd = super::linux_fd::duplicate(fd)?;
+            let fd = super::fd::duplicate(fd)?;
             let (interface, has_vnet) = super::linux_fd::interface(fd.as_raw_fd(), true)?;
             if !expected_name.is_empty() && expected_name != interface.name {
                 return Err(io::Error::new(
@@ -338,6 +421,13 @@ mod native {
                 }
             }
             Self::wrap_fd(fd, Some(interface))
+        }
+
+        /// Duplicates a platform TUN descriptor. The application (for example
+        /// Android's VpnService) retains ownership of its original descriptor.
+        #[cfg(not(target_os = "linux"))]
+        pub fn from_inherited_fd(fd: std::os::fd::RawFd) -> io::Result<Self> {
+            Self::from_owned_fd(super::fd::duplicate(fd)?)
         }
 
         #[cfg(target_os = "linux")]
@@ -513,10 +603,10 @@ mod native {
         }
 
         async fn write_raw_packet(&self, packet: &[u8]) -> Result<(), DeviceError> {
+            let mut closed = self.closed.subscribe();
             if self.is_closed() {
                 return Err(DeviceError);
             }
-            let mut closed = self.closed.subscribe();
             let result = tokio::select! {
                 biased;
                 changed = closed.changed() => {
@@ -558,10 +648,10 @@ mod native {
         }
 
         async fn read_tun_packet(&self) -> Result<TunPacket, DeviceError> {
+            let mut closed = self.closed.subscribe();
             if self.is_closed() {
                 return Err(DeviceError);
             }
-            let mut closed = self.closed.subscribe();
             let mut buf = vec![0u8; PACKET_CAPACITY];
             let packet = tokio::select! {
                 biased;
@@ -581,13 +671,13 @@ mod native {
         }
 
         async fn write_tun_packet(&self, packet: TunPacket) -> Result<(), DeviceError> {
+            let mut closed = self.closed.subscribe();
             if self.is_closed() {
                 return Err(DeviceError);
             }
             if packet.header.is_some() && self.vnet_len == 0 {
                 return Err(DeviceError);
             }
-            let mut closed = self.closed.subscribe();
             let result = tokio::select! {
                 biased;
                 changed = closed.changed() => {

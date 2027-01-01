@@ -508,7 +508,11 @@ impl NetworkControl for Control {
                 }),
         )
     }
-    fn sync_outbound(&self, interface: Option<&InterfaceInfo>) -> io::Result<()> {
+    fn sync_outbound(
+        &self,
+        interface: Option<&InterfaceInfo>,
+        _auto_tun_index: Option<u32>,
+    ) -> io::Result<()> {
         let id = interface
             .map(|i| luid_by_index(i.index))
             .transpose()?

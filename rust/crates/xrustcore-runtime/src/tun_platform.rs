@@ -110,10 +110,11 @@ impl TunPlatform {
         logger: &Arc<RuntimeLogger>,
         services: &dyn PlatformServices,
     ) -> SettingsResult<Self> {
-        // Windows programs both families, explicit DNS and WFP together
-        // during adapter startup. autoSystemDnsToGateway is Unix-only.
-        let wants_routes = !cfg!(windows) && !config.auto_system_routing_table.is_empty();
-        let wants_dns = !cfg!(windows) && config.auto_system_dns_to_gateway;
+        // Windows programs routes, DNS and WFP during adapter startup.
+        // Android leaves routes and DNS to the application's VpnService.
+        let host_managed = !cfg!(any(windows, target_os = "android"));
+        let wants_routes = host_managed && !config.auto_system_routing_table.is_empty();
+        let wants_dns = host_managed && config.auto_system_dns_to_gateway;
         let wants_outbound = !config.auto_outbounds_interface.is_empty();
         #[cfg(windows)]
         let wants_resolver = !config.windows.dns.is_empty();
@@ -126,6 +127,7 @@ impl TunPlatform {
         if !cfg!(any(
             windows,
             target_os = "linux",
+            target_os = "android",
             target_os = "macos",
             target_os = "freebsd"
         )) {
@@ -148,8 +150,12 @@ impl TunPlatform {
             };
 
             if wants_outbound {
-                if cfg!(any(windows, target_os = "macos", target_os = "freebsd"))
-                    && interface.is_none()
+                if cfg!(any(
+                    windows,
+                    target_os = "android",
+                    target_os = "macos",
+                    target_os = "freebsd"
+                )) && interface.is_none()
                 {
                     return Err(format!("inbound {tag:?}: autoOutboundsInterface requires a native TUN interface with an index").into());
                 }
@@ -166,12 +172,13 @@ impl TunPlatform {
                     &config.auto_outbounds_interface
                 };
                 let index = interface.as_ref().map(|info| info.index);
+                let auto_tun_index = if automatic { index } else { None };
                 let selected = select_outbound_interface(network.as_ref(), index, configured);
                 platform.outbound_control = Some(network.clone());
                 let binding = match selected {
                     Ok(selected) => {
                         network
-                            .sync_outbound(Some(&selected))
+                            .sync_outbound(Some(&selected), auto_tun_index)
                             .map_err(|error| format!("inbound {tag:?}: escape FIB: {error}"))?;
                         let _ = logger.log(
                             Level::Info,
@@ -211,7 +218,7 @@ impl TunPlatform {
                         let result = event.and_then(|()| {
                             let selected =
                                 select_outbound_interface(control.as_ref(), index, &fixed)?;
-                            control.sync_outbound(Some(&selected))?;
+                            control.sync_outbound(Some(&selected), auto_tun_index)?;
                             Ok(selected)
                         });
                         match result {
@@ -219,7 +226,7 @@ impl TunPlatform {
                             Err(error) => {
                                 binding.update(None);
                                 #[cfg(windows)]
-                                let _ = control.sync_outbound(None);
+                                let _ = control.sync_outbound(None, None);
                                 let _ = log.log(
                                     Level::Info,
                                     format_args!("[tun] failed to refresh interface: {error}"),
@@ -329,7 +336,7 @@ impl TunPlatform {
             // have both gone away.
             self.monitor.take();
             if let Some(control) = self.outbound_control.take() {
-                let _ = control.sync_outbound(None);
+                let _ = control.sync_outbound(None, None);
             }
             device.close().await;
             self.close()
@@ -357,7 +364,7 @@ impl TunPlatform {
             ));
         }
         if let Some(control) = self.outbound_control.take()
-            && let Err(error) = control.sync_outbound(None)
+            && let Err(error) = control.sync_outbound(None, None)
         {
             warnings.push(format!("failed to remove escape routes: {error}"));
         }
@@ -850,6 +857,7 @@ mod tests {
     struct MockControl {
         events: Mutex<Vec<String>>,
         fail_add: AtomicUsize,
+        default_index: AtomicUsize,
         simulate_monitor: bool,
         mirror: Mutex<Vec<Option<u32>>>,
     }
@@ -859,6 +867,7 @@ mod tests {
             Self {
                 events: Mutex::new(Vec::new()),
                 fail_add: AtomicUsize::new(usize::MAX),
+                default_index: AtomicUsize::new(2),
                 simulate_monitor: false,
                 mirror: Mutex::default(),
             }
@@ -866,7 +875,12 @@ mod tests {
     }
 
     impl NetworkControl for MockControl {
-        fn sync_outbound(&self, selected: Option<&InterfaceInfo>) -> io::Result<()> {
+        fn sync_outbound(
+            &self,
+            selected: Option<&InterfaceInfo>,
+            auto_tun_index: Option<u32>,
+        ) -> io::Result<()> {
+            assert_eq!(auto_tun_index, selected.map(|_| 9));
             self.mirror.lock().unwrap().push(selected.map(|i| i.index));
             Ok(())
         }
@@ -877,6 +891,7 @@ mod tests {
         ) -> io::Result<Option<Box<dyn Send + Sync>>> {
             if self.simulate_monitor {
                 refresh(Err(io::Error::other("route event failed")));
+                self.default_index.store(3, Ordering::SeqCst);
                 refresh(Ok(()));
             }
             Ok(None)
@@ -918,7 +933,12 @@ mod tests {
         fn interface_by_index(&self, index: u32) -> io::Result<InterfaceInfo> {
             Ok(InterfaceInfo {
                 index,
-                name: if index == 1 { "lo" } else { "eth0" }.into(),
+                name: match index {
+                    1 => "lo",
+                    3 => "eth1",
+                    _ => "eth0",
+                }
+                .into(),
                 up: true,
                 loopback: index == 1,
             })
@@ -928,7 +948,7 @@ mod tests {
             Ok(if family == AddressFamily::Ipv4 {
                 vec![RouteInfo {
                     prefix_len: 0,
-                    ifindex: 2,
+                    ifindex: self.default_index.load(Ordering::SeqCst) as u32,
                     priority: 1,
                     has_destination: false,
                 }]
@@ -1072,11 +1092,11 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(
             *services.installs.lock().unwrap(),
-            [Some("eth0".into()), None, Some("eth0".into())]
+            [Some("eth0".into()), None, Some("eth1".into())]
         );
         assert_eq!(
             *services.control.mirror.lock().unwrap(),
-            [Some(2), Some(2), None]
+            [Some(2), Some(3), None]
         );
         assert_eq!(services.drops.load(Ordering::SeqCst), 1);
         assert!(services.calls.lock().unwrap().is_empty());

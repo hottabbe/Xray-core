@@ -1277,6 +1277,7 @@ async fn malformed_packets_are_ignored_without_breaking_runtime() {
     .unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attach_tun_fd_handles_packet_queue_descriptor() {
     timeout(LIMIT, async {
@@ -1553,6 +1554,7 @@ async fn platform_options_fail_explicitly_without_native_interface_and_bad_fd_en
     .unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires Linux /dev/net/tun and CAP_NET_ADMIN"]
 async fn linux_native_tun_opens_and_closes() {
@@ -1561,6 +1563,60 @@ async fn linux_native_tun_opens_and_closes() {
     runtime.start().await.unwrap();
     assert!(runtime.local_addrs().is_empty());
     runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an isolated network namespace with /dev/net/tun and a private systemd-resolved"]
+async fn linux_systemd_resolved_queries_through_tun_and_reverts_on_shutdown() {
+    use std::process::Command;
+    use xrustcore_tun::{IpPrefix, NativeTun};
+
+    fn resolvectl(args: &[&str]) -> String {
+        let output = Command::new("resolvectl").args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    const INTERFACE: &str = "xrtun_dns_test";
+    let gateway = "192.0.2.1/30";
+    let owner = NativeTun::create(
+        INTERFACE,
+        1500,
+        &[gateway.parse::<IpPrefix>().unwrap()],
+        true,
+    )
+    .unwrap();
+    let mut config = base_config(
+        json!({
+            "name": INTERFACE,
+            "gateway": [gateway],
+            "autoSystemDnsToGateway": true
+        }),
+        json!([{"tag": "dns", "protocol": "dns"}]),
+    );
+    config["dns"] = json!({
+        "servers": ["192.0.2.53"],
+        "hosts": {"xrust-takeover.test": "198.51.100.7"}
+    });
+    config["routing"] = json!({"rules": [
+        {"inboundTag": ["tun"], "port": "53", "outboundTag": "dns"}
+    ]});
+    let runtime = Runtime::from_config_value(&ConfigValue::Json(config)).unwrap();
+    // Keep the link alive after shutdown so the revert remains observable.
+    let owner = Arc::new(owner);
+    runtime.attach_tun_device("tun", owner.clone()).unwrap();
+    runtime.start().await.unwrap();
+    let dns = resolvectl(&["dns", INTERFACE]);
+    let answer = resolvectl(&["--protocol=dns", "--type=A", "query", "xrust-takeover.test"]);
+    runtime.shutdown().await.unwrap();
+    assert!(dns.contains("192.0.2.2"), "{dns}");
+    assert!(answer.contains("198.51.100.7"), "{answer}");
+    assert!(!resolvectl(&["dns", INTERFACE]).contains("192.0.2.2"));
 }
 
 #[cfg(target_os = "linux")]

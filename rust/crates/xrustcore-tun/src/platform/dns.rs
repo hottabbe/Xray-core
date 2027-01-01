@@ -263,15 +263,11 @@ impl SystemDns {
             self.set = true;
             return Ok(());
         }
-        if let Err(error) = self.run_resolvectl("dns", &[address.as_str()]) {
-            return Err(io::Error::other(format!("resolvectl dns failed: {error}")));
-        }
-        if let Err(error) = self.run_resolvectl("domain", &["~."]) {
-            let cause = io::Error::other(format!("resolvectl domain failed: {error}"));
-            return Err(self.rollback(cause));
-        }
-        if let Err(error) = self.run_resolvectl("default-route", &["true"]) {
-            let cause = io::Error::other(format!("resolvectl default-route failed: {error}"));
+        self.run_resolvectl("dns", &[address.as_str()])?;
+        if let Err(cause) = self
+            .run_resolvectl("domain", &["~."])
+            .and_then(|()| self.run_resolvectl("default-route", &["true"]))
+        {
             return Err(self.rollback(cause));
         }
         self.set = true;
@@ -469,6 +465,35 @@ mod tests {
             [
                 "resolvectl dns xray_tun 192.168.100.2",
                 "resolvectl domain xray_tun ~.",
+                "resolvectl revert xray_tun"
+            ]
+        );
+    }
+
+    #[test]
+    fn resolvectl_initial_failure_leaves_the_link_alone_and_final_failure_reverts() {
+        let address = "fc00::2".parse().unwrap();
+        let runner = MockRunner::new(Some("dns"));
+        let mut dns = SystemDns::new("xray_tun", runner.clone());
+        assert_eq!(
+            dns.apply(address).unwrap_err().to_string(),
+            "resolvectl dns failed: boom"
+        );
+        assert_eq!(runner.calls(), ["resolvectl dns xray_tun fc00::2"]);
+
+        let runner = MockRunner::new(Some("default-route"));
+        let mut dns = SystemDns::new("xray_tun", runner.clone());
+        assert_eq!(
+            dns.apply(address).unwrap_err().to_string(),
+            "resolvectl default-route failed: boom"
+        );
+        assert!(!dns.is_set() && !dns.is_dirty());
+        assert_eq!(
+            runner.calls(),
+            [
+                "resolvectl dns xray_tun fc00::2",
+                "resolvectl domain xray_tun ~.",
+                "resolvectl default-route xray_tun true",
                 "resolvectl revert xray_tun"
             ]
         );

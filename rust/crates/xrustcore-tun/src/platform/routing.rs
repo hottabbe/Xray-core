@@ -125,8 +125,13 @@ pub trait NetworkControl: Send + Sync {
     }
 
     /// Refresh the FreeBSD escape table or Windows weak-host guard;
-    /// `None` reverts the previous interface's state.
-    fn sync_outbound(&self, _interface: Option<&InterfaceInfo>) -> io::Result<()> {
+    /// `None` reverts the previous interface's state. In automatic mode
+    /// `auto_tun_index` identifies the tunnel to exclude from route discovery.
+    fn sync_outbound(
+        &self,
+        _interface: Option<&InterfaceInfo>,
+        _auto_tun_index: Option<u32>,
+    ) -> io::Result<()> {
         Ok(())
     }
 
@@ -153,9 +158,14 @@ pub fn system_network_control() -> io::Result<Arc<dyn NetworkControl>> {
     {
         Ok(super::windows::network_control(&[]))
     }
+    #[cfg(target_os = "android")]
+    {
+        Ok(Arc::new(AndroidInterfaces))
+    }
     #[cfg(not(any(
         windows,
         target_os = "linux",
+        target_os = "android",
         target_os = "macos",
         target_os = "freebsd"
     )))]
@@ -165,6 +175,69 @@ pub fn system_network_control() -> io::Result<Arc<dyn NetworkControl>> {
             "system TUN routing is unavailable on this platform",
         ))
     }
+}
+
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+struct AndroidInterfaces;
+
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+impl NetworkControl for AndroidInterfaces {
+    fn add_route(&self, _: &SystemRoute) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn delete_route(&self, _: &SystemRoute) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn interface_by_name(&self, name: &str) -> io::Result<InterfaceInfo> {
+        let index = nix::net::if_::if_nametoindex(name)?;
+        // Android only supports fixed-name selection. Go checks the index,
+        // not interface flags, and lets SO_BINDTODEVICE enforce availability.
+        // Avoid getifaddrs, which is unavailable below Android API 24.
+        Ok(InterfaceInfo {
+            index,
+            name: name.to_owned(),
+            up: true,
+            loopback: false,
+        })
+    }
+
+    fn interface_by_index(&self, index: u32) -> io::Result<InterfaceInfo> {
+        let name = nix::net::if_::if_indextoname(index)?;
+        self.interface_by_name(name.to_str().map_err(io::Error::other)?)
+    }
+
+    fn routes(&self, _: AddressFamily) -> io::Result<Vec<RouteInfo>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn default_interface(&self, _: u32) -> io::Result<InterfaceInfo> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "automatic outbound interface selection is not supported on Android",
+        ))
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn android_only_resolves_fixed_interfaces_and_rejects_the_tun_itself() {
+    let control = AndroidInterfaces;
+    let index = nix::net::if_::if_nametoindex("lo").unwrap();
+    assert_eq!(
+        select_outbound_interface(&control, Some(0), "lo")
+            .unwrap()
+            .index,
+        index
+    );
+    assert!(select_outbound_interface(&control, Some(index), "lo").is_err());
+    assert_eq!(
+        select_outbound_interface(&control, Some(index), "")
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Unsupported
+    );
 }
 
 /// Routes installed by one TUN instance, deleted in reverse order on revert

@@ -547,6 +547,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TrafficStream<S> {
 }
 
 pub(crate) struct TunBinding {
+    logger: Arc<RuntimeLogger>,
     stack: Stack,
     device: Arc<dyn IpDevice>,
     platform: TunPlatform,
@@ -555,7 +556,11 @@ pub(crate) struct TunBinding {
 impl TunBinding {
     pub(crate) async fn close(mut self) {
         self.stack.close().await;
-        let _ = self.platform.close_device(self.device.as_ref()).await;
+        for warning in self.platform.close_device(self.device.as_ref()).await {
+            let _ = self
+                .logger
+                .log(Level::Warning, format_args!("[tun] {warning}"));
+        }
     }
 }
 
@@ -585,7 +590,13 @@ pub(crate) async fn open(
         .map(validate_tun_fd_env)
         .transpose()
         .map_err(|error| format!("inbound {tag:?}: {error}"))?;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd"
+    )))]
     if inherited_fd.is_some() {
         return Err(format!(
             "inbound {tag:?}: xray.tun.fd requires an attached descriptor via Runtime::attach_tun_fd on this platform"
@@ -617,6 +628,16 @@ pub(crate) async fn open(
         #[cfg(target_os = "linux")]
         (None, Some(fd)) => Arc::new(
             NativeTun::from_inherited_fd(fd, &config.name)
+                .map_err(|error| format!("inbound {tag:?}: invalid xray.tun.fd {fd}: {error}"))?,
+        ),
+        #[cfg(any(
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd"
+        ))]
+        (None, Some(fd)) => Arc::new(
+            NativeTun::from_inherited_fd(fd)
                 .map_err(|error| format!("inbound {tag:?}: invalid xray.tun.fd {fd}: {error}"))?,
         ),
         (None, _) => {
@@ -715,7 +736,7 @@ pub(crate) async fn open(
     let platform = if let Some(platform) = activated {
         platform
     } else {
-        let inherited_config = inherited_fd.map(|_| {
+        let inherited_config = inherited_fd.filter(|_| cfg!(target_os = "linux")).map(|_| {
             // Go leaves addresses and routes owned by the inherited Linux
             // interface's creator, while still allowing per-link system DNS.
             let mut config = config.clone();
@@ -740,6 +761,7 @@ pub(crate) async fn open(
         }
     };
     Ok(TunBinding {
+        logger: logger.clone(),
         stack,
         device,
         platform,
@@ -781,6 +803,7 @@ pub(crate) async fn serve(
         stack,
         device,
         mut platform,
+        ..
     } = binding;
     let flow_cancel = cancel.child_token();
     let (mut tcp, mut udp) = (JoinSet::new(), JoinSet::new());

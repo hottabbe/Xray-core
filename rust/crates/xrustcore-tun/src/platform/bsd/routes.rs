@@ -156,8 +156,17 @@ fn connected_prefixes(name: &str) -> io::Result<Vec<IpPrefix>> {
                     u32::from(mask.as_sockaddr_in()?.ip()).leading_ones(),
                 )
             } else {
+                let mut ip = addr.as_sockaddr_in6()?.ip();
+                if ip.is_unicast_link_local() {
+                    // FreeBSD can embed the interface index in the second
+                    // word of a link-local address returned by the kernel.
+                    // The gateway from netstat carries a separate %zone.
+                    let mut segments = ip.segments();
+                    segments[1] = 0;
+                    ip = Ipv6Addr::from(segments);
+                }
                 (
-                    IpAddr::V6(addr.as_sockaddr_in6()?.ip()),
+                    IpAddr::V6(ip),
                     u128::from(mask.as_sockaddr_in6()?.ip()).leading_ones(),
                 )
             };
@@ -294,15 +303,19 @@ impl Control {
         self.runner.output("netstat", &["-rnW", "-f", name], "")
     }
 
-    fn escape_routes(&self, name: &str, connected: &[IpPrefix]) -> io::Result<Vec<Route>> {
+    fn escape_routes(
+        &self,
+        fixed: Option<&str>,
+        mut connected: impl FnMut(&str, IpAddr) -> Option<IpPrefix>,
+    ) -> io::Result<Vec<Route>> {
         let mut routes = Vec::new();
         for family in [AddressFamily::Ipv4, AddressFamily::Ipv6] {
             let table = self.table(family)?;
             for physical in defaults(&table, family) {
-                if physical.name != name {
+                if fixed.is_some_and(|name| physical.name != name) {
                     continue;
                 }
-                let Some(&prefix) = connected.iter().find(|p| p.contains(physical.ip)) else {
+                let Some(prefix) = connected(physical.name, physical.ip) else {
                     continue;
                 };
                 for (prefix, gateway) in [
@@ -314,7 +327,7 @@ impl Control {
                 ] {
                     routes.push(Route {
                         prefix: SystemRoute::new(prefix, 0).masked_prefix(),
-                        interface: name.to_owned(),
+                        interface: physical.name.to_owned(),
                         gateway,
                     });
                 }
@@ -322,9 +335,9 @@ impl Control {
             }
         }
         if routes.is_empty() {
-            return Err(io::Error::other(format!(
-                "no physical default route with a connected gateway on {name}"
-            )));
+            return Err(io::Error::other(
+                "no physical default route with a connected gateway",
+            ));
         }
         Ok(routes)
     }
@@ -405,7 +418,11 @@ impl NetworkControl for Control {
         Ok(())
     }
 
-    fn sync_outbound(&self, interface: Option<&InterfaceInfo>) -> io::Result<()> {
+    fn sync_outbound(
+        &self,
+        interface: Option<&InterfaceInfo>,
+        auto_tun_index: Option<u32>,
+    ) -> io::Result<()> {
         if self.host == Host::Darwin {
             return Ok(());
         }
@@ -416,8 +433,20 @@ impl NetworkControl for Control {
         if !interface.up || interface.loopback {
             return Err(io::Error::other("default route interface is not usable"));
         }
-        // Discover before replacing: transient route loss keeps the old FIB.
-        let desired = self.escape_routes(&interface.name, &connected_prefixes(&interface.name)?)?;
+        // Discover each family before replacing the mirror, so a transient
+        // discovery failure retains the old FIB. Automatic mode can have
+        // different physical uplinks for IPv4 and IPv6.
+        let fixed = auto_tun_index.is_none().then_some(interface.name.as_str());
+        let desired = self.escape_routes(fixed, |name, gateway| {
+            let candidate = self.interface_by_name(name).ok()?;
+            if !candidate.up || candidate.loopback || auto_tun_index == Some(candidate.index) {
+                return None;
+            }
+            connected_prefixes(name)
+                .ok()?
+                .into_iter()
+                .find(|p| p.contains(gateway))
+        })?;
         mirror.replace(self.runner.as_ref(), desired)
     }
 
@@ -434,7 +463,7 @@ impl NetworkControl for Control {
 
 impl Drop for Control {
     fn drop(&mut self) {
-        let _ = self.sync_outbound(None);
+        let _ = self.sync_outbound(None, None);
     }
 }
 
@@ -567,11 +596,12 @@ mod tests {
         assert!(control.prepare_outbound().is_err());
         control.prepare_outbound().unwrap();
         let connected = [prefix("10.2.0.11", 24), prefix("fe80::a", 64)];
-        let desired = control.escape_routes("em0", &connected).unwrap();
+        let connected = |_: &str, gateway| connected.iter().copied().find(|p| p.contains(gateway));
+        let desired = control.escape_routes(Some("em0"), connected).unwrap();
         let mut mirror = Mirror::default();
         mirror.replace(runner.as_ref(), desired.clone()).unwrap();
         mirror.replace(runner.as_ref(), desired.clone()).unwrap();
-        assert!(control.escape_routes("em0", &connected).is_err());
+        assert!(control.escape_routes(Some("em0"), connected).is_err());
         assert_eq!(mirror.entries.len(), 4);
         assert!(
             mirror
@@ -579,6 +609,33 @@ mod tests {
                 .is_err()
         );
         assert!(mirror.entries.is_empty());
+        runner.finished();
+    }
+
+    #[test]
+    fn escape_discovers_split_defaults_and_restricts_fixed_interface() {
+        let ipv4 = (
+            "netstat -rnW -f inet",
+            "Destination Gateway Flags Netif\ndefault 10.1.0.1 UG utun10\ndefault 10.2.0.1 UG em0",
+        );
+        let ipv6 = (
+            "netstat -rnW -f inet6",
+            "Destination Gateway Flags Netif\ndefault fe80::1%em1 UGS em1",
+        );
+        let runner = Mock::new(&[ipv4, ipv6, ipv4, ipv6]);
+        let control = Control::new(Host::FreeBsd, Ipv4Addr::LOCALHOST, runner.clone());
+        let connected = |name: &str, _: IpAddr| match name {
+            "em0" => Some(prefix("10.2.0.2", 24)),
+            "em1" => Some(prefix("fe80::2", 64)),
+            _ => None,
+        };
+        let automatic = control.escape_routes(None, connected).unwrap();
+        assert_eq!(automatic.len(), 4);
+        assert_eq!(automatic[1].interface, "em0");
+        assert_eq!(automatic[3].interface, "em1");
+        assert_eq!(automatic[3].gateway.as_deref(), Some("fe80::1%em1"));
+        let fixed = control.escape_routes(Some("em1"), connected).unwrap();
+        assert_eq!(fixed, automatic[2..]);
         runner.finished();
     }
 }
