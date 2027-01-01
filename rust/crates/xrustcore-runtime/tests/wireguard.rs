@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, process::Stdio, time::Duration};
+use std::{io::ErrorKind, net::SocketAddr, process::Stdio, time::Duration};
 
 use serde_json::{Value, json};
 use tokio::{
@@ -391,8 +391,16 @@ async fn multiple_outbound_endpoints(masked: bool) {
     timeout(LIMIT, async {
         let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let dns_tcp = TcpListener::bind(dns.local_addr().unwrap()).await.unwrap();
+        // DNS needs one port for both protocols. A free TCP port can already
+        // be occupied in the separate UDP port space.
+        let (dns_tcp, dns) = loop {
+            let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            match UdpSocket::bind(tcp.local_addr().unwrap()).await {
+                Ok(udp) => break (tcp, udp),
+                Err(error) if error.kind() == ErrorKind::AddrInUse => continue,
+                Err(error) => panic!("test UDP bind failed: {error}"),
+            }
+        };
         let mut dns_out = freedom(dns.local_addr().unwrap().port());
         dns_out["tag"] = json!("dns");
         let mut server_a = server(1, 0, json!([peer(2)]));

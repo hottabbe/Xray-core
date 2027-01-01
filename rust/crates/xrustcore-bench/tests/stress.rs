@@ -30,7 +30,7 @@ use xrustcore_proxy::{
     socks::{SocksCommand, SocksRequest, decode_reply, encode_request},
 };
 use xrustcore_route12d::{Dispatcher, parse_client_hello, parse_config, sign_client_hello};
-use xrustcore_runtime::Runtime;
+use xrustcore_runtime::{Runtime, tokio_runtime_builder};
 use xrustcore_tun::{Config as TunConfig, IpDevice, MemoryTun, MultiQueueDevice, Stack};
 use xrustcore_wireguard::{
     DeviceConfig as WgConfig, Event as WgEvent, PeerConfig as WgPeer, SecretKey as WgSecret,
@@ -623,7 +623,11 @@ fn xhttp_server_config() -> Value {
                 }
             }
         }],
-        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]
+        "outbounds": [{
+            "tag": "direct",
+            "protocol": "freedom",
+            "settings": {"firewall": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}
+        }]
     })
 }
 
@@ -1050,7 +1054,14 @@ async fn body() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn runtime_stress_loopback_shutdown_and_leak_bounds() {
-    timeout(LIMIT, body()).await.expect("stress test timed out");
+#[test]
+fn runtime_stress_loopback_shutdown_and_leak_bounds() {
+    let runtime = tokio_runtime_builder()
+        .worker_threads(4)
+        .build()
+        .expect("stress runtime");
+    let stress = runtime.spawn(async {
+        timeout(LIMIT, body()).await.expect("stress test timed out");
+    });
+    runtime.block_on(stress).expect("stress task");
 }

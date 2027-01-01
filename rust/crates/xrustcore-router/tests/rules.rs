@@ -673,7 +673,8 @@ fn process_rule_matches_finder_result_with_effective_endpoints() {
     assert!(missing_source.used_default);
     assert_eq!(finder.calls.lock().unwrap().len(), 1);
 
-    // Non-IP original targets pass empty destination IP and port zero.
+    // Non-IP original targets cannot provide the concrete destination required
+    // by the installed process finder.
     let domain_target: Destination = "tcp:example.test:80".parse().unwrap();
     let outbound = Outbound {
         original_target: Some(domain_target.clone()),
@@ -684,12 +685,8 @@ fn process_rule_matches_finder_result_with_effective_endpoints() {
         outbound: Some(&outbound),
         ..RouteContext::default()
     };
-    assert_eq!(process_router.match_route(&context).outbound_tag, "chosen");
-    {
-        let calls = finder.calls.lock().unwrap();
-        assert_eq!(calls.last().unwrap().3, "");
-        assert_eq!(calls.last().unwrap().4, 0);
-    }
+    assert!(process_router.match_route(&context).used_default);
+    assert_eq!(finder.calls.lock().unwrap().len(), 1);
 
     // UDP targets reach the finder with the "udp" network name.
     let udp_target: Destination = "udp:192.0.2.10:53".parse().unwrap();
