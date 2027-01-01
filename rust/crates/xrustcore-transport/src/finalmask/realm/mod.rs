@@ -44,7 +44,7 @@ pub(super) struct Plan {
     http: Client,
     family: Family,
     stun: Vec<String>,
-    port_mapping: Option<PortMapConfig>,
+    port_mapping: Option<super::PortMapping>,
 }
 
 pub(crate) struct RealmDial {
@@ -84,20 +84,7 @@ impl Binding {
 
 impl Plan {
     pub(super) fn new(config: Config) -> Result<Self, TransportError> {
-        let port_mapping = match config.port_mapping {
-            Some(mapping) if mapping.enabled => {
-                if mapping.timeout < 0 || mapping.lifetime < 0 {
-                    return Err(InvalidMask(
-                        "negative REALM port mapping timeout or lifetime",
-                    ));
-                }
-                Some(
-                    PortMapConfig::from_seconds(mapping.timeout, mapping.lifetime)
-                        .map_err(|_| InvalidMask("invalid REALM port mapping config"))?,
-                )
-            }
-            _ => None,
-        };
+        let port_mapping = config.port_mapping.filter(|mapping| mapping.enabled);
         let family = match config.ip_mode.to_ascii_lowercase().as_str() {
             "" | "dual" => Family::Dual,
             "v4" => Family::V4,
@@ -170,15 +157,15 @@ impl Plan {
         .map_err(|_| TransportError::TimedOut(STUN_TIMEOUT))?
     }
 
-    async fn start_mapping(
-        &self,
-        internal_port: i32,
-    ) -> (Option<Arc<PortMapper>>, Option<PortMapSession>) {
-        let Some(config) = self.port_mapping else {
-            return (None, None);
-        };
+    async fn init_mapping(&self, internal_port: i32) -> Option<Arc<PortMapper>> {
+        let mapping = self.port_mapping.as_ref()?;
         let start = Instant::now();
-        match PortMapper::new(internal_port, config).await {
+        let result = async {
+            let config = PortMapConfig::from_seconds(mapping.timeout, mapping.lifetime)?;
+            PortMapper::new(internal_port, config).await
+        }
+        .await;
+        match result {
             Ok(mapper) => {
                 let mapper = Arc::new(mapper);
                 tracing::debug!(
@@ -192,15 +179,14 @@ impl Plan {
                     mapper.internal_port(),
                     start.elapsed(),
                 );
-                let session = PortMapSession::start(mapper.clone());
-                (Some(mapper), Some(session))
+                Some(mapper)
             }
             Err(e) => {
                 tracing::warn!(
                     "[realm] [port mapping] [{internal_port}] init failed after {:?}: {e}",
                     start.elapsed(),
                 );
-                (None, None)
+                None
             }
         }
     }
@@ -220,7 +206,8 @@ impl Plan {
         servers.retain(|addr| addr.is_ipv4() == ipv4);
         let socket = options.bind_udp_for_peer(first)?;
         let internal_port = i32::from(socket.local_addr()?.port());
-        let (mapper, session) = self.start_mapping(internal_port).await;
+        let mapper = self.init_mapping(internal_port).await;
+        let session = mapper.clone().map(PortMapSession::start);
         let result = async {
             let locals = discover(&socket, &servers, None, mapper.as_deref()).await?;
             let meta = PunchMetadata::random()?;
@@ -268,41 +255,9 @@ impl Plan {
             .map_err(|_| InvalidMask("REALM requires Tokio"))?;
         handle.spawn(async move {
             let local_port = socket.local_addr().map(|addr| addr.port()).unwrap_or(0);
-            let mapper = match self.port_mapping {
-                None => None,
-                Some(config) => {
-                    let start = Instant::now();
-                    let init = PortMapper::new(i32::from(local_port), config);
-                    tokio::pin!(init);
-                    let outcome = tokio::select! {
-                        _ = tx.closed() => return,
-                        result = &mut init => result,
-                    };
-                    match outcome {
-                        Ok(mapper) => {
-                            let mapper = Arc::new(mapper);
-                            tracing::debug!(
-                                "[realm] [port mapping] [{}] gateway {}, external {:?}",
-                                mapper.internal_port(),
-                                mapper.gateway_type(),
-                                mapper.external_addr(),
-                            );
-                            tracing::debug!(
-                                "[realm] [port mapping] [{}] init success with {:?}",
-                                mapper.internal_port(),
-                                start.elapsed(),
-                            );
-                            Some(mapper)
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "[realm] [port mapping] [{local_port}] init failed after {:?}: {e}",
-                                start.elapsed(),
-                            );
-                            None
-                        }
-                    }
-                }
+            let mapper = tokio::select! {
+                _ = tx.closed() => return,
+                mapper = self.init_mapping(i32::from(local_port)) => mapper,
             };
             let session = mapper.clone().map(PortMapSession::start);
             let (stun_tx, mut stun_rx) = mpsc::channel(16);

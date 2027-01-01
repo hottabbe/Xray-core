@@ -92,13 +92,12 @@ fn invalid_config_and_port_mapping_config_are_explicit() {
             ..Default::default()
         },
     ] {
-        assert!(matches!(
-            Plan::new(Config {
-                port_mapping: Some(mapping),
-                ..c.clone()
-            }),
-            Err(InvalidMask(_))
-        ));
+        let plan = Plan::new(Config {
+            port_mapping: Some(mapping),
+            ..c.clone()
+        })
+        .unwrap();
+        assert!(plan.port_mapping.is_some());
     }
 }
 
@@ -220,7 +219,12 @@ async fn discovery_register_sse_punch_exchange_heartbeat_and_deregister() {
     timeout(Duration::from_secs(6), async {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let cfg = config(listener.local_addr().unwrap(), socket.local_addr().unwrap());
+        let mut cfg = config(listener.local_addr().unwrap(), socket.local_addr().unwrap());
+        cfg.port_mapping = Some(crate::finalmask::PortMapping {
+            enabled: true,
+            timeout: -1,
+            ..Default::default()
+        });
         let ready = Arc::new(Notify::new());
         let heartbeat = Arc::new(Notify::new());
         let service = tokio::spawn(rendezvous(listener, ready.clone(), heartbeat.clone()));
