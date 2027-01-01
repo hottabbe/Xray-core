@@ -120,6 +120,7 @@ pub struct TlsOptions {
     /// a time. Set before the handshake so rustls cannot consume raw tails.
     pub vision_direct: bool,
     client: Mutex<Option<Box<CachedClient>>>,
+    ech: ech::Cache,
     lifetime: std::sync::OnceLock<tokio::sync::watch::Sender<()>>,
 }
 
@@ -141,6 +142,7 @@ impl Clone for TlsOptions {
             vision_direct: self.vision_direct,
             // A new configuration has its own trust and session lifetime.
             client: Mutex::default(),
+            ech: ech::Cache::default(),
             lifetime: Default::default(),
         }
     }
@@ -322,8 +324,8 @@ struct CachedClient {
     verification: PeerVerification,
     connector: TlsConnector,
     name: Option<ServerName<'static>>,
-    discovery: Option<ech::Discovery>,
-    ech: bool,
+    ech: Option<Arc<[u8]>>,
+    discovered_ech: bool,
     require_h2: bool,
 }
 
@@ -331,28 +333,35 @@ impl CachedClient {
     async fn new(
         settings: TypedMessage,
         verification: PeerVerification,
-        ctx: &DialContext,
+        tls: Config,
+        mut mitm: Option<config::Forwarded>,
+        ech: Option<Arc<[u8]>>,
+        discovered_ech: bool,
     ) -> Result<Self, TransportError> {
-        let mut tls: Config = settings.unpack()?;
-        let mut mitm = raw_session(ctx)
-            .map(|session| config::forward_mitm(&mut tls, session))
-            .transpose()?;
-        let (ech, discovery) = ech::client(&mut tls, ctx).await?;
         spawn_blocking(move || {
-            let encrypted = ech.is_some();
-            let (client, name, require_h2) = config::client(tls, verification, ech, mitm.as_mut())?;
+            let ech_config = ech.as_deref().map(ech::client_config).transpose()?;
+            let (client, name, require_h2) =
+                config::client(tls, verification, ech_config, mitm.as_mut())?;
             Ok(Self {
                 settings,
                 mitm: mitm.map(Arc::new),
                 verification,
                 connector: TlsConnector::from(Arc::new(client)),
                 name,
-                discovery,
-                ech: encrypted,
+                ech,
+                discovered_ech,
                 require_h2,
             })
         })
         .await?
+    }
+
+    fn matches(&self, settings: &TypedMessage, ctx: &DialContext) -> bool {
+        // Bind verifiers and sessions to the forwarded name even when SNI is
+        // static (domain fronting).
+        self.settings == *settings
+            && self.mitm.as_ref().map(|m| &m.session) == raw_session(ctx)
+            && self.verification == ctx.stream_config.tls.verification
     }
 }
 
@@ -409,26 +418,48 @@ impl Client {
         ctx: &DialContext,
         settings: &TypedMessage,
     ) -> Result<Self, TransportError> {
-        let config = &ctx.stream_config;
-        let verification = config.tls.verification;
-        let mut cache = config.tls.client.lock().await;
-        // Bind verifiers and sessions to the forwarded name even when SNI is
-        // static (domain fronting). ECH DNS misses are single-flight per profile;
-        // destination connections and handshakes always run outside the lock.
+        let options = &ctx.stream_config.tls;
+        let cache = options.client.lock().await;
+        if let Some(cached) = cache.as_ref()
+            && !cached.discovered_ech
+            && cached.matches(settings, ctx)
+        {
+            return Self::from_cached(cached, ctx);
+        }
+
+        let mut tls: Config = settings.unpack()?;
+        let mitm = raw_session(ctx)
+            .map(|session| config::forward_mitm(&mut tls, session))
+            .transpose()?;
+        let discovered_ech = tls.ech_config_list.contains("://");
+        let lookup = ech::client_list(&mut tls, ctx);
+        let (ech, mut cache) = if discovered_ech {
+            // ECH DNS has its own per-record lock. A lookup for one name must
+            // not hold the TLS connector cache while the resolver is busy.
+            drop(cache);
+            (lookup.await?, options.client.lock().await)
+        } else {
+            (lookup.await?, cache)
+        };
         let cached = match cache.as_ref() {
-            Some(cached)
-                if cached.settings == *settings
-                    && cached.mitm.as_ref().map(|m| &m.session) == raw_session(ctx)
-                    && cached.verification == verification
-                    && cached.discovery.as_ref().is_none_or(|d| d.valid(ctx)) =>
-            {
-                cached
-            }
+            Some(cached) if cached.matches(settings, ctx) && cached.ech == ech => cached,
             _ => {
-                let client = CachedClient::new(settings.clone(), verification, ctx).await?;
+                let client = CachedClient::new(
+                    settings.clone(),
+                    options.verification,
+                    tls,
+                    mitm,
+                    ech,
+                    discovered_ech,
+                )
+                .await?;
                 cache.insert(Box::new(client))
             }
         };
+        Self::from_cached(cached, ctx)
+    }
+
+    fn from_cached(cached: &CachedClient, ctx: &DialContext) -> Result<Self, TransportError> {
         let name = match (&cached.name, &ctx.destination.address) {
             (Some(name), _) => name.clone(),
             (_, Address::Domain(name)) => config::server_name(name)?,
@@ -440,7 +471,7 @@ impl Client {
                 ));
             }
         };
-        if cached.ech && !matches!(name, ServerName::DnsName(_)) {
+        if cached.ech.is_some() && !matches!(name, ServerName::DnsName(_)) {
             return Err(TransportError::InvalidConfig(
                 "ECH requires a DNS serverName",
             ));
@@ -448,8 +479,8 @@ impl Client {
         Ok(Self {
             connector: cached.connector.clone(),
             name,
-            ech: cached.ech,
-            vision_direct: config.tls.vision_direct,
+            ech: cached.ech.is_some(),
+            vision_direct: ctx.stream_config.tls.vision_direct,
             require_h2: cached.require_h2,
             mitm: cached.mitm.clone(),
             explicit_name: cached.name.is_some(),

@@ -1,8 +1,11 @@
 use super::*;
 use data_encoding::BASE64;
+use std::io::Write as _;
 use tokio::net::UdpSocket;
 use xrustcore_dns::wire::{Header, Message, Record, RecordClass, RecordData, RecordType};
-use xrustcore_proto::xray::transport::internet::{HappyEyeballsConfig, SocketConfig};
+use xrustcore_proto::xray::transport::internet::{
+    CustomSockopt, HappyEyeballsConfig, SocketConfig,
+};
 
 const OUTER: &str = "public.test";
 
@@ -412,7 +415,7 @@ async fn h2c_dns_post_selects_ech_from_matching_question() {
     });
     assert!(matches!(
         invalid_dial(memory(&client)).await,
-        TransportError::UnsupportedSetting(_)
+        TransportError::UnsupportedDialerProxy(tag) if tag == "required-route"
     ));
     client.ech_socket_settings = Some(SocketConfig {
         happy_eyeballs: Some(HappyEyeballsConfig {
@@ -422,6 +425,15 @@ async fn h2c_dns_post_selects_ech_from_matching_question() {
         }),
         tcp_keep_alive_idle: 60,
         tcp_keep_alive_interval: 30,
+        mark: 131,
+        tfo: -1,
+        custom_sockopt: vec![CustomSockopt {
+            // Go logs the callback error and still dials.
+            opt: "999999".into(),
+            r#type: "int".into(),
+            value: "1".into(),
+            ..Default::default()
+        }],
         ..Default::default()
     });
     let mut listener = listen(&server).await;
@@ -434,17 +446,27 @@ async fn h2c_dns_post_selects_ech_from_matching_question() {
         assert_eq!(req.uri().scheme_str(), Some("https"));
         assert_eq!(req.uri().path(), "/dns-query");
         assert_eq!(req.headers()["content-type"], "application/dns-message");
+        assert_eq!(req.headers()["accept-encoding"], "gzip");
         let mut stream = req.into_body();
         let mut query = Vec::new();
         while let Some(bytes) = stream.data().await {
             query.extend(bytes.unwrap());
         }
         assert_eq!(&query[..2], &[0, 0]);
-        let mut body = respond
-            .send_response(http::Response::new(()), false)
+        let payload = answer(&query, &list, 60);
+        let mut compressed = Vec::new();
+        for part in [&payload[..12], &payload[12..]] {
+            let mut member = flate2::write::GzEncoder::new(compressed, flate2::Compression::fast());
+            member.write_all(part).unwrap();
+            compressed = member.finish().unwrap();
+        }
+        let response = http::Response::builder()
+            .header("content-encoding", "gzip")
+            .header("content-length", compressed.len())
+            .body(())
             .unwrap();
-        body.send_data(answer(&query, &list, 60).into(), true)
-            .unwrap();
+        let mut body = respond.send_response(response, false).unwrap();
+        body.send_data(compressed.into(), true).unwrap();
         let _ = conn.accept().await;
     };
     let dial = async {

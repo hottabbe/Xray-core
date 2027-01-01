@@ -16,7 +16,9 @@ use xrustcore_net::{
     Address, AddressFamilyPreference, Destination, DialOptions, DomainStrategy, Network, Port,
     TcpRace,
 };
-use xrustcore_proto::xray::transport::internet::AddressPortStrategy;
+use xrustcore_proto::xray::transport::internet::{
+    AddressPortStrategy, DomainStrategy as SocketDomainStrategy,
+};
 use xrustcore_session::CancellationToken;
 
 use crate::{
@@ -134,6 +136,18 @@ pub trait DialerProxy: Send + Sync {
         self.dial_proxy(tag, destination, cancel).await
     }
 
+    /// Like `dial_proxy_h2c`, but preserve the logical resolver host when a
+    /// socket strategy rewrites the physical destination before routing.
+    async fn dial_proxy_h2c_target(
+        &self,
+        tag: &str,
+        destination: Destination,
+        _server_name: &Address,
+        cancel: CancellationToken,
+    ) -> Result<BoxStream, TransportError> {
+        self.dial_proxy_h2c(tag, destination, cancel).await
+    }
+
     /// UDP equivalent of `dial_proxy`. TCP-only embedders fail closed.
     async fn dial_proxy_udp(
         &self,
@@ -142,6 +156,17 @@ pub trait DialerProxy: Send + Sync {
         _cancel: CancellationToken,
     ) -> Result<Box<dyn ProxyDatagram>, TransportError> {
         Err(TransportError::UnsupportedDialerProxy(tag.to_owned()))
+    }
+
+    /// Resolve a resolver's own endpoint when its socket settings request an
+    /// application DNS strategy. Embedders without application DNS can use AsIs.
+    async fn lookup_socket_ips(
+        &self,
+        _destination: &Destination,
+        _strategy: SocketDomainStrategy,
+        _source_ip: Option<IpAddr>,
+    ) -> io::Result<Vec<IpAddr>> {
+        Err(io::Error::other("DNS client not initialized"))
     }
 }
 

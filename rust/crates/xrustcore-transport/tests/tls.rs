@@ -823,10 +823,6 @@ async fn ech_and_reality_never_fall_back_to_tls_or_cleartext() {
             ech_server_keys: vec![1],
             ..Default::default()
         },
-        Config {
-            ech_socket_settings: Some(Default::default()),
-            ..Default::default()
-        },
     ] {
         assert!(matches!(
             invalid_dial(memory(&config)).await,
@@ -851,6 +847,22 @@ async fn ech_and_reality_never_fall_back_to_tls_or_cleartext() {
         invalid_dial(config).await,
         TransportError::InvalidConfig("REALITY publicKey must be 32 bytes")
     ));
+}
+
+#[tokio::test]
+async fn ech_socket_settings_are_unused_without_discovery() {
+    let (identity, root) = issued(NAME);
+    let mut server = server(identity);
+    let mut client = client(vec![root]);
+    let sockopt = xrustcore_proto::xray::transport::internet::SocketConfig {
+        dialer_proxy: "missing-ech-resolver-route".into(),
+        ..Default::default()
+    };
+    server.ech_socket_settings = Some(sockopt.clone());
+    client.ech_socket_settings = Some(sockopt);
+    let mut listener = listen(&server).await;
+    let (stream, accepted) = handshake(&mut *listener, &client).await;
+    exchange(stream, accepted).await;
 }
 
 #[tokio::test]

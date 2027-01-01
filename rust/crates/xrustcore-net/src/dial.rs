@@ -265,6 +265,9 @@ pub struct DialOptions {
     /// Socket options applied before connect/bind (mark, interface, tproxy,
     /// TCP options and keepalive).
     pub socket: SocketOptions,
+    /// Validate keepalive and source/interface binding, but let socket option
+    /// failures be logged by the system dialer control callback as in Go.
+    pub best_effort_socket_options: bool,
 }
 
 impl Default for DialOptions {
@@ -276,6 +279,7 @@ impl Default for DialOptions {
             address_family: AddressFamilyPreference::System,
             source_ip: None,
             socket: SocketOptions::default(),
+            best_effort_socket_options: false,
         }
     }
 }
@@ -338,7 +342,7 @@ impl DialOptions {
         race: Option<(&[IpAddr], TcpRace)>,
     ) -> Result<TcpStream, SocketError> {
         self.with_deadline(dest, async {
-            self.socket.validate(Network::Tcp, false, true)?;
+            self.validate_socket(Network::Tcp)?;
             let started = Instant::now();
             let (addresses, concurrency, delay) = if let Some((candidates, race)) = race {
                 if dest.network != Network::Tcp || dest.port.get() == 0 {
@@ -365,21 +369,13 @@ impl DialOptions {
                 (addresses, concurrency, FALLBACK_DELAY)
             };
             let budget = self.connect_timeout.saturating_sub(started.elapsed());
-            let socket_options = self.socket.clone();
-            let source_ip = self.source_ip;
+            let options = self.clone();
             tcp_attempts(
                 addresses,
                 concurrency,
                 race.is_none().then_some(budget),
                 delay.min(budget),
-                move |address| {
-                    connect_with_keepalive_owned(
-                        address,
-                        keepalive,
-                        socket_options.clone(),
-                        source_ip,
-                    )
-                },
+                move |address| connect_with_keepalive(address, keepalive, options.clone()),
             )
             .await
             .map_err(|attempts| connect_error(dest, attempts))
@@ -391,25 +387,76 @@ impl DialOptions {
     /// socket. UDP connect selects a peer; it does not verify reachability.
     pub async fn dial_udp(&self, dest: &Destination) -> Result<UdpSocket, SocketError> {
         self.with_deadline(dest, async {
-            self.socket.validate(Network::Udp, false, true)?;
+            self.validate_socket(Network::Udp)?;
             let addresses = self.addresses(dest, Network::Udp).await?;
-            let socket_options = self.socket.clone();
-            let source_ip = self.source_ip;
-            try_addresses(addresses, move |peer| {
-                connect_udp_owned(peer, socket_options.clone(), source_ip)
-            })
-            .await
-            .map_err(|attempts| connect_error(dest, attempts))
+            let options = self.clone();
+            try_addresses(addresses, move |peer| connect_udp(peer, options.clone()))
+                .await
+                .map_err(|attempts| connect_error(dest, attempts))
         })
         .await
     }
 
     /// Bind an unconnected UDP socket using the options and family of the peer.
     pub fn bind_udp_for_peer(&self, peer: SocketAddr) -> io::Result<UdpSocket> {
-        self.socket
-            .validate(Network::Udp, false, true)
+        self.validate_socket(Network::Udp)
             .map_err(io::Error::other)?;
-        bind_udp(peer, &self.socket, self.source_ip, true)
+        self.bind_udp(peer, true)
+    }
+
+    fn validate_socket(&self, network: Network) -> Result<(), SocketError> {
+        if self.best_effort_socket_options {
+            Ok(())
+        } else {
+            self.socket.validate(network, false, true)
+        }
+    }
+
+    fn validate_custom_family(&self, network: Network, ipv6: bool) -> Result<(), SocketError> {
+        if self.best_effort_socket_options {
+            Ok(())
+        } else {
+            self.socket.validate_custom_family(network, ipv6)
+        }
+    }
+
+    fn apply_dial_keepalive(
+        &self,
+        socket: &SockRef<'_>,
+        keepalive: TcpKeepAliveConfig,
+    ) -> io::Result<()> {
+        let result = keepalive.apply(socket);
+        if self.best_effort_socket_options
+            && let Err(error) = &result
+        {
+            tracing::info!(%error, "failed to apply TCP keepalive");
+            return Ok(());
+        }
+        result
+    }
+
+    fn bind_udp(&self, peer: SocketAddr, separate_families: bool) -> io::Result<UdpSocket> {
+        self.validate_custom_family(Network::Udp, peer.is_ipv6())
+            .map_err(io::Error::other)?;
+        let local = local_addr(self.source_ip, peer)?.unwrap_or_else(|| match peer {
+            SocketAddr::V4(_) => SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0),
+            SocketAddr::V6(_) => SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0),
+        });
+        let socket = Socket::new(Domain::for_address(peer), Type::DGRAM, Some(Protocol::UDP))?;
+        if separate_families && peer.is_ipv6() {
+            // A mapped IPv4 source must not bypass the IPv4 source/interface
+            // binding or appear under a second key in a packet mask.
+            socket.set_only_v6(true)?;
+        }
+        socket.set_nonblocking(true)?;
+        #[cfg(unix)]
+        crate::controller::check_dialer(socket.as_raw_fd(), Network::Udp, peer)?;
+        apply_outbound_interface(&socket, peer.ip())?;
+        self.socket
+            .apply_outbound(&SockRef::from(&socket), Network::Udp, peer.is_ipv6())?;
+        socket.bind(&local.into())?;
+        let std_socket: std::net::UdpSocket = socket.into();
+        UdpSocket::from_std(std_socket)
     }
 
     async fn addresses(
@@ -440,8 +487,7 @@ impl DialOptions {
             return Err(SocketError::NoAddresses(dest.clone()));
         }
         if let [address] = addresses.as_slice() {
-            self.socket
-                .validate_custom_family(network, address.is_ipv6())?;
+            self.validate_custom_family(network, address.is_ipv6())?;
         }
         Ok(addresses)
     }
@@ -467,13 +513,14 @@ impl DialOptions {
 async fn connect_with_keepalive(
     address: SocketAddr,
     keepalive: TcpKeepAliveConfig,
-    socket_options: &SocketOptions,
-    source_ip: Option<IpAddr>,
+    options: DialOptions,
 ) -> io::Result<TcpStream> {
-    socket_options
+    let options = &options;
+    options
         .validate_custom_family(Network::Tcp, address.is_ipv6())
         .map_err(io::Error::other)?;
-    let local = local_addr(source_ip, address)?;
+    let socket_options = &options.socket;
+    let local = local_addr(options.source_ip, address)?;
     with_tcp_socket(address, socket_options.tcp_mptcp, |socket| async move {
         socket.set_nonblocking(true)?;
         #[cfg(unix)]
@@ -483,11 +530,11 @@ async fn connect_with_keepalive(
         // Go only reapplies keepalive after the control callback when its
         // dialer policy enables it. A custom option can override the off default.
         if keepalive == TcpKeepAliveConfig::Disabled {
-            keepalive.apply(&reference)?;
+            options.apply_dial_keepalive(&reference, keepalive)?;
         }
         socket_options.apply_outbound(&reference, Network::Tcp, address.is_ipv6())?;
         if keepalive != TcpKeepAliveConfig::Disabled {
-            keepalive.apply(&reference)?;
+            options.apply_dial_keepalive(&reference, keepalive)?;
         }
         if let Some(local) = local {
             socket.bind(&local.into())?;
@@ -502,52 +549,10 @@ async fn connect_with_keepalive(
     .await
 }
 
-async fn connect_with_keepalive_owned(
-    address: SocketAddr,
-    keepalive: TcpKeepAliveConfig,
-    socket_options: SocketOptions,
-    source_ip: Option<IpAddr>,
-) -> io::Result<TcpStream> {
-    connect_with_keepalive(address, keepalive, &socket_options, source_ip).await
-}
-
-async fn connect_udp_owned(
-    peer: SocketAddr,
-    socket_options: SocketOptions,
-    source_ip: Option<IpAddr>,
-) -> io::Result<UdpSocket> {
-    let socket = bind_udp(peer, &socket_options, source_ip, false)?;
+async fn connect_udp(peer: SocketAddr, options: DialOptions) -> io::Result<UdpSocket> {
+    let socket = options.bind_udp(peer, false)?;
     socket.connect(peer).await?;
     Ok(socket)
-}
-
-fn bind_udp(
-    peer: SocketAddr,
-    socket_options: &SocketOptions,
-    source_ip: Option<IpAddr>,
-    separate_families: bool,
-) -> io::Result<UdpSocket> {
-    socket_options
-        .validate_custom_family(Network::Udp, peer.is_ipv6())
-        .map_err(io::Error::other)?;
-    let local = local_addr(source_ip, peer)?.unwrap_or_else(|| match peer {
-        SocketAddr::V4(_) => SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0),
-        SocketAddr::V6(_) => SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0),
-    });
-    let socket = Socket::new(Domain::for_address(peer), Type::DGRAM, Some(Protocol::UDP))?;
-    if separate_families && peer.is_ipv6() {
-        // A mapped IPv4 source must not bypass the IPv4 source/interface
-        // binding or appear under a second key in a packet mask.
-        socket.set_only_v6(true)?;
-    }
-    socket.set_nonblocking(true)?;
-    #[cfg(unix)]
-    crate::controller::check_dialer(socket.as_raw_fd(), Network::Udp, peer)?;
-    apply_outbound_interface(&socket, peer.ip())?;
-    socket_options.apply_outbound(&SockRef::from(&socket), Network::Udp, peer.is_ipv6())?;
-    socket.bind(&local.into())?;
-    let std_socket: std::net::UdpSocket = socket.into();
-    UdpSocket::from_std(std_socket)
 }
 
 fn local_addr(source: Option<IpAddr>, peer: SocketAddr) -> io::Result<Option<SocketAddr>> {

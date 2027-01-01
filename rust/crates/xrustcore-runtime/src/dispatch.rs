@@ -1477,14 +1477,42 @@ impl DispatcherDialerProxy {
 
 #[async_trait]
 impl DialerProxy for DispatcherDialerProxy {
+    async fn lookup_socket_ips(
+        &self,
+        target: &Destination,
+        strategy: DomainStrategy,
+        source_ip: Option<IpAddr>,
+    ) -> io::Result<Vec<IpAddr>> {
+        let dispatcher = self
+            .dispatcher
+            .upgrade()
+            .ok_or_else(|| io::Error::other("DNS client not initialized"))?;
+        self.scope
+            .clone()
+            .run(dispatcher.lookup_endpoint_ips(target, strategy, source_ip))
+            .await
+    }
+
     async fn dial_proxy_h2c(
         &self,
         tag: &str,
         destination: Destination,
         cancel: CancellationToken,
     ) -> Result<BoxStream, TransportError> {
+        let host = destination.address.clone();
+        self.dial_proxy_h2c_target(tag, destination, &host, cancel)
+            .await
+    }
+
+    async fn dial_proxy_h2c_target(
+        &self,
+        tag: &str,
+        destination: Destination,
+        server_name: &Address,
+        cancel: CancellationToken,
+    ) -> Result<BoxStream, TransportError> {
         let (mut connector, outbound) = self.handler(tag, Some(cancel))?;
-        connector.inbound.mitm = crate::dns::h2c_mitm(&destination);
+        connector.inbound.mitm = crate::dns::h2c_mitm(server_name);
         self.redirect(async move { connector.connect_tagged(destination, &outbound).await })
             .await
     }

@@ -2,14 +2,14 @@
 //! retry in cleartext. TLS 1.3 rejection authenticates retry_configs on
 //! the public transcript; ordinary TLS uses the standard acceptor.
 
+mod cache;
 mod dns;
+pub(super) use cache::Cache;
 
 use std::{io, sync::Arc};
 
 use rustls::{ServerConfig, client::EchConfig};
-use tokio::time::Instant;
-use xrustcore_net::{TcpKeepAliveConfig, hray_tcp_keepalive};
-use xrustcore_proto::xray::transport::internet::{HappyEyeballsConfig, SocketConfig, tls::Config};
+use xrustcore_proto::xray::transport::internet::tls::Config;
 use xrustcore_tls::{P256, P384, ServerOptions, X25519, X25519_MLKEM768, ech};
 use zeroize::Zeroizing;
 
@@ -18,88 +18,52 @@ use crate::{AsyncStream, BoxStream, DialContext, SecurityType, StreamAddr, Trans
 
 const UNSUPPORTED: TransportError = TransportError::UnsupportedSecurity(SecurityType::Ech);
 
-pub(super) struct Discovery {
-    expires: Instant,
-    destination: Option<String>,
-}
-
-impl Discovery {
-    pub(super) fn valid(&self, ctx: &DialContext) -> bool {
-        self.expires > Instant::now()
-            && self
-                .destination
-                .as_ref()
-                .is_none_or(|name| *name == ctx.destination.address.to_string())
-    }
-}
-
-fn resolver_options(options: Option<SocketConfig>) -> Result<TcpKeepAliveConfig, TransportError> {
-    let Some(mut options) = options else {
-        return Ok(TcpKeepAliveConfig::default());
-    };
-    // The text config builder emits these defaults even for echSockopt: {}.
-    if options.happy_eyeballs
-        == Some(HappyEyeballsConfig {
-            interleave: 1,
-            max_concurrent_try: 4,
-            ..Default::default()
-        })
-    {
-        options.happy_eyeballs = None;
-    }
-    let idle = std::mem::take(&mut options.tcp_keep_alive_idle);
-    let interval = std::mem::take(&mut options.tcp_keep_alive_interval);
-    // The system dialer must not silently bypass a requested proxy or mark.
-    if options != SocketConfig::default() {
-        return Err(TransportError::UnsupportedSetting("ECH resolver sockopt"));
-    }
-    hray_tcp_keepalive(Some(idle), Some(interval))
-        .map_err(|_| TransportError::InvalidConfig("invalid ECH resolver keepalive"))
-}
-
-pub(super) async fn client(
+pub(super) async fn client_list(
     tls: &mut Config,
     ctx: &DialContext,
-) -> Result<(Option<EchConfig>, Option<Discovery>), TransportError> {
+) -> Result<Option<Arc<[u8]>>, TransportError> {
+    let options = tls.ech_socket_settings.take();
     if tls.ech_config_list.is_empty() {
-        return Ok((None, None));
+        return Ok(None);
     }
     let source = std::mem::take(&mut tls.ech_config_list);
-    let mut options = tls.ech_socket_settings.take();
-    let proxy = options.as_mut().and_then(|opts| {
-        ctx.proxy_dialer
-            .as_ref()
-            .filter(|_| !opts.dialer_proxy.is_empty())
-            .map(|hook| (hook.as_ref(), std::mem::take(&mut opts.dialer_proxy)))
-    });
-    let keepalive = resolver_options(options)?;
     config::validate(tls)?;
     if tls.max_version == "1.2" || source.len() > 90_000 {
         return Err(UNSUPPORTED);
     }
-    let (list, discovery) = if source.contains("://") {
-        let destination = (tls.server_name.is_empty() && !source.contains('+'))
-            .then(|| ctx.destination.address.to_string());
-        let default = destination.as_deref().unwrap_or(&tls.server_name);
+    let list = if source.contains("://") {
+        let default = match (&*tls.server_name, &ctx.destination.address) {
+            ("", xrustcore_net::Address::Domain(name)) => name,
+            (name, _) => name,
+        };
         let (name, server) = source.split_once('+').unwrap_or((default, &source));
-        let (list, ttl) = dns::lookup(name, server, keepalive, proxy, &ctx.cancel).await?;
-        (
-            list,
-            Some(Discovery {
-                expires: Instant::now() + ttl,
-                destination,
-            }),
-        )
+        let entry = ctx
+            .stream_config
+            .tls
+            .ech
+            .entry(server, name, options.as_ref());
+        let (name, server) = (name.to_owned(), server.to_owned());
+        let source_ip = ctx.source_ip;
+        let hook = ctx.proxy_dialer.clone();
+        entry
+            .query(&ctx.cancel, move || {
+                Box::pin(async move {
+                    let dialer = dns::ResolverDialer::new(options.as_ref(), source_ip, hook)?;
+                    dns::lookup(&name, &server, dialer).await
+                })
+            })
+            .await?
     } else {
-        (
-            data_encoding::BASE64
-                .decode(source.as_bytes())
-                .map_err(|_| UNSUPPORTED)?,
-            None,
-        )
+        data_encoding::BASE64
+            .decode(source.as_bytes())
+            .map_err(|_| UNSUPPORTED)?
+            .into()
     };
-    let ech = ech::client_config(&list).map_err(|_| UNSUPPORTED)?;
-    Ok((Some(ech), discovery))
+    Ok(Some(list))
+}
+
+pub(super) fn client_config(list: &[u8]) -> Result<EchConfig, TransportError> {
+    ech::client_config(list).map_err(|_| UNSUPPORTED)
 }
 
 pub(super) struct Server {
@@ -115,6 +79,7 @@ pub(super) fn server(
     cancel: &xrustcore_session::CancellationToken,
 ) -> Result<(ServerConfig, Option<Arc<Server>>), TransportError> {
     let tls13 = tls.max_version != "1.2";
+    tls.ech_socket_settings = None;
     let keys = if tls.ech_server_keys.is_empty() {
         None
     } else {
