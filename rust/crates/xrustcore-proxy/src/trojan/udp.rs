@@ -78,19 +78,22 @@ impl<R: AsyncRead + Unpin> UdpFrameReader<R> {
                     return Ok(Some((destination, payload)));
                 }
                 Err(TrojanError::Truncated) => {
-                    if self.buffer.len() >= MAX_UDP_FRAME_LEN {
+                    let remaining = MAX_UDP_FRAME_LEN - self.buffer.len();
+                    if remaining == 0 {
                         return Err(ProxyError::InvalidMessage("Trojan UDP frame too large"));
                     }
-                    self.buffer.reserve(4096);
-                    let read = self.inner.read_buf(&mut self.buffer).await?;
+                    self.buffer.reserve(remaining.min(4096));
+                    // Bound the bytes read, not the combined size of a frame
+                    // and any following frames already waiting on the stream.
+                    let read = (&mut self.inner)
+                        .take(remaining as u64)
+                        .read_buf(&mut self.buffer)
+                        .await?;
                     if read == 0 {
                         if self.buffer.is_empty() {
                             return Ok(None);
                         }
                         return Err(TrojanError::Truncated.into());
-                    }
-                    if self.buffer.len() > MAX_UDP_FRAME_LEN {
-                        return Err(ProxyError::InvalidMessage("Trojan UDP frame too large"));
                     }
                 }
                 Err(error) => return Err(error.into()),

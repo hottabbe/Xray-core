@@ -768,6 +768,30 @@ async fn trojan_udp_roundtrip_frames_and_relay() {
 }
 
 #[tokio::test]
+async fn trojan_udp_frame_reader_accepts_coalesced_maximum_frames() {
+    use xrustcore_proxy::trojan::{MAX_UDP_PAYLOAD, encode_udp_packet};
+
+    let first = udp_destination("127.0.0.1:5353".parse().unwrap());
+    let second = udp_destination("[::1]:5354".parse().unwrap());
+    let packets = [
+        (first, vec![0x41; MAX_UDP_PAYLOAD]),
+        (second, vec![0x42; MAX_UDP_PAYLOAD]),
+    ];
+    let mut wire = Vec::new();
+    for (target, packet) in &packets {
+        encode_udp_packet(target, packet, &mut wire).unwrap();
+    }
+
+    // Both frames are already available to the reader, even when it needs
+    // another read to finish the first one.
+    let mut reader = UdpFrameReader::new(std::io::Cursor::new(wire));
+    for packet in packets {
+        assert_eq!(reader.read_packet().await.unwrap(), Some(packet));
+    }
+    assert_eq!(reader.read_packet().await.unwrap(), None);
+}
+
+#[tokio::test]
 async fn trojan_udp_frame_reader_keeps_partial_frames_across_cancel() {
     use tokio::io::{AsyncWriteExt, duplex};
 
