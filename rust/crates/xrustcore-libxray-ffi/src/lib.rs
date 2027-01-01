@@ -1,4 +1,4 @@
-//! FFI and JNI bindings for the safe [`xrustcore_libxray`] crate.
+//! FFI and JNI bindings for the safe [`libxray_core`] crate.
 //!
 //! `unsafe` is denied at the crate level. Only [`ffi`] and [`jni_bridge`]
 //! opt out with a module-local `allow(unsafe_code)` for the native boundary.

@@ -17,11 +17,11 @@ pub unsafe extern "C" fn CGoInvoke(request_json: *const c_char) -> *mut c_char {
     // C.GoString(nil) yields the empty string. Preserve the v3 error
     // envelope for malformed input rather than returning a null response.
     let response = if request_json.is_null() {
-        xrustcore_libxray::invoke("")
+        libxray_core::invoke("")
     } else {
         // SAFETY: caller passes a NUL-terminated string per the C ABI contract.
         let request = unsafe { CStr::from_ptr(request_json) };
-        xrustcore_libxray::invoke(&request.to_string_lossy())
+        libxray_core::invoke(&request.to_string_lossy())
     };
     match CString::new(response) {
         Ok(response) => response.into_raw(),
@@ -48,7 +48,7 @@ pub unsafe extern "C" fn CGoFree(value: *mut c_char) {
 /// Returns the numeric libXray API version for C consumers.
 #[unsafe(no_mangle)]
 pub extern "C" fn XRustCoreLibXrayAPIVersion() -> i32 {
-    xrustcore_libxray::API_VERSION
+    libxray_core::API_VERSION
 }
 
 #[cfg(test)]

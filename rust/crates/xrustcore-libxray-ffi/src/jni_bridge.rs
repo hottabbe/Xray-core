@@ -122,7 +122,7 @@ pub extern "system" fn Java_libXray_LibXray_invoke<'local>(
     request: JString<'local>,
 ) -> jstring {
     let response = match java_string(&mut env, &request) {
-        Ok(request) => xrustcore_libxray::invoke(&request),
+        Ok(request) => libxray_core::invoke(&request),
         Err(_) => r#"{"success":false,"data":null,"error":"invalid string argument"}"#.to_owned(),
     };
     new_java_string(&env, &response)
@@ -147,7 +147,7 @@ pub extern "system" fn Java_libXray_LibXray_probeHrayRoute12<'local>(
     let Ok(port) = i32::try_from(port) else {
         return JNI_FALSE;
     };
-    xrustcore_libxray::probe_hray_route12(&address, port, &stream_json) as jboolean
+    libxray_core::probe_hray_route12(&address, port, &stream_json) as jboolean
 }
 
 #[unsafe(no_mangle)]
@@ -157,7 +157,7 @@ pub extern "system" fn Java_libXray_LibXray_registerDialerController<'local>(
     controller: JObject<'local>,
 ) {
     if controller.is_null() {
-        xrustcore_libxray::register_dialer_controller(None);
+        libxray_core::register_dialer_controller(None);
         return;
     }
     let vm = match env.get_java_vm() {
@@ -168,7 +168,7 @@ pub extern "system" fn Java_libXray_LibXray_registerDialerController<'local>(
         Ok(controller) => controller,
         Err(_) => return,
     };
-    xrustcore_libxray::register_dialer_controller(Some(Arc::new(protect_callback(vm, controller))));
+    libxray_core::register_dialer_controller(Some(Arc::new(protect_callback(vm, controller))));
 }
 
 #[unsafe(no_mangle)]
@@ -178,7 +178,7 @@ pub extern "system" fn Java_libXray_LibXray_registerListenerController<'local>(
     controller: JObject<'local>,
 ) {
     if controller.is_null() {
-        xrustcore_libxray::register_listener_controller(None);
+        libxray_core::register_listener_controller(None);
         return;
     }
     let vm = match env.get_java_vm() {
@@ -189,9 +189,7 @@ pub extern "system" fn Java_libXray_LibXray_registerListenerController<'local>(
         Ok(controller) => controller,
         Err(_) => return,
     };
-    xrustcore_libxray::register_listener_controller(Some(Arc::new(protect_callback(
-        vm, controller,
-    ))));
+    libxray_core::register_listener_controller(Some(Arc::new(protect_callback(vm, controller))));
 }
 
 #[unsafe(no_mangle)]
@@ -203,7 +201,7 @@ pub extern "system" fn Java_libXray_LibXray_registerProcessFinder<'local>(
 ) {
     let sdk_version = i32::try_from(sdk_version).unwrap_or(i32::MAX);
     if finder.is_null() {
-        xrustcore_libxray::register_process_finder(None, 0);
+        libxray_core::register_process_finder(None, 0);
         return;
     }
     let vm = match env.get_java_vm() {
@@ -214,7 +212,7 @@ pub extern "system" fn Java_libXray_LibXray_registerProcessFinder<'local>(
         Ok(finder) => finder,
         Err(_) => return,
     };
-    xrustcore_libxray::register_process_finder(
+    libxray_core::register_process_finder(
         Some(Arc::new(process_finder_callback(vm, finder))),
         sdk_version,
     );
@@ -253,7 +251,7 @@ pub extern "system" fn Java_libXray_LibXray_setDNS<'local>(
         }
     };
     let protect = Arc::new(protect_callback(vm, controller));
-    if let Err(error) = xrustcore_libxray::set_dns(protect, &server) {
+    if let Err(error) = libxray_core::set_dns(protect, &server) {
         throw(&mut env, &error);
     }
 }
@@ -263,5 +261,5 @@ pub extern "system" fn Java_libXray_LibXray_resetDNS<'local>(
     _env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) {
-    xrustcore_libxray::reset_dns();
+    libxray_core::reset_dns();
 }

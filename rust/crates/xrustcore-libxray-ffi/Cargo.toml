@@ -12,7 +12,9 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
 jni = "0.21"
-xrustcore-libxray = { path = "../xrustcore-libxray" }
+# The native library's name is part of the Java ABI; use a different crate
+# name for the dependency so rustdoc can distinguish the two.
+libxray-core = { package = "xrustcore-libxray", path = "../xrustcore-libxray" }
 
 # The FFI/JNI boundary is the only crate allowed to contain unsafe code.
 # It deliberately does not inherit the workspace `unsafe_code = "forbid"`
