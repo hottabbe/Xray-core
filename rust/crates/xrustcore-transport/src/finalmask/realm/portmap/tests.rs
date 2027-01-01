@@ -598,6 +598,7 @@ struct UpnpState {
     soap_delay: Mutex<Duration>,
     soap_fault: AtomicBool,
     soap_body: Mutex<Option<String>>,
+    nat_status_fields: Mutex<String>,
 }
 
 struct MockUpnp {
@@ -624,6 +625,9 @@ impl MockUpnp {
             soap_delay: Mutex::new(Duration::ZERO),
             soap_fault: AtomicBool::new(false),
             soap_body: Mutex::new(None),
+            nat_status_fields: Mutex::new(
+                "<NewRSIPAvailable>0</NewRSIPAvailable><NewNATEnabled>1</NewNATEnabled>".into(),
+            ),
         });
         let task_state = state.clone();
         let task = tokio::spawn(async move {
@@ -813,14 +817,17 @@ async fn handle_http(mut stream: TcpStream, state: Arc<UpnpState>) -> std::io::R
             .map(|(_, action)| action)
             .unwrap_or("");
         let service_type = state.service_type.lock().unwrap().clone();
-        let body = if action == "GetExternalIPAddress" {
-            let external = state.external_ip.lock().unwrap().clone();
-            soap_envelope(&format!(
-                "<u:GetExternalIPAddressResponse xmlns:u=\"{service_type}\"><NewExternalIPAddress>{external}</NewExternalIPAddress></u:GetExternalIPAddressResponse>"
-            ))
-        } else {
-            soap_envelope(&format!("<u:{action}Response xmlns:u=\"{service_type}\"/>"))
+        let fields = match action {
+            "GetNATRSIPStatus" => state.nat_status_fields.lock().unwrap().clone(),
+            "GetExternalIPAddress" => {
+                let external = state.external_ip.lock().unwrap();
+                format!("<NewExternalIPAddress>{external}</NewExternalIPAddress>")
+            }
+            _ => String::new(),
         };
+        let body = soap_envelope(&format!(
+            "<u:{action}Response xmlns:u=\"{service_type}\">{fields}</u:{action}Response>"
+        ));
         write_http_response(&mut stream, status, "text/xml", &body, kind).await;
         return Ok(());
     }
@@ -920,6 +927,10 @@ async fn upnp_ssdp_discovery_service_variants_soap_actions_and_escaping() {
         mapper.close().await.unwrap();
 
         let requests = mock.state.requests.lock().unwrap().clone();
+        assert_eq!(
+            requests[1].headers.get("soapaction").unwrap(),
+            &format!("\"{service_type}#GetNATRSIPStatus\"")
+        );
         let add = requests
             .iter()
             .find(|request| {
@@ -1023,6 +1034,30 @@ async fn upnp_ssdp_discovery_service_variants_soap_actions_and_escaping() {
         })
         .unwrap();
     assert!(add.body.contains("a&lt;&amp;&gt;\"b"));
+}
+
+#[tokio::test]
+async fn upnp_discovery_requires_a_valid_nat_enabled_status() {
+    let mock = MockUpnp::spawn().await;
+    for (fields, enabled) in [
+        (
+            "<NewRSIPAvailable>no</NewRSIPAvailable><NewNATEnabled>yes</NewNATEnabled>",
+            true,
+        ),
+        (
+            "<NewRSIPAvailable>1</NewRSIPAvailable><NewNATEnabled>0</NewNATEnabled>",
+            false,
+        ),
+        (
+            "<NewRSIPAvailable>unknown</NewRSIPAvailable><NewNATEnabled>1</NewNATEnabled>",
+            false,
+        ),
+        ("<NewNATEnabled>1</NewNATEnabled>", false),
+    ] {
+        *mock.state.nat_status_fields.lock().unwrap() = fields.into();
+        let result = discover_upnp(&mock, Duration::from_millis(40), Duration::from_secs(1)).await;
+        assert_eq!(result.is_ok(), enabled, "{fields}");
+    }
 }
 
 #[tokio::test]

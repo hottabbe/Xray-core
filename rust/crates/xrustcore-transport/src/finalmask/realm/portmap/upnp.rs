@@ -579,7 +579,9 @@ pub(crate) async fn discover(
                 device: device_ip,
                 ports: Mutex::new(HashMap::new()),
             };
-            if sender.send(Arc::new(gateway)).is_err() {
+            if gateway.nat_enabled(description_timeout).await
+                && sender.send(Arc::new(gateway)).is_err()
+            {
                 return;
             }
         }
@@ -594,6 +596,37 @@ pub(crate) struct UpnpGateway {
 }
 
 impl UpnpGateway {
+    async fn nat_enabled(&self, timeout: Duration) -> bool {
+        let Ok(response) = self
+            .soap_call("GetNATRSIPStatus", &[], timeout, CancellationToken::new())
+            .await
+        else {
+            return false;
+        };
+        let Ok(document) = Document::parse(&response) else {
+            return false;
+        };
+        let Some(status) = document
+            .root_element()
+            .children()
+            .find(|node| node.has_tag_name("Body"))
+            .and_then(|body| body.children().find(roxmltree::Node::is_element))
+        else {
+            return false;
+        };
+        let value = |name| {
+            status
+                .children()
+                .find(|node| node.has_tag_name(name))
+                .and_then(|node| node.text())
+        };
+        // go-nat checks NATEnabled only after goupnp decodes both SOAP booleans.
+        matches!(
+            value("NewRSIPAvailable"),
+            Some("0" | "1" | "false" | "true" | "no" | "yes")
+        ) && matches!(value("NewNATEnabled"), Some("1" | "true" | "yes"))
+    }
+
     async fn local_ip(&self) -> Result<IpAddr, PortMapError> {
         let bind = if self.device.is_ipv4() {
             "0.0.0.0:0"

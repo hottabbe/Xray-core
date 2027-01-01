@@ -73,6 +73,8 @@ windows-registry = "0.101"
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 nix = { workspace = true, features = ["net", "uio"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd"))'.dependencies]
 socket2 = { workspace = true, features = ["all"] }
 
 [dev-dependencies]
