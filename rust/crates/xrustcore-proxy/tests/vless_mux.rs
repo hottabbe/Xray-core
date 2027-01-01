@@ -1667,6 +1667,16 @@ async fn xrc_mux_limit_is_negotiated_and_lowers_carrier_limit() {
                 .await
                 .unwrap();
         assert_eq!(client.max_streams(), 4);
+        let target = tcp_dest("example.com", 80);
+        let mut streams = Vec::new();
+        for _ in 0..4 {
+            streams.push(client.open_stream(target.clone()).await.unwrap());
+        }
+        assert!(matches!(
+            client.open_stream(target).await,
+            Err(MuxSessionError::StreamLimit(4))
+        ));
+        drop(streams);
         client.shutdown().await;
         task.abort();
     })

@@ -428,6 +428,29 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn negotiated_stream_limit_drives_additional_carriers() {
+        use xrustcore_mux::StreamLimit;
+
+        let pool = MuxPool::new(4, 10, &MuxOptions::default());
+        let cancel = CancellationToken::new();
+        let peers = Peers::default();
+        let dial = |options: MuxOptions| async {
+            let (stream, peer) = duplex(16384);
+            peers.0.lock().unwrap().push(peer);
+            Ok(MuxClient::new_with_limit(
+                stream,
+                options,
+                StreamLimit::new(1),
+            ))
+        };
+        let _first = pool.open_tcp(tcp(), &cancel, dial).await.unwrap();
+        let _second = pool.open_tcp(tcp(), &cancel, dial).await.unwrap();
+        assert_eq!(peers.count(), 2);
+        assert_eq!(pool.state().carriers.len(), 2);
+        pool.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn empty_pool_burst_shares_one_dial() {
         for n in [1, 8, 64, 256] {
             let pool = MuxPool::new(n, 0, &MuxOptions::default());
