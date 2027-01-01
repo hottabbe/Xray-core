@@ -293,7 +293,22 @@ async fn expect_reply_error(reply: Vec<u8>) -> ProxyError {
 
 #[tokio::test]
 async fn no_auth_associate_wire_format_echo_targets_packets_and_limits() {
-    let (echo1, echo1_task) = udp_echo_on("127.0.0.1:0").await;
+    // The relay resolves `localhost` by taking the first system address. Bind
+    // the echo peer on the same family so IPv6-first resolvers do not connect
+    // to an unbound loopback address.
+    let first = timeout(WAIT, xrustcore_net::system_lookup("localhost", 0))
+        .await
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let echo_bind = if first.is_ipv6() {
+        "[::1]:0"
+    } else {
+        "127.0.0.1:0"
+    };
+    let (echo1, echo1_task) = udp_echo_on(echo_bind).await;
     let (echo2, echo2_task) = udp_echo_on("127.0.0.1:0").await;
     let (relay_tx, relay_rx) = oneshot::channel();
     let (proxy_addr, server) = spawn_proxy(move |mut control| async move {
