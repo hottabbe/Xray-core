@@ -111,21 +111,25 @@ fn create_request(leaf: &X509Certificate<'_>, issuer: &X509Certificate<'_>) -> i
 }
 
 pub(super) async fn fetch(chain: &[CertificateDer<'static>]) -> io::Result<Vec<u8>> {
-    let leaf = parse_cert(
-        chain
-            .first()
-            .ok_or_else(|| io::Error::other("no certificate"))?,
-    )?;
+    // Go parses the entire PEM bundle before it attempts any HTTP I/O.
+    // Only the second entry is used as the issuer, even for longer chains.
+    let mut bundle = chain.iter().map(|der| parse_cert(der));
+    let leaf = bundle
+        .next()
+        .ok_or_else(|| io::Error::other("no certificate"))??;
+    let issuer = bundle.next().transpose()?;
+    for certificate in bundle {
+        certificate?;
+    }
     let info = authority_info(&leaf);
-    let url = parse_url(
-        info.ocsp
-            .ok_or_else(|| io::Error::other("no OCSP server specified in cert"))?,
-    )?;
+    let responder = info
+        .ocsp
+        .ok_or_else(|| io::Error::other("no OCSP server specified in cert"))?;
     // Per fetch, so cancellation also drops the pool and its idle connections.
     let client = HttpClient::new(TIMEOUT, None);
     let downloaded;
-    let issuer = if let Some(issuer) = chain.get(1) {
-        parse_cert(issuer)?
+    let issuer = if let Some(issuer) = issuer {
+        issuer
     } else {
         let issuer_url = parse_url(
             info.issuer
@@ -147,7 +151,13 @@ pub(super) async fn fetch(chain: &[CertificateDer<'static>]) -> io::Result<Vec<u
     // Like net/http.Post, preserve the complete response, including OCSP
     // error responses. Don't convert transport failures into empty staples.
     client
-        .send(url, Method::POST, headers, Some(body.into()), false)
+        .send(
+            parse_url(responder)?,
+            Method::POST,
+            headers,
+            Some(body.into()),
+            false,
+        )
         .await?
         .read(BodyLimit::Reject(STAPLE_LIMIT))
         .await

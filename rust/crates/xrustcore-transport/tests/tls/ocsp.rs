@@ -373,8 +373,9 @@ async fn ocsp_stapling_fetches_aia_issuer_and_hashes_it_in_cert_id() {
     let requests = spawn_http(
         fake,
         Arc::new(move |request| match request.path.as_str() {
-            "/ca.der" => (200, ca_body.clone()),
-            "/ocsp" => (200, responder.clone()),
+            // Go uses both bodies regardless of HTTP status.
+            "/ca.der" => (404, ca_body.clone()),
+            "/ocsp" => (503, responder.clone()),
             _ => (404, Vec::new()),
         }),
     );
@@ -420,6 +421,33 @@ async fn ocsp_stapling_fetches_aia_issuer_and_hashes_it_in_cert_id() {
     )
     .await;
     assert_eq!(captured, response);
+}
+
+#[tokio::test]
+async fn aia_issuer_is_retrieved_before_invalid_ocsp_url_fails() {
+    let fake = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/issuer", fake.local_addr().unwrap());
+    let (mut identity, root, ca) = ocsp_identity("http://%", Some(&url), false);
+    identity.ocsp_stapling = 60;
+    let requests = spawn_http(fake, Arc::new(move |_| (200, ca.clone())));
+    let mut listener = listen(&server(identity)).await;
+    timeout(LIMIT, async {
+        while requests.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let staple = handshake_capture(
+        &mut *listener,
+        &root.certificate,
+        &[&rustls::version::TLS13],
+    )
+    .await;
+    assert!(staple.is_empty());
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/issuer");
 }
 
 #[tokio::test]
