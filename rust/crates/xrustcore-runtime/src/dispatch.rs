@@ -553,7 +553,12 @@ impl MasqueOutbound {
     /// the 1s `lastErr` cooldown, create per XMUX, and fall back to an existing
     /// healthy tunnel when a fresh creation fails.
     async fn acquire_tunnel(&self, connector: &RoutedConnector) -> Result<MasqueLease, ProxyError> {
-        let _guard = self.acquire_lock.lock().await;
+        let _guard = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return Err(masque_cancelled()),
+            () = connector.cancel.cancelled() => return Err(masque_cancelled()),
+            guard = self.acquire_lock.lock() => guard,
+        };
         if self.cancel.is_cancelled() || connector.cancel.is_cancelled() {
             return Err(masque_cancelled());
         }
@@ -588,6 +593,20 @@ impl MasqueOutbound {
                             return Err(masque_cancelled());
                         };
                         self.store_last_error(None);
+                        if connector.logger.info_enabled() {
+                            let _ = connector.logger.log(
+                                Level::Info,
+                                format_args!(
+                                    "MASQUE: tunnel established from [{}]",
+                                    tunnel
+                                        .local_addrs()
+                                        .iter()
+                                        .map(ToString::to_string)
+                                        .collect::<Vec<_>>()
+                                        .join(" ")
+                                ),
+                            );
+                        }
                         if self.reject_udp_443 {
                             let _ = connector.logger.log(Level::Debug, "hray.icmp.reject443");
                         }

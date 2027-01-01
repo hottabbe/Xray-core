@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rcgen::{CertifiedKey, KeyPair, generate_simple_self_signed};
+use rcgen::{CertifiedKey, KeyPair, PublicKeyData, generate_simple_self_signed};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -1168,18 +1168,15 @@ async fn malformed_traffic_does_not_break_listener() {
     .unwrap();
 }
 
-fn warp_spki(key: &KeyPair) -> Vec<u8> {
-    let point = key.public_key_raw();
-    let mut spki = vec![
-        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
-        0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
-    ];
-    spki.extend_from_slice(point);
-    spki
-}
-
-async fn run_warp(alpn: &[&str]) {
-    let (redirect, tcp_echo, udp_echo) = spawn_echoes().await;
+async fn run_warp(alpn: &[&str], go_client: bool) {
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirect = tcp.local_addr().unwrap();
+    let udp_echo = spawn_udp_echo(UdpSocket::bind(redirect).await.unwrap());
+    let tcp_echo = if go_client {
+        spawn_immediate_tcp_echo(tcp)
+    } else {
+        spawn_tcp_echo(tcp)
+    };
     let server_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let client_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let params = rcgen::CertificateParams::new(vec![NAME.to_owned()]).unwrap();
@@ -1220,12 +1217,13 @@ async fn run_warp(alpn: &[&str]) {
     let server = start(warp_server).await;
     let server_addr = address_of(&server, "masque");
     let auth = base64::STANDARD.encode(b"u@example.com:secret");
-    let warp_client = json!({
+    let mut warp_client = json!({
         "inbounds": [{
             "tag": "socks",
             "protocol": "socks",
             "listen": "127.0.0.1",
-            "port": 0
+            "port": 0,
+            "settings": {"udp": true}
         }],
         "outbounds": [{
             "tag": "masque",
@@ -1247,28 +1245,82 @@ async fn run_warp(alpn: &[&str]) {
                     "headers": {"Authorization": format!("Basic {auth}")},
                     "warp": {
                         "privateKey": base64::STANDARD.encode(&client_key.serialize_der()),
-                        "publicKey": base64::STANDARD.encode(&warp_spki(&server_key)),
-                        "address": ["172.16.0.2/32"]
+                        "publicKey": base64::STANDARD.encode(&server_key.subject_public_key_info()),
+                        "address": ["172.16.0.2/24"]
                     }
                 }
             }
         }]
     });
-    let client = start(warp_client).await;
-    let socks = address_of(&client, "socks");
-    let stream = socks_connect(socks, destination("203.0.113.10:80".parse().unwrap())).await;
-    expect_echo(stream, b"warp connect-ip").await;
-    client.shutdown().await.unwrap();
+    let target = destination("203.0.113.10:80".parse().unwrap());
+    if go_client {
+        struct GoClient(Child);
+        impl Drop for GoClient {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let socks = SocketAddr::from((Ipv4Addr::LOCALHOST, free_tcp_port().await));
+        warp_client["inbounds"][0]["port"] = json!(socks.port());
+        let dir = tempfile::tempdir().unwrap();
+        let (child, log) = start_go_xray(dir.path(), &warp_client);
+        let mut client = GoClient(child);
+        wait_port(&mut client.0, socks, &log).await;
+        echo_exact(socks_connect(socks, target).await, b"warp connect-ip").await;
+        warp_udp(socks).await;
+    } else {
+        let client = start(warp_client).await;
+        let socks = address_of(&client, "socks");
+        expect_echo(socks_connect(socks, target).await, b"warp connect-ip").await;
+        warp_udp(socks).await;
+        client.shutdown().await.unwrap();
+    }
     server.shutdown().await.unwrap();
     tcp_echo.abort();
     udp_echo.abort();
 }
 
+async fn warp_udp(socks: SocketAddr) {
+    let (_control, udp, relay) = socks_udp_associate(socks).await;
+    for port in [53, 8443, 53] {
+        let target = Destination::new(
+            Network::Udp,
+            IpAddr::from([203, 0, 113, 11]).into(),
+            Port::new(port),
+        )
+        .unwrap();
+        let payload = format!("warp udp {port}");
+        let mut wire = Vec::new();
+        encode_udp_packet(&target, payload.as_bytes(), &mut wire).unwrap();
+        udp.send_to(&wire, relay).await.unwrap();
+        let mut buf = [0; 1500];
+        let (n, _) = timeout(Duration::from_secs(5), udp.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let (source, reply) = decode_udp_packet(&buf[..n]).unwrap();
+        assert_eq!(source, target);
+        assert_eq!(reply, payload.as_bytes());
+    }
+}
+
 #[tokio::test]
 async fn warp_client_h2_and_h3() {
     timeout(Duration::from_secs(30), async {
-        run_warp(&["h2"]).await;
-        run_warp(&["h3"]).await;
+        run_warp(&["h2"], false).await;
+        run_warp(&["h3"], false).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires XRUSTCORE_GO_XRAY=/root/tmp/xray-hray"]
+async fn go_interop_warp_client_h2_and_h3() {
+    timeout(Duration::from_secs(30), async {
+        run_warp(&["h2"], true).await;
+        run_warp(&["h3"], true).await;
     })
     .await
     .unwrap();
