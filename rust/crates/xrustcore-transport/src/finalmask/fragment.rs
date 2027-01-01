@@ -101,6 +101,13 @@ impl Plan {
                 delay(between(c.delays_min[i], c.delays_max[i])).await;
             }
             if rest.is_empty() {
+                if hello {
+                    tracing::debug!(
+                        records = split + 1,
+                        merged_write = merge,
+                        "FinalMask fragmented initial TLS handshake record"
+                    );
+                }
                 return w.write_all(tail).await;
             }
             data = rest;

@@ -15,6 +15,26 @@ use super::{ClientPlan, Route12Config, route12::Direct};
 /// sockets of one pool, never across profiles or verification policies.
 pub struct SessionCache<T>(Mutex<VecDeque<(String, Arc<T>)>>);
 
+/// Like uTLS, discard a ticket if its handshake fails (including cancellation).
+/// A concurrent lane may already have published a replacement for the same SNI.
+pub(super) struct SessionOffer<'a, T> {
+    cache: &'a SessionCache<T>,
+    pub(super) session: Arc<T>,
+    pub(super) resumed: bool,
+}
+
+impl<T> Drop for SessionOffer<'_, T> {
+    fn drop(&mut self) {
+        if !self.resumed {
+            self.cache
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(_, session)| !Arc::ptr_eq(session, &self.session));
+        }
+    }
+}
+
 impl<T> SessionCache<T> {
     pub fn new(plan: &ClientPlan) -> Option<Self> {
         let resume_only = plan
@@ -32,6 +52,14 @@ impl<T> SessionCache<T> {
         let session = entry.1.clone();
         entries.push_front(entry);
         Some(session)
+    }
+
+    pub(super) fn offer(&self, name: &str) -> Option<SessionOffer<'_, T>> {
+        Some(SessionOffer {
+            cache: self,
+            session: self.get(name)?,
+            resumed: false,
+        })
     }
 
     /// `None` discards the session after a server invalidation.

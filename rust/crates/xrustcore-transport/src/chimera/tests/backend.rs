@@ -435,6 +435,118 @@ async fn signed_offers_tls12_ems_tickets_and_tls13_exporter() {
     .unwrap();
 }
 
+fn fragment_hello(ctx: &mut DialContext, length_max: i64, max_split: i64) {
+    use xrustcore_proto::xray::transport::internet::finalmask::fragment;
+
+    let mask = fragment::Config {
+        packets_to: 1,
+        lengths_min: vec![10],
+        lengths_max: vec![length_max],
+        delays_min: vec![0],
+        delays_max: vec![0],
+        max_split_min: max_split,
+        max_split_max: max_split,
+        ..Default::default()
+    };
+    Arc::make_mut(&mut ctx.stream_config)
+        .finalmask
+        .tcp
+        .push(TypedMessage::pack(&mask));
+}
+
+async fn capture_hello(endpoint: &TcpListener) -> (TcpStream, Vec<u8>, Vec<u8>) {
+    let (mut tcp, _) = endpoint.accept().await.unwrap();
+    let (hello, wire) = timeout(
+        Duration::from_secs(2),
+        xrustcore_tls::browser::read_client_hello(&mut tcp),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    (tcp, hello, wire)
+}
+
+#[tokio::test]
+async fn route12_browser_fragment_count_vs_default_dispatcher_limit() {
+    let endpoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let r = route("full-or-resume");
+    let check = Route12Config::try_from(r.clone()).unwrap();
+    for cap in [128, 16] {
+        let cfg = Config {
+            route12: Some(r.clone()),
+            ..config()
+        };
+        let mut ctx = dial(endpoint.local_addr().unwrap(), cfg, pair("1.2", false).1);
+        fragment_hello(&mut ctx, 30, cap);
+        let client = HttpClient::prepare(&ctx).await.unwrap();
+        let (_, hello, wire) = tokio::select! {
+            _ = client.socket(Purpose::Data) => panic!("early handshake completion"),
+            peer = capture_hello(&endpoint) => peer,
+        };
+        assert!(check.verify_client_hello(&hello, now()));
+        // Even the largest random fragments (29 bytes) cannot fit this
+        // offer in 16 records. The configured cap folds the tail into one.
+        let records = (wire.len() - hello.len()) / 5;
+        if cap == 128 {
+            assert!((17..=128).contains(&records));
+        } else {
+            assert_eq!(records, 16);
+        }
+    }
+}
+
+#[tokio::test]
+async fn fragmented_full_or_resume_recovers_after_a_rejected_or_cancelled_ticket() {
+    use crate::AsyncStream;
+
+    timeout(LIMIT, async {
+        let endpoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (s, c, _) = pair("1.2", false);
+        let tls =
+            tokio_rustls::TlsAcceptor::from(Arc::new(crate::tls::server_config(s, false).unwrap()));
+        let r = Route12 {
+            offer: "no-1.3-offer".into(),
+            ..route("full-or-resume")
+        };
+        let check = Route12Config::try_from(r.clone()).unwrap();
+        let cfg = Config {
+            route12: Some(r),
+            ..config()
+        };
+        let mut ctx = dial(endpoint.local_addr().unwrap(), cfg, c);
+        // The small offer fits route12d's 16-record limit. Adding the ticket
+        // crosses it, even though zero delay merges all records into one write.
+        fragment_hello(&mut ctx, 10, 128);
+        let client = HttpClient::prepare(&ctx).await.unwrap();
+        for attempt in 0..5 {
+            let mut socket = std::pin::pin!(client.socket(Purpose::Data));
+            let (tcp, hello, wire) = tokio::select! {
+                _ = &mut socket => panic!("early handshake completion"),
+                peer = capture_hello(&endpoint) => peer,
+            };
+            assert!(check.verify_client_hello(&hello, now()));
+            let parsed = xrustcore_utls::parse_client_hello(&hello).unwrap();
+            let ticket = !parsed.extension(35).unwrap().is_empty();
+            assert_eq!(ticket, attempt % 2 == 1, "attempt {attempt}");
+            assert_eq!((wire.len() - hello.len()) / 5 > 16, ticket);
+            if attempt == 1 {
+                drop(tcp);
+                assert!(socket.await.is_err());
+            } else if attempt == 3 {
+                // Caller deadline drops the future while waiting for ServerHello.
+                continue;
+            } else {
+                let peer = tls.accept(crate::PrefixedStream::new(wire, tcp));
+                let (socket, peer) = tokio::try_join!(socket, peer).unwrap();
+                assert!(!socket.tls_info().unwrap().resumed);
+                drop(peer);
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn resume_only_unsigned_bootstrap_and_verified_direct() {
     timeout(LIMIT, async {

@@ -360,16 +360,28 @@ impl VerifiedDial for TlsDial {
                 .map_err(io::Error::other)?
         } else {
             let raw = self.tcp(plan, purpose, None).await?;
-            let session = self
+            let mut offer = self
                 .sessions
                 .as_ref()
-                .and_then(|s| s.get(plan.sni()))
-                .filter(|s| !s.expired());
-            let (result, ticket) = self.handshake(plan, raw, session.as_deref(), false).await?;
-            if let Some(cache) = &self.sessions
-                && (ticket.is_some() || !result.socket.negotiated().resumed)
-            {
-                cache.put(plan.sni().to_owned(), ticket);
+                .and_then(|cache| cache.offer(plan.sni()))
+                .filter(|offer| !offer.session.expired());
+            let session = offer.as_ref().map(|offer| offer.session.as_ref());
+            let (result, ticket) = self
+                .handshake(plan, raw, session, false)
+                .await
+                .inspect_err(|error| {
+                    tracing::debug!(
+                        ?purpose,
+                        ticket = session.is_some(),
+                        kind = ?error.kind(),
+                        "Chimera TLS handshake failed"
+                    );
+                })?;
+            if let Some(offer) = &mut offer {
+                offer.resumed = result.socket.negotiated().resumed;
+            }
+            if let (Some(cache), Some(ticket)) = (&self.sessions, ticket) {
+                cache.put(plan.sni().to_owned(), Some(ticket));
             }
             result
         };

@@ -49,6 +49,10 @@ fn ordinary_sessions_are_opt_in_bounded_and_profile_local() {
     cache.put("8".into(), Some(8));
     assert!(cache.get("1").is_none());
     assert!(SessionCache::<u8>::new(&p).unwrap().get("0").is_none());
+    let late = cache.offer("0").unwrap();
+    cache.put("0".into(), Some(9));
+    drop(late);
+    assert_eq!(cache.get("0").as_deref(), Some(&9));
     cache.put("0".into(), None);
     assert!(cache.get("0").is_none());
     let disabled = client(config(), tls()).unwrap();
