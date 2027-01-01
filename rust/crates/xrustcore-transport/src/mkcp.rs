@@ -95,9 +95,8 @@ impl Settings {
             Some(TransportSettings::Typed(message)) => message.unpack()?,
             _ => return Err(InvalidConfig("expected mKCP settings")),
         };
-        let mtu = c.mtu as usize;
-        if !(21..=MAX_PACKET).contains(&mtu) {
-            return Err(InvalidConfig("mKCP MTU must be between 21 and 8192"));
+        if c.mtu < 21 {
+            return Err(InvalidConfig("mKCP MTU must be at least 21"));
         }
         if !(10..=1000).contains(&c.tti) {
             return Err(InvalidConfig("mKCP TTI must be between 10 and 1000"));
@@ -108,6 +107,10 @@ impl Settings {
         if c.max_sending_window < c.mtu {
             return Err(InvalidConfig("mKCP maxSendingWindow must be at least MTU"));
         }
+        // Go accepts larger configured MTUs, but its fixed-size receive and
+        // segment serialization buffers cannot carry packets above this size.
+        // Keep the configured MTU for window calculations, segment safely on wire.
+        let mtu = (c.mtu as usize).min(MAX_PACKET);
         let limit = MAX_SEGMENTS.min(MAX_WINDOW_BYTES / mtu);
         let in_flight = |capacity: u32| {
             let size =
@@ -120,7 +123,7 @@ impl Settings {
             uplink: in_flight(c.uplink_capacity),
             downlink: in_flight(c.downlink_capacity) as u32,
             multiplier: c.cwnd_multiplier as usize,
-            send_buffer: (c.max_sending_window as usize / mtu).min(limit),
+            send_buffer: ((c.max_sending_window / c.mtu) as usize).min(limit),
         };
         Ok((settings, config.finalmask.udp_chain_for(mtu)?))
     }

@@ -312,7 +312,6 @@ fn mkcp_validates_json_and_protobuf_before_start() {
             json!(100),
             "MaxSendingWindow",
         ),
-        ("/kcpSettings/mtu", json!(8193), "mKCP MTU"),
         (
             "/finalmask/udp/0/settings/header",
             json!("unknown"),
@@ -375,12 +374,7 @@ fn mkcp_validates_json_and_protobuf_before_start() {
     let mut tunnel = outbound("127.0.0.1:12345".parse().unwrap());
     tunnel["streamSettings"] = stream_json("mkcp", "", "");
     tunnel["streamSettings"]["kcpSettings"]["mtu"] = json!(8193);
-    let error = Runtime::from_config_value(&ConfigValue::Json(json!({"outbounds": [tunnel]})))
-        .err()
-        .unwrap()
-        .to_string();
-    assert!(
-        error.contains("outbound \"tunnel\"") && error.contains("mKCP MTU"),
-        "{error}"
-    );
+    // The configuration is accepted even though the wire packet size is
+    // still limited by the Go receive buffer.
+    Runtime::from_config_value(&ConfigValue::Json(json!({"outbounds": [tunnel]}))).unwrap();
 }

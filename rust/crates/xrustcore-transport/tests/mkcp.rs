@@ -608,6 +608,29 @@ async fn wrong_password_and_truncated_tag_are_discarded() {
 }
 
 #[tokio::test]
+async fn configured_mtu_above_go_buffer_still_carries_large_streams() {
+    timeout(LIMIT, async {
+        let client = config(Config {
+            mtu: 9000,
+            ..settings()
+        });
+        client.validate_kcp_settings().unwrap();
+        let mut listener = listen(config(Config {
+            mtu: 8192,
+            ..settings()
+        }))
+        .await;
+        let stream = TransportRegistry::new()
+            .dial(dial(ip(listener.local_addr()), client))
+            .await
+            .unwrap();
+        echo(stream, listener.accept().await.unwrap(), 64 * 1024).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn invalid_settings_rejected_before_io() {
     let registry = TransportRegistry::new();
     let mut cases = vec![
