@@ -142,3 +142,92 @@ async fn chimera_bench() {
         assert!(server.await.unwrap_err().is_cancelled());
     }
 }
+
+#[tokio::test]
+#[ignore = "release-mode lane contention benchmark"]
+async fn chimera_lane_bench() {
+    use tokio::{sync::Notify, time::sleep};
+
+    let delay = Duration::from_millis(
+        std::env::var("CHIMERA_LANE_DIAL_MS").map_or(100, |ms| ms.parse().unwrap()),
+    );
+    let tmp = tempdir().unwrap();
+    let (peer, dial) = Peer::new(tmp.path());
+    let http = HttpClient::new(client(config(), super::super::tls()).unwrap(), dial.clone());
+    let dialing = Notify::new();
+    let first_ended = Notify::new();
+    let continue_tls = Notify::new();
+    let serve = async {
+        let (socket, _) = peer.listener.accept().await.unwrap();
+        let tls = peer.acceptor.accept(socket).await.unwrap();
+        let mut existing = h2::server::Builder::new()
+            .max_concurrent_streams(1)
+            .handshake::<_, Bytes>(tls)
+            .await
+            .unwrap();
+        let reuse = async {
+            let (mut request, mut respond) = existing.accept().await.unwrap().unwrap();
+            respond.send_response(Response::new(()), true).unwrap();
+            let end_request = async {
+                while let Some(data) = request.body_mut().data().await {
+                    assert!(data.unwrap().is_empty());
+                }
+            };
+            tokio::select! {
+                _ = existing.accept() => panic!("a second POST on a busy socket"),
+                () = end_request => (),
+            }
+            first_ended.notify_one();
+            let (_, mut respond) = existing.accept().await.unwrap().unwrap();
+            let mut reply = respond.send_response(Response::new(()), false).unwrap();
+            reply.send_data(Bytes::from_static(&[1]), true).unwrap();
+            let _ = existing.accept().await;
+        };
+        let expand = async {
+            let (socket, _) = peer.listener.accept().await.unwrap();
+            dialing.notify_one();
+            continue_tls.notified().await;
+            let tls = peer.acceptor.accept(socket).await.unwrap();
+            let mut fresh = h2::server::handshake(tls).await.unwrap();
+            let (_, mut respond) = fresh.accept().await.unwrap().unwrap();
+            let mut reply = respond.send_response(Response::new(()), false).unwrap();
+            reply.send_data(Bytes::from_static(&[2]), true).unwrap();
+            let _ = fresh.accept().await;
+        };
+        tokio::join!(reuse, expand);
+    };
+    let run = async {
+        let cancel = CancellationToken::new();
+        let (mut first, _) = http.open(&cancel, LIMIT).await.unwrap();
+        let expansion = http.open(&cancel, LIMIT);
+        tokio::pin!(expansion);
+        tokio::select! {
+            _ = &mut expansion => panic!("opener finished before the new TLS handshake"),
+            () = dialing.notified() => (),
+        }
+        first.shutdown().await.unwrap();
+        first_ended.notified().await;
+        drop(first);
+
+        let reuse = async {
+            let start = Instant::now();
+            let (mut stream, _) = http.open(&cancel, LIMIT).await.unwrap();
+            assert_eq!(stream.read_u8().await.unwrap(), 1);
+            start.elapsed()
+        };
+        let release = async {
+            sleep(delay).await;
+            continue_tls.notify_one();
+        };
+        let (fresh, reuse_ttfb, ()) = tokio::join!(expansion, reuse, release);
+        assert_eq!(fresh.unwrap().0.read_u8().await.unwrap(), 2);
+        assert_eq!(dial.calls.load(SeqCst), 2);
+        println!(
+            "released-slot TTFB with a {delay:?} gated dial: {reuse_ttfb:?}; physical dials: 2"
+        );
+    };
+    tokio::select! {
+        result = timeout(LIMIT, run) => result.unwrap(),
+        () = serve => panic!("early peer close"),
+    }
+}
