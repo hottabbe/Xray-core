@@ -24,6 +24,7 @@ toml = { workspace = true, features = ["preserve_order"] }
 tokio = { workspace = true, features = ["rt", "net", "time"] }
 url.workspace = true
 xrustcore-core.workspace = true
+xrustcore-geodata.workspace = true
 xrustcore-lua.workspace = true
 xrustcore-proto.workspace = true
 xrustcore-tun.workspace = true

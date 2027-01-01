@@ -2,7 +2,7 @@ use std::{borrow::Cow, collections::hash_map::RandomState, hash::BuildHasher};
 
 use regex::{Regex, RegexSet};
 
-use crate::{Domain, MatcherError, domain::Type, normalize_ascii};
+use crate::{Domain, MatcherError, domain::Type};
 
 #[derive(Clone, Debug)]
 struct SiteEntry {
@@ -11,30 +11,70 @@ struct SiteEntry {
     attributes: Vec<String>,
 }
 
-/// Compact string set: one contiguous byte arena plus a small open-addressed
-/// index table. Avoids one heap allocation and String header per pattern.
-#[derive(Clone, Debug)]
-pub(crate) struct DomainSet {
-    data: String,
-    ends: Vec<u32>,
-    slots: Vec<u32>,
-    seed: u64,
+#[inline]
+fn random_multiplier() -> u64 {
+    // An odd multiplier with a high bit set keeps the suffix polynomial from
+    // degenerating and is unpredictable across matchers/processes.
+    (RandomState::new().hash_one(0u64) | 1 | (1u64 << 32)).wrapping_add(2)
 }
 
-impl Default for DomainSet {
+#[inline]
+fn mix_hash(hash: u64) -> u64 {
+    let mut mixed = hash ^ (hash >> 32);
+    mixed = mixed.wrapping_mul(0xd6e8_feb8_6659_fd93);
+    mixed ^ (mixed >> 32)
+}
+
+#[inline]
+fn suffix_hash(value: &str, mul: u64) -> u64 {
+    let mut hash = 0u64;
+    for &byte in value.as_bytes().iter().rev() {
+        hash = hash.wrapping_mul(mul).wrapping_add(u64::from(byte));
+    }
+    hash
+}
+
+const DOMAIN_KIND: u8 = 1;
+const FULL_KIND: u8 = 2;
+
+/// Compact index of Domain (label suffix) and Full (exact) patterns keyed by a
+/// right-to-left polynomial suffix hash. One contiguous byte arena plus a
+/// small open-addressed index table avoids one heap allocation and String
+/// header per pattern; matching walks a query right-to-left while carrying the
+/// hash of each parent suffix and checks the stored kind flags.
+#[derive(Clone, Debug)]
+pub(crate) struct DomainIndex {
+    data: String,
+    ends: Vec<u32>,
+    fingerprints: Vec<u8>,
+    kinds: Vec<u8>,
+    slots: Vec<u32>,
+    mul: u64,
+}
+
+impl Default for DomainIndex {
     fn default() -> Self {
-        // One random seed per set prevents deterministic collision attacks.
-        let seed = RandomState::new().hash_one(0u64);
-        Self {
-            data: String::new(),
-            ends: Vec::new(),
-            slots: Vec::new(),
-            seed,
-        }
+        Self::with_multiplier(random_multiplier())
     }
 }
 
-impl DomainSet {
+impl DomainIndex {
+    fn with_multiplier(mul: u64) -> Self {
+        Self {
+            data: String::new(),
+            ends: Vec::new(),
+            fingerprints: Vec::new(),
+            kinds: Vec::new(),
+            slots: Vec::new(),
+            mul,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    #[inline]
     fn pattern(&self, index: usize) -> &str {
         let end = self.ends[index] as usize;
         let start = if index == 0 {
@@ -45,58 +85,46 @@ impl DomainSet {
         &self.data[start..end]
     }
 
-    fn hash(&self, value: &[u8]) -> u64 {
-        let mut hash = self
-            .seed
-            .wrapping_add((value.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        let (chunks, remainder) = value.as_chunks::<8>();
-        for chunk in chunks {
-            let word = u64::from_le_bytes(*chunk);
-            hash ^= word;
-            hash = hash.wrapping_mul(0x517c_c1b7_2722_0a95);
-            hash ^= hash >> 32;
-        }
-        for &byte in remainder {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        hash ^= hash >> 33;
-        hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
-        hash ^ (hash >> 33)
-    }
-
-    fn contains(&self, value: &str) -> bool {
+    #[inline]
+    fn contains_hash(&self, hash: u64, value: &str, required: u8) -> bool {
         let slots = &self.slots;
         if slots.is_empty() {
             return false;
         }
+        let mixed = mix_hash(hash);
+        let fingerprint = (mixed >> 56) as u8;
         let mask = slots.len() - 1;
-        let mut slot = (self.hash(value.as_bytes()) as usize) & mask;
+        let mut slot = (mixed as usize) & mask;
         loop {
             let entry = slots[slot];
             if entry == 0 {
                 return false;
             }
-            if self.pattern((entry - 1) as usize) == value {
-                return true;
+            let index = (entry - 1) as usize;
+            if self.fingerprints[index] == fingerprint && self.pattern(index) == value {
+                return self.kinds[index] & required != 0;
             }
             slot = (slot + 1) & mask;
         }
     }
 
-    fn insert(&mut self, value: &str) {
+    fn insert(&mut self, value: &str, kind: u8) {
         if self.slots.is_empty() {
             self.slots = vec![0; 8];
         }
-        let hash = self.hash(value.as_bytes());
+        let hash = suffix_hash(value, self.mul);
+        let mixed = mix_hash(hash);
+        let fingerprint = (mixed >> 56) as u8;
         let mask = self.slots.len() - 1;
-        let mut slot = (hash as usize) & mask;
+        let mut slot = (mixed as usize) & mask;
         loop {
             let entry = self.slots[slot];
             if entry == 0 {
                 break;
             }
-            if self.pattern((entry - 1) as usize) == value {
+            let index = (entry - 1) as usize;
+            if self.fingerprints[index] == fingerprint && self.pattern(index) == value {
+                self.kinds[index] |= kind;
                 return;
             }
             slot = (slot + 1) & mask;
@@ -104,7 +132,7 @@ impl DomainSet {
         if (self.ends.len() + 1) * 10 > self.slots.len() * 7 {
             self.rehash(self.slots.len() * 2);
             let mask = self.slots.len() - 1;
-            slot = (hash as usize) & mask;
+            slot = (mixed as usize) & mask;
             while self.slots[slot] != 0 {
                 slot = (slot + 1) & mask;
             }
@@ -112,6 +140,8 @@ impl DomainSet {
         self.data.push_str(value);
         debug_assert!(self.data.len() <= u32::MAX as usize);
         self.ends.push(self.data.len() as u32);
+        self.fingerprints.push(fingerprint);
+        self.kinds.push(kind);
         self.slots[slot] = self.ends.len() as u32;
     }
 
@@ -119,7 +149,8 @@ impl DomainSet {
         let mut slots = vec![0; capacity];
         let mask = capacity - 1;
         for index in 0..self.ends.len() {
-            let mut slot = (self.hash(self.pattern(index).as_bytes()) as usize) & mask;
+            let hash = mix_hash(suffix_hash(self.pattern(index), self.mul));
+            let mut slot = (hash as usize) & mask;
             while slots[slot] != 0 {
                 slot = (slot + 1) & mask;
             }
@@ -129,12 +160,50 @@ impl DomainSet {
     }
 }
 
+/// Substring patterns with a first-byte filter so misses scan the input once
+/// and hits probe only patterns that can start at the current byte.
+#[derive(Clone, Debug, Default)]
+struct SubstrMatcher {
+    patterns: Vec<String>,
+    first: [u64; 4],
+}
+
+impl SubstrMatcher {
+    fn insert(&mut self, pattern: &str) {
+        if self.patterns.iter().any(|existing| existing == pattern) {
+            return;
+        }
+        let first = pattern.as_bytes()[0];
+        self.first[(first >> 6) as usize] |= 1u64 << (first & 63);
+        self.patterns.push(pattern.to_owned());
+    }
+
+    #[inline]
+    fn is_match(&self, value: &str) -> bool {
+        if self.patterns.is_empty() {
+            return false;
+        }
+        let bytes = value.as_bytes();
+        for (index, &byte) in bytes.iter().enumerate() {
+            if self.first[(byte >> 6) as usize] & (1u64 << (byte & 63)) == 0 {
+                continue;
+            }
+            for pattern in &self.patterns {
+                let needle = pattern.as_bytes();
+                if needle[0] == byte && bytes[index..].starts_with(needle) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
 /// Incremental GeoSite matcher construction shared by owned-domain and
 /// streaming protobuf loaders.
 pub(crate) struct SiteBuilder {
-    full: DomainSet,
-    suffixes: DomainSet,
-    substrings: Vec<String>,
+    domains: DomainIndex,
+    substrings: SubstrMatcher,
     regexes: Vec<String>,
     regex_indices: Vec<usize>,
     attributed: Vec<SiteEntry>,
@@ -143,10 +212,10 @@ pub(crate) struct SiteBuilder {
 
 impl SiteBuilder {
     pub(crate) fn new() -> Self {
+        let mul = random_multiplier();
         Self {
-            full: DomainSet::default(),
-            suffixes: DomainSet::default(),
-            substrings: Vec::new(),
+            domains: DomainIndex::with_multiplier(mul),
+            substrings: SubstrMatcher::default(),
             regexes: Vec::new(),
             regex_indices: Vec::new(),
             attributed: Vec::new(),
@@ -204,9 +273,9 @@ impl SiteBuilder {
                 self.regexes.push(pattern.to_owned());
                 self.regex_indices.push(index);
             }
-            Type::Substr => self.substrings.push(pattern.to_owned()),
-            Type::Domain => self.suffixes.insert(pattern),
-            Type::Full => self.full.insert(pattern),
+            Type::Substr => self.substrings.insert(pattern),
+            Type::Domain => self.domains.insert(pattern, DOMAIN_KIND),
+            Type::Full => self.domains.insert(pattern, FULL_KIND),
         }
         Ok(())
     }
@@ -239,8 +308,7 @@ impl SiteBuilder {
         };
         Ok(GeoSiteMatcher {
             live: None,
-            full: self.full,
-            suffixes: self.suffixes,
+            domains: self.domains,
             substrings: self.substrings,
             regexes,
             attributed: self.attributed,
@@ -271,9 +339,8 @@ impl SiteRegexes {
 #[derive(Clone, Debug, Default)]
 pub struct GeoSiteMatcher {
     pub(super) live: Option<crate::registry::LiveSite>,
-    full: DomainSet,
-    suffixes: DomainSet,
-    substrings: Vec<String>,
+    domains: DomainIndex,
+    substrings: SubstrMatcher,
     regexes: SiteRegexes,
     attributed: Vec<SiteEntry>,
 }
@@ -323,31 +390,123 @@ impl GeoSiteMatcher {
 
     /// Match an ASCII DNS name with case folding. A final dot is significant;
     /// pass internationalized names as ASCII (Punycode).
+    #[inline]
     pub fn contains(&self, domain: &str) -> bool {
         self.contains_with_inversion(domain, false)
     }
 
     /// Optionally invert membership, without matching invalid or empty names.
+    #[inline]
     pub fn contains_with_inversion(&self, domain: &str, invert: bool) -> bool {
         if let Some(live) = &self.live {
             return live.current().contains_with_inversion(domain, invert);
         }
-        if !is_domain(domain) {
-            return false;
+        match validate_domain(domain) {
+            DomainClass::Invalid => false,
+            DomainClass::Lowercase => self.matches_lowercase(domain) != invert,
+            DomainClass::Uppercase => {
+                let lowered = domain.to_ascii_lowercase();
+                self.matches_lowercase(&lowered) != invert
+            }
         }
-        let domain = normalize_ascii(domain);
-        let domain = domain.as_ref();
-        let matched = self.full.contains(domain)
-            || self.suffixes.contains(domain)
-            || domain
-                .match_indices('.')
-                .any(|(dot, _)| self.suffixes.contains(&domain[dot + 1..]))
-            || self
-                .substrings
-                .iter()
-                .any(|pattern| domain.contains(pattern))
-            || self.regexes.is_match(domain);
-        matched != invert
+    }
+
+    #[inline]
+    fn matches_lowercase(&self, domain: &str) -> bool {
+        if !self.domains.is_empty() {
+            let domains = &self.domains;
+            let bytes = domain.as_bytes();
+            let mul = domains.mul;
+            let mut hash = 0u64;
+            for index in (0..bytes.len()).rev() {
+                let byte = bytes[index];
+                if byte == b'.'
+                    && index + 1 < bytes.len()
+                    && domains.contains_hash(hash, &domain[index + 1..], DOMAIN_KIND)
+                {
+                    return true;
+                }
+                hash = hash.wrapping_mul(mul).wrapping_add(u64::from(byte));
+            }
+            if domains.contains_hash(hash, domain, DOMAIN_KIND | FULL_KIND) {
+                return true;
+            }
+        }
+        self.substrings.is_match(domain) || self.regexes.is_match(domain)
+    }
+}
+
+/// Byte classes for one-pass domain validation: 0 = invalid, 1 = ordinary
+/// name byte, 2 = ASCII uppercase letter, 4 = label separator.
+static DOMAIN_CLASS: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut byte = 0usize;
+    while byte < 256 {
+        let value = byte as u8;
+        table[byte] = if value == b'.' {
+            4
+        } else if value == b'-'
+            || value == b'_'
+            || value.is_ascii_digit()
+            || value.is_ascii_lowercase()
+        {
+            1
+        } else if value.is_ascii_uppercase() {
+            3
+        } else {
+            0
+        };
+        byte += 1;
+    }
+    table
+};
+
+enum DomainClass {
+    Invalid,
+    Lowercase,
+    Uppercase,
+}
+
+#[inline]
+fn validate_domain(domain: &str) -> DomainClass {
+    let bytes = domain.as_bytes();
+    if bytes.is_empty() {
+        return DomainClass::Invalid;
+    }
+    let validation_end = if bytes[bytes.len() - 1] == b'.' {
+        bytes.len() - 1
+    } else {
+        bytes.len()
+    };
+    if validation_end == 0 || validation_end > 253 {
+        return DomainClass::Invalid;
+    }
+    let mut label_len = 0usize;
+    let mut uppercase = false;
+    for &byte in &bytes[..validation_end] {
+        let class = DOMAIN_CLASS[byte as usize];
+        if class == 0 {
+            return DomainClass::Invalid;
+        }
+        if class == 4 {
+            if label_len == 0 || label_len > 63 {
+                return DomainClass::Invalid;
+            }
+            label_len = 0;
+        } else {
+            if class == 3 {
+                uppercase = true;
+            }
+            label_len += 1;
+        }
+    }
+    if label_len == 0 || label_len > 63 {
+        return DomainClass::Invalid;
+    }
+    if uppercase {
+        DomainClass::Uppercase
+    } else {
+        DomainClass::Lowercase
     }
 }
 

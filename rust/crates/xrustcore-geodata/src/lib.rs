@@ -20,13 +20,15 @@ use thiserror::Error;
 pub use ip::GeoIpMatcher;
 pub use registry::{GeoRegistry, Reload};
 pub use site::GeoSiteMatcher;
+pub use stream::schema_header_contains;
 pub use xrustcore_proto::xray::common::geodata::{
     Cidr, Domain, GeoIp, GeoIpList, GeoSite, GeoSiteList, domain,
 };
 
+pub(crate) use stream::AssetIndex;
 use stream::{
     ScanMode, decode_ip_entry_cidrs, decode_ip_entry_matcher, decode_site_entry, finish_scan,
-    scan_bytes, scan_file,
+    open_shared_asset_index, scan_bytes, scan_file,
 };
 
 /// Failure to load or compile a GeoIP or GeoSite database.
@@ -276,6 +278,8 @@ pub struct GeoData {
     external_site: HashMap<String, GeoSiteDb>,
     selective_ip: HashMap<(String, String), Arc<GeoIpMatcher>>,
     selective_site: HashMap<(String, String), Arc<GeoSiteMatcher>>,
+    ip_indexes: HashMap<PathBuf, Arc<AssetIndex>>,
+    site_indexes: HashMap<PathBuf, Arc<AssetIndex>>,
 }
 
 impl GeoData {
@@ -381,7 +385,21 @@ impl GeoData {
         {
             return Ok(matcher.clone());
         }
-        let matcher = Arc::new(GeoIpDb::matcher_from_file(path, code)?);
+        let index = match self.ip_indexes.get(path) {
+            Some(index) => index.clone(),
+            None => {
+                let index = open_shared_asset_index("GeoIP", path)?;
+                self.ip_indexes.insert(path.to_owned(), index.clone());
+                index
+            }
+        };
+        let outcome = index.select("GeoIP", path, code, ScanMode::Validate)?;
+        let matcher = Arc::new(finish_scan(
+            "GeoIP",
+            code,
+            outcome,
+            decode_ip_entry_matcher,
+        )?);
         self.selective_ip
             .insert((file.to_owned(), normalized), matcher.clone());
         Ok(matcher)
@@ -409,7 +427,16 @@ impl GeoData {
         {
             return Ok(matcher.clone());
         }
-        let matcher = Arc::new(GeoSiteDb::matcher_from_file(path, code)?);
+        let index = match self.site_indexes.get(path) {
+            Some(index) => index.clone(),
+            None => {
+                let index = open_shared_asset_index("GeoSite", path)?;
+                self.site_indexes.insert(path.to_owned(), index.clone());
+                index
+            }
+        };
+        let outcome = index.select("GeoSite", path, code, ScanMode::Validate)?;
+        let matcher = Arc::new(finish_scan("GeoSite", code, outcome, decode_site_entry)?);
         self.selective_site
             .insert((file.to_owned(), normalized), matcher.clone());
         Ok(matcher)

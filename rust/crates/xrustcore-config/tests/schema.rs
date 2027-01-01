@@ -1294,3 +1294,60 @@ fn sockopt_and_dokodemo_redirect_fields_survive_build() {
         "{error}"
     );
 }
+
+#[test]
+fn geosite_schema_checks_keep_header_diagnostics_with_shared_index() {
+    use xrustcore_proto::Message as _;
+    use xrustcore_proto::xray::common::geodata::{GeoSite, GeoSiteList};
+    let dir = std::env::temp_dir().join(format!(
+        "xrustcore-config-geosite-check-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = |code: &str| GeoSite {
+        code: code.into(),
+        domain: vec![],
+    };
+    let valid = GeoSiteList {
+        entry: vec![entry("CN"), entry("GEOLOCATION-!CN")],
+    }
+    .encode_to_vec();
+    std::fs::write(dir.join("geosite.dat"), &valid).unwrap();
+    let build = |rule: &str| {
+        build_config_with_env(&ConfigValue::Json(json!({
+            "env": {"xray.location.asset": dir},
+            "routing": {"rules": [{"type": "field", "domain": [rule], "outboundTag": "direct"}]},
+            "outbounds": [{"protocol": "freedom", "tag": "direct"}]
+        })))
+    };
+    build("geosite:cn").ok().unwrap();
+    build("geosite:geolocation-!cn").ok().unwrap();
+    let err = build("geosite:missing").err().unwrap().to_string();
+    assert!(
+        err.contains("failed to check code MISSING from geosite.dat > EOF"),
+        "{err}"
+    );
+
+    // A matching header before a malformed trailing entry still succeeds, as
+    // the header-only Go check stops at the first match.
+    let mut trailing = valid.clone();
+    trailing.extend_from_slice(&[0x0a, 0x80]);
+    std::fs::write(dir.join("geosite.dat"), &trailing).unwrap();
+    build("geosite:cn").ok().unwrap();
+    let err = build("geosite:missing").err().unwrap().to_string();
+    assert!(err.contains("failed to fill whole buffer"), "{err}");
+
+    // Zero-length entries and truncated varints keep the original schema
+    // scanner diagnostics via the fallback path.
+    std::fs::write(dir.join("geosite.dat"), [0x0a, 0x00]).unwrap();
+    let err = build("geosite:cn").err().unwrap().to_string();
+    assert!(err.contains("invalid geodata entry length"), "{err}");
+    std::fs::write(dir.join("geosite.dat"), [0x0a, 0x80]).unwrap();
+    let err = build("geosite:cn").err().unwrap().to_string();
+    assert!(err.contains("failed to fill whole buffer"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

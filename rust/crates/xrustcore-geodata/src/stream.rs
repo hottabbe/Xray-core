@@ -10,8 +10,11 @@
 //! like Go's geodat loader.
 
 use std::{
+    cell::RefCell,
+    fs::Metadata,
     io::{self, BufRead, BufReader, Cursor, Read},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use prost::{
@@ -62,27 +65,18 @@ pub(crate) enum ScanMode {
     FirstMatch,
 }
 
-struct Scanner<R: BufRead> {
+struct ByteReader<R: BufRead> {
     reader: R,
     total: u64,
     consumed: u64,
-    code: Vec<u8>,
-    mode: ScanMode,
-    outcome: ScanOutcome,
 }
 
-impl<R: BufRead> Scanner<R> {
-    fn new(reader: R, total: u64, code: &str, mode: ScanMode) -> Self {
+impl<R: BufRead> ByteReader<R> {
+    fn new(reader: R, total: u64) -> Self {
         Self {
             reader,
             total,
             consumed: 0,
-            code: code.as_bytes().to_vec(),
-            mode,
-            outcome: ScanOutcome {
-                selected: None,
-                validation: None,
-            },
         }
     }
 
@@ -217,6 +211,27 @@ impl<R: BufRead> Scanner<R> {
         }
         Ok(())
     }
+}
+
+struct Scanner<R: BufRead> {
+    input: ByteReader<R>,
+    code: Vec<u8>,
+    mode: ScanMode,
+    outcome: ScanOutcome,
+}
+
+impl<R: BufRead> Scanner<R> {
+    fn new(reader: R, total: u64, code: &str, mode: ScanMode) -> Self {
+        Self {
+            input: ByteReader::new(reader, total),
+            code: code.as_bytes().to_vec(),
+            mode,
+            outcome: ScanOutcome {
+                selected: None,
+                validation: None,
+            },
+        }
+    }
 
     fn record_validation(&mut self, index: usize, event: ValidationEvent) {
         if matches!(self.mode, ScanMode::FirstMatch) {
@@ -228,18 +243,18 @@ impl<R: BufRead> Scanner<R> {
     }
 
     fn scan_entry(&mut self, index: usize, body_len: u64) -> Result<(), ScanError> {
-        if body_len > self.remaining() {
+        if body_len > self.input.remaining() {
             return Err(ScanError::Decode(decode_error("buffer underflow")));
         }
-        let body_start = self.consumed;
+        let body_start = self.input.consumed;
         let body_end = body_start + body_len;
         if body_len == 0 {
             self.record_validation(index, ValidationEvent::EmptyCode);
             return Ok(());
         }
         let mut key_raw = [0u8; 10];
-        let (tag, wire_type, key_len) = self.read_key(&mut key_raw)?;
-        if self.consumed > body_end {
+        let (tag, wire_type, key_len) = self.input.read_key(&mut key_raw)?;
+        if self.input.consumed > body_end {
             return Err(ScanError::Decode(decode_error("buffer underflow")));
         }
         if tag == 1 {
@@ -247,24 +262,24 @@ impl<R: BufRead> Scanner<R> {
                 check_wire_type(WireType::LengthDelimited, wire_type)?;
             }
             let mut len_raw = [0u8; 10];
-            let (code_len, len_len) = self.read_varint_raw(&mut len_raw)?;
+            let (code_len, len_len) = self.input.read_varint_raw(&mut len_raw)?;
             let prefix_len = (key_len + len_len) as u64;
             if prefix_len > body_len || code_len > body_len - prefix_len {
                 return Err(ScanError::Decode(decode_error("buffer underflow")));
             }
             if code_len == 0 {
                 self.record_validation(index, ValidationEvent::EmptyCode);
-                self.skip_bytes(body_len - (key_len + len_len) as u64)?;
+                self.input.skip_bytes(body_len - prefix_len)?;
                 return Ok(());
             }
             if code_len == self.code.len() as u64 {
                 let mut candidate = Vec::with_capacity(self.code.len());
-                self.read_into(code_len, &mut candidate)?;
+                self.input.read_into(code_len, &mut candidate)?;
                 if candidate.eq_ignore_ascii_case(&self.code) {
                     if matches!(self.mode, ScanMode::Validate) && self.outcome.selected.is_some() {
                         self.record_validation(index, ValidationEvent::DuplicateCode);
-                        let consumed = self.consumed - body_start;
-                        self.skip_bytes(body_len - consumed)?;
+                        let consumed = self.input.consumed - body_start;
+                        self.input.skip_bytes(body_len - consumed)?;
                         return Ok(());
                     }
                     let mut body = Vec::with_capacity(usize::try_from(body_len).map_err(|_| {
@@ -275,30 +290,30 @@ impl<R: BufRead> Scanner<R> {
                     body.extend_from_slice(&key_raw[..key_len]);
                     body.extend_from_slice(&len_raw[..len_len]);
                     body.extend_from_slice(&candidate);
-                    let consumed = self.consumed - body_start;
-                    self.read_into(body_len - consumed, &mut body)?;
+                    let consumed = self.input.consumed - body_start;
+                    self.input.read_into(body_len - consumed, &mut body)?;
                     if self.outcome.selected.is_none() {
                         self.outcome.selected = Some((index, body));
                     }
                     return Ok(());
                 }
-                let consumed = self.consumed - body_start;
-                self.skip_bytes(body_len - consumed)?;
+                let consumed = self.input.consumed - body_start;
+                self.input.skip_bytes(body_len - consumed)?;
                 return Ok(());
             }
-            let consumed = self.consumed - body_start;
-            self.skip_bytes(body_len - consumed)?;
+            let consumed = self.input.consumed - body_start;
+            self.input.skip_bytes(body_len - consumed)?;
             return Ok(());
         }
 
         // Uncommon field order: read this entry once and look for its code
         // field without decoding its body. Real assets put the code first.
         const SLOW_PATH_LIMIT: u64 = 8 * 1024 * 1024;
-        let consumed = self.consumed - body_start;
+        let consumed = self.input.consumed - body_start;
         if body_len <= SLOW_PATH_LIMIT {
             let mut body = Vec::with_capacity(body_len as usize);
             body.extend_from_slice(&key_raw[..key_len]);
-            self.read_into(body_len - consumed, &mut body)?;
+            self.input.read_into(body_len - consumed, &mut body)?;
             if let Some(code) = entry_code_bytes(&body) {
                 if code.is_empty() {
                     self.record_validation(index, ValidationEvent::EmptyCode);
@@ -311,7 +326,7 @@ impl<R: BufRead> Scanner<R> {
                 }
             }
         } else {
-            self.skip_bytes(body_len - consumed)?;
+            self.input.skip_bytes(body_len - consumed)?;
         }
         Ok(())
     }
@@ -319,28 +334,299 @@ impl<R: BufRead> Scanner<R> {
     fn run(mut self) -> Result<ScanOutcome, ScanError> {
         let mut index = 0usize;
         loop {
-            if !self.has_more()? {
+            if !self.input.has_more()? {
                 break;
             }
             let mut key_raw = [0u8; 10];
-            let (tag, wire_type, _) = self.read_key(&mut key_raw)?;
+            let (tag, wire_type, _) = self.input.read_key(&mut key_raw)?;
             if tag == 1 {
                 if wire_type != WireType::LengthDelimited {
                     check_wire_type(WireType::LengthDelimited, wire_type)?;
                 }
                 let mut len_raw = [0u8; 10];
-                let (body_len, _) = self.read_varint_raw(&mut len_raw)?;
-                if body_len > self.remaining() {
+                let (body_len, _) = self.input.read_varint_raw(&mut len_raw)?;
+                if body_len > self.input.remaining() {
                     return Err(ScanError::Decode(decode_error("buffer underflow")));
                 }
                 self.scan_entry(index, body_len)?;
                 index += 1;
             } else {
-                self.skip_field(wire_type, tag, 0)?;
+                self.input.skip_field(wire_type, tag, 0)?;
             }
         }
         Ok(self.outcome)
     }
+}
+
+const NO_CODE: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug)]
+struct IndexEntry {
+    code_start: u32,
+    code_len: u32,
+    body_offset: u64,
+    body_len: u64,
+}
+
+/// Per-file lightweight entry offset/code index. Built once while a runtime
+/// loads a configuration and reused for multiple requested codes from the same
+/// asset; it is scoped to the owning `GeoData`/registry generation, so reloads
+/// rebuild it from the replacement file.
+#[derive(Debug)]
+pub(crate) struct AssetIndex {
+    entries: Vec<IndexEntry>,
+    codes: Vec<u8>,
+    first_empty: Option<usize>,
+    schema_compatible: bool,
+}
+
+impl AssetIndex {
+    fn build_reader<R: BufRead>(reader: R, total: u64) -> Result<Self, ScanError> {
+        let mut input = ByteReader::new(reader, total);
+        let mut entries = Vec::new();
+        let mut codes = Vec::new();
+        let mut first_empty = None;
+        let mut schema_compatible = true;
+        loop {
+            if !input.has_more()? {
+                break;
+            }
+            let mut key_raw = [0u8; 10];
+            let (tag, wire_type, _) = input.read_key(&mut key_raw)?;
+            if tag == 1 {
+                if wire_type != WireType::LengthDelimited {
+                    check_wire_type(WireType::LengthDelimited, wire_type)?;
+                }
+                let mut len_raw = [0u8; 10];
+                let (body_len, _) = input.read_varint_raw(&mut len_raw)?;
+                if body_len > input.remaining() {
+                    return Err(ScanError::Decode(decode_error("buffer underflow")));
+                }
+                let index = entries.len();
+                let (entry, entry_schema_compatible) =
+                    index_entry(&mut input, &mut codes, body_len)?;
+                schema_compatible &= entry_schema_compatible;
+                if first_empty.is_none() && entry.code_start != NO_CODE && entry.code_len == 0 {
+                    first_empty = Some(index);
+                }
+                entries.push(entry);
+            } else {
+                schema_compatible = false;
+                input.skip_field(wire_type, tag, 0)?;
+            }
+        }
+        Ok(Self {
+            entries,
+            codes,
+            first_empty,
+            schema_compatible,
+        })
+    }
+
+    /// Whether the schema check can be answered from this index without
+    /// changing its header-scan diagnostics/early-exit semantics.
+    pub(crate) fn schema_header_contains(&self, code: &str) -> Option<bool> {
+        if !self.schema_compatible || code.len() > 255 {
+            return None;
+        }
+        let wanted = code.as_bytes();
+        Some(self.entries.iter().any(|entry| {
+            if entry.code_start == NO_CODE {
+                return false;
+            }
+            let start = entry.code_start as usize;
+            let end = start + entry.code_len as usize;
+            &self.codes[start..end] == wanted
+        }))
+    }
+
+    pub(crate) fn select(
+        &self,
+        dataset: &'static str,
+        path: &Path,
+        code: &str,
+        mode: ScanMode,
+    ) -> Result<ScanOutcome, GeoDataError> {
+        let wanted = code.as_bytes();
+        let mut selected: Option<(usize, IndexEntry)> = None;
+        let mut validation = if matches!(mode, ScanMode::Validate) {
+            self.first_empty
+                .map(|index| (index, ValidationEvent::EmptyCode))
+        } else {
+            None
+        };
+        for (index, entry) in self.entries.iter().enumerate() {
+            if entry.code_start == NO_CODE || entry.code_len == 0 {
+                continue;
+            }
+            let start = entry.code_start as usize;
+            let end = start + entry.code_len as usize;
+            if self.codes[start..end].eq_ignore_ascii_case(wanted) {
+                if selected.is_none() {
+                    selected = Some((index, *entry));
+                    if matches!(mode, ScanMode::FirstMatch) {
+                        break;
+                    }
+                } else if matches!(mode, ScanMode::Validate) {
+                    if validation
+                        .as_ref()
+                        .is_none_or(|(validation_index, _)| index < *validation_index)
+                    {
+                        validation = Some((index, ValidationEvent::DuplicateCode));
+                    }
+                    break;
+                }
+            }
+        }
+        let selected = match selected {
+            Some((index, entry)) => Some((
+                index,
+                read_indexed_body(dataset, path, entry.body_offset, entry.body_len)?,
+            )),
+            None => None,
+        };
+        Ok(ScanOutcome {
+            selected,
+            validation,
+        })
+    }
+}
+
+fn index_entry<R: BufRead>(
+    input: &mut ByteReader<R>,
+    codes: &mut Vec<u8>,
+    body_len: u64,
+) -> Result<(IndexEntry, bool), ScanError> {
+    let body_offset = input.consumed;
+    if body_len == 0 {
+        let code_start = u32::try_from(codes.len()).map_err(|_| {
+            ScanError::Decode(decode_error("length delimiter exceeds maximum usize value"))
+        })?;
+        return Ok((
+            IndexEntry {
+                code_start,
+                code_len: 0,
+                body_offset,
+                body_len,
+            },
+            false,
+        ));
+    }
+    let body_end = body_offset + body_len;
+    let mut key_raw = [0u8; 10];
+    let (tag, wire_type, key_len) = input.read_key(&mut key_raw)?;
+    if input.consumed > body_end {
+        return Err(ScanError::Decode(decode_error("buffer underflow")));
+    }
+    if tag == 1 {
+        if wire_type != WireType::LengthDelimited {
+            check_wire_type(WireType::LengthDelimited, wire_type)?;
+        }
+        let mut len_raw = [0u8; 10];
+        let (code_len, len_len) = input.read_varint_raw(&mut len_raw)?;
+        let prefix_len = (key_len + len_len) as u64;
+        if prefix_len > body_len || code_len > body_len - prefix_len {
+            return Err(ScanError::Decode(decode_error("buffer underflow")));
+        }
+        let code_start = u32::try_from(codes.len()).map_err(|_| {
+            ScanError::Decode(decode_error("length delimiter exceeds maximum usize value"))
+        })?;
+        input.read_into(code_len, codes)?;
+        let code_len = u32::try_from(code_len).map_err(|_| {
+            ScanError::Decode(decode_error("length delimiter exceeds maximum usize value"))
+        })?;
+        let consumed = input.consumed - body_offset;
+        input.skip_bytes(body_len - consumed)?;
+        return Ok((
+            IndexEntry {
+                code_start,
+                code_len,
+                body_offset,
+                body_len,
+            },
+            code_len < 128,
+        ));
+    }
+    const SLOW_PATH_LIMIT: u64 = 8 * 1024 * 1024;
+    let consumed = input.consumed - body_offset;
+    if body_len <= SLOW_PATH_LIMIT {
+        let mut body = Vec::with_capacity(body_len as usize);
+        body.extend_from_slice(&key_raw[..key_len]);
+        input.read_into(body_len - consumed, &mut body)?;
+        if let Some(code) = entry_code_bytes(&body) {
+            let code_start = u32::try_from(codes.len()).map_err(|_| {
+                ScanError::Decode(decode_error("length delimiter exceeds maximum usize value"))
+            })?;
+            codes.extend_from_slice(code.as_bytes());
+            let code_len = u32::try_from(code.len()).map_err(|_| {
+                ScanError::Decode(decode_error("length delimiter exceeds maximum usize value"))
+            })?;
+            return Ok((
+                IndexEntry {
+                    code_start,
+                    code_len,
+                    body_offset,
+                    body_len,
+                },
+                false,
+            ));
+        }
+    } else {
+        input.skip_bytes(body_len - consumed)?;
+    }
+    Ok((
+        IndexEntry {
+            code_start: NO_CODE,
+            code_len: 0,
+            body_offset,
+            body_len,
+        },
+        false,
+    ))
+}
+
+fn read_indexed_body(
+    dataset: &'static str,
+    path: &Path,
+    offset: u64,
+    len: u64,
+) -> Result<Vec<u8>, GeoDataError> {
+    use std::io::{Seek, SeekFrom};
+    use xrustcore_util::input::open_geodata_file;
+    let map_open = |source: io::Error| GeoDataError::Read {
+        dataset,
+        path: path.to_owned(),
+        source,
+    };
+    let (mut file, meta) = open_geodata_file(path).map_err(map_open)?;
+    let start = file.stream_position().map_err(map_open)?;
+    let absolute = start
+        .checked_add(offset)
+        .ok_or_else(|| GeoDataError::Decode {
+            dataset,
+            source: decode_error("buffer underflow"),
+        })?;
+    if absolute.checked_add(len).is_none_or(|end| end > meta.len()) {
+        return Err(GeoDataError::Decode {
+            dataset,
+            source: decode_error("buffer underflow"),
+        });
+    }
+    let capacity = usize::try_from(len).map_err(|_| GeoDataError::Decode {
+        dataset,
+        source: decode_error("length delimiter exceeds maximum usize value"),
+    })?;
+    file.seek(SeekFrom::Start(absolute)).map_err(map_open)?;
+    let mut body = Vec::with_capacity(capacity);
+    let mut reader = (&mut file).take(len);
+    reader.read_to_end(&mut body).map_err(map_open)?;
+    if body.len() as u64 != len {
+        return Err(GeoDataError::Decode {
+            dataset,
+            source: decode_error("buffer underflow"),
+        });
+    }
+    Ok(body)
 }
 
 /// Find the final code string in an encoded entry body, ignoring malformed
@@ -423,10 +709,55 @@ impl Read for LimitedReader {
     }
 }
 
-fn open_asset(path: &Path) -> Result<(BufReader<LimitedReader>, u64), io::Error> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AssetIdentity {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mtime: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl AssetIdentity {
+    fn from_metadata(meta: &Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+                mtime: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+    }
+}
+
+fn open_asset(path: &Path) -> Result<(BufReader<LimitedReader>, u64, AssetIdentity), io::Error> {
     use std::io::Seek;
     use xrustcore_util::input::{GEODATA_LIMIT, open_geodata_file};
     let (mut file, meta) = open_geodata_file(path)?;
+    let identity = AssetIdentity::from_metadata(&meta);
     let start = file.stream_position()?;
     let total = meta.len().saturating_sub(start);
     // The reader is already positioned after the optional Lua guard; its body
@@ -436,7 +767,76 @@ fn open_asset(path: &Path) -> Result<(BufReader<LimitedReader>, u64), io::Error>
         read: 0,
         limit: GEODATA_LIMIT as u64,
     };
-    Ok((BufReader::with_capacity(64 * 1024, reader), total))
+    Ok((BufReader::with_capacity(64 * 1024, reader), total, identity))
+}
+
+struct CachedAssetIndex {
+    path: PathBuf,
+    identity: AssetIdentity,
+    index: Arc<AssetIndex>,
+}
+
+thread_local! {
+    static ASSET_INDEX_CACHE: RefCell<Vec<CachedAssetIndex>> = const { RefCell::new(Vec::new()) };
+}
+
+const ASSET_INDEX_CACHE_CAPACITY: usize = 8;
+
+/// Open the lightweight index for an asset, reusing the index built for the
+/// same path and file identity on this thread (including between schema
+/// validation and runtime configuration loading). Reloads or replaced files
+/// have a different identity and rebuild the index.
+pub(crate) fn open_shared_asset_index(
+    dataset: &'static str,
+    path: &Path,
+) -> Result<Arc<AssetIndex>, GeoDataError> {
+    let (reader, total, identity) = open_asset(path).map_err(|source| GeoDataError::Read {
+        dataset,
+        path: path.to_owned(),
+        source,
+    })?;
+    let cached = ASSET_INDEX_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        cache
+            .iter()
+            .find(|entry| entry.path == path && entry.identity == identity)
+            .map(|entry| entry.index.clone())
+    });
+    if let Some(index) = cached {
+        return Ok(index);
+    }
+    let index = Arc::new(
+        AssetIndex::build_reader(reader, total).map_err(|error| match error {
+            ScanError::Io(source) => GeoDataError::Read {
+                dataset,
+                path: path.to_owned(),
+                source,
+            },
+            ScanError::Decode(source) => GeoDataError::Decode { dataset, source },
+        })?,
+    );
+    ASSET_INDEX_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.retain(|entry| entry.path != path);
+        // Drop any stale entry for the same path first, then enforce the cap.
+        if cache.len() >= ASSET_INDEX_CACHE_CAPACITY {
+            cache.remove(0);
+        }
+        cache.push(CachedAssetIndex {
+            path: path.to_owned(),
+            identity,
+            index: index.clone(),
+        });
+    });
+    Ok(index)
+}
+
+/// Answer the schema `checkFile` style code test from the shared asset index
+/// when the file has ordinary framing. Returns `None` when the caller must use
+/// its own header scanner to preserve malformed/exotic diagnostics.
+pub fn schema_header_contains(path: &Path, code: &str) -> Option<bool> {
+    let index = open_shared_asset_index("GeoData", path).ok()?;
+    index.schema_header_contains(code)
 }
 
 pub(crate) fn scan_file(
@@ -445,7 +845,7 @@ pub(crate) fn scan_file(
     code: &str,
     mode: ScanMode,
 ) -> Result<ScanOutcome, GeoDataError> {
-    let (reader, total) = open_asset(path).map_err(|source| GeoDataError::Read {
+    let (reader, total, _) = open_asset(path).map_err(|source| GeoDataError::Read {
         dataset,
         path: path.to_owned(),
         source,

@@ -810,3 +810,176 @@ fn selective_file_loader_accepts_lua_guard_and_enforces_limit() {
         Err(GeoDataError::Read { .. })
     ));
 }
+
+#[test]
+fn geo_data_code_cache_reuses_asset_index_within_one_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let site_path = dir.path().join("geosite.dat");
+    let site = GeoSiteList {
+        entry: vec![
+            GeoSite {
+                code: "FIRST".into(),
+                domain: vec![pattern(Type::Domain, "first.example")],
+            },
+            GeoSite {
+                code: "SECOND".into(),
+                domain: vec![pattern(Type::Full, "second.example")],
+            },
+        ],
+    }
+    .encode_to_vec();
+    std::fs::write(&site_path, &site).unwrap();
+    let mut data = GeoData::default();
+    let first = data
+        .load_geosite_code("geosite.dat", &site_path, "first")
+        .unwrap();
+    let second = data
+        .load_geosite_code("geosite.dat", &site_path, "second")
+        .unwrap();
+    assert!(first.contains("www.first.example"));
+    assert!(second.contains("second.example"));
+    assert!(!second.contains("www.second.example"));
+    assert!(data.shared_geosite_in("geosite.dat", "FIRST").is_some());
+
+    let ip_path = dir.path().join("geoip.dat");
+    std::fs::write(&ip_path, ip_asset().encode_to_vec()).unwrap();
+    let private = data
+        .load_geoip_code("geoip.dat", &ip_path, "private")
+        .unwrap();
+    let reverse = data
+        .load_geoip_code("geoip.dat", &ip_path, "reverse")
+        .unwrap();
+    assert!(private.contains(ip("10.0.0.1")));
+    assert!(!reverse.contains(ip("192.0.2.1")));
+
+    // A fresh generation (for example after a registry reload) reads the
+    // replacement file instead of the old offsets.
+    std::fs::write(
+        &site_path,
+        GeoSiteList {
+            entry: vec![GeoSite {
+                code: "FIRST".into(),
+                domain: vec![pattern(Type::Domain, "reloaded.example")],
+            }],
+        }
+        .encode_to_vec(),
+    )
+    .unwrap();
+    let mut next = GeoData::default();
+    let reloaded = next
+        .load_geosite_code("geosite.dat", &site_path, "first")
+        .unwrap();
+    assert!(reloaded.contains("www.reloaded.example"));
+    assert!(!reloaded.contains("www.first.example"));
+}
+
+#[test]
+fn geo_data_code_cache_preserves_selective_error_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("geosite.dat");
+    let duplicate = [
+        wrap_entry(
+            &GeoSite {
+                code: "DUP".into(),
+                domain: vec![],
+            }
+            .encode_to_vec(),
+        ),
+        wrap_entry(
+            &GeoSite {
+                code: "dup".into(),
+                domain: vec![],
+            }
+            .encode_to_vec(),
+        ),
+    ]
+    .concat();
+    std::fs::write(&path, &duplicate).unwrap();
+    let direct = GeoSiteDb::matcher_from_file(&path, "dup").unwrap_err();
+    let mut data = GeoData::default();
+    let cached = data
+        .load_geosite_code("geosite.dat", &path, "dup")
+        .unwrap_err();
+    assert_eq!(format!("{direct:?}"), format!("{cached:?}"));
+
+    let empty = wrap_entry(&GeoSite::default().encode_to_vec());
+    std::fs::write(&path, &empty).unwrap();
+    let direct = GeoSiteDb::matcher_from_file(&path, "other").unwrap_err();
+    let mut data = GeoData::default();
+    let cached = data
+        .load_geosite_code("geosite.dat", &path, "other")
+        .unwrap_err();
+    assert_eq!(format!("{direct:?}"), format!("{cached:?}"));
+
+    let mut trailing = wrap_entry(
+        &GeoSite {
+            code: "GOOD".into(),
+            domain: vec![],
+        }
+        .encode_to_vec(),
+    );
+    trailing.extend_from_slice(&[0x0a, 0x80]);
+    std::fs::write(&path, &trailing).unwrap();
+    let direct = GeoSiteDb::matcher_from_file(&path, "good").unwrap_err();
+    let mut data = GeoData::default();
+    let cached = data
+        .load_geosite_code("geosite.dat", &path, "good")
+        .unwrap_err();
+    assert_eq!(format!("{direct:?}"), format!("{cached:?}"));
+}
+
+#[test]
+fn shared_schema_header_index_reuses_and_invalidates_by_file_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("geosite.dat");
+    std::fs::write(&path, site_asset().encode_to_vec()).unwrap();
+    assert_eq!(
+        xrustcore_geodata::schema_header_contains(&path, "Example"),
+        Some(true)
+    );
+    assert_eq!(
+        xrustcore_geodata::schema_header_contains(&path, "EXAMPLE"),
+        Some(false)
+    );
+    assert_eq!(
+        xrustcore_geodata::schema_header_contains(&path, "missing"),
+        Some(false)
+    );
+    // Replacing the file must invalidate the cached offsets/codes.
+    std::fs::write(
+        &path,
+        GeoSiteList {
+            entry: vec![GeoSite {
+                code: "REPLACED".into(),
+                domain: vec![pattern(Type::Domain, "replaced.example")],
+            }],
+        }
+        .encode_to_vec(),
+    )
+    .unwrap();
+    assert_eq!(
+        xrustcore_geodata::schema_header_contains(&path, "REPLACED"),
+        Some(true)
+    );
+    assert_eq!(
+        xrustcore_geodata::schema_header_contains(&path, "EXAMPLE"),
+        Some(false)
+    );
+    // Exotic/malformed assets defer to the schema scanner's own diagnostics.
+    let malformed = dir.path().join("malformed.dat");
+    std::fs::write(&malformed, [0x0a, 0x80]).unwrap();
+    assert_eq!(
+        xrustcore_geodata::schema_header_contains(&malformed, "EXAMPLE"),
+        None
+    );
+    let empty_entry = dir.path().join("empty-entry.dat");
+    std::fs::write(&empty_entry, [0x0a, 0x00]).unwrap();
+    assert_eq!(
+        xrustcore_geodata::schema_header_contains(&empty_entry, "EXAMPLE"),
+        None
+    );
+    assert_eq!(
+        xrustcore_geodata::schema_header_contains(&dir.path().join("missing.dat"), "EXAMPLE"),
+        None
+    );
+}

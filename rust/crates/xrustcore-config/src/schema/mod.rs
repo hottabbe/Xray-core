@@ -222,6 +222,7 @@ struct TextConfig {
 
 impl TextConfig {
     fn build(mut self) -> Result<BuiltConfig> {
+        let _asset_cache = routing::CheckCacheGuard::enter();
         let mut env = self.env.take().unwrap_or_default();
         if env
             .iter()

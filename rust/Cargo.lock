@@ -3607,6 +3607,7 @@ dependencies = [
  "toml",
  "url",
  "xrustcore-core",
+ "xrustcore-geodata",
  "xrustcore-lua",
  "xrustcore-proto",
  "xrustcore-tun",
