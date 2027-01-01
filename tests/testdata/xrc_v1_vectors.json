@@ -1,0 +1,99 @@
+{
+  "schema": "xrc-v1-vless-vectors-v1",
+  "note": "Synthetic fixture bytes only; UUID16=000102...0f and offer_id=000102...0b are test correlations, not production secrets. header_hex is the complete VLESS header; payload_hex is the body bytes that immediately follow it.",
+  "uuid_hex": "000102030405060708090a0b0c0d0e0f",
+  "offer_id_hex": "000102030405060708090a0b",
+  "vectors": [
+    {
+      "name": "request_mux_legacy",
+      "direction": "request",
+      "header_hex": "00000102030405060708090a0b0c0d0e0f0003",
+      "payload_hex": "",
+      "description": "Legacy VLESS v0 Mux request: version 00, UUID16, Addons length 0, command 03. No marker."
+    },
+    {
+      "name": "request_mux_offer_mux_limit",
+      "direction": "request",
+      "header_hex": "00000102030405060708090a0b0c0d0e0f1e8ab5181a58524321010100000001000102030405060708090a0b0102002003",
+      "payload_hex": "7061796c6f6164",
+      "description": "Mux request with valid unknown field 50001 carrying canonical XRC! v1 OFFER (caps MUX_LIMIT=0x01, limit=32). Length byte is 0x1e, field is 8a b5 18 1a."
+    },
+    {
+      "name": "request_mux_offer_all",
+      "direction": "request",
+      "header_hex": "00000102030405060708090a0b0c0d0e0f2a8ab518265852432101010000000f000102030405060708090a0b0102002002020008030200100402010003",
+      "payload_hex": "7061796c6f6164",
+      "description": "Mux request with full canonical XRC! v1 OFFER (caps 0x0f: MUX_LIMIT=32, XUDP_LIMIT=8, IDLE_HINT_S=16, TX_DEBT_KIB=256). Length byte is 0x2a, field is 8a b5 18 26."
+    },
+    {
+      "name": "request_tcp_domain_offer_mux_limit",
+      "direction": "request",
+      "header_hex": "00000102030405060708090a0b0c0d0e0f1e8ab5181a58524321010100000001000102030405060708090a0b010200200101bb020b6578616d706c652e636f6d",
+      "payload_hex": "7061796c6f6164",
+      "description": "TCP command 0x01 to example.com:443 with XRC! v1 OFFER (MUX_LIMIT=32). Destination bytes: port 01bb, type 02, length 0b, example.com."
+    },
+    {
+      "name": "request_tcp_ipv4_offer_mux_limit",
+      "direction": "request",
+      "header_hex": "00000102030405060708090a0b0c0d0e0f1e8ab5181a58524321010100000001000102030405060708090a0b010200200101bb01c0000201",
+      "payload_hex": "7061796c6f6164",
+      "description": "TCP command 0x01 to 192.0.2.1:443 with XRC! v1 OFFER (MUX_LIMIT=32). Destination bytes: port 01bb, type 01, c0 00 02 01."
+    },
+    {
+      "name": "request_tcp_ipv6_offer_mux_limit",
+      "direction": "request",
+      "header_hex": "00000102030405060708090a0b0c0d0e0f1e8ab5181a58524321010100000001000102030405060708090a0b010200200101bb0320010db8000000000000000000000001",
+      "payload_hex": "7061796c6f6164",
+      "description": "TCP command 0x01 to [2001:db8::1]:443 with XRC! v1 OFFER (MUX_LIMIT=32). Destination bytes: port 01bb, type 03, 16-byte IPv6."
+    },
+    {
+      "name": "request_mux_vision_seed_offer_mux_limit",
+      "direction": "request",
+      "header_hex": "00000102030405060708090a0b0c0d0e0f360a1078746c732d727072782d766973696f6e1204010203048ab5181a58524321010100000001000102030405060708090a0b0102002003",
+      "payload_hex": "7061796c6f6164",
+      "description": "Valid protobuf Addons with Flow=xtls-rprx-vision, Seed=01020304, plus unknown field 50001 OFFER. Go decodes Flow/Seed and ignores unknown field."
+    },
+    {
+      "name": "response_legacy_empty",
+      "direction": "response",
+      "header_hex": "0000",
+      "payload_hex": "",
+      "description": "Legacy VLESS v0 response: version 00, Addons length 0. No marker."
+    },
+    {
+      "name": "response_accept_mux_limit",
+      "direction": "response",
+      "header_hex": "001e8ab5181a58524321010200000001000102030405060708090a0b01020010",
+      "payload_hex": "7061796c6f6164",
+      "description": "Response with canonical XRC! v1 ACCEPT (caps 0x01, MUX_LIMIT=16) in unknown field 50001; payload follows immediately."
+    },
+    {
+      "name": "response_accept_all",
+      "direction": "response",
+      "header_hex": "002a8ab518265852432101020000000f000102030405060708090a0b01020020020200080302001004020100",
+      "payload_hex": "7061796c6f6164",
+      "description": "Response with full canonical XRC! v1 ACCEPT (caps 0x0f, MUX_LIMIT=32, XUDP_LIMIT=8, IDLE_HINT_S=16, TX_DEBT_KIB=256)."
+    },
+    {
+      "name": "response_accept_partial_0x09",
+      "direction": "response",
+      "header_hex": "00228ab5181e58524321010200000009000102030405060708090a0b0102001004020080",
+      "payload_hex": "7061796c6f6164",
+      "description": "Partial ACCEPT from design section 3.3: caps 0x09 (MUX_LIMIT + TX_DEBT_KIB), MUX_LIMIT=16, TX_DEBT_KIB=128."
+    },
+    {
+      "name": "response_unknown_only_field3",
+      "direction": "response",
+      "header_hex": "00031a01ff",
+      "payload_hex": "4142",
+      "description": "Response with only an unrelated valid protobuf unknown field 3 (wire type 2, one byte ff); body is 41 42 immediately after header."
+    },
+    {
+      "name": "response_flow_seed_with_accept_mux_limit",
+      "direction": "response",
+      "header_hex": "00360a1078746c732d727072782d766973696f6e1204010203048ab5181a58524321010200000001000102030405060708090a0b01020010",
+      "payload_hex": "7061796c6f6164",
+      "description": "Response with Flow=xtls-rprx-vision and Seed=01020304 plus unknown field 50001 ACCEPT. Go accepts this and returns non-empty Flow; Rust response policy must reject explicit Flow/Seed."
+    }
+  ]
+}
