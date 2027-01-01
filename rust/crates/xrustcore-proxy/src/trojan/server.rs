@@ -19,7 +19,7 @@
 //! one via [`handle_trojan_with_udp_and_fallback_connector`]; the legacy
 //! helpers without a UDP connector reject it explicitly.
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 
 use super::config::{TrojanServerConfig, TrojanUser};
 use super::udp::{UdpFrameReader, write_udp_frame};
@@ -34,13 +34,17 @@ use crate::{
     udp::{UdpConnector, UdpSession},
     vless::fallback::{
         DirectFallbackConnector, FallbackConnector, FallbackMetadata, FallbackRequest,
-        http_request_path_incomplete, relay_fallback,
+        http_request_path_incomplete, relay_fallback, relay_fallback_policy,
     },
     vless::policy::PolicyClock,
 };
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
-use xrustcore_net::Network;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, WriteHalf},
+    sync::Mutex,
+    task::JoinSet,
+};
+use xrustcore_net::{Destination, Network};
 use xrustcore_transport::PrefixedStream;
 
 /// Maximum encoded size of a Trojan request header.
@@ -176,6 +180,18 @@ where
         HeaderOutcome::Fallback { buffered } => {
             let request = FallbackRequest::from_http_preface(&meta.name, &meta.alpn, &buffered);
             let selected = config.fallbacks.select(&request)?;
+            if let Some(policy) = connector.relay_policy(0) {
+                return relay_fallback_policy(
+                    &mut stream,
+                    buffered,
+                    selected,
+                    fallback_connector,
+                    &meta,
+                    config.handshake_timeout,
+                    policy,
+                )
+                .await;
+            }
             return relay_fallback(
                 &mut stream,
                 buffered,
@@ -247,13 +263,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let clock = connection_idle.map(PolicyClock::new);
-    let relay = relay_udp(
-        stream,
-        udp_connector,
-        source,
-        relay_timeout,
-        clock.as_deref(),
-    );
+    let relay = relay_udp(stream, udp_connector, source, relay_timeout, clock.clone());
     if let Some(clock) = &clock {
         tokio::select! {
             () = clock.wait() => Err(ProxyError::Timeout("relay")),
@@ -264,30 +274,62 @@ where
     }
 }
 
-async fn relay_udp(
-    stream: impl AsyncRead + AsyncWrite + Unpin,
+async fn run_udp_responses<S>(
+    session: Arc<dyn UdpSession>,
+    write: Arc<Mutex<WriteHalf<S>>>,
+    clock: Option<Arc<PolicyClock>>,
+) where
+    S: AsyncWrite + Unpin + Send + 'static,
+{
+    let mut buffer = vec![0u8; MAX_UDP_PAYLOAD];
+    loop {
+        let Ok((size, destination)) = session.recv_from(&mut buffer).await else {
+            return;
+        };
+        if let Some(clock) = &clock {
+            clock.touch();
+        }
+        let mut writer = write.lock().await;
+        if write_udp_frame(&mut *writer, &destination, &buffer[..size])
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+async fn relay_udp<S>(
+    stream: S,
     udp_connector: &dyn UdpConnector,
     source: SocketAddr,
     relay_timeout: Duration,
-    clock: Option<&PolicyClock>,
-) -> Result<(), ProxyError> {
-    let (read, mut write) = tokio::io::split(stream);
+    clock: Option<Arc<PolicyClock>>,
+) -> Result<(), ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (read, write) = tokio::io::split(stream);
+    let write = Arc::new(Mutex::new(write));
     let mut reader = UdpFrameReader::new(read);
 
-    // Mirror Go's routing.UDPDispatcher: the first valid packet establishes
-    // the routed UDP session. A rejected/failed dispatch drops that packet
-    // without tearing down the Trojan stream; a later packet may establish a
-    // session. The initial destination is still validated by the caller's
-    // header codec.
-    let session: Arc<dyn UdpSession> = loop {
+    // Mirror Go's routing.UDPDispatcher: the first valid non-empty packet
+    // establishes the routed UDP session. A rejected/failed dispatch drops
+    // that packet without tearing down the Trojan stream; a later packet may
+    // establish a session. Targets sharing a target-aware session reuse it,
+    // while fixed-target connectors receive one session per destination.
+    let (first_session, first_target) = loop {
         let Some((destination, payload)) = reader.read_packet().await? else {
             return Ok(());
         };
         if destination.network != Network::Udp {
             return Err(TrojanError::NetworkMismatch(destination.network).into());
         }
-        if let Some(clock) = clock {
+        if let Some(clock) = &clock {
             clock.touch();
+        }
+        if payload.is_empty() {
+            continue;
         }
         match udp_connector
             .connect_udp_with_payload(source, destination.clone(), &payload)
@@ -295,48 +337,76 @@ async fn relay_udp(
         {
             Ok(Some(session)) => {
                 let session: Arc<dyn UdpSession> = Arc::from(session);
-                session.send_to(&destination, &payload).await?;
-                break session;
+                if session.send_to(&destination, &payload).await.is_err() {
+                    continue;
+                }
+                break (session, destination);
             }
             Ok(None) | Err(_) => continue,
         }
     };
 
-    let relay = async {
-        let request = async {
-            loop {
-                let Some((destination, payload)) = reader.read_packet().await? else {
-                    return Ok::<(), ProxyError>(());
-                };
-                if destination.network != Network::Udp {
-                    return Err(TrojanError::NetworkMismatch(destination.network).into());
+    let mut sessions: HashMap<Destination, Arc<dyn UdpSession>> = HashMap::new();
+    sessions.insert(first_target.clone(), Arc::clone(&first_session));
+    let mut responses = JoinSet::new();
+    responses.spawn(run_udp_responses(
+        Arc::clone(&first_session),
+        Arc::clone(&write),
+        clock.clone(),
+    ));
+
+    let request = async {
+        loop {
+            tokio::select! {
+                Some(_) = responses.join_next(), if !responses.is_empty() => {
+                    continue;
                 }
-                if let Some(clock) = clock {
-                    clock.touch();
+                packet = reader.read_packet() => {
+                    let Some((destination, payload)) = packet? else {
+                        return Ok::<(), ProxyError>(());
+                    };
+                    if destination.network != Network::Udp {
+                        return Err(TrojanError::NetworkMismatch(destination.network).into());
+                    }
+                    if let Some(clock) = &clock {
+                        clock.touch();
+                    }
+                    if payload.is_empty() {
+                        continue;
+                    }
+                    let shared = sessions
+                        .values()
+                        .find(|session| session.supports_target_change())
+                        .cloned();
+                    let session = if let Some(session) = sessions.get(&destination) {
+                        Arc::clone(session)
+                    } else if let Some(session) = shared {
+                        session
+                    } else {
+                        let Ok(Some(session)) = udp_connector
+                            .connect_udp_with_payload(source, destination.clone(), &payload)
+                            .await
+                        else {
+                            continue;
+                        };
+                        let session: Arc<dyn UdpSession> = Arc::from(session);
+                        sessions.insert(destination.clone(), Arc::clone(&session));
+                        responses.spawn(run_udp_responses(
+                            Arc::clone(&session),
+                            Arc::clone(&write),
+                            clock.clone(),
+                        ));
+                        session
+                    };
+                    session.send_to(&destination, &payload).await?;
                 }
-                session.send_to(&destination, &payload).await?;
             }
-        };
-        let response = async {
-            let mut buffer = vec![0u8; MAX_UDP_PAYLOAD];
-            loop {
-                let (size, destination) = session.recv_from(&mut buffer).await?;
-                write_udp_frame(&mut write, &destination, &buffer[..size]).await?;
-                if let Some(clock) = clock {
-                    clock.touch();
-                }
-            }
-        };
-        tokio::select! {
-            biased;
-            result = request => result,
-            result = response => result,
         }
     };
     if clock.is_some() {
-        relay.await
+        request.await
     } else {
-        timed(relay_timeout, "relay", relay).await
+        timed(relay_timeout, "relay", request).await
     }
 }
 

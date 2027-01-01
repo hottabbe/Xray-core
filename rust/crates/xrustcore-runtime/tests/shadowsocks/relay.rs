@@ -363,7 +363,7 @@ async fn udp_only_idle_expiry_and_shutdown() {
                 "users":[next_hop(OTHER16, address)]}),
             json!({}),
         );
-        options["policy"] = json!({"levels":{"0":{"connIdle":1}}});
+        options["policy"] = json!({"levels":{"0":{"connIdle":10},"1":{"connIdle":1}}});
         let relay = runtime(options);
         relay.start().await.unwrap();
         let addresses = relay.local_addrs();
@@ -399,6 +399,55 @@ async fn udp_only_idle_expiry_and_shutdown() {
         assert_eq!(&buffer[..count], b"new reply");
         relay.shutdown().await.unwrap();
         UdpSocket::bind(local).await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn tcp_relay_uses_destination_level_policy() {
+    timeout(WAIT, async {
+        let final_hop = runtime(server(
+            json!({"method":AES128,"password":OTHER16,"network":"tcp"}),
+            json!({}),
+        ));
+        final_hop.start().await.unwrap();
+        let final_addr = final_hop.local_addrs()[0].addr;
+        let origin = listener().await;
+        let target: Destination = origin.local_addr().unwrap().to_string().parse().unwrap();
+        let echo_task = tokio::spawn(async move {
+            let (mut stream, _) = origin.accept().await.unwrap();
+            let mut buffer = [0u8; 4];
+            stream.read_exact(&mut buffer).await.unwrap();
+            stream.write_all(&buffer).await.unwrap();
+            let mut tail = Vec::new();
+            stream.read_to_end(&mut tail).await.unwrap();
+        });
+        let mut options = server(
+            relay_settings(AES128, KEY16, &[next_hop(OTHER16, final_addr)]),
+            json!({}),
+        );
+        // Level 0 (the relay's Freedom outbound) stays idle longer than the
+        // destination's level 1 timeout used by Go RelayInbound.
+        options["policy"] = json!({"levels":{"0":{"connIdle":10},"1":{"connIdle":1}}});
+        let relay = runtime(options);
+        relay.start().await.unwrap();
+        let local = tcp_udp_addr(&relay);
+        let keys = format!("{KEY16}:{OTHER16}");
+        let mut stream = tcp_client(local, AES128, &keys, target, b"ping").await;
+        let mut buffer = [0u8; 4];
+        stream.read_exact(&mut buffer).await.unwrap();
+        assert_eq!(&buffer, b"ping");
+
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let mut byte = [0u8; 1];
+        let result = timeout(Duration::from_secs(2), stream.read(&mut byte))
+            .await
+            .unwrap();
+        assert!(matches!(result, Ok(0) | Err(_)), "{result:?}");
+        relay.shutdown().await.unwrap();
+        final_hop.shutdown().await.unwrap();
+        echo_task.await.unwrap();
     })
     .await
     .unwrap();

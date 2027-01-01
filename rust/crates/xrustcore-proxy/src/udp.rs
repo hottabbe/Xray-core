@@ -1,6 +1,6 @@
 //! Datagram connector for proxy handlers that need packet boundaries and reply sources.
 
-use std::{io, net::SocketAddr};
+use std::{io, net::SocketAddr, time::Duration};
 
 use async_trait::async_trait;
 use tokio::net::UdpSocket;
@@ -76,6 +76,12 @@ pub trait UdpConnector: Send + Sync {
         _level: u32,
     ) -> Result<Option<Box<dyn UdpSession>>, ProxyError> {
         self.connect_udp_with_payload(source, target, payload).await
+    }
+
+    /// Per-user connection idle timeout for protocol servers whose Go link
+    /// policy is selected by an authenticated user level.
+    fn user_connection_idle(&self, _level: u32) -> Option<Duration> {
+        None
     }
 
     /// Wire bytes at a native inbound UDP socket.

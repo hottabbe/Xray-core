@@ -26,7 +26,7 @@ use xrustcore_proto::xray::{
 };
 use xrustcore_proxy::{
     BoxStream, Connector, DirectConnector, DirectFallbackConnector, FallbackConfig,
-    FallbackMetadata, FallbackRequest, FallbackTable, ProxyError,
+    FallbackMetadata, FallbackRequest, FallbackTable, PolicyTimeouts, ProxyError,
     trojan::{
         MAX_REQUEST_HEADER_LEN, RequestHeader, TrojanClientConfig, TrojanCommand,
         TrojanConfigError, TrojanError, TrojanServerConfig, TrojanUser, UdpFrameReader,
@@ -34,7 +34,7 @@ use xrustcore_proxy::{
         handle_trojan, handle_trojan_with_fallback, handle_trojan_with_udp_and_fallback_connector,
         hash_password,
     },
-    udp::DirectUdpConnector,
+    udp::{DirectUdpConnector, UdpSession},
 };
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -746,14 +746,38 @@ async fn trojan_udp_roundtrip_frames_and_relay() {
     assert_eq!(&buffer[..size], b"hello udp");
     assert_eq!(source, target);
 
-    // Multiple frames on one association, including an empty payload.
+    // Go's PacketReader produces an empty MultiBuffer for a zero-length
+    // payload and the server loop drops it without forwarding a datagram.
     client.send_to(&target, b"").await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(120), client.recv_from(&mut buffer))
+            .await
+            .is_err()
+    );
+
+    // A different destination on the same association opens another session
+    // when the connector is not target-aware (Go reuses its UDPDispatcher
+    // link and switches the payload destination).
+    let second = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let second_addr = second.local_addr().unwrap();
+    let second_target = udp_destination(second_addr);
+    let second_task = tokio::spawn(async move {
+        let mut buffer = [0u8; 64];
+        let (size, peer) = second.recv_from(&mut buffer).await.unwrap();
+        assert_eq!(&buffer[..size], b"second target");
+        second.send_to(b"from second", peer).await.unwrap();
+    });
+    client
+        .send_to(&second_target, b"second target")
+        .await
+        .unwrap();
     let (size, source) = timeout(WAIT, client.recv_from(&mut buffer))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(size, 0);
-    assert_eq!(source, target);
+    assert_eq!(&buffer[..size], b"from second");
+    assert_eq!(source, second_target);
+    second_task.await.unwrap();
 
     client.send_to(&target, b"done").await.unwrap();
     let (size, source) = timeout(WAIT, client.recv_from(&mut buffer))
@@ -762,6 +786,7 @@ async fn trojan_udp_roundtrip_frames_and_relay() {
         .unwrap();
     assert_eq!(&buffer[..size], b"done");
     assert_eq!(source, target);
+    assert!(client.supports_target_change());
     drop(client);
     assert!(matches!(join(server_task).await, Ok(())));
     join(echo_task).await;
@@ -1019,6 +1044,66 @@ async fn trojan_abort_closes_both_streams_without_leaking_tasks() {
 
     let received = join(target_task).await;
     assert!(b"before-abort".starts_with(received.as_slice()));
+}
+
+struct FallbackPolicyConnector {
+    inner: DirectConnector,
+}
+
+#[async_trait]
+impl Connector for FallbackPolicyConnector {
+    async fn connect(&self, dest: Destination) -> Result<BoxStream, ProxyError> {
+        self.inner.connect(dest).await
+    }
+
+    fn relay_policy(&self, _level: u32) -> Option<PolicyTimeouts> {
+        Some(PolicyTimeouts::new(
+            Duration::from_millis(120),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn trojan_fallback_uses_connector_level_zero_policy() {
+    let backend = listener().await;
+    let backend_addr = backend.local_addr().unwrap();
+    let backend_task = tokio::spawn(async move {
+        let (mut stream, _) = backend.accept().await.unwrap();
+        let mut request = vec![0u8; 64];
+        let _ = stream.read(&mut request).await.unwrap();
+        // Keep the backend open so only the fallback policy closes the relay.
+        let mut tail = Vec::new();
+        let _ = stream.read_to_end(&mut tail).await;
+    });
+    let fallback = FallbackTable::new(vec![
+        FallbackConfig::tcp("", "", "", backend_addr.to_string(), 0).unwrap(),
+    ]);
+    let config = server_config().with_fallbacks(fallback);
+    let proxy = listener().await;
+    let proxy_addr = proxy.local_addr().unwrap();
+    let connector = Arc::new(FallbackPolicyConnector {
+        inner: DirectConnector::default(),
+    });
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = proxy.accept().await.unwrap();
+        handle_trojan_with_fallback(stream, connector, &config, FallbackMetadata::new()).await
+    });
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: fallback.test\r\n\r\n")
+        .await
+        .unwrap();
+    let mut reply = Vec::new();
+    let _ = timeout(WAIT, client.read_to_end(&mut reply)).await.unwrap();
+    assert!(reply.is_empty());
+    let result = join(server_task).await;
+    assert!(
+        matches!(result, Err(ProxyError::Timeout("fallback relay"))),
+        "{result:?}"
+    );
+    join(backend_task).await;
 }
 
 #[tokio::test]

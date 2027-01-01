@@ -28,15 +28,15 @@ use std::{
     future::{Future, pending},
     net::SocketAddr,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, UdpSocket},
     sync::mpsc,
     task::{AbortHandle, Id, JoinSet},
-    time::{MissedTickBehavior, interval, timeout},
+    time::{Instant, timeout},
 };
 use xrustcore_net::{Destination, Network};
 use xrustcore_transport::finalmask::PacketIo;
@@ -48,7 +48,9 @@ use super::{
     Shadowsocks2022Error,
 };
 use crate::{
-    Connector, ProxyError, timed,
+    Connector, ProxyError,
+    relay::copy_with_policy,
+    timed,
     udp::{PacketSocket, UdpConnector},
 };
 
@@ -159,6 +161,7 @@ where
     )
     .await?;
 
+    let level = handshake.destination.level;
     let mut destination = handshake.destination.destination().clone();
     destination.network = Network::Tcp;
     let mut target = timed(
@@ -181,10 +184,12 @@ where
     )
     .await?;
 
-    timed(config.relay_timeout, "relay", async {
-        copy_bidirectional(&mut stream, &mut target).await?;
-        Ok(())
-    })
+    copy_with_policy(
+        stream,
+        target,
+        connector.relay_policy(level),
+        config.relay_timeout,
+    )
     .await
 }
 
@@ -288,6 +293,7 @@ struct RelayUdpSession {
     client_addr: SocketAddr,
     destination_hash: [u8; AES_BLOCK_SIZE],
     last_active: Instant,
+    idle_timeout: Duration,
     sender: mpsc::Sender<Vec<u8>>,
     worker: AbortHandle,
 }
@@ -308,14 +314,28 @@ fn cleanup_interval(timeout: Duration) -> Duration {
     (timeout / 4).clamp(Duration::from_millis(10), Duration::from_secs(1))
 }
 
-fn cleanup_expired_sessions(
-    sessions: &mut HashMap<u64, RelayUdpSession>,
-    now: Instant,
-    timeout: Duration,
-) {
+fn cleanup_expired_sessions(sessions: &mut HashMap<u64, RelayUdpSession>, now: Instant) {
     sessions.retain(|_, session| {
-        !session.sender.is_closed() && now.saturating_duration_since(session.last_active) < timeout
+        !session.sender.is_closed()
+            && now.saturating_duration_since(session.last_active) < session.idle_timeout
     });
+}
+
+fn next_cleanup(
+    sessions: &HashMap<u64, RelayUdpSession>,
+    fallback: Duration,
+    now: Instant,
+) -> Duration {
+    sessions
+        .values()
+        .map(|session| {
+            session
+                .idle_timeout
+                .saturating_sub(now.saturating_duration_since(session.last_active))
+        })
+        .min()
+        .unwrap_or(fallback)
+        .clamp(Duration::from_millis(10), Duration::from_secs(1))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -324,6 +344,8 @@ async fn run_relay_udp_flow<C>(
     session_id: u64,
     source: SocketAddr,
     target: Destination,
+    email: Option<String>,
+    level: u32,
     mut packets: mpsc::Receiver<Vec<u8>>,
     replies: mpsc::Sender<RelayUdpReply>,
     connect_timeout: Duration,
@@ -336,7 +358,7 @@ async fn run_relay_udp_flow<C>(
     };
     let session = match timeout(
         connect_timeout,
-        connector.connect_udp_with_payload(source, target, &first),
+        connector.connect_udp_as_user(source, target, &first, email.as_deref(), level),
     )
     .await
     {
@@ -423,15 +445,17 @@ async fn serve_relay_udp<C: UdpConnector + ?Sized + 'static>(
     let timeout = config.relay_timeout;
     let connect_timeout = config.handshake_timeout;
     let cleanup = cleanup_interval(timeout);
-    let mut ticker = interval(cleanup);
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let (replies_tx, mut replies_rx) = mpsc::channel::<RelayUdpReply>(RELAY_UDP_REPLY_QUEUE);
     let mut sessions: HashMap<u64, RelayUdpSession> = HashMap::new();
     let mut workers: JoinSet<()> = JoinSet::new();
     let mut buffer = vec![0u8; MAX_UDP_PACKET_SIZE + 1];
 
     tokio::pin!(shutdown);
+    let wake = tokio::time::sleep(cleanup);
+    tokio::pin!(wake);
     let result = loop {
+        let delay = next_cleanup(&sessions, cleanup, Instant::now());
+        wake.as_mut().reset(Instant::now() + delay);
         tokio::select! {
             () = &mut shutdown => break Ok(()),
             received = socket.recv_from(&mut buffer) => {
@@ -453,27 +477,34 @@ async fn serve_relay_udp<C: UdpConnector + ?Sized + 'static>(
                 let session_id = rewritten.session_id;
                 let destination = rewritten.destination.destination().clone();
                 let destination_hash = *rewritten.destination.psk_hash();
+                let email = rewritten.destination.email.clone();
+                let level = rewritten.destination.level;
                 let instant_now = Instant::now();
 
+                if sessions.get(&session_id).is_some_and(|session| {
+                    session.sender.is_closed()
+                        || instant_now.saturating_duration_since(session.last_active)
+                            >= session.idle_timeout
+                }) {
+                    sessions.remove(&session_id);
+                }
                 if let Some(session) = sessions.get_mut(&session_id) {
-                    if session.sender.is_closed() {
-                        sessions.remove(&session_id);
-                    } else if session.destination_hash != destination_hash {
-                        continue;
-                    } else {
-                        session.client_addr = client;
-                        session.last_active = instant_now;
-                        let _ = session.sender.try_send(forwarded);
+                    if session.destination_hash != destination_hash {
                         continue;
                     }
+                    session.client_addr = client;
+                    session.last_active = instant_now;
+                    let _ = session.sender.try_send(forwarded);
+                    continue;
                 }
 
                 if sessions.len() >= MAX_RELAY_UDP_SESSIONS {
-                    cleanup_expired_sessions(&mut sessions, instant_now, timeout);
+                    cleanup_expired_sessions(&mut sessions, instant_now);
                 }
                 if workers.len() >= MAX_RELAY_UDP_SESSIONS || sessions.len() >= MAX_RELAY_UDP_SESSIONS {
                     continue;
                 }
+                let idle_timeout = connector.user_connection_idle(level).unwrap_or(timeout);
                 let (sender, receiver) = mpsc::channel(RELAY_UDP_FLOW_QUEUE);
                 if sender.try_send(forwarded).is_err() {
                     continue;
@@ -488,6 +519,8 @@ async fn serve_relay_udp<C: UdpConnector + ?Sized + 'static>(
                         session_id,
                         client,
                         target,
+                        email,
+                        level,
                         receiver,
                         reply_tx,
                         connect_timeout,
@@ -501,6 +534,7 @@ async fn serve_relay_udp<C: UdpConnector + ?Sized + 'static>(
                         client_addr: client,
                         destination_hash,
                         last_active: instant_now,
+                        idle_timeout,
                         sender,
                         worker,
                     },
@@ -522,8 +556,8 @@ async fn serve_relay_udp<C: UdpConnector + ?Sized + 'static>(
             Some(_joined) = workers.join_next(), if !workers.is_empty() => {
                 // Dead workers are pruned lazily on the next packet/tick.
             }
-            _ = ticker.tick() => {
-                cleanup_expired_sessions(&mut sessions, Instant::now(), timeout);
+            _ = &mut wake => {
+                cleanup_expired_sessions(&mut sessions, Instant::now());
             }
         }
     };

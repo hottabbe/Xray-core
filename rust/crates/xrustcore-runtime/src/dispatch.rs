@@ -931,6 +931,7 @@ pub(crate) struct ShadowsocksOutbound {
     pub(crate) client: ShadowsocksClient,
     pub(crate) strategy: DomainStrategy,
     pub(crate) stream: Arc<MemoryStreamConfig>,
+    pub(crate) policy: PolicyTimeouts,
 }
 
 impl ShadowsocksOutbound {
@@ -944,6 +945,7 @@ impl ShadowsocksOutbound {
             .await?;
         let peer = stream.peer_addr().ok().flatten();
         let local = stream.local_addr().ok().flatten();
+        let stream: BoxStream = Box::new(PolicyTimeoutStream::new(stream, self.policy));
         // The proxy helpers validate the server response lazily on the
         // first read, allowing the caller to send client-first payload.
         match &self.client {
@@ -2796,6 +2798,7 @@ impl RoutedConnector {
                         trojan.strategy,
                     )
                     .await?;
+                let stream: BoxStream = Box::new(PolicyTimeoutStream::new(stream, trojan.policy));
                 connect_trojan(stream, &trojan.client, target).await?
             }
             OutboundHandler::Hysteria(hysteria) => {
@@ -2953,6 +2956,13 @@ impl UdpConnector for RoutedConnector {
         }
     }
 
+    fn user_connection_idle(&self, level: u32) -> Option<Duration> {
+        Some(crate::config::connection_idle(
+            self.dispatcher.user_stats.policy.as_ref(),
+            level,
+        ))
+    }
+
     async fn connect_udp_as_user(
         &self,
         source: SocketAddr,
@@ -2965,20 +2975,9 @@ impl UdpConnector for RoutedConnector {
         connector.inbound.source = Some(crate::inbound::endpoint(Network::Udp, source));
         connector.user = Arc::default();
         connector.authenticated(email, level, None);
-        let session = connector
+        connector
             .connect_udp_with_payload(source, target, payload)
-            .await?;
-        if self.inbound.name != "shadowsocks-2022" {
-            return Ok(session);
-        }
-        // The authenticated SS2022 user's policy governs the dispatched link
-        // independently of the outbound policy and the codec's session table.
-        let idle =
-            crate::config::connection_idle(self.dispatcher.user_stats.policy.as_ref(), level);
-        Ok(
-            session
-                .map(|inner| Box::new(PolicyTimeoutUdp::new(inner, idle)) as Box<dyn UdpSession>),
-        )
+            .await
     }
 
     async fn connect_udp(
@@ -3146,6 +3145,7 @@ impl RoutedConnector {
                 OutboundHandler::Vless(vless) => Some(vless.policy),
                 OutboundHandler::Vmess(vmess) => Some(vmess.policy),
                 OutboundHandler::Trojan(trojan) => Some(trojan.policy),
+                OutboundHandler::Shadowsocks(shadowsocks) => Some(shadowsocks.policy),
                 OutboundHandler::Proxy(proxy) => Some(proxy.policy),
                 _ => None,
             };
@@ -3350,13 +3350,13 @@ impl RoutedConnector {
                                     address,
                                     port,
                                 };
-                                 return block(rule, &blocked);
+                                return block(rule, &blocked);
                             }
                         }
                         let remote_is_v6 = socket
                             .peer_addr()
                             .ok()
-                            .map(|remote| remote.ip().is_ipv6())
+                            .map(|remote| remote.ip().to_canonical().is_ipv6())
                             .or(match &target.address {
                                 Address::Ipv4(_) => Some(false),
                                 Address::Ipv6(_) => Some(true),

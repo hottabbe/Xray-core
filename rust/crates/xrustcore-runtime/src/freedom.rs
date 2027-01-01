@@ -495,7 +495,7 @@ pub(crate) fn parse_noises(noises: Vec<Noise>) -> SettingsResult<Arc<[NoiseSpec]
             _ => return Err("Invalid applyTo, only ip/ipv4/ipv6 are supported".into()),
         };
         let packet = if noise.packet.is_empty() {
-            if noise.length_min.min(noise.length_max) == 0 {
+            if noise.length_min == 0 {
                 return Err("rand lengthMin or lengthMax cannot be 0".into());
             }
             None
@@ -527,7 +527,7 @@ pub(crate) struct FragmentConfig {
 }
 
 pub(crate) fn parse_fragment(fragment: Fragment) -> SettingsResult<Arc<FragmentConfig>> {
-    if fragment.length_min.min(fragment.length_max) == 0 {
+    if fragment.length_min == 0 {
         return Err("LengthMin can't be 0".into());
     }
     Ok(Arc::new(FragmentConfig {

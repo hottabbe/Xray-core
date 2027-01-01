@@ -1101,6 +1101,47 @@ async fn freedom_legacy_fragment_splits_and_rewrites_tls_hello() {
 }
 
 #[tokio::test]
+async fn freedom_legacy_fragment_max_split_preserves_trailing_bytes() {
+    timeout(Duration::from_secs(10), async {
+        let target = listener().await;
+        let target_addr = target.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = target.accept().await.unwrap();
+            let mut received = Vec::new();
+            stream.read_to_end(&mut received).await.unwrap();
+            received
+        });
+        let runtime = runtime(json!({
+            "inbounds":[{"listen":"127.0.0.1","port":0,"protocol":"socks"}],
+            "outbounds":[{"protocol":"freedom","settings":{
+                "fragment":{"packets":"tlshello","length":"2-2","interval":"0-0","maxSplit":"3-3"}
+            }}]
+        }));
+        runtime.start().await.unwrap();
+        let proxy = runtime.local_addrs()[0].addr;
+        let (mut client, status) = socks(proxy, false, &target_addr.to_string()).await;
+        assert_eq!(status, Socks5ReplyCode::Success);
+        client
+            .write_all(b"\x16\x03\x03\x00\x07abcdefgtail")
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        let received = timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            received,
+            b"\x16\x03\x03\x00\x02ab\x16\x03\x03\x00\x02cd\x16\x03\x03\x00\x03efgtail"
+        );
+        drop(client);
+        runtime.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn freedom_legacy_noises_precede_first_udp_packet_by_apply_to() {
     timeout(Duration::from_secs(10), async {
         let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1332,6 +1373,34 @@ async fn freedom_firewall_geoip_assets_and_inversion() {
     })
     .await
     .unwrap();
+}
+
+#[test]
+fn freedom_proto_accepts_reversed_fragment_and_noise_ranges() {
+    let mut config = build_config(&ConfigValue::Json(json!({
+        "outbounds":[{"tag":"direct","protocol":"freedom"}]
+    })))
+    .unwrap();
+    config.outbound[0].proxy_settings = Some(TypedMessage::pack(&freedom_proto::Config {
+        fragment: Some(freedom_proto::Fragment {
+            packets_from: 0,
+            packets_to: 1,
+            length_min: 5,
+            length_max: 0,
+            interval_min: 0,
+            interval_max: 0,
+            max_split_min: 1,
+            max_split_max: 0,
+        }),
+        noises: vec![freedom_proto::Noise {
+            apply_to: "ip".into(),
+            length_min: 5,
+            length_max: 0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }));
+    Runtime::from_proto(&config).unwrap();
 }
 
 #[test]

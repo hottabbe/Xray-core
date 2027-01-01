@@ -182,11 +182,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> UdpSession for TrojanUdpStream<S>
     }
 
     fn supports_target_change(&self) -> bool {
-        // Go's Trojan server uses one routing UDPDispatcher link per
-        // association, keyed by the first packet destination, so changing the
-        // frame destination does not switch the server-side target. Let the
-        // runtime open a separate association for a different target.
-        false
+        // Every Trojan UDP frame carries its own destination and Go's server
+        // accepts frames for different targets on one association.
+        true
     }
 
     async fn recv(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr), ProxyError> {

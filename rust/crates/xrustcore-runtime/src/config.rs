@@ -1293,34 +1293,44 @@ pub(crate) fn parse_outbound(
             )))
         }
         "xray.proxy.shadowsocks.ClientConfig" | "xray.proxy.shadowsocks_2022.ClientConfig" => {
-            let (client, server) = if settings.r#type == "xray.proxy.shadowsocks.ClientConfig" {
-                let config = settings.unpack::<shadowsocks::ClientConfig>()?;
-                let level = config
-                    .server
-                    .as_ref()
-                    .and_then(|server| server.user.as_ref())
-                    .map_or(0, |user| user.level);
-                let mut client = ShadowsocksClientConfig::try_from(config)?;
-                if let Some(timeout) = handshake(policy, level) {
-                    client.handshake_timeout = timeout;
-                }
-                let server = client.server.take();
-                (ShadowsocksClient::Legacy(client), server)
-            } else {
-                let mut client = Shadowsocks2022ClientConfig::try_from(
-                    settings.unpack::<shadowsocks_2022::ClientConfig>()?,
-                )?;
-                if let Some(timeout) = handshake(policy, 0) {
-                    client.handshake_timeout = timeout;
-                }
-                let server = client.server.take();
-                (ShadowsocksClient::Modern(client), server)
-            };
+            let (client, server, timeouts) =
+                if settings.r#type == "xray.proxy.shadowsocks.ClientConfig" {
+                    let config = settings.unpack::<shadowsocks::ClientConfig>()?;
+                    let level = config
+                        .server
+                        .as_ref()
+                        .and_then(|server| server.user.as_ref())
+                        .map_or(0, |user| user.level);
+                    let mut client = ShadowsocksClientConfig::try_from(config)?;
+                    if let Some(timeout) = handshake(policy, level) {
+                        client.handshake_timeout = timeout;
+                    }
+                    let server = client.server.take();
+                    (
+                        ShadowsocksClient::Legacy(client),
+                        server,
+                        policy_timeouts(policy, level),
+                    )
+                } else {
+                    let mut client = Shadowsocks2022ClientConfig::try_from(
+                        settings.unpack::<shadowsocks_2022::ClientConfig>()?,
+                    )?;
+                    if let Some(timeout) = handshake(policy, 0) {
+                        client.handshake_timeout = timeout;
+                    }
+                    let server = client.server.take();
+                    (
+                        ShadowsocksClient::Modern(client),
+                        server,
+                        policy_timeouts(policy, 0),
+                    )
+                };
             OutboundHandler::Shadowsocks(Box::new(ShadowsocksOutbound {
                 client,
                 server: server.ok_or("missing Shadowsocks server endpoint")?,
                 strategy: DomainStrategy::try_from(socket_strategy.unwrap_or_default())?,
                 stream: Arc::new(stream),
+                policy: timeouts,
             }))
         }
         other => return Err(format!("unsupported outbound protocol {other:?}").into()),

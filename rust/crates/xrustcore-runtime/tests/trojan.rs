@@ -460,6 +460,54 @@ async fn trojan_udp_roundtrip_through_runtime() {
 }
 
 #[tokio::test]
+async fn trojan_tcp_relay_uses_authenticated_user_half_close_policy() {
+    timeout(LIMIT, async {
+        let origin = listener().await;
+        let target: Destination = origin.local_addr().unwrap().to_string().parse().unwrap();
+        let mut settings = server(json!({}));
+        settings["outbounds"][0]["settings"]["userLevel"] = json!(5);
+        settings["policy"] = json!({"levels":{
+            "0":{"downlinkOnly":10},
+            "1":{"connIdle":10,"downlinkOnly":1},
+            "5":{"connIdle":10,"downlinkOnly":10}
+        }});
+        let proxy = runtime(settings);
+        proxy.start().await.unwrap();
+        let stream = TcpStream::connect(proxy.local_addrs()[0].addr)
+            .await
+            .unwrap();
+        let mut client = connect_trojan(stream, &TrojanClientConfig::from_password(OTHER), target)
+            .await
+            .unwrap();
+        let (mut upstream, _) = origin.accept().await.unwrap();
+        client.write_all(b"request").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut request = Vec::new();
+        upstream.read_to_end(&mut request).await.unwrap();
+        assert_eq!(request, b"request");
+        upstream.write_all(b"greeting").await.unwrap();
+        let mut greeting = [0u8; 8];
+        client.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(&greeting, b"greeting");
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
+        assert_eq!(
+            timeout(Duration::from_secs(1), client.read(&mut [0; 1]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        proxy.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn trojan_udp_expires_at_the_authenticated_users_idle_timeout() {
     timeout(LIMIT, async {
         let mut settings = server(json!({}));

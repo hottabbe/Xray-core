@@ -654,6 +654,7 @@ struct CountingConnector {
     inner: DirectUdpConnector,
     connects: Arc<AtomicUsize>,
     active: Arc<AtomicUsize>,
+    user_idle: Option<Duration>,
 }
 
 struct TrackedSession {
@@ -695,6 +696,10 @@ impl UdpConnector for CountingConnector {
             active: Arc::clone(&self.active),
         })))
     }
+
+    fn user_connection_idle(&self, _level: u32) -> Option<Duration> {
+        self.user_idle
+    }
 }
 
 #[tokio::test]
@@ -707,6 +712,7 @@ async fn session_expiry_and_cancellation_cleanup() {
         inner: DirectUdpConnector::new(),
         connects: Arc::new(AtomicUsize::new(0)),
         active: Arc::new(AtomicUsize::new(0)),
+        user_idle: None,
     });
     let config = Shadowsocks2022ServerConfig::from_psk(method, key.clone())
         .unwrap()
@@ -761,6 +767,89 @@ async fn session_expiry_and_cancellation_cleanup() {
     .await
     .unwrap();
 
+    echo_task.abort();
+}
+
+#[tokio::test]
+async fn user_idle_policy_expires_the_udp_session_and_resets_server_session_id() {
+    let (echo_address, echo_task) = udp_echo().await;
+    let target = udp_dest(echo_address);
+    let method = aes128();
+    let key = psk(method, 0xC7);
+    let connector = Arc::new(CountingConnector {
+        inner: DirectUdpConnector::new(),
+        connects: Arc::new(AtomicUsize::new(0)),
+        active: Arc::new(AtomicUsize::new(0)),
+        user_idle: Some(Duration::from_millis(120)),
+    });
+    let config = Shadowsocks2022ServerConfig::from_psk(method, key.clone())
+        .unwrap()
+        .with_relay_timeout(Duration::from_secs(5));
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server_address = socket.local_addr().unwrap();
+    let server_task = tokio::spawn(serve_shadowsocks_2022_udp(
+        socket,
+        Arc::clone(&connector),
+        Arc::new(config),
+    ));
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let session_id = 0x1122334455667788u64;
+    let send = |packet_id: u64, payload: &[u8]| {
+        let mut wire = Vec::new();
+        encode_client_udp_packet(
+            method,
+            std::slice::from_ref(&key),
+            session_id,
+            packet_id,
+            unix_timestamp(),
+            &[],
+            &target,
+            payload,
+            None,
+            &mut wire,
+        )
+        .unwrap();
+        wire
+    };
+    let exchange = async |packet_id: u64, payload: &[u8]| {
+        peer.send_to(&send(packet_id, payload), server_address)
+            .await
+            .unwrap();
+        let mut buffer = [0u8; 512];
+        let (size, _) = timeout(WAIT, peer.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        let now = i64::try_from(unix_timestamp()).unwrap();
+        decode_server_udp_packet(method, &key, &buffer[..size], session_id, now).unwrap()
+    };
+    let first = exchange(0, b"first").await;
+    assert_eq!(first.payload, b"first");
+    let first_server_id = first.session_id;
+    assert_ne!(first_server_id, 0);
+    assert_eq!(connector.connects.load(Ordering::SeqCst), 1);
+
+    sleep(Duration::from_millis(260)).await;
+    assert_eq!(connector.active.load(Ordering::SeqCst), 0);
+
+    let second = exchange(1, b"second").await;
+    assert_eq!(second.payload, b"second");
+    assert_ne!(second.session_id, first_server_id);
+    assert_eq!(connector.connects.load(Ordering::SeqCst), 2);
+
+    server_task.abort();
+    let join = server_task.await.unwrap_err();
+    assert!(join.is_cancelled());
+    timeout(WAIT, async {
+        loop {
+            if connector.active.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     echo_task.abort();
 }
 

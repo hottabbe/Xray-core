@@ -25,14 +25,14 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use tokio::{
     net::UdpSocket,
     sync::mpsc,
     task::JoinSet,
-    time::{MissedTickBehavior, interval, timeout},
+    time::{Instant, timeout},
 };
 use xrustcore_net::{Destination, Network, dial_udp};
 use xrustcore_transport::finalmask::PacketIo;
@@ -104,6 +104,7 @@ struct SessionState {
     user: UdpUser,
     window: SlidingWindow,
     last_active: Instant,
+    idle_timeout: Duration,
     server_session_id: u64,
     next_server_packet_id: u64,
     flows: HashMap<Destination, FlowHandle>,
@@ -136,12 +137,27 @@ struct FlowReply {
     payload: Vec<u8>,
 }
 
-fn cleanup_expired_sessions(
-    sessions: &mut HashMap<u64, SessionState>,
+fn cleanup_expired_sessions(sessions: &mut HashMap<u64, SessionState>, now: Instant) {
+    sessions.retain(|_, session| {
+        now.saturating_duration_since(session.last_active) < session.idle_timeout
+    });
+}
+
+fn next_cleanup(
+    sessions: &HashMap<u64, SessionState>,
+    fallback: Duration,
     now: Instant,
-    timeout: Duration,
-) {
-    sessions.retain(|_, session| now.saturating_duration_since(session.last_active) < timeout);
+) -> Duration {
+    sessions
+        .values()
+        .map(|session| {
+            session
+                .idle_timeout
+                .saturating_sub(now.saturating_duration_since(session.last_active))
+        })
+        .min()
+        .unwrap_or(fallback)
+        .clamp(Duration::from_millis(10), Duration::from_secs(1))
 }
 
 fn accept_client_packet(
@@ -151,12 +167,17 @@ fn accept_client_packet(
     source: SocketAddr,
     user: UdpUser,
     now: Instant,
-    timeout: Duration,
+    idle_timeout: Duration,
 ) -> Result<(), ProxyError> {
-    if let Some(session) = sessions.get_mut(&session_id) {
+    if let Some(session) = sessions.get(&session_id) {
         if session.user.psk != user.psk {
             return Err(ProxyError::Authentication);
         }
+        if now.saturating_duration_since(session.last_active) >= session.idle_timeout {
+            sessions.remove(&session_id);
+        }
+    }
+    if let Some(session) = sessions.get_mut(&session_id) {
         if !session.window.check_and_add(packet_id) {
             return Err(Shadowsocks2022Error::PacketIdNotUnique.into());
         }
@@ -170,11 +191,12 @@ fn accept_client_packet(
         }
         session.client_addr = source;
         session.last_active = now;
+        session.idle_timeout = idle_timeout;
         return Ok(());
     }
 
     if sessions.len() >= MAX_UDP_SESSIONS {
-        cleanup_expired_sessions(sessions, now, timeout);
+        cleanup_expired_sessions(sessions, now);
         if sessions.len() >= MAX_UDP_SESSIONS {
             return Err(ProxyError::InvalidMessage(
                 "Shadowsocks 2022 UDP session limit reached",
@@ -193,6 +215,7 @@ fn accept_client_packet(
             user,
             window,
             last_active: now,
+            idle_timeout,
             server_session_id: 0,
             next_server_packet_id: 0,
             flows: HashMap::new(),
@@ -336,15 +359,17 @@ async fn serve_udp<C: UdpConnector + ?Sized + 'static>(
     let connect_timeout = initial.handshake_timeout;
     drop(initial);
     let cleanup = cleanup_interval(timeout);
-    let mut ticker = interval(cleanup);
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let (replies_tx, mut replies_rx) = mpsc::channel::<FlowReply>(REPLY_QUEUE);
     let mut sessions: HashMap<u64, SessionState> = HashMap::new();
     let mut workers: JoinSet<()> = JoinSet::new();
     let mut buffer = vec![0u8; MAX_UDP_PACKET_SIZE + 1];
 
     tokio::pin!(shutdown);
+    let wake = tokio::time::sleep(cleanup);
+    tokio::pin!(wake);
     let result = loop {
+        let delay = next_cleanup(&sessions, cleanup, Instant::now());
+        wake.as_mut().reset(Instant::now() + delay);
         tokio::select! {
             () = &mut shutdown => break Ok(()),
             received = socket.recv_from(&mut buffer) => {
@@ -370,6 +395,9 @@ async fn serve_udp<C: UdpConnector + ?Sized + 'static>(
                 }
                 let session_id = decoded.session_id;
                 let instant_now = Instant::now();
+                let idle_timeout = connector
+                    .user_connection_idle(user.level)
+                    .unwrap_or(timeout);
                 if accept_client_packet(
                     &mut sessions,
                     session_id,
@@ -377,7 +405,7 @@ async fn serve_udp<C: UdpConnector + ?Sized + 'static>(
                     client,
                     user,
                     instant_now,
-                    timeout,
+                    idle_timeout,
                 )
                 .is_err()
                 {
@@ -493,8 +521,8 @@ async fn serve_udp<C: UdpConnector + ?Sized + 'static>(
                     session.flows.retain(|_, handle| !handle.sender.is_closed());
                 }
             }
-            _ = ticker.tick() => {
-                cleanup_expired_sessions(&mut sessions, Instant::now(), timeout);
+            _ = &mut wake => {
+                cleanup_expired_sessions(&mut sessions, Instant::now());
                 for session in sessions.values_mut() {
                     session.flows.retain(|_, handle| !handle.sender.is_closed());
                 }
