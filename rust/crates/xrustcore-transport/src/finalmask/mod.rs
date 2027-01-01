@@ -135,14 +135,28 @@ impl TcpChain {
     /// RAW should impose a handshake deadline on this future.
     pub async fn wrap_client(
         &self,
+        stream: BoxStream,
+        source: Option<SocketAddr>,
+    ) -> Result<BoxStream, TransportError> {
+        self.wrap_client_with_fragment_limit(stream, source, None)
+            .await
+    }
+
+    /// Like [`Self::wrap_client`], optionally capping finalmask fragment plans
+    /// to a server-compatible TLS-record count (Route12 uses a bounded parser).
+    pub async fn wrap_client_with_fragment_limit(
+        &self,
         mut stream: BoxStream,
         source: Option<SocketAddr>,
+        fragment_record_limit: Option<usize>,
     ) -> Result<BoxStream, TransportError> {
         for mask in self.0.iter() {
             match mask {
                 TcpMask::Filter(_) => {}
                 TcpMask::Proxy(version) => proxy::write(&mut stream, source, *version).await?,
-                TcpMask::Fragment(plan) => stream = plan.wrap(stream)?,
+                TcpMask::Fragment(plan) => {
+                    stream = plan.wrap_with_limit(stream, fragment_record_limit)?
+                }
                 TcpMask::Custom(handshake) => handshake.run(&mut stream, true).await?,
                 TcpMask::Sudoku(plan) => stream = plan.wrap(stream, true)?,
                 TcpMask::Xmc(plan) => stream = plan.client(stream).await?,

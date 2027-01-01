@@ -646,8 +646,10 @@ impl MasqueOutbound {
             );
             ctx.source_ip = source_ip;
             ctx.timeout = self.establish_timeout;
-            ctx.diagnostics =
-                Some(crate::dial_debug::current_or_new(&connector.logger).diagnostics());
+            ctx.diagnostics = connector
+                .logger
+                .debug_enabled()
+                .then(|| crate::dial_debug::current_or_new(&connector.logger).diagnostics());
             if let Err(error) = connector
                 .dispatcher
                 .resolve_socket_endpoint(&mut ctx, self.strategy)
@@ -1219,8 +1221,10 @@ impl VlessOutbound {
             let via = via.clone();
             let mut ctx =
                 DialContext::new(server.clone(), stream.clone(), CancellationToken::new());
-            let trace = crate::dial_debug::current_or_new(&logger);
-            ctx.diagnostics = Some(trace.diagnostics());
+            if logger.debug_enabled() {
+                let trace = crate::dial_debug::current_or_new(&logger);
+                ctx.diagnostics = Some(trace.diagnostics());
+            }
             Box::pin(scope.clone().run(async move {
                 let dispatcher =
                     dispatcher.ok_or_else(|| io::Error::from(io::ErrorKind::Interrupted))?;
@@ -2035,11 +2039,15 @@ impl Dispatcher {
         inbound: Option<&Inbound>,
     ) -> io::Result<BoxStream> {
         self.attach_proxy(&mut ctx, logger, inbound);
-        let protocol =
-            xrustcore_transport::unified_protocol_name(&ctx.stream_config.protocol_name).to_owned();
-        let security = ctx.stream_config.security_type;
-        let detail = format!("protocol={protocol} security={security}");
-        ctx.emit_diagnostic("transport", "start", &detail);
+        let detail = ctx.diagnostics.is_some().then(|| {
+            let protocol =
+                xrustcore_transport::unified_protocol_name(&ctx.stream_config.protocol_name);
+            let security = ctx.stream_config.security_type;
+            format!("protocol={protocol} security={security}")
+        });
+        if let Some(detail) = &detail {
+            ctx.emit_diagnostic("transport", "start", detail);
+        }
         let diagnostics = ctx.diagnostics.clone();
         let result = if ctx.stream_config.protocol_name == "xhttp" {
             let dispatcher = self.clone();
@@ -2062,12 +2070,8 @@ impl Dispatcher {
         };
         match result {
             Ok(stream) => {
-                if let Some(diagnostics) = &diagnostics {
-                    diagnostics.emit(
-                        "transport",
-                        "ok",
-                        &format!("protocol={protocol} security={security}"),
-                    );
+                if let (Some(diagnostics), Some(detail)) = (&diagnostics, detail) {
+                    diagnostics.emit("transport", "ok", &detail);
                 }
                 Ok(stream)
             }
@@ -2195,7 +2199,10 @@ impl RoutedConnector {
         let mut ctx = DialContext::new(destination, stream, self.cancel.clone());
         ctx.source_ip = source_ip;
         ctx.mitm = self.inbound.mitm.clone();
-        ctx.diagnostics = Some(crate::dial_debug::current_or_new(&self.logger).diagnostics());
+        ctx.diagnostics = self
+            .logger
+            .debug_enabled()
+            .then(|| crate::dial_debug::current_or_new(&self.logger).diagnostics());
         Ok(ctx)
     }
 

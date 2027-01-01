@@ -140,6 +140,11 @@ impl HttpClient<TlsDial> {
                 finalmask: ctx.stream_config.finalmask.clone(),
                 ..Default::default()
             }),
+            fragment_record_limit: plan
+                .config
+                .route12
+                .as_ref()
+                .map(|_| super::ROUTE12_FRAGMENT_RECORD_LIMIT),
             ..ctx.clone()
         };
         let client = if !settings.ech_config_list.is_empty() || key_logging(&settings) {
@@ -355,15 +360,17 @@ impl VerifiedDial for TlsDial {
     async fn connect(&self, plan: &ClientPlan, purpose: Purpose) -> io::Result<Handshake<Socket>> {
         let route = plan.config.route12.as_ref();
         let stage = if route.is_some() { "route12" } else { "tls" };
-        let detail = format!(
-            "mode={:?} route12={} route12_direct={:?} route12_offer={:?} resumption={}",
-            plan.config.mode,
-            route.is_some(),
-            route.map(|r| r.direct),
-            route.map(|r| r.offer),
-            plan.resumption(),
-        );
-        self.emit(stage, "start", &detail);
+        if self.diagnostics.is_some() {
+            let detail = format!(
+                "mode={:?} route12={} route12_direct={:?} route12_offer={:?} resumption={}",
+                plan.config.mode,
+                route.is_some(),
+                route.map(|r| r.direct),
+                route.map(|r| r.offer),
+                plan.resumption(),
+            );
+            self.emit(stage, "start", &detail);
+        }
         let result = async {
             if let Either::Right(ctx) = &self.client {
                 let client = tls::Client::prepare(ctx).await.map_err(io::Error::other)?;

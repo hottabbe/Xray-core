@@ -401,16 +401,13 @@ impl DialOptions {
                     interleave_families(addresses, race.prioritize_ipv6, race.interleave);
                 (addresses, race.concurrency.max(1), race.delay)
             } else {
-                if matches!(dest.address, Address::Domain(_)) {
-                    self.emit(
-                        "resolve",
-                        "start",
-                        &format!("network=tcp destination=domain"),
-                    );
+                let is_domain = matches!(dest.address, Address::Domain(_));
+                if is_domain && self.diagnostics.is_some() {
+                    self.emit("resolve", "start", "network=tcp destination=domain");
                 }
                 let addresses = match self.addresses(dest, Network::Tcp).await {
                     Ok(addresses) => {
-                        if matches!(dest.address, Address::Domain(_)) {
+                        if is_domain && self.diagnostics.is_some() {
                             self.emit(
                                 "resolve",
                                 "ok",
@@ -461,12 +458,13 @@ impl DialOptions {
                 self.emit("options", "failed", &format!("error={error}"));
                 return Err(error);
             }
-            if matches!(dest.address, Address::Domain(_)) {
+            let is_domain = matches!(dest.address, Address::Domain(_));
+            if is_domain && self.diagnostics.is_some() {
                 self.emit("resolve", "start", "network=udp destination=domain");
             }
             let addresses = match self.addresses(dest, Network::Udp).await {
                 Ok(addresses) => {
-                    if matches!(dest.address, Address::Domain(_)) {
+                    if is_domain && self.diagnostics.is_some() {
                         self.emit(
                             "resolve",
                             "ok",

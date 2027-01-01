@@ -466,6 +466,51 @@ async fn capture_hello(endpoint: &TcpListener) -> (TcpStream, Vec<u8>, Vec<u8>) 
     (tcp, hello, wire)
 }
 
+#[test]
+fn route12_fragment_record_limit_is_scoped_to_route12() {
+    let r = route("full-or-resume");
+    let cfg = Config {
+        route12: Some(r),
+        ..config()
+    };
+    let mut ctx = dial("127.0.0.1:443".parse().unwrap(), cfg, pair("1.2", false).1);
+    fragment_hello(&mut ctx, 30, 128);
+    assert_eq!(
+        crate::chimera::route12_fragment_record_limit(&ctx.stream_config),
+        Some(16)
+    );
+    let mut plain = dial(
+        "127.0.0.1:443".parse().unwrap(),
+        config(),
+        pair("1.2", false).1,
+    );
+    fragment_hello(&mut plain, 30, 128);
+    assert_eq!(
+        crate::chimera::route12_fragment_record_limit(&plain.stream_config),
+        None
+    );
+}
+
+#[tokio::test]
+async fn route12_auto_caps_fragment_records_on_the_wire() {
+    let endpoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let r = route("full-or-resume");
+    let check = Route12Config::try_from(r.clone()).unwrap();
+    let cfg = Config {
+        route12: Some(r),
+        ..config()
+    };
+    let mut ctx = dial(endpoint.local_addr().unwrap(), cfg, pair("1.2", false).1);
+    fragment_hello(&mut ctx, 30, 128);
+    let client = HttpClient::prepare(&ctx).await.unwrap();
+    let (_, hello, wire) = tokio::select! {
+        _ = client.socket(Purpose::Data) => panic!("early handshake completion"),
+        peer = capture_hello(&endpoint) => peer,
+    };
+    assert!(check.verify_client_hello(&hello, now()));
+    assert_eq!((wire.len() - hello.len()) / 5, 16);
+}
+
 #[tokio::test]
 async fn route12_browser_fragment_count_vs_default_dispatcher_limit() {
     let endpoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -484,14 +529,11 @@ async fn route12_browser_fragment_count_vs_default_dispatcher_limit() {
             peer = capture_hello(&endpoint) => peer,
         };
         assert!(check.verify_client_hello(&hello, now()));
-        // Even the largest random fragments (29 bytes) cannot fit this
-        // offer in 16 records. The configured cap folds the tail into one.
+        // Route12 profiles cap the configured maxSplit to the dispatcher's
+        // default 16-record handshake limit, folding any remaining bytes into
+        // the final TLS record.
         let records = (wire.len() - hello.len()) / 5;
-        if cap == 128 {
-            assert!((17..=128).contains(&records));
-        } else {
-            assert_eq!(records, 16);
-        }
+        assert_eq!(records, 16);
     }
 }
 

@@ -92,9 +92,24 @@ pub(crate) fn current_or_new(logger: &Arc<RuntimeLogger>) -> DialTrace {
     current().unwrap_or_else(|| DialTrace::new(logger.clone()))
 }
 
+/// Creates a trace only when debug logging is enabled.
+pub(crate) fn optional(logger: &Arc<RuntimeLogger>) -> Option<DialTrace> {
+    logger
+        .debug_enabled()
+        .then(|| DialTrace::new(logger.clone()))
+}
+
 /// Runs a future under an explicit trace.
 pub(crate) async fn scope_trace<F: Future>(trace: DialTrace, future: F) -> F::Output {
     CURRENT.scope(trace, future).await
+}
+
+/// Runs a future under a trace when debug logging is enabled.
+pub(crate) async fn scope_optional<F: Future>(trace: Option<DialTrace>, future: F) -> F::Output {
+    match trace {
+        Some(trace) => scope_trace(trace, future).await,
+        None => future.await,
+    }
 }
 
 /// Emits a runtime-side dial event into the active trace or directly to the log.
@@ -122,13 +137,8 @@ pub(crate) fn emit(logger: &RuntimeLogger, stage: &str, status: &str, detail: &s
 
 fn sanitize_detail(detail: &str) -> String {
     let mut sanitized = String::with_capacity(detail.len().min(MAX_DETAIL_CHARS));
-    let mut count = 0usize;
-    for ch in detail.chars() {
-        if count >= MAX_DETAIL_CHARS {
-            break;
-        }
+    for ch in detail.chars().take(MAX_DETAIL_CHARS) {
         sanitized.push(if ch.is_control() { ' ' } else { ch });
-        count += 1;
     }
     sanitized.split_whitespace().collect::<Vec<_>>().join(" ")
 }

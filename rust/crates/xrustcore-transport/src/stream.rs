@@ -209,6 +209,8 @@ pub struct DialContext {
     pub hysteria_datagram: bool,
     /// Optional structured debug observer shared with the network layer.
     pub diagnostics: Option<DialDiagnostics>,
+    /// Optional cap for FinalMask TLS-handshake records (Route12 parser limit).
+    pub(crate) fragment_record_limit: Option<usize>,
 }
 
 impl DialContext {
@@ -345,6 +347,7 @@ impl DialContext {
             address_family: AddressFamilyPreference::System,
             hysteria_datagram: false,
             diagnostics: None,
+            fragment_record_limit: None,
         }
     }
 }

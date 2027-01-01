@@ -40,12 +40,21 @@ impl Plan {
     }
 
     pub(super) fn wrap(self: &Arc<Self>, stream: BoxStream) -> io::Result<BoxStream> {
+        self.wrap_with_limit(stream, None)
+    }
+
+    pub(super) fn wrap_with_limit(
+        self: &Arc<Self>,
+        stream: BoxStream,
+        max_records: Option<usize>,
+    ) -> io::Result<BoxStream> {
         let peer = stream.peer_addr()?;
         let local = stream.local_addr()?;
         let (reader, writer) = tokio::io::split(stream);
         Ok(Box::new(Fragment {
             plan: self.clone(),
             count: 0,
+            max_records: max_records.map(|value| value.max(1) as u64),
             peer,
             local,
             reader: Some(reader),
@@ -65,9 +74,18 @@ impl Plan {
             || (self.0.packets_from as u64..=self.0.packets_to as u64).contains(&count)
     }
 
-    async fn write(&self, w: &mut (impl AsyncWrite + Unpin), p: &[u8]) -> io::Result<()> {
+    async fn write(
+        &self,
+        w: &mut (impl AsyncWrite + Unpin),
+        p: &[u8],
+        max_records: Option<u64>,
+    ) -> io::Result<()> {
         let c = &self.0;
         let max = between(c.max_split_min, c.max_split_max);
+        let max = match max_records {
+            Some(limit) if max == 0 || max > limit => limit,
+            _ => max,
+        };
         let hello = self.hello();
         let merge = hello && c.delays_max == [0];
         let (mut data, tail) = if hello {
@@ -135,6 +153,7 @@ enum Writer {
 struct Fragment {
     plan: Arc<Plan>,
     count: u64,
+    max_records: Option<u64>,
     peer: Option<StreamAddr>,
     local: Option<StreamAddr>,
     reader: Option<ReadHalf<BoxStream>>,
@@ -197,10 +216,11 @@ impl AsyncWrite for Fragment {
         };
         this.count = count;
         let plan = this.plan.clone();
+        let max_records = this.max_records;
         let n = buf.len().min(128 * 1024);
         let data = buf[..n].to_vec();
         this.writer = Writer::Busy(tokio::spawn(async move {
-            plan.write(&mut writer, &data).await?;
+            plan.write(&mut writer, &data, max_records).await?;
             Ok(writer)
         }));
         Poll::Ready(Ok(n))
@@ -353,9 +373,40 @@ mod tests {
         assert!(!plan.selected(4, data));
         let mut sink = Sink::default();
         let start = Instant::now();
-        plan.write(&mut sink, data).await.unwrap();
+        plan.write(&mut sink, data, None).await.unwrap();
         assert_eq!(sink.0, [b"a".to_vec(), b"bc".to_vec(), b"defghij".to_vec()]);
         assert!(start.elapsed() >= Duration::from_millis(5));
+    }
+
+    #[tokio::test]
+    async fn record_limit_keeps_handshake_within_route12_default() {
+        let plan = Plan::new(Config {
+            packets_from: 0,
+            packets_to: 1,
+            lengths_min: vec![10],
+            lengths_max: vec![30],
+            delays_min: vec![0],
+            delays_max: vec![0],
+            max_split_min: 128,
+            max_split_max: 128,
+        })
+        .unwrap();
+        let payload = vec![0x42; 1000];
+        let mut input = vec![0x16, 0x03, 0x01, 0, 0];
+        input[3..5].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+        input.extend_from_slice(&payload);
+        let mut sink = Sink::default();
+        plan.write(&mut sink, &input, Some(16)).await.unwrap();
+        let out = sink.0.concat();
+        let mut offset = 0;
+        let mut records = 0;
+        while offset < out.len() {
+            let len = u16::from_be_bytes([out[offset + 3], out[offset + 4]]) as usize;
+            offset += 5 + len;
+            records += 1;
+        }
+        assert_eq!(records, 16);
+        assert_eq!(offset, out.len());
     }
 
     #[tokio::test(start_paused = true)]
@@ -375,7 +426,7 @@ mod tests {
             assert!(plan.selected(1, input));
             assert!(!plan.selected(2, input));
             let mut sink = Sink::default();
-            plan.write(&mut sink, input).await.unwrap();
+            plan.write(&mut sink, input, None).await.unwrap();
             assert_eq!(sink.0.len(), if d == [0] { 2 } else { 4 });
             assert_eq!(sink.0.concat(), b"\x16\x03\x01\0\x01a\x16\x03\x01\0\x02bc\x16\x03\x01\0\x03def\x14\x03\x03\0\x01\x01");
         }

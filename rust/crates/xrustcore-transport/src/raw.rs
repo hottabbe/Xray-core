@@ -342,11 +342,17 @@ pub(crate) async fn dial_tuned(
         }
         other => return Err(TransportError::UnsupportedNetwork(other)),
     };
+    let fragment_limit = if masks.is_empty() {
+        None
+    } else {
+        ctx.fragment_record_limit
+            .or_else(|| crate::chimera::route12_fragment_record_limit(&ctx.stream_config))
+    };
     observe_stage(
         ctx,
         "finalmask",
         "",
-        masks.wrap_client(stream, ctx.proxy_source),
+        masks.wrap_client_with_fragment_limit(stream, ctx.proxy_source, fragment_limit),
     )
     .await
 }

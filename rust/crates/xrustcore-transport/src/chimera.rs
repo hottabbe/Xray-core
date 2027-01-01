@@ -108,6 +108,21 @@ pub fn no_retry(error: &TransportError) -> bool {
         e.is::<OpenTimeout>() || e.downcast_ref::<session::ResumeError>().is_some_and(|err| err.no_retry())))
 }
 
+/// Route12d's default parser accepts at most 16 TLS records before the
+/// ClientHello completes. Keep FinalMask fragmentation compatible when a
+/// Route12 profile is active; non-Route12 transports preserve maxSplit exactly.
+pub(crate) const ROUTE12_FRAGMENT_RECORD_LIMIT: usize = 16;
+
+pub(crate) fn route12_fragment_record_limit(config: &crate::MemoryStreamConfig) -> Option<usize> {
+    if config.protocol_name != "chimera" {
+        return None;
+    }
+    let cfg = ChimeraConfig::settings(config).ok()?;
+    cfg.route12
+        .is_some()
+        .then_some(ROUTE12_FRAGMENT_RECORD_LIMIT)
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("Chimera openTimeoutMs exhausted")]
 struct OpenTimeout;
@@ -122,11 +137,9 @@ impl StreamDialer for Chimera {
         // loading trust roots. Breaker has separate per-request deadlines.
         let profile_timeout = match ChimeraConfig::settings(&ctx.stream_config) {
             Ok(cfg) => {
-                let route = cfg.route12.as_ref();
-                ctx.emit_diagnostic(
-                    "chimera",
-                    "start",
-                    &format!(
+                if ctx.diagnostics.is_some() {
+                    let route = cfg.route12.as_ref();
+                    let detail = format!(
                         "mode={} traffic_profile={} route12={} route12_direct={:?} tls13_tunnel={} open_timeout_ms={} reuse_timeout_ms={}",
                         cfg.mode,
                         cfg.traffic_profile,
@@ -135,8 +148,9 @@ impl StreamDialer for Chimera {
                         cfg.tls13_tunnel,
                         cfg.open_timeout_ms,
                         cfg.reuse_timeout_ms,
-                    ),
-                );
+                    );
+                    ctx.emit_diagnostic("chimera", "start", &detail);
+                }
                 (cfg.mode != "chimera-16kb" && cfg.open_timeout_ms != 0)
                     .then(|| Duration::from_millis(cfg.open_timeout_ms.into()))
             }
