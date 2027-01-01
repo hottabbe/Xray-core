@@ -4,6 +4,7 @@
 #![recursion_limit = "256"]
 
 mod config;
+mod dial_debug;
 mod dispatch;
 mod dns;
 mod dns_outbound;

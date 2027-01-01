@@ -5,6 +5,7 @@
 
 mod codec;
 mod controller;
+mod diagnostics;
 mod dial;
 mod keepalive;
 mod listen;
@@ -24,6 +25,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 pub use codec::AddressCodec;
 pub use controller::{SocketController, set_dialer_controller, set_listener_controller};
+pub use diagnostics::{DialDiagnostics, DialEvent, note_socket_protect_failure};
 pub use dial::{
     AddressFamilyPreference, DialOptions, DomainStrategy, OutboundInterfaceGuard, TcpRace,
     default_dial_timeout, default_dial_timeout_with_env, dial_tcp, dial_udp, hray_fast_dial,

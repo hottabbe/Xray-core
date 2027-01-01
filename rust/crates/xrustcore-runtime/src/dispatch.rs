@@ -646,6 +646,8 @@ impl MasqueOutbound {
             );
             ctx.source_ip = source_ip;
             ctx.timeout = self.establish_timeout;
+            ctx.diagnostics =
+                Some(crate::dial_debug::current_or_new(&connector.logger).diagnostics());
             if let Err(error) = connector
                 .dispatcher
                 .resolve_socket_endpoint(&mut ctx, self.strategy)
@@ -1128,12 +1130,40 @@ impl VlessOutbound {
             && self.mux.as_ref().is_none_or(|mux| mux.tcp.is_none())
     }
 
-    async fn encrypt(&self, stream: BoxStream) -> Result<(BoxStream, bool), ProxyError> {
+    async fn encrypt(
+        &self,
+        logger: &RuntimeLogger,
+        stream: BoxStream,
+    ) -> Result<(BoxStream, bool), ProxyError> {
         if let Some(encryption) = &self.encryption {
-            let encrypted = timeout(self.client.handshake_timeout, encryption.handshake(stream))
-                .await
-                .map_err(|_| ProxyError::Timeout("VLESS encryption handshake"))?
-                .map_err(io::Error::from)?;
+            crate::dial_debug::emit(logger, "vless", "start", "stage=encryption");
+            let encrypted =
+                match timeout(self.client.handshake_timeout, encryption.handshake(stream)).await {
+                    Ok(Ok(encrypted)) => encrypted,
+                    Ok(Err(error)) => {
+                        let error: ProxyError = io::Error::from(error).into();
+                        crate::dial_debug::emit(
+                            logger,
+                            "vless",
+                            "failed",
+                            &format!("stage=encryption error={error}"),
+                        );
+                        return Err(error);
+                    }
+                    Err(_) => {
+                        crate::dial_debug::emit(
+                            logger,
+                            "vless",
+                            "timeout",
+                            &format!(
+                                "stage=encryption timeout_ms={}",
+                                self.client.handshake_timeout.as_millis()
+                            ),
+                        );
+                        return Err(ProxyError::Timeout("VLESS encryption handshake"));
+                    }
+                };
+            crate::dial_debug::emit(logger, "vless", "ok", "stage=encryption");
             let resumed = encrypted.is_resumed();
             Ok((Box::new(encrypted), resumed))
         } else {
@@ -1189,6 +1219,8 @@ impl VlessOutbound {
             let via = via.clone();
             let mut ctx =
                 DialContext::new(server.clone(), stream.clone(), CancellationToken::new());
+            let trace = crate::dial_debug::current_or_new(&logger);
+            ctx.diagnostics = Some(trace.diagnostics());
             Box::pin(scope.clone().run(async move {
                 let dispatcher =
                     dispatcher.ok_or_else(|| io::Error::from(io::ErrorKind::Interrupted))?;
@@ -1223,7 +1255,7 @@ impl VlessOutbound {
         if let Some(flow) = flow {
             flow.observe_transport(stream.as_ref());
         }
-        let stream = self.encrypt(stream).await?.0;
+        let stream = self.encrypt(&connector.logger, stream).await?.0;
         Ok(Box::new(PolicyTimeoutStream::new(stream, self.policy)))
     }
 
@@ -1259,7 +1291,7 @@ impl VlessOutbound {
             None => self.dial_transport(connector).await?,
         };
         flow.observe_transport(transport.as_ref());
-        let (stream, resumed) = self.encrypt(transport).await?;
+        let (stream, resumed) = self.encrypt(&connector.logger, transport).await?;
         let mut stream: BoxStream = Box::new(PolicyTimeoutStream::new(stream, self.policy));
         let has_payload = match &mut payload {
             Some(payload) => payload.read_first(Duration::from_millis(500)).await?,
@@ -1267,18 +1299,45 @@ impl VlessOutbound {
         };
         if resumed && !self.flow.is_vision() {
             // Validate the 0-RTT ticket before sending any application bytes.
+            crate::dial_debug::emit(
+                &connector.logger,
+                "vless",
+                "start",
+                "stage=resume_validation",
+            );
             stream = match connect_vless(stream, &self.client, target.clone()).await {
-                Err(ProxyError::Io(error))
-                    if matches!(
-                        error
-                            .get_ref()
-                            .and_then(|e| e.downcast_ref::<EncryptionError>()),
-                        Some(EncryptionError::NewHandshake)
-                    ) =>
-                {
-                    self.dial_observed(connector, Some(flow)).await?
+                Err(error) => {
+                    crate::dial_debug::emit(
+                        &connector.logger,
+                        "vless",
+                        "failed",
+                        &format!("stage=resume_validation error={error}"),
+                    );
+                    let retry_plain = matches!(
+                        &error,
+                        ProxyError::Io(io_error)
+                            if matches!(
+                                io_error
+                                    .get_ref()
+                                    .and_then(|e| e.downcast_ref::<EncryptionError>()),
+                                Some(EncryptionError::NewHandshake)
+                            )
+                    );
+                    if retry_plain {
+                        self.dial_observed(connector, Some(flow)).await?
+                    } else {
+                        return Err(error);
+                    }
                 }
-                result => return result,
+                Ok(stream) => {
+                    crate::dial_debug::emit(
+                        &connector.logger,
+                        "vless",
+                        "ok",
+                        "stage=resume_validation",
+                    );
+                    stream
+                }
             };
         }
         let response_timeout = if self.flow.is_vision() {
@@ -1286,7 +1345,29 @@ impl VlessOutbound {
         } else {
             self.client.handshake_timeout
         };
-        connect_vless_outbound(stream, &self.client, target, response_timeout, !has_payload).await
+        crate::dial_debug::emit(
+            &connector.logger,
+            "vless",
+            "start",
+            &format!(
+                "stage=handshake vision={} response_timeout_ms={}",
+                self.flow.is_vision(),
+                response_timeout.as_millis()
+            ),
+        );
+        let result =
+            connect_vless_outbound(stream, &self.client, target, response_timeout, !has_payload)
+                .await;
+        match &result {
+            Ok(_) => crate::dial_debug::emit(&connector.logger, "vless", "ok", "stage=handshake"),
+            Err(error) => crate::dial_debug::emit(
+                &connector.logger,
+                "vless",
+                "failed",
+                &format!("stage=handshake error={error}"),
+            ),
+        }
+        result
     }
 }
 
@@ -1397,6 +1478,7 @@ tokio::task_local! {
 pub(crate) struct DialScope {
     chain: Vec<String>,
     upstream: bool,
+    trace: Option<crate::dial_debug::DialTrace>,
 }
 
 impl DialScope {
@@ -1406,15 +1488,26 @@ impl DialScope {
                 .try_with(Clone::clone)
                 .unwrap_or_default(),
             upstream: is_upstream_query(),
+            trace: crate::dial_debug::current(),
         }
     }
 
     pub(crate) async fn run<F: Future>(self, future: F) -> F::Output {
-        let dial = DIALER_PROXY_CHAIN.scope(self.chain, future);
         if self.upstream {
-            crate::dns::UPSTREAM_QUERY.scope((), dial).await
+            let dial =
+                crate::dns::UPSTREAM_QUERY.scope((), DIALER_PROXY_CHAIN.scope(self.chain, future));
+            if let Some(trace) = self.trace {
+                crate::dial_debug::scope_trace(trace, dial).await
+            } else {
+                dial.await
+            }
         } else {
-            dial.await
+            let dial = DIALER_PROXY_CHAIN.scope(self.chain, future);
+            if let Some(trace) = self.trace {
+                crate::dial_debug::scope_trace(trace, dial).await
+            } else {
+                dial.await
+            }
         }
     }
 }
@@ -1942,10 +2035,15 @@ impl Dispatcher {
         inbound: Option<&Inbound>,
     ) -> io::Result<BoxStream> {
         self.attach_proxy(&mut ctx, logger, inbound);
-        if ctx.stream_config.protocol_name == "xhttp" {
+        let protocol =
+            xrustcore_transport::unified_protocol_name(&ctx.stream_config.protocol_name).to_owned();
+        let security = ctx.stream_config.security_type;
+        let detail = format!("protocol={protocol} security={security}");
+        ctx.emit_diagnostic("transport", "start", &detail);
+        let diagnostics = ctx.diagnostics.clone();
+        let result = if ctx.stream_config.protocol_name == "xhttp" {
             let dispatcher = self.clone();
-            return self
-                .transports
+            self.transports
                 .dial_with_xhttp_endpoint_resolver(
                     ctx,
                     Some(strategy),
@@ -1959,9 +2057,27 @@ impl Dispatcher {
                     },
                 )
                 .await
-                .map_err(io::Error::other);
+        } else {
+            self.transports.dial(ctx).await
+        };
+        match result {
+            Ok(stream) => {
+                if let Some(diagnostics) = &diagnostics {
+                    diagnostics.emit(
+                        "transport",
+                        "ok",
+                        &format!("protocol={protocol} security={security}"),
+                    );
+                }
+                Ok(stream)
+            }
+            Err(error) => {
+                if let Some(diagnostics) = &diagnostics {
+                    diagnostics.emit("transport", "failed", &format!("error={error}"));
+                }
+                Err(io::Error::other(error))
+            }
         }
-        self.transports.dial(ctx).await.map_err(io::Error::other)
     }
 
     /// Select the named outbound directly for libXray forced-outbound probes.
@@ -2079,6 +2195,7 @@ impl RoutedConnector {
         let mut ctx = DialContext::new(destination, stream, self.cancel.clone());
         ctx.source_ip = source_ip;
         ctx.mitm = self.inbound.mitm.clone();
+        ctx.diagnostics = Some(crate::dial_debug::current_or_new(&self.logger).diagnostics());
         Ok(ctx)
     }
 
@@ -2114,9 +2231,16 @@ impl RoutedConnector {
         {
             ctx.source_ip = source_ip(self.outbound.gateway.as_ref())?;
         }
-        self.dispatcher
+        ctx.emit_diagnostic("resolve", "start", "kind=transport_endpoint");
+        if let Err(error) = self
+            .dispatcher
             .resolve_transport_endpoint(&mut ctx, strategy)
-            .await?;
+            .await
+        {
+            ctx.emit_diagnostic("resolve", "failed", &format!("error={error}"));
+            return Err(error.into());
+        }
+        ctx.emit_diagnostic("resolve", "ok", "kind=transport_endpoint");
         // XHTTP can have a PROXY mask only on its nested download endpoint.
         // The transport removes the source from unmasked pool keys.
         if ctx.stream_config.protocol_name == "xhttp"
@@ -2161,17 +2285,35 @@ impl RoutedConnector {
     ) -> Result<PacketIo, ProxyError> {
         let mut ctx = self.dial_context(target, stream.clone())?;
         ctx.timeout = self.dispatcher.dial_timeout;
-        self.dispatcher
+        ctx.emit_diagnostic("resolve", "start", "kind=udp_endpoint");
+        if let Err(error) = self
+            .dispatcher
             .resolve_socket_endpoint(&mut ctx, strategy)
-            .await?;
-        self.attach_proxy(&mut ctx);
-        Ok(stream
-            .finalmask
-            .udp_chain()
-            .map_err(io::Error::other)?
-            .dial(&ctx, ctx.destination.clone())
             .await
-            .map_err(io::Error::other)?)
+        {
+            ctx.emit_diagnostic("resolve", "failed", &format!("error={error}"));
+            return Err(error.into());
+        }
+        ctx.emit_diagnostic("resolve", "ok", "kind=udp_endpoint");
+        self.attach_proxy(&mut ctx);
+        let chain = match stream.finalmask.udp_chain() {
+            Ok(chain) => chain,
+            Err(error) => {
+                ctx.emit_diagnostic("finalmask", "failed", &format!("error={error}"));
+                return Err(io::Error::other(error).into());
+            }
+        };
+        ctx.emit_diagnostic("finalmask", "start", "kind=udp");
+        match chain.dial(&ctx, ctx.destination.clone()).await {
+            Ok(packet) => {
+                ctx.emit_diagnostic("finalmask", "ok", "kind=udp");
+                Ok(packet)
+            }
+            Err(error) => {
+                ctx.emit_diagnostic("finalmask", "failed", &format!("error={error}"));
+                Err(io::Error::other(error).into())
+            }
+        }
     }
 }
 

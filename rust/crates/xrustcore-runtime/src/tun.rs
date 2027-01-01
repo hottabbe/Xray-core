@@ -901,12 +901,38 @@ async fn serve_tcp(
     let stream = PacedStream::new(stream, config.pacer.clone(), cancel.clone());
     let mut stream = TrafficStream::new(stream, inbound.traffic.clone());
     let mut prefix = Vec::new();
-    let outbound = timeout(
+    let trace = crate::dial_debug::DialTrace::new(logger.clone());
+    let dial = timeout(
         config.handshake_timeout,
-        connector.connect_with_payload(target, &mut stream, &mut prefix),
+        crate::dial_debug::scope_trace(trace.clone(), async {
+            crate::dial_debug::emit(&logger, "tun.tcp", "start", "");
+            connector
+                .connect_with_payload(target, &mut stream, &mut prefix)
+                .await
+        }),
     )
-    .await
-    .map_err(|_| ProxyError::Timeout("TUN TCP dial"))??;
+    .await;
+    let outbound = match dial {
+        Ok(Ok(outbound)) => {
+            crate::dial_debug::emit(&logger, "tun.tcp", "ok", "");
+            outbound
+        }
+        Ok(Err(error)) => {
+            crate::dial_debug::emit(&logger, "tun.tcp", "failed", &format!("error={error}"));
+            return Err(error);
+        }
+        Err(_) => {
+            let last = trace.last_summary();
+            let _ = logger.log(
+                Level::Debug,
+                format_args!(
+                    "dial stage=tun.tcp status=timeout timeout_ms={} last={last}",
+                    config.handshake_timeout.as_millis()
+                ),
+            );
+            return Err(ProxyError::Timeout("TUN TCP dial"));
+        }
+    };
     let inbound_stream = PrefixedStream::new(prefix, stream);
     let result = relay_tcp(
         inbound_stream,
@@ -1096,13 +1122,46 @@ async fn open_udp_target(
     cancel: &CancellationToken,
 ) -> Option<Box<dyn UdpSession>> {
     let target = endpoint(Network::Udp, first.destination);
-    tokio::select! {
+    let logger = connector.logger.clone();
+    let trace = crate::dial_debug::DialTrace::new(logger.clone());
+    let result = tokio::select! {
         biased;
-        () = cancel.cancelled() => None,
+        () = cancel.cancelled() => {
+            crate::dial_debug::emit(&logger, "tun.udp", "cancelled", "reason=cancel");
+            return None;
+        }
         result = timeout(
             handshake_timeout,
-            connector.connect_udp_with_payload(source, target, &first.data),
-        ) => result.ok()?.ok()?,
+            crate::dial_debug::scope_trace(trace.clone(), async {
+                crate::dial_debug::emit(&logger, "tun.udp", "start", "");
+                connector.connect_udp_with_payload(source, target, &first.data).await
+            }),
+        ) => result,
+    };
+    match result {
+        Ok(Ok(Some(session))) => {
+            crate::dial_debug::emit(&logger, "tun.udp", "ok", "");
+            Some(session)
+        }
+        Ok(Ok(None)) => {
+            crate::dial_debug::emit(&logger, "tun.udp", "ok", "session=none");
+            None
+        }
+        Ok(Err(error)) => {
+            crate::dial_debug::emit(&logger, "tun.udp", "failed", &format!("error={error}"));
+            None
+        }
+        Err(_) => {
+            let last = trace.last_summary();
+            let _ = logger.log(
+                Level::Debug,
+                format_args!(
+                    "dial stage=tun.udp status=timeout timeout_ms={} last={last}",
+                    handshake_timeout.as_millis()
+                ),
+            );
+            None
+        }
     }
 }
 

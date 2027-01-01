@@ -120,13 +120,33 @@ impl StreamDialer for Chimera {
         }
         // Start the profile budget before waiting for a shared client and
         // loading trust roots. Breaker has separate per-request deadlines.
-        let profile_timeout = {
-            let cfg = ChimeraConfig::settings(&ctx.stream_config)?;
-            (cfg.mode != "chimera-16kb" && cfg.open_timeout_ms != 0)
-                .then(|| Duration::from_millis(cfg.open_timeout_ms.into()))
+        let profile_timeout = match ChimeraConfig::settings(&ctx.stream_config) {
+            Ok(cfg) => {
+                let route = cfg.route12.as_ref();
+                ctx.emit_diagnostic(
+                    "chimera",
+                    "start",
+                    &format!(
+                        "mode={} traffic_profile={} route12={} route12_direct={:?} tls13_tunnel={} open_timeout_ms={} reuse_timeout_ms={}",
+                        cfg.mode,
+                        cfg.traffic_profile,
+                        route.is_some(),
+                        route.map(|r| r.direct.clone()),
+                        cfg.tls13_tunnel,
+                        cfg.open_timeout_ms,
+                        cfg.reuse_timeout_ms,
+                    ),
+                );
+                (cfg.mode != "chimera-16kb" && cfg.open_timeout_ms != 0)
+                    .then(|| Duration::from_millis(cfg.open_timeout_ms.into()))
+            }
+            Err(error) => {
+                ctx.emit_diagnostic("chimera", "failed", &format!("error={error}"));
+                return Err(error);
+            }
         };
         let budget = profile_timeout.map_or(ctx.timeout, |d| d.min(ctx.timeout));
-        with_budget(&ctx.cancel, budget, async {
+        let result = with_budget(&ctx.cancel, budget, async {
             let client = self.client(&ctx).await?;
             if client.plan.config.mode == Mode::Breaker {
                 return client.open_breaker().await;
@@ -143,6 +163,11 @@ impl StreamDialer for Chimera {
                 TransportError::Io(io::Error::new(io::ErrorKind::TimedOut, OpenTimeout))
             }
             other => other,
-        })
+        });
+        match &result {
+            Ok(_) => ctx.emit_diagnostic("chimera", "ok", ""),
+            Err(error) => ctx.emit_diagnostic("chimera", "failed", &format!("error={error}")),
+        }
+        result
     }
 }

@@ -40,7 +40,10 @@ fn call_protect(vm: &JavaVM, controller: &GlobalRef, fd: i32) -> bool {
     // an idle worker never prevents a host JVM from shutting down.
     let mut env = match vm.attach_current_thread_as_daemon() {
         Ok(env) => env,
-        Err(_) => return false,
+        Err(_) => {
+            libxray_core::note_socket_protect_failure("jni_attach");
+            return false;
+        }
     };
     let result = env.with_local_frame(8, |env| -> jni::errors::Result<bool> {
         let value = env.call_method(
@@ -53,8 +56,14 @@ fn call_protect(vm: &JavaVM, controller: &GlobalRef, fd: i32) -> bool {
     });
     match result {
         Ok(value) => value,
-        Err(_) => {
+        Err(error) => {
             clear_exception(&mut env);
+            let reason = if matches!(error, jni::errors::Error::JavaException) {
+                "exception"
+            } else {
+                "jni_error"
+            };
+            libxray_core::note_socket_protect_failure(reason);
             false
         }
     }

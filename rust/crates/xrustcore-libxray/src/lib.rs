@@ -29,3 +29,4 @@ pub use share::{
     convert_share_links_to_xray_json, convert_xray_json_to_share_links, decode_subscription_text,
     generate_age_key_pair,
 };
+pub use xrustcore_net::note_socket_protect_failure;

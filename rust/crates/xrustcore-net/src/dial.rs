@@ -20,8 +20,8 @@ use tokio::{
 use xrustcore_util::PlatformEnv;
 
 use crate::{
-    AddressAttempt, AddressAttempts, Destination, Network, SocketError, SocketOptions,
-    TcpKeepAliveConfig,
+    Address, AddressAttempt, AddressAttempts, Destination, DialDiagnostics, Network, SocketError,
+    SocketOptions, TcpKeepAliveConfig,
     socket::{DEFAULT_CONNECT_TIMEOUT, resolve, try_addresses, with_tcp_socket},
 };
 
@@ -268,6 +268,8 @@ pub struct DialOptions {
     /// Validate keepalive and source/interface binding, but let socket option
     /// failures be logged by the system dialer control callback as in Go.
     pub best_effort_socket_options: bool,
+    /// Optional structured observer for debug dial diagnostics.
+    pub diagnostics: Option<DialDiagnostics>,
 }
 
 impl Default for DialOptions {
@@ -280,6 +282,15 @@ impl Default for DialOptions {
             source_ip: None,
             socket: SocketOptions::default(),
             best_effort_socket_options: false,
+            diagnostics: None,
+        }
+    }
+}
+
+impl DialOptions {
+    fn emit(&self, stage: &str, status: &str, detail: &str) {
+        if let Some(diagnostics) = &self.diagnostics {
+            diagnostics.emit(stage, status, detail);
         }
     }
 }
@@ -302,8 +313,14 @@ pub async fn dial_udp(dest: &Destination) -> Result<UdpSocket, SocketError> {
 impl DialOptions {
     /// Dials a TCP stream, returning the first successful attempt.
     pub async fn dial_tcp(&self, dest: &Destination) -> Result<TcpStream, SocketError> {
-        self.dial_tcp_inner(dest, self.configured_keepalive()?, None)
-            .await
+        let keepalive = match self.configured_keepalive() {
+            Ok(keepalive) => keepalive,
+            Err(error) => {
+                self.emit("options", "failed", &format!("error={error}"));
+                return Err(error);
+            }
+        };
+        self.dial_tcp_inner(dest, keepalive, None).await
     }
 
     /// Race the supplied IPs without resolving the logical destination again.
@@ -313,7 +330,14 @@ impl DialOptions {
         candidates: &[IpAddr],
         race: TcpRace,
     ) -> Result<TcpStream, SocketError> {
-        self.dial_tcp_inner(dest, self.configured_keepalive()?, Some((candidates, race)))
+        let keepalive = match self.configured_keepalive() {
+            Ok(keepalive) => keepalive,
+            Err(error) => {
+                self.emit("options", "failed", &format!("error={error}"));
+                return Err(error);
+            }
+        };
+        self.dial_tcp_inner(dest, keepalive, Some((candidates, race)))
             .await
     }
 
@@ -335,6 +359,18 @@ impl DialOptions {
         self.dial_tcp_inner(dest, keepalive, None).await
     }
 
+    fn emit_deadline_timeout(&self, dest: &Destination) {
+        self.emit(
+            "deadline",
+            "timeout",
+            &format!(
+                "network={} timeout_ms={}",
+                dest.network,
+                self.connect_timeout.as_millis()
+            ),
+        );
+    }
+
     async fn dial_tcp_inner(
         &self,
         dest: &Destination,
@@ -342,14 +378,19 @@ impl DialOptions {
         race: Option<(&[IpAddr], TcpRace)>,
     ) -> Result<TcpStream, SocketError> {
         self.with_deadline(dest, async {
-            self.validate_socket(Network::Tcp)?;
+            if let Err(error) = self.validate_socket(Network::Tcp) {
+                self.emit("options", "failed", &format!("error={error}"));
+                return Err(error);
+            }
             let started = Instant::now();
             let (addresses, concurrency, delay) = if let Some((candidates, race)) = race {
                 if dest.network != Network::Tcp || dest.port.get() == 0 {
-                    return Err(SocketError::InvalidEndpoint {
+                    let error = SocketError::InvalidEndpoint {
                         destination: dest.clone(),
                         reason: "TCP candidates require a TCP endpoint with a nonzero port",
-                    });
+                    };
+                    self.emit("connect", "failed", &format!("error={error}"));
+                    return Err(error);
                 }
                 let addresses = candidates
                     .iter()
@@ -360,7 +401,29 @@ impl DialOptions {
                     interleave_families(addresses, race.prioritize_ipv6, race.interleave);
                 (addresses, race.concurrency.max(1), race.delay)
             } else {
-                let addresses = self.addresses(dest, Network::Tcp).await?;
+                if matches!(dest.address, Address::Domain(_)) {
+                    self.emit(
+                        "resolve",
+                        "start",
+                        &format!("network=tcp destination=domain"),
+                    );
+                }
+                let addresses = match self.addresses(dest, Network::Tcp).await {
+                    Ok(addresses) => {
+                        if matches!(dest.address, Address::Domain(_)) {
+                            self.emit(
+                                "resolve",
+                                "ok",
+                                &format!("network=tcp addresses={}", addresses.len()),
+                            );
+                        }
+                        addresses
+                    }
+                    Err(error) => {
+                        self.emit("resolve", "failed", &format!("error={error}"));
+                        return Err(error);
+                    }
+                };
                 let (addresses, concurrency) = if self.happy_eyeballs {
                     (interleave(addresses), MAX_PARALLEL_ATTEMPTS)
                 } else {
@@ -370,7 +433,7 @@ impl DialOptions {
             };
             let budget = self.connect_timeout.saturating_sub(started.elapsed());
             let options = self.clone();
-            tcp_attempts(
+            match tcp_attempts(
                 addresses,
                 concurrency,
                 race.is_none().then_some(budget),
@@ -378,7 +441,14 @@ impl DialOptions {
                 move |address| connect_with_keepalive(address, keepalive, options.clone()),
             )
             .await
-            .map_err(|attempts| connect_error(dest, attempts))
+            {
+                Ok(stream) => Ok(stream),
+                Err(attempts) => {
+                    let error = connect_error(dest, attempts);
+                    self.emit("connect", "failed", &format!("network=tcp error={error}"));
+                    Err(error)
+                }
+            }
         })
         .await
     }
@@ -387,12 +457,38 @@ impl DialOptions {
     /// socket. UDP connect selects a peer; it does not verify reachability.
     pub async fn dial_udp(&self, dest: &Destination) -> Result<UdpSocket, SocketError> {
         self.with_deadline(dest, async {
-            self.validate_socket(Network::Udp)?;
-            let addresses = self.addresses(dest, Network::Udp).await?;
+            if let Err(error) = self.validate_socket(Network::Udp) {
+                self.emit("options", "failed", &format!("error={error}"));
+                return Err(error);
+            }
+            if matches!(dest.address, Address::Domain(_)) {
+                self.emit("resolve", "start", "network=udp destination=domain");
+            }
+            let addresses = match self.addresses(dest, Network::Udp).await {
+                Ok(addresses) => {
+                    if matches!(dest.address, Address::Domain(_)) {
+                        self.emit(
+                            "resolve",
+                            "ok",
+                            &format!("network=udp addresses={}", addresses.len()),
+                        );
+                    }
+                    addresses
+                }
+                Err(error) => {
+                    self.emit("resolve", "failed", &format!("error={error}"));
+                    return Err(error);
+                }
+            };
             let options = self.clone();
-            try_addresses(addresses, move |peer| connect_udp(peer, options.clone()))
-                .await
-                .map_err(|attempts| connect_error(dest, attempts))
+            match try_addresses(addresses, move |peer| connect_udp(peer, options.clone())).await {
+                Ok(socket) => Ok(socket),
+                Err(attempts) => {
+                    let error = connect_error(dest, attempts);
+                    self.emit("connect", "failed", &format!("network=udp error={error}"));
+                    Err(error)
+                }
+            }
         })
         .await
     }
@@ -450,10 +546,23 @@ impl DialOptions {
         }
         socket.set_nonblocking(true)?;
         #[cfg(unix)]
-        crate::controller::check_dialer(socket.as_raw_fd(), Network::Udp, peer)?;
-        apply_outbound_interface(&socket, peer.ip())?;
-        self.socket
-            .apply_outbound(&SockRef::from(&socket), Network::Udp, peer.is_ipv6())?;
+        crate::controller::check_dialer(
+            socket.as_raw_fd(),
+            Network::Udp,
+            peer,
+            self.diagnostics.as_ref(),
+        )?;
+        if let Err(error) = apply_outbound_interface(&socket, peer.ip()) {
+            self.emit("options", "failed", &format!("error={error}"));
+            return Err(error);
+        }
+        if let Err(error) =
+            self.socket
+                .apply_outbound(&SockRef::from(&socket), Network::Udp, peer.is_ipv6())
+        {
+            self.emit("options", "failed", &format!("error={error}"));
+            return Err(error);
+        }
         socket.bind(&local.into())?;
         let std_socket: std::net::UdpSocket = socket.into();
         UdpSocket::from_std(std_socket)
@@ -502,11 +611,15 @@ impl DialOptions {
             timeout: self.connect_timeout,
         };
         if self.connect_timeout.is_zero() {
+            self.emit_deadline_timeout(dest);
             return Err(timed_out());
         }
         timeout(self.connect_timeout, operation)
             .await
-            .map_err(|_| timed_out())?
+            .map_err(|_| {
+                self.emit_deadline_timeout(dest);
+                timed_out()
+            })?
     }
 }
 
@@ -524,24 +637,54 @@ async fn connect_with_keepalive(
     with_tcp_socket(address, socket_options.tcp_mptcp, |socket| async move {
         socket.set_nonblocking(true)?;
         #[cfg(unix)]
-        crate::controller::check_dialer(socket.as_raw_fd(), Network::Tcp, address)?;
-        apply_outbound_interface(&socket, address.ip())?;
+        crate::controller::check_dialer(
+            socket.as_raw_fd(),
+            Network::Tcp,
+            address,
+            options.diagnostics.as_ref(),
+        )?;
+        if let Err(error) = apply_outbound_interface(&socket, address.ip()) {
+            options.emit("options", "failed", &format!("error={error}"));
+            return Err(error);
+        }
         let reference = SockRef::from(&socket);
         // Go only reapplies keepalive after the control callback when its
         // dialer policy enables it. A custom option can override the off default.
-        if keepalive == TcpKeepAliveConfig::Disabled {
-            options.apply_dial_keepalive(&reference, keepalive)?;
+        if keepalive == TcpKeepAliveConfig::Disabled
+            && let Err(error) = options.apply_dial_keepalive(&reference, keepalive)
+        {
+            options.emit("options", "failed", &format!("error={error}"));
+            return Err(error);
         }
-        socket_options.apply_outbound(&reference, Network::Tcp, address.is_ipv6())?;
-        if keepalive != TcpKeepAliveConfig::Disabled {
-            options.apply_dial_keepalive(&reference, keepalive)?;
+        if let Err(error) =
+            socket_options.apply_outbound(&reference, Network::Tcp, address.is_ipv6())
+        {
+            options.emit("options", "failed", &format!("error={error}"));
+            return Err(error);
         }
+        if keepalive != TcpKeepAliveConfig::Disabled
+            && let Err(error) = options.apply_dial_keepalive(&reference, keepalive)
+        {
+            options.emit("options", "failed", &format!("error={error}"));
+            return Err(error);
+        }
+        options.emit("options", "ok", "order=protect,socket_options,connect");
         if let Some(local) = local {
             socket.bind(&local.into())?;
         }
         let std_stream: std::net::TcpStream = socket.into();
         let socket = TcpSocket::from_std_stream(std_stream);
-        let stream = socket.connect(address).await?;
+        options.emit("connect", "start", "transport=tcp");
+        let stream = match socket.connect(address).await {
+            Ok(stream) => {
+                options.emit("connect", "ok", "transport=tcp");
+                stream
+            }
+            Err(error) => {
+                options.emit("connect", "failed", &format!("transport=tcp error={error}"));
+                return Err(error);
+            }
+        };
         // Go's net package enables TCP_NODELAY on every TCP connection.
         let _ = stream.set_nodelay(true);
         Ok(stream)
@@ -550,9 +693,24 @@ async fn connect_with_keepalive(
 }
 
 async fn connect_udp(peer: SocketAddr, options: DialOptions) -> io::Result<UdpSocket> {
-    let socket = options.bind_udp(peer, false)?;
-    socket.connect(peer).await?;
-    Ok(socket)
+    options.emit("connect", "start", "transport=udp");
+    let socket = match options.bind_udp(peer, false) {
+        Ok(socket) => socket,
+        Err(error) => {
+            options.emit("options", "failed", &format!("error={error}"));
+            return Err(error);
+        }
+    };
+    match socket.connect(peer).await {
+        Ok(()) => {
+            options.emit("connect", "ok", "transport=udp");
+            Ok(socket)
+        }
+        Err(error) => {
+            options.emit("connect", "failed", &format!("transport=udp error={error}"));
+            Err(error)
+        }
+    }
 }
 
 fn local_addr(source: Option<IpAddr>, peer: SocketAddr) -> io::Result<Option<SocketAddr>> {

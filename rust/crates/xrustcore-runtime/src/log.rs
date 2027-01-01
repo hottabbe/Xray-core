@@ -17,6 +17,7 @@ pub(crate) struct RuntimeLogger {
     config: Option<Config>,
     current: Arc<RwLock<Option<Logger>>>,
     info_enabled: bool,
+    debug_enabled: bool,
     access_enabled: bool,
     dns_enabled: bool,
     dns_writer: RwLock<Option<DnsWriter>>,
@@ -33,6 +34,9 @@ impl RuntimeLogger {
         let info_enabled = parsed.as_ref().is_some_and(|log| {
             log.level.allows(Level::Info) && !matches!(log.error, LogOutput::Disabled)
         });
+        let debug_enabled = parsed.as_ref().is_some_and(|log| {
+            log.level.allows(Level::Debug) && !matches!(log.error, LogOutput::Disabled)
+        });
         let access_enabled = parsed.as_ref().is_some_and(|log| {
             log.level != Level::None && !matches!(log.access, LogOutput::Disabled)
         });
@@ -48,6 +52,7 @@ impl RuntimeLogger {
             config,
             current: Arc::default(),
             info_enabled,
+            debug_enabled,
             access_enabled,
             dns_enabled,
             dns_writer: RwLock::default(),
@@ -56,6 +61,10 @@ impl RuntimeLogger {
 
     pub(crate) fn info_enabled(&self) -> bool {
         self.info_enabled
+    }
+
+    pub(crate) fn debug_enabled(&self) -> bool {
+        self.debug_enabled
     }
 
     pub(crate) fn access_enabled(&self) -> bool {

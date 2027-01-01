@@ -36,6 +36,7 @@ impl BaseDialer {
                 domain_strategy: ctx.resolve_strategy,
                 source_ip: ctx.source_ip.filter(|_| proxy.is_none()),
                 socket: raw::dial_socket_options(ctx.stream_config.sockopt.as_ref())?,
+                diagnostics: ctx.diagnostics.clone(),
                 ..Default::default()
             },
             proxy,

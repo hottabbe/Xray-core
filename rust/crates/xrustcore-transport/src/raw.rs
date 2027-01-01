@@ -91,10 +91,28 @@ impl StreamDialer for RawTransport {
         with_budget(&ctx.cancel, ctx.timeout, async {
             validate_base(&ctx.stream_config)?;
             validate_raw(&ctx.stream_config)?;
-            Client::prepare(&ctx)
-                .await?
-                .dial(&ctx, ctx.stream_config.sockopt.as_ref())
-                .await
+            let security_stage = match ctx.stream_config.security_type {
+                SecurityType::Tls => Some("tls"),
+                SecurityType::Reality => Some("reality"),
+                _ => None,
+            };
+            if let Some(stage) = security_stage {
+                ctx.emit_diagnostic(stage, "start", "phase=prepare");
+            }
+            let client = match Client::prepare(&ctx).await {
+                Ok(client) => client,
+                Err(error) => {
+                    if let Some(stage) = security_stage {
+                        ctx.emit_diagnostic(
+                            stage,
+                            "failed",
+                            &format!("phase=prepare error={error}"),
+                        );
+                    }
+                    return Err(error);
+                }
+            };
+            client.dial(&ctx, ctx.stream_config.sockopt.as_ref()).await
         })
         .await
     }
@@ -128,19 +146,56 @@ impl Client {
         let upgrade = matches!(protocol, "websocket" | "httpupgrade");
         match self {
             Self::Plain => Ok(stream),
-            Self::Tls(client) if upgrade => client.connect_alpn(stream, b"http/1.1").await,
-            Self::Tls(client) if protocol == "grpc" => client.connect_alpn(stream, b"h2").await,
-            Self::Tls(client) => client.connect(stream).await,
-            Self::Reality(config) => {
-                reality::connect(
-                    stream,
-                    &config,
-                    upgrade,
-                    ctx.stream_config.tls.vision_direct,
-                    &ctx.cancel,
-                )
+            Self::Tls(client) if upgrade => {
+                observe_stage(ctx, "tls", "phase=handshake carrier=upgrade", async {
+                    client.connect_alpn(stream, b"http/1.1").await
+                })
                 .await
             }
+            Self::Tls(client) if protocol == "grpc" => {
+                observe_stage(ctx, "tls", "phase=handshake carrier=grpc", async {
+                    client.connect_alpn(stream, b"h2").await
+                })
+                .await
+            }
+            Self::Tls(client) => {
+                observe_stage(ctx, "tls", "phase=handshake", async {
+                    client.connect(stream).await
+                })
+                .await
+            }
+            Self::Reality(config) => {
+                observe_stage(ctx, "reality", "phase=handshake", async {
+                    reality::connect(
+                        stream,
+                        &config,
+                        upgrade,
+                        ctx.stream_config.tls.vision_direct,
+                        &ctx.cancel,
+                    )
+                    .await
+                })
+                .await
+            }
+        }
+    }
+}
+
+async fn observe_stage<T>(
+    ctx: &DialContext,
+    stage: &str,
+    start_detail: &str,
+    future: impl std::future::Future<Output = Result<T, TransportError>>,
+) -> Result<T, TransportError> {
+    ctx.emit_diagnostic(stage, "start", start_detail);
+    match future.await {
+        Ok(value) => {
+            ctx.emit_diagnostic(stage, "ok", "");
+            Ok(value)
+        }
+        Err(error) => {
+            ctx.emit_diagnostic(stage, "failed", &format!("error={error}"));
+            Err(error)
         }
     }
 }
@@ -165,9 +220,27 @@ pub(crate) async fn dial_tuned(
     {
         return Err(TransportError::UnsupportedDialerProxy(tag.clone()));
     }
-    let dial_socket = dial_socket_options(sockopt)?;
-    let masks = ctx.stream_config.finalmask.tcp_chain()?;
-    let dest = ctx.socket_target(&ctx.destination).await?;
+    let dial_socket = match dial_socket_options(sockopt) {
+        Ok(socket) => socket,
+        Err(error) => {
+            ctx.emit_diagnostic("options", "failed", &format!("error={error}"));
+            return Err(error);
+        }
+    };
+    let masks = match ctx.stream_config.finalmask.tcp_chain() {
+        Ok(masks) => masks,
+        Err(error) => {
+            ctx.emit_diagnostic("finalmask", "failed", &format!("error={error}"));
+            return Err(error);
+        }
+    };
+    let dest = match ctx.socket_target(&ctx.destination).await {
+        Ok(dest) => dest,
+        Err(error) => {
+            ctx.emit_diagnostic("resolve", "failed", &format!("error={error}"));
+            return Err(error);
+        }
+    };
 
     let resolved;
     let dest = match ctx.resolved_addr {
@@ -193,9 +266,12 @@ pub(crate) async fn dial_tuned(
             if let Some(tag) = &proxy_tag {
                 match &ctx.proxy_dialer {
                     Some(proxy) => {
-                        proxy
-                            .dial_proxy(tag, dest.clone(), ctx.cancel.clone())
-                            .await?
+                        observe_stage(ctx, "tcp", "dialer_proxy=true", async {
+                            proxy
+                                .dial_proxy(tag, dest.clone(), ctx.cancel.clone())
+                                .await
+                        })
+                        .await?
                     }
                     None => return Err(TransportError::UnsupportedDialerProxy(tag.clone())),
                 }
@@ -206,16 +282,32 @@ pub(crate) async fn dial_tuned(
                     domain_strategy: ctx.resolve_strategy,
                     source_ip: ctx.source_ip,
                     socket: dial_socket,
+                    diagnostics: ctx.diagnostics.clone(),
                     ..DialOptions::default()
                 };
+                ctx.emit_diagnostic("tcp", "start", "transport=tcp");
                 let tcp = if let Some(race) = ctx.tcp_race()
                     && !ctx.tcp_candidates.is_empty()
                 {
                     options
                         .dial_tcp_candidates(dest, &ctx.tcp_candidates, race)
-                        .await?
+                        .await
                 } else {
-                    options.dial_tcp(dest).await?
+                    options.dial_tcp(dest).await
+                };
+                let tcp = match tcp {
+                    Ok(tcp) => {
+                        ctx.emit_diagnostic("tcp", "ok", "transport=tcp");
+                        tcp
+                    }
+                    Err(error) => {
+                        ctx.emit_diagnostic(
+                            "tcp",
+                            "failed",
+                            &format!("transport=tcp error={error}"),
+                        );
+                        return Err(error.into());
+                    }
                 };
                 tune(&tcp);
                 Box::new(tcp)
@@ -250,7 +342,13 @@ pub(crate) async fn dial_tuned(
         }
         other => return Err(TransportError::UnsupportedNetwork(other)),
     };
-    masks.wrap_client(stream, ctx.proxy_source).await
+    observe_stage(
+        ctx,
+        "finalmask",
+        "",
+        masks.wrap_client(stream, ctx.proxy_source),
+    )
+    .await
 }
 
 #[async_trait]

@@ -14,8 +14,9 @@ use std::os::fd::AsRawFd;
 use tokio::net::UdpSocket;
 use tokio::{net::TcpListener, time::timeout};
 use xrustcore_net::{
-    Destination, DialOptions, SystemResolver, set_dialer_controller, set_listener_controller,
-    set_system_resolver, system_lookup, system_resolver,
+    Destination, DialDiagnostics, DialOptions, SystemResolver, note_socket_protect_failure,
+    set_dialer_controller, set_listener_controller, set_system_resolver, system_lookup,
+    system_resolver,
 };
 #[cfg(unix)]
 use xrustcore_net::{Network, SocketError, listen_tcp, listen_udp};
@@ -260,6 +261,91 @@ async fn listener_refusal_aborts_tcp_and_udp_before_bind() -> TestResult {
     assert_eq!(recorded[0].1, Network::Udp);
     assert_eq!(recorded[0].2, bind);
     assert!(!fd_is_open(recorded[0].0));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dial_diagnostics_record_protect_results_and_order_without_changing_behavior() -> TestResult
+{
+    let _lock = HOOK_LOCK.lock().await;
+    let _reset = ResetHooks;
+
+    let listener = TcpListener::bind(local(0)).await?;
+    let target = listener.local_addr()?;
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let sink = records.clone();
+    let diagnostics = DialDiagnostics::new(move |event| {
+        sink.lock()
+            .unwrap()
+            .push(format!("{}:{}:{}", event.stage, event.status, event.detail));
+    });
+
+    // Successful controller result is logged once the socket exists and before
+    // connect, and the dial still succeeds.
+    set_dialer_controller(Some(Arc::new(move |fd, _, _| {
+        assert!(fd >= 0);
+        true
+    })));
+    let dest: Destination = format!("tcp:{target}").parse()?;
+    let stream = DialOptions {
+        connect_timeout: LIMIT,
+        diagnostics: Some(diagnostics.clone()),
+        ..DialOptions::default()
+    }
+    .dial_tcp(&dest)
+    .await?;
+    let (server, _) = timeout(LIMIT, listener.accept()).await??;
+    drop(server);
+    let joined = records.lock().unwrap().join("\n");
+    assert!(
+        joined.contains("protect:done:called=true result=true"),
+        "{joined}"
+    );
+    assert!(
+        joined.contains("options:ok:order=protect,socket_options,connect"),
+        "{joined}"
+    );
+    assert!(joined.contains("connect:ok:transport=tcp"), "{joined}");
+
+    // A false result and an embedder exception reason are distinguished.
+    records.lock().unwrap().clear();
+    set_dialer_controller(Some(Arc::new(|_, _, _| false)));
+    let error = DialOptions {
+        connect_timeout: LIMIT,
+        diagnostics: Some(diagnostics.clone()),
+        ..DialOptions::default()
+    }
+    .dial_tcp(&dest)
+    .await
+    .expect_err("controller refusal must fail");
+    assert!(error.to_string().contains("socket protection failed"));
+    let joined = records.lock().unwrap().join("\n");
+    assert!(
+        joined.contains("protect:done:called=true result=false reason=false"),
+        "{joined}"
+    );
+    assert!(!joined.contains("connect:ok"), "{joined}");
+
+    records.lock().unwrap().clear();
+    set_dialer_controller(Some(Arc::new(|_, _, _| {
+        note_socket_protect_failure("exception");
+        false
+    })));
+    let _ = DialOptions {
+        connect_timeout: LIMIT,
+        diagnostics: Some(diagnostics),
+        ..DialOptions::default()
+    }
+    .dial_tcp(&dest)
+    .await
+    .expect_err("exception must fail");
+    let joined = records.lock().unwrap().join("\n");
+    assert!(
+        joined.contains("protect:done:called=true result=false reason=exception"),
+        "{joined}"
+    );
+    let _ = stream;
     Ok(())
 }
 

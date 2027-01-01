@@ -16,7 +16,9 @@ use std::os::fd::RawFd;
 #[cfg(not(unix))]
 type RawFd = i32;
 
-use crate::Network;
+#[cfg(unix)]
+use crate::diagnostics::{clear_socket_protect_failure, take_socket_protect_failure};
+use crate::{DialDiagnostics, Network};
 
 /// Callback invoked for every new TCP/UDP socket before connect/bind/listen.
 ///
@@ -56,34 +58,71 @@ fn run_controller(
     fd: RawFd,
     network: Network,
     address: SocketAddr,
+    diagnostics: Option<&DialDiagnostics>,
 ) -> io::Result<()> {
     // Clone the Arc and release the lock before invoking user code so a
     // controller that updates the hook cannot deadlock.
-    if let Some(controller) = controller(slot)
-        && !controller(fd, network, address)
-    {
-        return Err(io::Error::new(
+    clear_socket_protect_failure();
+    let Some(controller) = controller(slot) else {
+        if let Some(diagnostics) = diagnostics {
+            diagnostics.emit("protect", "skipped", "called=false reason=no_controller");
+        }
+        return Ok(());
+    };
+    if let Some(diagnostics) = diagnostics {
+        diagnostics.emit("protect", "start", &format!("fd={fd} network={network}"));
+    }
+    let allowed = controller(fd, network, address);
+    let failure = take_socket_protect_failure();
+    if allowed {
+        if let Some(diagnostics) = diagnostics {
+            diagnostics.emit(
+                "protect",
+                "done",
+                &format!("called=true result=true fd={fd} network={network}"),
+            );
+        }
+        Ok(())
+    } else {
+        let reason = failure.unwrap_or("false");
+        if let Some(diagnostics) = diagnostics {
+            diagnostics.emit(
+                "protect",
+                "done",
+                &format!("called=true result=false reason={reason} fd={fd} network={network}"),
+            );
+        }
+        Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "socket protection failed",
-        ));
+        ))
     }
-    Ok(())
 }
 
 #[cfg(unix)]
-pub(crate) fn check_dialer(fd: RawFd, network: Network, address: SocketAddr) -> io::Result<()> {
-    run_controller(&DIALER_CONTROLLER, fd, network, address)
+pub(crate) fn check_dialer(
+    fd: RawFd,
+    network: Network,
+    address: SocketAddr,
+    diagnostics: Option<&DialDiagnostics>,
+) -> io::Result<()> {
+    run_controller(&DIALER_CONTROLLER, fd, network, address, diagnostics)
 }
 
 #[cfg(not(unix))]
 #[allow(dead_code)]
-pub(crate) fn check_dialer(_fd: i32, _network: Network, _address: SocketAddr) -> io::Result<()> {
+pub(crate) fn check_dialer(
+    _fd: i32,
+    _network: Network,
+    _address: SocketAddr,
+    _diagnostics: Option<&DialDiagnostics>,
+) -> io::Result<()> {
     Ok(())
 }
 
 #[cfg(unix)]
 pub(crate) fn check_listener(fd: RawFd, network: Network, address: SocketAddr) -> io::Result<()> {
-    run_controller(&LISTENER_CONTROLLER, fd, network, address)
+    run_controller(&LISTENER_CONTROLLER, fd, network, address, None)
 }
 
 #[cfg(not(unix))]

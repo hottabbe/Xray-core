@@ -40,32 +40,65 @@ where
     };
     let operation = async {
         for attempt in 0..attempts - 1 {
-            match dial().await {
+            let error = match dial().await {
                 Ok(stream) => return Ok(stream),
-                // Do not multiply a transport's own retry/timeout budget.
-                Err(ProxyError::Io(error))
+                Err(error) => error,
+            };
+            // Do not multiply a transport's own retry/timeout budget.
+            let no_retry = matches!(
+                &error,
+                ProxyError::Io(error)
                     if error
                         .get_ref()
                         .and_then(|e| e.downcast_ref::<TransportError>())
                         .is_some_and(|e| {
                             matches!(e, TransportError::HttpStatus(401 | 403))
                                 || xrustcore_transport::chimera::no_retry(e)
-                        }) =>
-                {
-                    return Err(error.into());
-                }
-                Err(_) => {}
+                        })
+            );
+            if no_retry {
+                crate::dial_debug::emit(
+                    logger,
+                    "retry",
+                    "stopped",
+                    &format!(
+                        "attempt={}/{} reason=no_retry error={error}",
+                        attempt + 1,
+                        attempts
+                    ),
+                );
+                return Err(error);
             }
+            crate::dial_debug::emit(
+                logger,
+                "retry",
+                "attempt_failed",
+                &format!("attempt={}/{} error={error}", attempt + 1, attempts),
+            );
             // Go's ExponentialBackoff increases the delay linearly, from zero.
             if attempt != 0 {
                 sleep(Duration::from_millis(200 * attempt)).await;
             }
         }
-        dial().await
+        match dial().await {
+            Ok(stream) => Ok(stream),
+            Err(error) => {
+                crate::dial_debug::emit(
+                    logger,
+                    "retry",
+                    "exhausted",
+                    &format!("attempts={attempts} error={error}"),
+                );
+                Err(error)
+            }
+        }
     };
     tokio::select! {
         biased;
-        () = cancel.cancelled() => Err(io::Error::from(io::ErrorKind::Interrupted).into()),
+        () = cancel.cancelled() => {
+            crate::dial_debug::emit(logger, "retry", "cancelled", "reason=cancel");
+            Err(io::Error::from(io::ErrorKind::Interrupted).into())
+        },
         result = operation => result,
     }
 }

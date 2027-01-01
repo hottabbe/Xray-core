@@ -256,6 +256,7 @@ impl Client {
         let mut ctx = DialContext::new(first.clone(), self.stream.clone(), cancel.clone());
         ctx.source_ip = source_ip;
         ctx.timeout = self.handshake;
+        ctx.diagnostics = Some(crate::dial_debug::current_or_new(&connector.logger).diagnostics());
         connector.attach_proxy(&mut ctx);
         let routes = chain.routes_packets(&ctx);
         let mut refresh = Vec::new();

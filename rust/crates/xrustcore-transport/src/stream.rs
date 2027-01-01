@@ -13,8 +13,8 @@ use tokio::{
 };
 use xrustcore_core::async_trait;
 use xrustcore_net::{
-    Address, AddressFamilyPreference, Destination, DialOptions, DomainStrategy, Network, Port,
-    TcpRace,
+    Address, AddressFamilyPreference, Destination, DialDiagnostics, DialOptions, DomainStrategy,
+    Network, Port, TcpRace,
 };
 use xrustcore_proto::xray::transport::internet::{
     AddressPortStrategy, DomainStrategy as SocketDomainStrategy,
@@ -207,9 +207,18 @@ pub struct DialContext {
     pub address_family: AddressFamilyPreference,
     /// Request a Hysteria UDP session instead of a bidirectional QUIC stream.
     pub hysteria_datagram: bool,
+    /// Optional structured debug observer shared with the network layer.
+    pub diagnostics: Option<DialDiagnostics>,
 }
 
 impl DialContext {
+    /// Emits one structured debug event into the attach observer, if any.
+    pub fn emit_diagnostic(&self, stage: &str, status: &str, detail: &str) {
+        if let Some(diagnostics) = &self.diagnostics {
+            diagnostics.emit(stage, status, detail);
+        }
+    }
+
     pub(crate) fn proxy_tag(&self) -> Option<&str> {
         self.dialer_proxy
             .as_deref()
@@ -335,6 +344,7 @@ impl DialContext {
             resolve_strategy: DomainStrategy::AsIs,
             address_family: AddressFamilyPreference::System,
             hysteria_datagram: false,
+            diagnostics: None,
         }
     }
 }

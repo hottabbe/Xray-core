@@ -11,7 +11,7 @@ use std::{
 use tokio_util::either::Either;
 use x509_parser::parse_x509_certificate;
 use xrustcore_core::async_trait;
-use xrustcore_net::{DialOptions, Port};
+use xrustcore_net::{DialDiagnostics, DialOptions, Port};
 use xrustcore_proto::{TypedMessage, xray::transport::internet::tls as proto};
 use xrustcore_session::CancellationToken;
 use xrustcore_tls::browser::{Client, ClientStream, Session};
@@ -89,6 +89,7 @@ pub struct TlsDial {
     client: Either<Client, DialContext>,
     sessions: Option<SessionCache<Session>>,
     tickets: Option<TicketPool<Session>>,
+    diagnostics: Option<DialDiagnostics>,
 }
 
 impl HttpClient<TlsDial> {
@@ -171,8 +172,17 @@ impl HttpClient<TlsDial> {
             client,
             sessions: SessionCache::new(&plan),
             tickets: plan.config.route12.as_ref().and_then(TicketPool::new),
+            diagnostics: ctx.diagnostics.clone(),
         };
         Ok(Self::new(plan, dial))
+    }
+}
+
+impl TlsDial {
+    fn emit(&self, stage: &str, status: &str, detail: &str) {
+        if let Some(diagnostics) = &self.diagnostics {
+            diagnostics.emit(stage, status, detail);
+        }
     }
 }
 
@@ -343,53 +353,72 @@ impl VerifiedDial for TlsDial {
     type Socket = Socket;
 
     async fn connect(&self, plan: &ClientPlan, purpose: Purpose) -> io::Result<Handshake<Socket>> {
-        if let Either::Right(ctx) = &self.client {
-            let client = tls::Client::prepare(ctx).await.map_err(io::Error::other)?;
-            let raw = self.tcp(plan, purpose, None).await?;
-            let socket = client.connect(raw).await.map_err(io::Error::other)?;
-            return Ok(Handshake {
-                socket: Either::Right(socket),
-                // EMS and leaf SPKI are checked by Route12 only.
-                extended_master_secret: false,
-                leaf_spki: Vec::new(),
-            });
+        let route = plan.config.route12.as_ref();
+        let stage = if route.is_some() { "route12" } else { "tls" };
+        let detail = format!(
+            "mode={:?} route12={} route12_direct={:?} route12_offer={:?} resumption={}",
+            plan.config.mode,
+            route.is_some(),
+            route.map(|r| r.direct),
+            route.map(|r| r.offer),
+            plan.resumption(),
+        );
+        self.emit(stage, "start", &detail);
+        let result = async {
+            if let Either::Right(ctx) = &self.client {
+                let client = tls::Client::prepare(ctx).await.map_err(io::Error::other)?;
+                let raw = self.tcp(plan, purpose, None).await?;
+                let socket = client.connect(raw).await.map_err(io::Error::other)?;
+                return Ok(Handshake {
+                    socket: Either::Right(socket),
+                    // EMS and leaf SPKI are checked by Route12 only.
+                    extended_master_secret: false,
+                    leaf_spki: Vec::new(),
+                });
+            }
+            let result = if let Some(pool) = &self.tickets {
+                self.resumed(plan, purpose, pool)
+                    .await
+                    .map_err(io::Error::other)?
+            } else {
+                let raw = self.tcp(plan, purpose, None).await?;
+                let mut offer = self
+                    .sessions
+                    .as_ref()
+                    .and_then(|cache| cache.offer(plan.sni()))
+                    .filter(|offer| !offer.session.expired());
+                let session = offer.as_ref().map(|offer| offer.session.as_ref());
+                let (result, ticket) = self
+                    .handshake(plan, raw, session, false)
+                    .await
+                    .inspect_err(|error| {
+                        tracing::debug!(
+                            ?purpose,
+                            ticket = session.is_some(),
+                            kind = ?error.kind(),
+                            "Chimera TLS handshake failed"
+                        );
+                    })?;
+                if let Some(offer) = &mut offer {
+                    offer.resumed = result.socket.negotiated().resumed;
+                }
+                if let (Some(cache), Some(ticket)) = (&self.sessions, ticket) {
+                    cache.put(plan.sni().to_owned(), Some(ticket));
+                }
+                result
+            };
+            Ok(Handshake {
+                socket: Either::Left(result.socket),
+                extended_master_secret: result.extended_master_secret,
+                leaf_spki: result.leaf_spki,
+            })
         }
-        let result = if let Some(pool) = &self.tickets {
-            self.resumed(plan, purpose, pool)
-                .await
-                .map_err(io::Error::other)?
-        } else {
-            let raw = self.tcp(plan, purpose, None).await?;
-            let mut offer = self
-                .sessions
-                .as_ref()
-                .and_then(|cache| cache.offer(plan.sni()))
-                .filter(|offer| !offer.session.expired());
-            let session = offer.as_ref().map(|offer| offer.session.as_ref());
-            let (result, ticket) = self
-                .handshake(plan, raw, session, false)
-                .await
-                .inspect_err(|error| {
-                    tracing::debug!(
-                        ?purpose,
-                        ticket = session.is_some(),
-                        kind = ?error.kind(),
-                        "Chimera TLS handshake failed"
-                    );
-                })?;
-            if let Some(offer) = &mut offer {
-                offer.resumed = result.socket.negotiated().resumed;
-            }
-            if let (Some(cache), Some(ticket)) = (&self.sessions, ticket) {
-                cache.put(plan.sni().to_owned(), Some(ticket));
-            }
-            result
-        };
-        Ok(Handshake {
-            socket: Either::Left(result.socket),
-            extended_master_secret: result.extended_master_secret,
-            leaf_spki: result.leaf_spki,
-        })
+        .await;
+        match &result {
+            Ok(_) => self.emit(stage, "ok", ""),
+            Err(error) => self.emit(stage, "failed", &format!("error={error}")),
+        }
+        result
     }
 
     fn export(&self, socket: &Socket, label: &[u8], context: &[u8]) -> io::Result<[u8; 26]> {

@@ -1367,6 +1367,71 @@ async fn hray_udp443_icmp_debug_log_is_one_line_per_rejected_packet() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tun_tcp_dial_timeout_logs_last_stage_and_keeps_error() {
+    timeout(LIMIT, async {
+        let directory = tempfile::tempdir().unwrap();
+        let log_path = directory.path().join("tun-dial.log");
+        let stall = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_addr = stall.local_addr().unwrap();
+        let stall_task = tokio::spawn(async move {
+            let (_socket, _) = stall.accept().await.unwrap();
+            // Keep the socket open without a TLS ServerHello until the test stops.
+            sleep(Duration::from_secs(10)).await;
+        });
+        let mut config = base_config(
+            settings(),
+            json!([{
+                "tag": "proxy",
+                "protocol": "vless",
+                "settings": {
+                    "address": stall_addr.ip().to_string(),
+                    "port": stall_addr.port(),
+                    "id": "11111111-1111-1111-1111-111111111111",
+                    "encryption": "none"
+                },
+                "streamSettings": {
+                    "network": "tcp",
+                    "security": "tls",
+                    "tlsSettings": {"serverName": "localhost"}
+                }
+            }]),
+        );
+        config["policy"] = json!({"levels": {"0": {"handshake": 1}}});
+        config["log"] = json!({
+            "loglevel": "debug",
+            "access": "none",
+            "error": log_path.to_str().unwrap(),
+        });
+        let harness = Harness::start(config, vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))]).await;
+        let target: SocketAddr = "203.0.113.10:80".parse().unwrap();
+        let mut stream = timeout(LIMIT, harness.client().dial_tcp(target))
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = stream.write_all(b"hello").await;
+        let mut byte = [0u8; 1];
+        let _ = timeout(Duration::from_secs(3), stream.read(&mut byte)).await;
+        harness.stop().await;
+        stall_task.abort();
+        let contents = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            contents.contains("dial stage=tun.tcp status=timeout timeout_ms=1000"),
+            "{contents}"
+        );
+        assert!(
+            contents.contains("last=stage=tls status=start phase=handshake"),
+            "{contents}"
+        );
+        assert!(
+            contents.contains("dial stage=tcp status=ok transport=tcp"),
+            "{contents}"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn policy_directional_timeouts_close_half_closed_tun_tcp() {
     timeout(LIMIT, async {
         // DownlinkOnly: TUN half-closes, server keeps the reply side open and
