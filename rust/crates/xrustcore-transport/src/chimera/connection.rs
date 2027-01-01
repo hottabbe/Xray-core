@@ -160,9 +160,41 @@ impl AsyncWrite for Writer {
     }
 }
 
+enum Pending {
+    First(Bytes),
+    Combined(BytesMut),
+}
+
+impl Pending {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::First(bytes) => bytes.is_empty(),
+            Self::Combined(bytes) => bytes.is_empty(),
+        }
+    }
+
+    fn take(&mut self) -> Bytes {
+        match self {
+            Self::First(bytes) => std::mem::take(bytes),
+            Self::Combined(bytes) => bytes.split().freeze(),
+        }
+    }
+
+    fn append(&mut self, next: &[u8]) {
+        match self {
+            Self::First(bytes) => {
+                let mut combined = BytesMut::from(std::mem::take(bytes));
+                combined.extend_from_slice(next);
+                *self = Self::Combined(combined);
+            }
+            Self::Combined(bytes) => bytes.extend_from_slice(next),
+        }
+    }
+}
+
 pub(super) struct Frames {
     rx: mpsc::Receiver<Write>,
-    pending: BytesMut,
+    pending: Pending,
     timer: Option<Pin<Box<Sleep>>>,
     upload: bool,
     bulk: bool,
@@ -189,7 +221,7 @@ pub(super) fn pipe(upload: bool, cancel: CancellationToken) -> (Writer, Frames) 
     };
     let frames = Frames {
         rx,
-        pending: BytesMut::new(),
+        pending: Pending::First(Bytes::new()),
         timer: None,
         upload,
         bulk: false,
@@ -217,32 +249,35 @@ impl Frames {
             return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
         }
         loop {
-            if self.pending.len() >= DATA {
+            if let Pending::Combined(bytes) = &mut self.pending
+                && bytes.len() >= DATA
+            {
                 self.timer = None;
-                return Poll::Ready(Ok(Some(self.pending.split_to(DATA).freeze())));
+                return Poll::Ready(Ok(Some(bytes.split_to(DATA).freeze())));
             }
             if !self.pending.is_empty() {
                 let timer = self.timer.get_or_insert_with(|| Box::pin(sleep(DELAY)));
                 if timer.as_mut().poll(cx).is_ready() {
                     self.timer = None;
-                    return Poll::Ready(Ok(Some(self.pending.split().freeze())));
+                    return Poll::Ready(Ok(Some(self.pending.take())));
                 }
             }
             let Some((bytes, done)) = ready!(self.rx.poll_recv(cx)) else {
                 self.cancel_on_drop = false;
-                return Poll::Ready(Ok(
-                    (!self.pending.is_empty()).then(|| self.pending.split().freeze())
-                ));
+                return Poll::Ready(Ok((!self.pending.is_empty()).then(|| self.pending.take())));
             };
             let _ = done.send(());
             // Only upload keeps coalescing short tails after a full frame.
             self.bulk |= self.upload && bytes.len() >= 4096;
-            if self.pending.is_empty()
-                && (bytes.len() == DATA || (!self.bulk && bytes.len() < 4096))
-            {
-                return Poll::Ready(Ok(Some(bytes)));
+            if self.pending.is_empty() {
+                if bytes.len() == DATA || (!self.bulk && bytes.len() < 4096) {
+                    return Poll::Ready(Ok(Some(bytes)));
+                }
+                // The writer's buffer already owns this first portion.
+                self.pending = Pending::First(bytes);
+            } else {
+                self.pending.append(&bytes);
             }
-            self.pending.extend_from_slice(&bytes);
         }
     }
 }

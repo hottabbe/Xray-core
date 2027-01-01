@@ -417,6 +417,31 @@ async fn bounded_frames_interactive_bulk_tail_and_close() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn single_partial_frame_acks_on_dequeue_and_emits_on_timeout_or_close() {
+    let payload = [42; 8192];
+    for (upload, close) in [(true, false), (true, true), (false, false), (false, true)] {
+        let (mut writer, frames) = pipe(upload, CancellationToken::new());
+        let mut body = Outgoing::Stream(frames);
+        writer.write_all(&payload).await.unwrap();
+        let start = tokio::time::Instant::now();
+        let next = frame(&mut body);
+        tokio::pin!(next);
+        tokio::select! {
+            biased;
+            _ = &mut next => panic!("a partial frame bypassed its timer"),
+            () = std::future::ready(()) => (),
+        }
+        writer.flush().await.unwrap();
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        if close {
+            writer.shutdown().await.unwrap();
+        }
+        assert_eq!(next.await.unwrap().as_ref(), payload);
+        assert_eq!(start.elapsed(), Duration::from_millis(u64::from(!close)));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn stalled_writer_and_body_drop_release_the_other_half() {
     let end = CancellationToken::new();
     let (mut tx, _rx) = pipe(false, end.clone());
