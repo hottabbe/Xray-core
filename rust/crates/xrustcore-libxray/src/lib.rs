@@ -3,9 +3,11 @@
 //! This crate implements the libXray invoke API v3, port allocation, age
 //! support, share-link conversion, GeoData counting, runtime lifecycle and
 //! ping batches, callback registration and the Hray Route12 probe. All native
-//! `unsafe` boundary code lives in the separate `xrustcore-libxray-ffi` crate.
+//! `unsafe` boundary code lives in the separate `xrustcore-libxray-ffi` crate;
+//! the only exception here is the isolated Windows `if_nametoindex` call in
+//! `hooks` (denied by default via `#![deny(unsafe_code)]`).
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod age;
 pub mod api;

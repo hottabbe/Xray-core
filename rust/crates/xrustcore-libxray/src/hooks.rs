@@ -383,7 +383,6 @@ pub fn probe_hray_route12(address: &str, port: i32, stream_json: &str) -> bool {
 
 const MAX_HOSTS_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const HOSTS_FILE_CANDIDATES: [&str; 2] = ["/etc/hosts", "/system/etc/hosts"];
-const MAX_IFINDEX_BYTES: u64 = 64;
 
 struct DnsServerSpec {
     ip: IpAddr,
@@ -461,6 +460,12 @@ fn resolve_ipv6_zone(zone: &str) -> io::Result<u32> {
     if let Ok(scope_id) = zone.parse::<u32>() {
         return Ok(scope_id);
     }
+    if zone.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("cannot resolve IPv6 zone {zone:?}: interface index is out of range"),
+        ));
+    }
     if zone == "."
         || zone == ".."
         || zone
@@ -472,40 +477,47 @@ fn resolve_ipv6_zone(zone: &str) -> io::Result<u32> {
             format!("invalid IPv6 zone identifier {zone:?}"),
         ));
     }
-    let path = format!("/sys/class/net/{zone}/ifindex");
-    let file = File::open(&path).map_err(|error| {
+    interface_index_by_name(zone).map_err(|error| {
         io::Error::new(
             error.kind(),
             format!("cannot resolve IPv6 zone {zone:?}: {error}"),
         )
-    })?;
-    let mut bytes = Vec::new();
-    file.take(MAX_IFINDEX_BYTES.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("cannot read IPv6 zone {zone:?} from {path}: {error}"),
-            )
-        })?;
-    if bytes.len() as u64 > MAX_IFINDEX_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("IPv6 zone {zone:?} ifindex file is too large"),
-        ));
-    }
-    let text = std::str::from_utf8(&bytes).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("invalid ifindex for IPv6 zone {zone:?} in {path}"),
-        )
-    })?;
-    text.trim().parse::<u32>().map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("invalid ifindex for IPv6 zone {zone:?} in {path}"),
-        )
     })
+}
+
+#[cfg(unix)]
+fn interface_index_by_name(zone: &str) -> io::Result<u32> {
+    nix::net::if_::if_nametoindex(zone).map_err(io::Error::from)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn interface_index_by_name(zone: &str) -> io::Result<u32> {
+    use std::ffi::CString;
+    use windows_sys::Win32::NetworkManagement::IpHelper::if_nametoindex;
+
+    let zone = CString::new(zone)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interface name contains NUL"))?;
+    // SAFETY: `zone` is a NUL-terminated string that outlives the call;
+    // `if_nametoindex` only reads it and does not retain the pointer.
+    let index = unsafe { if_nametoindex(zone.as_ptr().cast()) };
+    if index == 0 {
+        let error = io::Error::last_os_error();
+        return Err(if error.raw_os_error().unwrap_or(0) == 0 {
+            io::Error::new(io::ErrorKind::NotFound, "interface not found")
+        } else {
+            error
+        });
+    }
+    Ok(index)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn interface_index_by_name(_zone: &str) -> io::Result<u32> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "interface name lookup is not supported on this platform",
+    ))
 }
 
 fn default_hosts() -> HashMap<String, Vec<IpAddr>> {
@@ -748,9 +760,21 @@ mod tests {
             "8.8.8.8:abc",
             "[2001:db8::1]:53:54",
             "2001:db8::1:53",
+            "[fe80::1%]:53",
+            "127.0.0.1%lo:53",
+            "[::ffff:127.0.0.1%lo]:53",
             "8.8.8.8:",
         ] {
             assert!(validate_dns_server(bad).is_err(), "{bad}");
+        }
+        for (server, expected_zone) in [
+            ("[fe80::1%lo]:5353", "lo"),
+            ("[fe80::1%7]:5353", "7"),
+            ("[fe80::1%4294967296]:5353", "4294967296"),
+        ] {
+            let spec = parse_dns_server(server).unwrap_or_else(|err| panic!("{server}: {err}"));
+            assert_eq!(spec.zone.as_deref(), Some(expected_zone));
+            assert_eq!(spec.port, 5353);
         }
     }
 
@@ -1060,16 +1084,35 @@ not-an-ip bad.test
     fn ipv6_zone_resolution_handles_numeric_and_interface_zones() {
         assert_eq!(resolve_ipv6_zone("7").unwrap(), 7);
         assert_eq!(resolve_ipv6_zone("0").unwrap(), 0);
+        assert_eq!(resolve_ipv6_zone("4294967295").unwrap(), u32::MAX);
 
-        if let Ok(text) = std::fs::read_to_string("/sys/class/net/lo/ifindex")
-            && let Ok(expected) = text.trim().parse::<u32>()
+        let overflow = resolve_ipv6_zone("4294967296").unwrap_err();
+        assert_eq!(overflow.kind(), io::ErrorKind::InvalidInput);
+        assert!(overflow.to_string().contains("out of range"), "{overflow}");
+
+        #[cfg(unix)]
         {
-            assert_eq!(resolve_ipv6_zone("lo").unwrap(), expected);
+            let (name, expected) = ["lo", "lo0"]
+                .into_iter()
+                .find_map(|name| {
+                    nix::net::if_::if_nametoindex(name)
+                        .ok()
+                        .map(|index| (name, index))
+                })
+                .expect("loopback interface");
+            assert_eq!(resolve_ipv6_zone(name).unwrap(), expected);
         }
 
         assert!(resolve_ipv6_zone("").is_err());
         assert!(resolve_ipv6_zone("../etc").is_err());
-        assert!(resolve_ipv6_zone("xrustcore-missing-zone").is_err());
+        assert!(resolve_ipv6_zone(".").is_err());
+        assert!(resolve_ipv6_zone("..").is_err());
+        assert!(resolve_ipv6_zone("bad name").is_err());
+        let missing = resolve_ipv6_zone("xrustcore-missing-zone").unwrap_err();
+        assert!(
+            missing.to_string().contains("cannot resolve IPv6 zone"),
+            "{missing}"
+        );
     }
 
     #[test]
@@ -1105,6 +1148,27 @@ not-an-ip bad.test
             other => panic!("expected IPv6 peer, got {other:?}"),
         }
 
+        #[cfg(unix)]
+        if let Some((name, expected)) = ["lo", "lo0"].into_iter().find_map(|name| {
+            nix::net::if_::if_nametoindex(name)
+                .ok()
+                .map(|index| (name, index))
+        }) {
+            let named = ProtectedDnsDispatcher {
+                protect: protect.clone(),
+                server_zone: Some(ServerZone {
+                    ip: "fe80::1".parse().unwrap(),
+                    port: 53,
+                    zone: name.to_owned(),
+                }),
+            };
+            let target: Destination = "udp:[fe80::1]:53".parse().unwrap();
+            match named.destination_socket_addr(&target).unwrap() {
+                SocketAddr::V6(peer) => assert_eq!(peer.scope_id(), expected),
+                other => panic!("expected IPv6 peer, got {other:?}"),
+            }
+        }
+
         let broken = ProtectedDnsDispatcher {
             protect,
             server_zone: Some(ServerZone {
@@ -1123,15 +1187,17 @@ not-an-ip bad.test
         let _lock = crate::xray::test_lock();
         reset_dns();
         let controller: ProtectFd = Arc::new(|_| true);
-        set_dns(controller, "[fe80::1%xrustcore-missing-zone]:53").unwrap();
-        let error =
-            crate::executor::block_on(xrustcore_net::system_lookup("zone-failure.test", 80))
-                .unwrap()
-                .unwrap_err();
-        assert!(
-            error.to_string().contains("cannot resolve IPv6 zone"),
-            "{error}"
-        );
+        for zone in ["xrustcore-missing-zone", "4294967296"] {
+            set_dns(controller.clone(), &format!("[fe80::1%{zone}]:53")).unwrap();
+            let error =
+                crate::executor::block_on(xrustcore_net::system_lookup("zone-failure.test", 80))
+                    .unwrap()
+                    .unwrap_err();
+            assert!(
+                error.to_string().contains("cannot resolve IPv6 zone"),
+                "{error}"
+            );
+        }
         reset_dns();
         xrustcore_net::set_system_resolver(None);
     }
