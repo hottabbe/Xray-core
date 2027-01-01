@@ -9,6 +9,7 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncWrite},
+    sync::Notify,
     task::JoinHandle,
 };
 use xrustcore_net::{Destination, Network};
@@ -66,11 +67,18 @@ impl<S> MuxClient<S> {
         self.carrier.stream_limit().clone()
     }
 
+    /// Wake one pool waiter when a TCP or UDP session releases a slot.
+    /// A notification is only a hint; recheck `active_streams` before opening.
+    pub fn set_stream_release_notify(&self, notify: Arc<Notify>) {
+        self.carrier.set_stream_release_notify(notify);
+    }
+
     /// Opens a new logical TCP stream to `target`.
     ///
     /// The returned stream sends `New` immediately and later `Keep` + `Data`
     /// frames. Only TCP targets are supported by this layer; UDP/XUDP targets
-    /// are rejected before any frame is written.
+    /// are rejected before any frame is written. An error means `New` was
+    /// not enqueued; there is no suspension point after a successful enqueue.
     pub async fn open_stream(&self, target: Destination) -> Result<MuxStream, MuxSessionError> {
         if target.network != Network::Tcp {
             return Err(MuxSessionError::UnsupportedNetwork(target.network));

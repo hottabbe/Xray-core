@@ -480,6 +480,7 @@ struct CarrierState {
     close_reason: Option<MuxCloseReason>,
     closing: bool,
     sessions: HashMap<u16, Arc<SessionEntry>>,
+    stream_release_notify: Option<Arc<Notify>>,
     next_id: u32,
     /// Session IDs with a pending bounded `End` response for unknown `Keep`
     /// frames (Go `carrier.ready[id] == nil`, capped at 16).
@@ -530,6 +531,7 @@ impl Carrier {
                 close_reason: None,
                 closing: false,
                 sessions: HashMap::new(),
+                stream_release_notify: None,
                 next_id: 1,
                 unknown_ends: std::collections::VecDeque::new(),
             }),
@@ -568,6 +570,10 @@ impl Carrier {
 
     pub(crate) fn active_streams(&self) -> usize {
         self.active.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_stream_release_notify(&self, notify: Arc<Notify>) {
+        lock(&self.state).stream_release_notify = Some(notify);
     }
 
     pub(crate) fn closed_error(&self) -> MuxSessionError {
@@ -622,23 +628,25 @@ impl Carrier {
     }
 
     pub(crate) fn remove_session(&self, id: u16, entry: &Arc<SessionEntry>) -> bool {
-        let removed = {
+        let notify = {
             let mut state = lock(&self.state);
-            let same = state
+            if !state
                 .sessions
                 .get(&id)
-                .is_some_and(|current| Arc::ptr_eq(current, entry));
-            if same {
-                state.sessions.remove(&id);
+                .is_some_and(|current| Arc::ptr_eq(current, entry))
+            {
+                return false;
             }
-            same
-        };
-        if removed {
+            state.sessions.remove(&id);
             self.active.fetch_sub(1, Ordering::AcqRel);
-            entry.close_inbound();
-            self.touch_activity();
+            state.stream_release_notify.clone()
+        };
+        if let Some(notify) = notify {
+            notify.notify_one();
         }
-        removed
+        entry.close_inbound();
+        self.touch_activity();
+        true
     }
 
     pub(crate) fn take_session(&self, id: u16) -> Option<Arc<SessionEntry>> {
