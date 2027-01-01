@@ -26,7 +26,6 @@ use xrustcore_transport::PrefixedStream;
 use super::{
     Addons, MAX_ADDONS_LEN, MAX_UDP_PAYLOAD, RequestCommand, RequestHeader, ResponseHeader,
     VLESS_VERSION, VlessError, VlessStream, decode_request_header, encode_response_header,
-    encode_udp_packet,
     fallback::{
         DirectFallbackConnector, FallbackConnector, FallbackMetadata, FallbackRequest,
         FallbackTable, http_request_path_incomplete, relay_fallback_policy,
@@ -874,26 +873,34 @@ where
     let (mut reader, mut writer) = split(stream);
     let mut pending = early_data;
     let mut read_buf = [0u8; 4096];
-    // One extra byte distinguishes an oversized datagram (truncated to this
-    // buffer) from the largest payload the VLESS writer accepts.
-    let mut reply_buf = vec![0u8; MAX_UDP_PAYLOAD + 1];
-    let mut reply_wire = Vec::with_capacity(MAX_UDP_PAYLOAD + 2);
+    // Two prefix bytes plus one extra byte that distinguishes an oversized
+    // datagram (truncated to the receive slice) from the largest payload the
+    // VLESS writer accepts. The u16 prefix is written in place before send.
+    let mut reply_buf = vec![0u8; 2 + MAX_UDP_PAYLOAD + 1];
     let mut timeout = timeouts.connection_idle;
     let mut uplink_open = true;
 
     loop {
-        // Forward every complete length-prefixed packet already buffered.
-        while let Some(header) = pending.get(..2) {
+        // Forward every complete length-prefixed packet already buffered,
+        // compacting the consumed prefix once after the scan.
+        let mut cursor = 0usize;
+        while let Some(remaining) = pending.get(cursor..) {
+            let Some(header) = remaining.get(..2) else {
+                break;
+            };
             let length = usize::from(u16::from_be_bytes([header[0], header[1]]));
             let total = 2 + length;
-            let Some(frame) = pending.get(..total) else {
+            let Some(frame) = remaining.get(..total) else {
                 break;
             };
             let payload = frame.get(2..).ok_or(VlessError::Truncated)?;
             if !payload.is_empty() {
                 session.send(payload).await?;
             }
-            pending.drain(..total);
+            cursor += total;
+        }
+        if cursor > 0 {
+            pending.drain(..cursor);
         }
 
         let deadline = tokio::time::Instant::now() + timeout;
@@ -923,7 +930,7 @@ where
                 pending.extend_from_slice(&read_buf[..read]);
                 timeout = timeouts.connection_idle;
             }
-            result = session.recv_from(&mut reply_buf) => {
+            result = session.recv_from(&mut reply_buf[2..]) => {
                 let (length, _source) = result?;
                 timeout = if uplink_open {
                     timeouts.connection_idle
@@ -935,10 +942,14 @@ where
                     // buffers (payload + 2-byte prefix must fit buf.Size).
                     continue;
                 }
-                let payload = reply_buf.get(..length).ok_or(VlessError::Truncated)?;
-                reply_wire.clear();
-                encode_udp_packet(payload, &mut reply_wire)?;
-                writer.write_all(&reply_wire).await?;
+                let prefix = u16::try_from(length)
+                    .map_err(|_| VlessError::UdpPacketTooLarge(length))?;
+                reply_buf
+                    .get_mut(..2)
+                    .ok_or(VlessError::Truncated)?
+                    .copy_from_slice(&prefix.to_be_bytes());
+                let wire = reply_buf.get(..2 + length).ok_or(VlessError::Truncated)?;
+                writer.write_all(wire).await?;
                 writer.flush().await?;
             }
         }
@@ -1114,4 +1125,226 @@ fn is_incomplete(error: &VlessError) -> bool {
         error,
         VlessError::Truncated | VlessError::Address(AddressError::Truncated)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::VecDeque,
+        net::SocketAddr,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use async_trait::async_trait;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    use super::*;
+    use crate::vless::encode_udp_packet;
+
+    struct MockUdpSession {
+        sent: Mutex<Vec<Vec<u8>>>,
+        replies: Mutex<VecDeque<Vec<u8>>>,
+    }
+
+    impl MockUdpSession {
+        fn new(replies: Vec<Vec<u8>>) -> Self {
+            Self {
+                sent: Mutex::new(Vec::new()),
+                replies: Mutex::new(replies.into()),
+            }
+        }
+
+        fn sent(&self) -> Vec<Vec<u8>> {
+            self.sent.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl UdpSession for MockUdpSession {
+        async fn send(&self, payload: &[u8]) -> Result<(), ProxyError> {
+            self.sent.lock().unwrap().push(payload.to_vec());
+            Ok(())
+        }
+
+        async fn recv(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr), ProxyError> {
+            let datagram = self.replies.lock().unwrap().pop_front();
+            let Some(datagram) = datagram else {
+                std::future::pending::<()>().await;
+                unreachable!();
+            };
+            // Match a datagram socket: a datagram larger than the receive
+            // buffer is truncated to the buffer length.
+            let length = datagram.len().min(buffer.len());
+            buffer[..length].copy_from_slice(&datagram[..length]);
+            Ok((length, SocketAddr::from(([127, 0, 0, 1], 9))))
+        }
+    }
+
+    fn test_timeouts() -> PolicyTimeouts {
+        PolicyTimeouts::new(
+            Duration::from_secs(2),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+        )
+    }
+
+    fn udp_frame(payload: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(2 + payload.len());
+        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    #[tokio::test]
+    async fn relay_udp_downlink_prefixes_in_place_and_drops_empty_and_oversized() {
+        let payloads = [
+            Vec::new(),
+            vec![0x01],
+            vec![0x02; 53],
+            vec![0x03; 512],
+            vec![0x04; 1200],
+            vec![0x05; MAX_UDP_PAYLOAD],
+            vec![0x06; MAX_UDP_PAYLOAD + 1],
+            vec![0x07; 65_535],
+            b"tail".to_vec(),
+        ];
+        let session = Arc::new(MockUdpSession::new(payloads.to_vec()));
+        let (mut client, server) = duplex(128 * 1024);
+        client.shutdown().await.unwrap();
+
+        let relay_session = Arc::clone(&session);
+        let task = tokio::spawn(async move {
+            relay_udp(server, relay_session.as_ref(), Vec::new(), test_timeouts()).await
+        });
+        let result = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.is_ok(), "unexpected relay result: {result:?}");
+
+        let mut wire = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), client.read_to_end(&mut wire))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut expected = Vec::new();
+        for payload in &payloads {
+            if payload.is_empty() || payload.len() > MAX_UDP_PAYLOAD {
+                continue;
+            }
+            let before = expected.len();
+            encode_udp_packet(payload, &mut expected).unwrap();
+            assert_eq!(
+                &expected[before..before + 2],
+                &(payload.len() as u16).to_be_bytes()
+            );
+            assert_eq!(&expected[before + 2..], payload.as_slice());
+        }
+        assert_eq!(wire, expected);
+    }
+
+    #[tokio::test]
+    async fn relay_udp_uplink_parses_multiple_frames_with_cursor_and_waits_for_partial() {
+        let session = Arc::new(MockUdpSession::new(Vec::new()));
+        let (mut client, server) = duplex(128 * 1024);
+
+        let early = udp_frame(b"early");
+        let split = udp_frame(b"happy");
+        let mut early_data = early;
+        early_data.extend_from_slice(&split[..4]);
+        let split_tail = &split[4..];
+
+        let rest = [
+            vec![0x00, 0x00], // empty payload is skipped
+            udp_frame(&[0x01]),
+            udp_frame(&[0x02; 53]),
+            udp_frame(&[0x03; 512]),
+            udp_frame(&[0x04; 1200]),
+            udp_frame(&[0x05; MAX_UDP_PAYLOAD]),
+            udp_frame(&[0x06; MAX_UDP_PAYLOAD + 1]),
+        ];
+
+        let relay_session = Arc::clone(&session);
+        let task = tokio::spawn(async move {
+            relay_udp(server, relay_session.as_ref(), early_data, test_timeouts()).await
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(session.sent(), vec![b"early".to_vec()]);
+
+        client.write_all(split_tail).await.unwrap();
+        for frame in &rest {
+            client.write_all(frame).await.unwrap();
+        }
+        client.shutdown().await.unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.is_ok(), "unexpected relay result: {result:?}");
+
+        // The empty frame has no payload and must not reach the session.
+        let expected = vec![
+            b"early".to_vec(),
+            b"happy".to_vec(),
+            vec![0x01],
+            vec![0x02; 53],
+            vec![0x03; 512],
+            vec![0x04; 1200],
+            vec![0x05; MAX_UDP_PAYLOAD],
+            vec![0x06; MAX_UDP_PAYLOAD + 1],
+        ];
+        assert_eq!(session.sent(), expected);
+    }
+
+    #[tokio::test]
+    async fn relay_udp_eof_with_incomplete_frame_is_truncated() {
+        let session = Arc::new(MockUdpSession::new(Vec::new()));
+        let (mut client, server) = duplex(1024);
+
+        let relay_session = Arc::clone(&session);
+        let task = tokio::spawn(async move {
+            relay_udp(server, relay_session.as_ref(), Vec::new(), test_timeouts()).await
+        });
+
+        client.write_all(&udp_frame(b"first")).await.unwrap();
+        client.write_all(&[0x00, 0x05, b'a', b'b']).await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(ProxyError::Vless(VlessError::Truncated))
+        ));
+        assert_eq!(session.sent(), vec![b"first".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn relay_udp_eof_with_empty_pending_stays_downlink_only() {
+        let session = Arc::new(MockUdpSession::new(vec![b"reply".to_vec()]));
+        let (mut client, server) = duplex(1024);
+        client.shutdown().await.unwrap();
+
+        let relay_session = Arc::clone(&session);
+        let task = tokio::spawn(async move {
+            relay_udp(server, relay_session.as_ref(), Vec::new(), test_timeouts()).await
+        });
+        let result = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.is_ok(), "unexpected relay result: {result:?}");
+
+        let mut reply = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), client.read_to_end(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply, udp_frame(b"reply"));
+    }
 }
