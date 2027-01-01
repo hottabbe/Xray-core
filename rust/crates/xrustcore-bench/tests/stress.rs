@@ -68,7 +68,11 @@ fn vless_server_config() -> Value {
             "protocol": "vless",
             "settings": {"clients": [{"id": VLESS_ID}], "decryption": "none"}
         }],
-        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]
+        "outbounds": [{
+            "tag": "direct",
+            "protocol": "freedom",
+            "settings": {"firewall": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}
+        }]
     })
 }
 
