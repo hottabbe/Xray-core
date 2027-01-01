@@ -596,37 +596,303 @@ async fn xhttp_download_settings_and_h3_use_independent_browser_requests() {
 }
 
 #[tokio::test]
-async fn xhttp_streaming_body_rejected_and_reality_remains_direct() {
+async fn xhttp_stream_one_is_duplex_and_waits_for_browser_credit() {
     timeout(LIMIT, async {
         let registry = TransportRegistry::new();
         let (addr, token) = control(&registry).await;
-        let mut browser = browser(addr, &token).await;
-        let upload = async {
-            for mode in ["stream-one", "stream-up"] {
-                let config = xhttp_config(splithttp::Config {
-                    mode: mode.into(),
-                    ..Default::default()
-                });
-                let err = registry
-                    .dial(dial("upstream.test:80", config))
-                    .await
-                    .err()
-                    .unwrap();
-                assert!(
-                    err.to_string()
-                        .contains("bidirectional streaming for browser dialer not implemented yet")
-                );
+        let mut peer = browser(addr, &token).await;
+        let config = xhttp_config(splithttp::Config {
+            host: "[::1]:8443".into(),
+            mode: "stream-one".into(),
+            path: "/duplex?q=test".into(),
+            uplink_http_method: "PUT".into(),
+            ..Default::default()
+        });
+        let (read_response, consumed) = tokio::sync::oneshot::channel();
+        let client = async {
+            let mut stream = registry
+                .dial(dial("upload.test:8080", config))
+                .await
+                .unwrap();
+            stream.write_all(b"first").await.unwrap();
+            let mut output = [0; 5];
+            // Read a response while the request is still open and its first
+            // chunk has not been acknowledged.
+            stream.read_exact(&mut output).await.unwrap();
+            assert_eq!(&output, b"reply");
+            {
+                let mut flush = std::pin::pin!(stream.flush());
+                tokio::select! {
+                    biased;
+                    result = &mut flush => panic!("write flushed before acknowledgement: {result:?}"),
+                    () = async {} => {}
+                }
+                read_response.send(()).unwrap();
+                flush.await.unwrap();
             }
+            stream.shutdown().await.unwrap();
+            stream.shutdown().await.unwrap();
+            assert_eq!(stream.read_u8().await.unwrap(), 42);
+            assert_eq!(stream.read(&mut output).await.unwrap(), 0);
         };
         let fake = async {
-            // stream-one fails before using a browser; stream-up first opens the GET.
-            let get = task(&mut browser).await;
-            assert_eq!(get["method"], "GET");
-            ok(&mut browser).await;
-            disconnected(&mut browser).await;
+            let job = task(&mut peer).await;
+            assert_eq!(job["method"], "PUT");
+            assert_eq!(job["url"], "http://[::1]:8443/duplex/?q=test");
+            assert_eq!(job["extra"]["headers"]["Content-Type"], "application/grpc");
+            assert_eq!(job["streamRequest"], true);
+            assert_eq!(job["streamResponse"], true);
+            ok(&mut peer).await;
+            let first = peer.next().await.unwrap().unwrap();
+            let second = peer.next().await.unwrap().unwrap();
+            let (upload, pull) = if first.is_binary() {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            assert_eq!(upload, Message::Binary(Bytes::from_static(b"first")));
+            assert_eq!(pull, Message::Text("pull".into()));
+            peer.send(Message::Binary(Bytes::from_static(b"reply")))
+                .await
+                .unwrap();
+            consumed.await.unwrap();
+            peer.send(Message::Text("ack".into())).await.unwrap();
+            assert_eq!(
+                peer.next().await.unwrap().unwrap(),
+                Message::Text("end".into())
+            );
+            peer.send(Message::Text("ack".into())).await.unwrap();
+            assert_eq!(
+                peer.next().await.unwrap().unwrap(),
+                Message::Text("pull".into())
+            );
+            peer.send(Message::Binary(Bytes::from_static(&[42])))
+                .await
+                .unwrap();
+            assert_eq!(
+                peer.next().await.unwrap().unwrap(),
+                Message::Text("pull".into())
+            );
+            peer.send(Message::Text("end".into())).await.unwrap();
+            disconnected(&mut peer).await;
         };
-        tokio::join!(upload, fake);
+        tokio::join!(client, fake);
+    })
+    .await
+    .unwrap();
+}
 
+#[cfg(unix)]
+#[tokio::test]
+async fn xhttp_browser_rejects_unix_instead_of_dialing_the_http_host() {
+    let registry = TransportRegistry::new();
+    let _ = control(&registry).await;
+    let config = xhttp_config(splithttp::Config {
+        host: "edge.test".into(),
+        ..Default::default()
+    });
+    let error = registry
+        .dial(dial("unix:/unused/xhttp.sock", config))
+        .await
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("cannot dial a Unix socket"));
+}
+
+#[tokio::test]
+async fn xhttp_stream_up_links_get_and_upload_and_propagates_browser_errors() {
+    timeout(LIMIT, async {
+        let registry = TransportRegistry::new();
+        let (addr, token) = control(&registry).await;
+        let mut get = browser(addr, &token).await;
+        let mut post = browser(addr, &token).await;
+        let config = xhttp_config(splithttp::Config {
+            mode: "stream-up".into(),
+            path: "/split".into(),
+            session_id_placement: "header".into(),
+            ..Default::default()
+        });
+        let client = async {
+            let mut stream = registry
+                .dial(dial("[2001:db8::1]:8080", config))
+                .await
+                .unwrap();
+            stream.write_all(b"upload").await.unwrap();
+            assert!(
+                stream
+                    .flush()
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("HTTP status 403")
+            );
+            assert!(
+                stream
+                    .read_u8()
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("HTTP status 403")
+            );
+        };
+        let fake = async {
+            let download = task(&mut get).await;
+            assert_eq!(download["url"], "http://[2001:db8::1]:8080/split/");
+            assert!(download["streamRequest"].is_null());
+            ok(&mut get).await;
+            let upload = task(&mut post).await;
+            assert_eq!(upload["url"], download["url"]);
+            assert_eq!(
+                upload["extra"]["headers"]["X-Session"],
+                download["extra"]["headers"]["X-Session"]
+            );
+            assert_eq!(upload["streamRequest"], true);
+            assert_eq!(upload["streamResponse"], false);
+            ok(&mut post).await;
+            assert_eq!(
+                post.next().await.unwrap().unwrap(),
+                Message::Binary(Bytes::from_static(b"upload"))
+            );
+            post.send(Message::Text("error: HTTP status 403".into()))
+                .await
+                .unwrap();
+            disconnected(&mut post).await;
+            disconnected(&mut get).await;
+        };
+        tokio::join!(client, fake);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires Node 22+ for the served-page WebSocket/Fetch probe"]
+async fn xhttp_stream_up_round_trips_through_the_served_browser_page() {
+    xhttp_stream_round_trip("stream-up", "page_probe.mjs").await;
+}
+
+#[tokio::test]
+#[ignore = "requires Node 22+ for the HTTP/2 duplex WebSocket bridge"]
+async fn xhttp_stream_one_round_trips_through_duplex_bridge() {
+    xhttp_stream_round_trip("stream-one", "duplex_probe.mjs").await;
+}
+
+async fn xhttp_stream_round_trip(mode: &str, probe: &str) {
+    use std::{path::Path, process::Stdio};
+    use tokio::process::Command;
+
+    timeout(LIMIT, async {
+        let registry = TransportRegistry::new();
+        let (addr, _) = control(&registry).await;
+        let mut browser = Command::new("node");
+        let _browser = browser
+            .arg(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/browser_dialer")
+                    .join(probe),
+            )
+            .arg(format!("http://{addr}/"))
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let config = splithttp::Config {
+            path: "/browser".into(),
+            x_padding_bytes: fixed(5),
+            sc_stream_up_server_secs: fixed(-1),
+            ..Default::default()
+        };
+        let mut remote = registry
+            .listen(ListenContext::new(
+                LOCAL.parse().unwrap(),
+                Arc::new(xhttp_config(config.clone())),
+                CancellationToken::new(),
+            ))
+            .await
+            .unwrap();
+        let StreamAddr::Ip(origin) = remote.local_addr().clone() else {
+            panic!("expected TCP")
+        };
+        let echo = async {
+            let mut stream = remote.accept().await.unwrap();
+            let mut payload = vec![0; 128 * 1024 + 17];
+            stream.read_exact(&mut payload).await.unwrap();
+            assert!(payload.iter().all(|&b| b == 42));
+            stream.write_all(b"before FIN").await.unwrap();
+            stream.flush().await.unwrap();
+            assert_eq!(stream.read_u8().await.unwrap(), 7);
+            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            stream.write_all(b"after FIN").await.unwrap();
+            stream.shutdown().await.unwrap();
+        };
+        let client = async {
+            let mut stream = registry
+                .dial(dial(
+                    &origin.to_string(),
+                    xhttp_config(splithttp::Config {
+                        mode: mode.into(),
+                        ..config
+                    }),
+                ))
+                .await
+                .unwrap();
+            stream.write_all(&vec![42; 128 * 1024 + 17]).await.unwrap();
+            stream.flush().await.unwrap();
+            let mut before = [0; 10];
+            stream.read_exact(&mut before).await.unwrap();
+            assert_eq!(&before, b"before FIN");
+            stream.write_u8(7).await.unwrap();
+            stream.shutdown().await.unwrap();
+            let mut tail = Vec::new();
+            stream.read_to_end(&mut tail).await.unwrap();
+            assert_eq!(tail, b"after FIN");
+        };
+        tokio::join!(client, echo);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn xhttp_streaming_cancellation_interrupts_pending_ack() {
+    timeout(LIMIT, async {
+        let registry = TransportRegistry::new();
+        let (addr, token) = control(&registry).await;
+        let mut peer = browser(addr, &token).await;
+        let ctx = dial(
+            "browser.test:80",
+            xhttp_config(splithttp::Config {
+                mode: "stream-one".into(),
+                ..Default::default()
+            }),
+        );
+        let cancellation = ctx.cancel.clone();
+        let client = async {
+            let mut stream = registry.dial(ctx).await.unwrap();
+            stream.write_u8(5).await.unwrap();
+            assert!(stream.flush().await.is_err());
+        };
+        let fake = async {
+            assert_eq!(task(&mut peer).await["streamRequest"], true);
+            ok(&mut peer).await;
+            assert_eq!(
+                peer.next().await.unwrap().unwrap(),
+                Message::Binary(Bytes::from_static(&[5]))
+            );
+            cancellation.cancel();
+            disconnected(&mut peer).await;
+        };
+        tokio::join!(client, fake);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn xhttp_reality_remains_direct_with_browser_dialer_enabled() {
+    timeout(LIMIT, async {
+        let registry = TransportRegistry::new();
+        let _ = control(&registry).await;
         let fallback = TcpListener::bind(LOCAL).await.unwrap();
         let server_name = "reality.test";
         let key = [7; 32];

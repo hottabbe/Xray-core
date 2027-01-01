@@ -111,6 +111,8 @@ struct Task<'a, E> {
     #[serde(skip_serializing_if = "Option::is_none")]
     extra: Option<E>,
     stream_response: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stream_request: bool,
 }
 
 #[derive(Serialize)]
@@ -257,6 +259,7 @@ impl Client {
                 protocol: URL_SAFE_NO_PAD.encode(early),
             }),
             stream_response: true,
+            stream_request: false,
         })
         .await
     }
@@ -272,6 +275,7 @@ impl Client {
                 url: &request.uri().to_string(),
                 extra: HttpExtra::from_headers(request.headers()),
                 stream_response: true,
+                stream_request: false,
             })
             .await?;
         Ok(websocket::established(ws, 0, cancel))
@@ -287,11 +291,27 @@ impl Client {
                 url: &request.uri().to_string(),
                 extra: HttpExtra::from_headers(request.headers()),
                 stream_response: false,
+                stream_request: false,
             })
             .await?;
         ws.send(Message::Binary(request.into_body()))
             .await
             .map_err(browser_error)?;
         check_ok(&mut ws).await
+    }
+
+    pub(crate) async fn upload_stream(
+        &self,
+        request: Request<Bytes>,
+        stream_response: bool,
+    ) -> Result<Ws, TransportError> {
+        self.dispatch_until_reload(Task {
+            method: request.method().as_str(),
+            url: &request.uri().to_string(),
+            extra: HttpExtra::from_headers(request.headers()),
+            stream_response,
+            stream_request: true,
+        })
+        .await
     }
 }

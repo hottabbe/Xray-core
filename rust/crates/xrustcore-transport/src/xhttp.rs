@@ -1,6 +1,7 @@
 //! SplitHTTP: one byte stream over a duplex HTTP request, or a GET paired
 //! with an upload stream / sequence of independently acknowledged packets.
 
+mod browser;
 mod ciphers;
 mod client;
 mod download;

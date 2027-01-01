@@ -386,7 +386,7 @@ impl HysteriaOutbound {
             .resolve_transport_endpoint(&mut ctx, self.strategy)
             .await?;
         ctx.hysteria_datagram = datagram;
-        connector.dial_transport(ctx).await
+        connector.dial_transport(ctx, self.strategy).await
     }
 }
 
@@ -1180,7 +1180,9 @@ impl VlessOutbound {
                     .resolve_transport_endpoint(&mut ctx, strategy)
                     .await?;
                 let cancel = ctx.cancel.clone().drop_guard();
-                let stream = dispatcher.open_transport(ctx, &logger, None).await?;
+                let stream = dispatcher
+                    .open_transport(ctx, strategy, &logger, None)
+                    .await?;
                 cancel.disarm();
                 Ok(stream)
             }))
@@ -1871,10 +1873,11 @@ impl Dispatcher {
         ctx: &mut DialContext,
         strategy: DomainStrategy,
     ) -> io::Result<()> {
-        if self
-            .transports
-            .browser_dialer_applies(&ctx.stream_config)
-            .await
+        if ctx.stream_config.protocol_name == "xhttp"
+            || self
+                .transports
+                .browser_dialer_applies(&ctx.stream_config)
+                .await
         {
             return Ok(());
         }
@@ -1927,6 +1930,7 @@ impl Dispatcher {
     async fn open_transport(
         self: &Arc<Self>,
         mut ctx: DialContext,
+        strategy: DomainStrategy,
         logger: &Arc<RuntimeLogger>,
         inbound: Option<&Inbound>,
     ) -> io::Result<BoxStream> {
@@ -1935,14 +1939,18 @@ impl Dispatcher {
             let dispatcher = self.clone();
             return self
                 .transports
-                .dial_with_xhttp_dns_candidates(ctx, move |dest, strategy, source_ip| {
-                    let dispatcher = dispatcher.clone();
-                    async move {
-                        dispatcher
-                            .lookup_endpoint_ips(&dest, strategy, source_ip)
-                            .await
-                    }
-                })
+                .dial_with_xhttp_endpoint_resolver(
+                    ctx,
+                    Some(strategy),
+                    move |dest, strategy, source_ip| {
+                        let dispatcher = dispatcher.clone();
+                        async move {
+                            dispatcher
+                                .lookup_endpoint_ips(&dest, strategy, source_ip)
+                                .await
+                        }
+                    },
+                )
                 .await
                 .map_err(io::Error::other);
         }
@@ -2121,14 +2129,18 @@ impl RoutedConnector {
                 Some(SocketAddr::new(ip, source.port.get()))
             });
         }
-        self.dial_transport(ctx).await
+        self.dial_transport(ctx, strategy).await
     }
 
-    async fn dial_transport(&self, mut ctx: DialContext) -> Result<BoxStream, ProxyError> {
+    async fn dial_transport(
+        &self,
+        mut ctx: DialContext,
+        strategy: DomainStrategy,
+    ) -> Result<BoxStream, ProxyError> {
         ctx.timeout = self.dispatcher.dial_timeout;
         Ok(self
             .dispatcher
-            .open_transport(ctx, &self.logger, Some(&self.inbound))
+            .open_transport(ctx, strategy, &self.logger, Some(&self.inbound))
             .await?)
     }
 

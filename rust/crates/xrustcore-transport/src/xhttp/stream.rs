@@ -17,7 +17,7 @@ use tokio_util::sync::{DropGuard, WaitForCancellationFutureOwned};
 use xrustcore_session::CancellationToken;
 
 use super::{
-    Range, http3,
+    Range, browser, http3,
     session::{Binding, Queue, Upload},
 };
 use crate::{
@@ -157,6 +157,7 @@ impl Body for Outgoing {
 pub(super) enum Source {
     Http(Incoming),
     Browser(BoxStream),
+    BrowserResponse(browser::Response),
     Split(Queue),
     End,
 }
@@ -174,6 +175,7 @@ pub(super) struct Stream {
     write_cancel: Cancel,
     cancel: CancellationToken,
     _client: Option<DropGuard>,
+    pub(super) browser_upload: Option<browser::Upload>,
 }
 
 impl Stream {
@@ -183,10 +185,17 @@ impl Stream {
         self.budget = None;
         self.sender = None;
         self.flushing = None;
-        io::ErrorKind::ConnectionAborted.into()
+        self.browser_error(io::ErrorKind::ConnectionAborted)
     }
 
-    pub(super) fn open(
+    fn browser_error(&self, fallback: io::ErrorKind) -> io::Error {
+        self.browser_upload
+            .as_ref()
+            .and_then(browser::Upload::error)
+            .unwrap_or_else(|| fallback.into())
+    }
+
+    pub(super) fn new(
         metadata: Arc<Metadata>,
         peer: Option<StreamAddr>,
         source: Source,
@@ -194,8 +203,8 @@ impl Stream {
         max_write: usize,
         cancel: CancellationToken,
         client: bool,
-    ) -> BoxStream {
-        Box::new(Self {
+    ) -> Self {
+        Self {
             metadata,
             peer,
             source,
@@ -209,7 +218,8 @@ impl Stream {
             write_cancel: Box::pin(cancel.clone().cancelled_owned()),
             cancel: cancel.clone(),
             _client: client.then(|| cancel.drop_guard()),
-        })
+            browser_upload: None,
+        }
     }
 }
 
@@ -252,6 +262,19 @@ impl AsyncRead for Stream {
                     Ok(None) => this.source = Source::End,
                 },
                 Source::Browser(stream) => return Pin::new(stream).poll_read(cx, buf),
+                Source::BrowserResponse(body) => match ready!(body.poll_data(cx)) {
+                    Some(data) => this.pending = data,
+                    None => {
+                        this.source = Source::End;
+                        if let Some(error) = this
+                            .browser_upload
+                            .as_ref()
+                            .and_then(browser::Upload::error)
+                        {
+                            return Poll::Ready(Err(error));
+                        }
+                    }
+                },
                 Source::Split(queue) => match ready!(queue.poll_next(cx))? {
                     Upload::Packet(_, packet) => {
                         this.pending = packet.bytes;
@@ -281,7 +304,10 @@ impl AsyncWrite for Stream {
         // Keep at most one unconsumed write. Packet mode acknowledges it only
         // after the entire HTTP response; streaming modes on hyper body pull.
         ready!(self.as_mut().poll_flush(cx))?;
-        let sender = self.sender.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
+        let sender = self
+            .sender
+            .as_ref()
+            .ok_or_else(|| self.browser_error(io::ErrorKind::BrokenPipe))?;
         let n = self.max_write.min(buf.len());
         if n == 0 {
             return Poll::Ready(Ok(0));
@@ -292,7 +318,7 @@ impl AsyncWrite for Stream {
                 bytes: Bytes::copy_from_slice(&buf[..n]),
                 done,
             })
-            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            .map_err(|_| self.browser_error(io::ErrorKind::BrokenPipe))?;
         self.flushing = Some(ack);
         Poll::Ready(Ok(n))
     }
@@ -303,7 +329,7 @@ impl AsyncWrite for Stream {
         {
             self.flushing = None;
             result
-                .map_err(|_| io::ErrorKind::BrokenPipe)?
+                .map_err(|_| self.browser_error(io::ErrorKind::BrokenPipe))?
                 .map_err(io::Error::other)?;
             return Poll::Ready(Ok(()));
         }
@@ -321,6 +347,24 @@ impl AsyncWrite for Stream {
         if self.sender.is_some() {
             ready!(self.as_mut().poll_flush(cx))?;
             self.sender = None;
+        }
+        if let Some(upload) = &mut self.browser_upload
+            && let Some(shutdown) = &mut upload.shutdown
+        {
+            let result = Pin::new(shutdown).poll(cx);
+            match result {
+                Poll::Ready(Ok(())) => upload.shutdown = None,
+                Poll::Ready(Err(_)) => {
+                    upload.shutdown = None;
+                    return Poll::Ready(Err(self.browser_error(io::ErrorKind::BrokenPipe)));
+                }
+                Poll::Pending => {
+                    if self.write_cancel.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(Err(self.abort()));
+                    }
+                    return Poll::Pending;
+                }
+            }
         }
         Poll::Ready(Ok(()))
     }

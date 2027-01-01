@@ -22,7 +22,7 @@ use xrustcore_session::CancellationToken;
 use xrustcore_util::http::h2;
 
 use super::{
-    Data, InvalidConfig, Mode, Settings, TransportError, Xhttp, Xmux, download, http3,
+    Data, InvalidConfig, Mode, Settings, TransportError, Xhttp, Xmux, browser, download, http3,
     stream::{Incoming, Outgoing, Source, Stream, Write},
     wire::RequestKind,
     write_timeout,
@@ -232,7 +232,10 @@ impl Pool {
             // xmux counts logical streams, HTTP/2 counts requests. With a
             // limit of one, the POST will check out another connection.
             let requests = if self.paired { 2 } else { 1 };
-            let strict = settings.h2.strict_max_concurrent_requests;
+            // A blocked upload cannot free the GET slot it depends on.
+            // For a paired profile keep a slot reserved per logical stream,
+            // even when an independent HTTP/2 request could queue on it.
+            let strict = settings.h2.strict_max_concurrent_requests && !self.paired;
             let mut candidates = Vec::new();
             let mut saturated = Vec::new();
             for (index, channel) in self.channels.iter().enumerate() {
@@ -592,7 +595,17 @@ fn origin(ctx: &DialContext, settings: &Settings, browser: bool) -> Result<Strin
         host = format!("[{host}]");
     }
     if browser {
-        host = browser_dialer::authority(&host, ctx.destination.port.get(), scheme == "https");
+        if ctx.destination.network == xrustcore_net::Network::Unix {
+            return Err(InvalidConfig(
+                "XHTTP browser dialer cannot dial a Unix socket",
+            ));
+        }
+        let parsed = authority(&host).ok_or(InvalidConfig("invalid XHTTP host"))?;
+        if parsed.host() == host && ctx.destination.port.get() != 0 {
+            host = browser_dialer::authority(&host, ctx.destination.port.get(), scheme == "https");
+        } else if parsed.port_u16().is_none_or(|port| port == 0) {
+            return Err(InvalidConfig("invalid XHTTP browser dialer port"));
+        }
     }
     authority(&host).ok_or(InvalidConfig("invalid XHTTP host"))?;
     Ok(format!("{scheme}://{host}"))
@@ -623,6 +636,7 @@ impl Xhttp {
             } else if !cfg.h3 {
                 raw::validate_base(&ctx.stream_config)?;
             }
+            download::resolve_upload(&mut ctx).await?;
             if cfg.h3 {
                 ctx.destination = quic::udp(&ctx.destination)?;
             }
@@ -668,10 +682,18 @@ impl Xhttp {
         } else {
             (&ctx, &cfg, &upload_origin, upload_browser.as_ref())
         };
+        if cfg.mode == Mode::One
+            && let Some(client) = get_browser
+        {
+            let req = cfg.request(&upload_origin, RequestKind::Stream(""))?;
+            let ws = client.upload_stream(req, true).await?;
+            let (metadata, upload, response) = browser::start(ws, rx, true, cancel.clone());
+            let source = Source::BrowserResponse(response.ok_or(TransportError::Cancelled)?);
+            let mut stream = Stream::new(metadata, None, source, tx, browser::CHUNK, cancel, true);
+            stream.browser_upload = Some(upload);
+            return Ok(Box::new(stream));
+        }
         let (source, metadata, checked_out, rx) = if let Some(browser) = get_browser {
-            if cfg.mode == Mode::One {
-                return Err(browser_stream_error());
-            }
             let request = get_cfg.request(get_origin, RequestKind::Download(&id))?;
             let stream = browser.get(request, cancel.clone()).await?;
             let metadata = Arc::new(Metadata::from_socket(&*stream));
@@ -702,11 +724,23 @@ impl Xhttp {
             let body = response(client.start(request, false).await?).await?;
             (Source::Http(body), metadata, Some((slot, client)), rx)
         };
-        let mut max_write = 64 * 1024;
+        let mut max_write = browser::CHUNK;
+        if cfg.mode == Mode::Stream
+            && let Some(client) = upload_browser
+        {
+            let req = cfg.request(&upload_origin, RequestKind::Stream(&id))?;
+            let ws = client.upload_stream(req, false).await?;
+            let (_, upload, _) = browser::start(
+                ws,
+                rx.ok_or(TransportError::Cancelled)?,
+                false,
+                cancel.clone(),
+            );
+            let mut stream = Stream::new(metadata, None, source, tx, max_write, cancel, true);
+            stream.browser_upload = Some(upload);
+            return Ok(Box::new(stream));
+        }
         if let Some(rx) = rx {
-            if upload_browser.is_some() && cfg.mode == Mode::Stream {
-                return Err(browser_stream_error());
-            }
             let (pool, client) = if upload_browser.is_some() {
                 (None, None)
             } else if download.is_some() {
@@ -751,12 +785,8 @@ impl Xhttp {
                 tokio::spawn(uplink.packets(rx));
             }
         }
-        Ok(Stream::open(
+        Ok(Box::new(Stream::new(
             metadata, None, source, tx, max_write, cancel, true,
-        ))
+        )))
     }
-}
-
-fn browser_stream_error() -> TransportError {
-    std::io::Error::other("bidirectional streaming for browser dialer not implemented yet").into()
 }

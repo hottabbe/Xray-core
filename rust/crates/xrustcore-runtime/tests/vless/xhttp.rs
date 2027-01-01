@@ -50,6 +50,95 @@ async fn exchange(mut stream: impl AsyncRead + AsyncWrite + Unpin, byte: u8, str
     }
 }
 
+#[test]
+fn xhttp_browser_validation_uses_environment() {
+    use xrustcore_util::PlatformEnv;
+
+    let mut tunnel = outbound("127.0.0.1:8080".parse().unwrap());
+    tunnel["streamSettings"] = stream_json("stream-up");
+    tunnel["streamSettings"]["xhttpSettings"]["h2Params"] = json!({"MaxReadFrameSize": "wrong"});
+    let config = build_config_with_env(&ConfigValue::Json(json!({"outbounds": [tunnel]})))
+        .unwrap()
+        .config;
+    let browser = PlatformEnv::from_iter([("XRAY_BROWSER_DIALER", "127.0.0.1:0")]);
+    assert!(Runtime::from_proto_with_env(&config, &browser).is_ok());
+    let disabled = PlatformEnv::from_iter([
+        ("XRAY_BROWSER_DIALER", "127.0.0.1:0"),
+        ("xray.browser.dialer", ""),
+    ]);
+    let error = Runtime::from_proto_with_env(&config, &disabled)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("XHTTP h2Params"));
+}
+
+#[tokio::test]
+#[ignore = "requires Node 22+ for the served-page WebSocket/Fetch probe"]
+async fn xhttp_browser_stream_up_wires_runtime_without_local_dns() {
+    use std::{path::Path, process::Stdio};
+    use tokio::process::Command;
+    use xrustcore_util::PlatformEnv;
+
+    timeout(LIMIT, async {
+        let mut incoming = inbound("xhttp", "vless");
+        incoming["streamSettings"] = stream_json("auto");
+        incoming["streamSettings"]["xhttpSettings"]["host"] = json!("127.0.0.1");
+        let remote = runtime(json!({
+            "inbounds": [incoming],
+            "outbounds": [{"protocol": "freedom", "settings": {"firewall": [{"action": "allow"}]}}]
+        }));
+        remote.start().await.unwrap();
+        let carrier = remote.local_addrs()[0].addr;
+        let mut tunnel = outbound(carrier);
+        tunnel["settings"]["address"] = json!("browser-owned.invalid");
+        tunnel["streamSettings"] = stream_json("stream-up");
+        tunnel["streamSettings"]["xhttpSettings"]["host"] = json!("127.0.0.1");
+        tunnel["streamSettings"]["sockopt"] = json!({"domainStrategy": "ForceIP"});
+        // A browser-backed upload and independent browser-backed download
+        // must not resolve the socket destination using the runtime strategy.
+        tunnel["streamSettings"]["xhttpSettings"]["downloadSettings"] = json!({
+            "address": "also-browser-owned.invalid",
+            "port": carrier.port(),
+            "network": "splithttp",
+            "splithttpSettings": {
+                "path": "/vless?q=loopback", "host": "127.0.0.1", "xPaddingBytes": 12
+            },
+            "sockopt": {"domainStrategy": "ForceIP"}
+        });
+        let config = build_config_with_env(&ConfigValue::Json(json!({
+            "inbounds": [inbound("local", "socks")], "outbounds": [tunnel]
+        })))
+        .unwrap()
+        .config;
+        let env = PlatformEnv::from_iter([("XRAY_BROWSER_DIALER", "127.0.0.1:0")]);
+        let local = Runtime::from_proto_with_env(&config, &env).unwrap();
+        local.start().await.unwrap();
+        let addr = local.browser_dialer_addr().await.unwrap();
+        let _browser = Command::new("node")
+            .arg(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../xrustcore-transport/tests/browser_dialer/page_probe.mjs"),
+            )
+            .arg(format!("http://{addr}/"))
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let target = listener().await;
+        let (client, reply) = socks_dial(
+            local.local_addrs()[0].addr,
+            target.local_addr().unwrap().to_string().parse().unwrap(),
+        )
+        .await;
+        assert_eq!(reply, Socks5ReplyCode::Success);
+        tokio::join!(echo(target, 1), exchange(client, 15, true));
+        local.shutdown().await.unwrap();
+        remote.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 async fn routed_round_trip(mode: &str, alpn: Option<&'static str>) {
     let key = identity();
     let mut stream = stream_json(mode);
@@ -178,7 +267,7 @@ async fn freedom_dials_socks_and_http_inbounds_over_xhttp() {
                 json!({
                     "listen": "127.0.0.1", "port": 0, "protocol": "dokodemo-door",
                     "settings": {
-                        "network": "tcp", "address": proxy.addr.ip().to_string(),
+                        "network": "tcp", "address": "xhttp-carrier.invalid",
                         "port": proxy.addr.port()
                     }
                 })
@@ -186,7 +275,9 @@ async fn freedom_dials_socks_and_http_inbounds_over_xhttp() {
             .collect();
         let local = runtime(json!({
             "inbounds": forwards,
-            "outbounds": [{"protocol": "freedom", "streamSettings": stream,"settings":{"firewall":[{"action":"allow"}]}}]
+            "outbounds": [{"protocol": "freedom", "streamSettings": stream,
+                "settings": {"domainStrategy":"ForceIPv4", "firewall":[{"action":"allow"}]}}],
+            "dns": {"hosts": {"xhttp-carrier.invalid": "127.0.0.1"}}
         }));
         local.start().await.unwrap();
         let origin = listener().await;

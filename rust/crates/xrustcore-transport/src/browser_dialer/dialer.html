@@ -10,18 +10,18 @@
 		// Enable a much more aggressive JIT for performance gains
 
 		// Copyright (c) 2021 XRAY. Mozilla Public License 2.0.
-		let url = "ws://" + window.location.host + "/websocket?token=csrfToken";
+		const protocol = window.location.protocol === "https:" ? "wss://" : "ws://";
+		const url = protocol + window.location.host + "/websocket?token=csrfToken";
+		const chunkSize = 64 * 1024;
 		let clientIdleCount = 0;
-		let upstreamGetCount = 0;
 		let upstreamWsCount = 0;
-		let upstreamPostCount = 0;
 
 		function prepareRequestInit(extra) {
 			const requestInit = {};
 			if (extra.referrer) {
 				// note: we have to strip the protocol and host part.
 				// Browsers disallow that, and will reset the value to current page if attempted.
-				const referrer = URL.parse(extra.referrer);
+				const referrer = new URL(extra.referrer, window.location.href);
 				requestInit.referrer = referrer.pathname + referrer.search + referrer.hash;
 				requestInit.referrerPolicy = "unsafe-url";
 			}
@@ -61,12 +61,159 @@
 			}
 		}
 
+		async function fetchTask(task, requestInit) {
+			setCookiesFromTask(task);
+			try {
+				return await fetch(task.url, requestInit);
+			} finally {
+				clearCookiesFromTask(task);
+			}
+		}
+
+		function cancelReader(reader) {
+			if (reader) reader.cancel().catch(() => {});
+		}
+
+		async function download(ws, task) {
+			const controller = new AbortController();
+			let reader;
+			ws.onclose = () => {
+				// Cancel a pending body read as well as the request.
+				cancelReader(reader);
+				controller.abort();
+			};
+			ws.send("ok"); // Keep the Go task handshake, before HTTP response headers.
+			try {
+				const response = await fetchTask(task, {
+					...prepareRequestInit(task.extra), signal: controller.signal,
+				});
+				if (!response.ok) throw new Error(`HTTP status ${response.status}`);
+				reader = response.body?.getReader();
+				while (reader && ws.readyState === WebSocket.OPEN) {
+					const { done, value } = await reader.read();
+					if (done) break;
+					for (let offset = 0; offset < value.byteLength; offset += chunkSize) {
+						while (ws.readyState === WebSocket.OPEN && ws.bufferedAmount >= chunkSize) {
+							await new Promise(resolve => setTimeout(resolve, 10));
+						}
+						if (ws.readyState !== WebSocket.OPEN) return;
+						ws.send(value.subarray(offset, offset + chunkSize));
+					}
+				}
+				ws.close();
+			} catch (error) {
+				console.error("Browser dialer GET", error);
+				ws.close(4000, "XHTTP download failed");
+			}
+		}
+
+		function packet(ws, task) {
+			const controller = new AbortController();
+			ws.onclose = () => controller.abort();
+			ws.onmessage = async (event) => {
+				ws.onmessage = null; // A packet task consumes exactly one message.
+				try {
+					const response = await fetchTask(task, {
+						...prepareRequestInit(task.extra),
+						method: task.method,
+						body: event.data.byteLength ? event.data : undefined,
+						signal: controller.signal,
+					});
+					ws.send(response.ok ? "ok" : "fail");
+					response.body?.cancel().catch(() => {});
+				} catch (error) {
+					console.error("Browser dialer packet", error);
+					if (ws.readyState === WebSocket.OPEN) ws.send("fail");
+				} finally {
+					ws.close();
+				}
+			};
+			ws.send("ok");
+		}
+
+		async function upload(ws, task) {
+			if (task.streamResponse) {
+				ws.send("Chrome Fetch is half-duplex; use stream-up or a full-duplex bridge");
+				ws.close();
+				return;
+			}
+			const aborter = new AbortController();
+			let controller, pulled, chunk, reader;
+			let ended = false;
+			const body = new ReadableStream({
+				start(value) { controller = value; },
+				pull() {
+					return new Promise(resolve => {
+						pulled = resolve;
+						deliver();
+					});
+				},
+				cancel() { pulled?.(); },
+			}, { highWaterMark: 0 });
+
+			function deliver() {
+				if (!chunk || !pulled) return;
+				controller.enqueue(chunk);
+				chunk = undefined;
+				pulled();
+				pulled = undefined;
+				ws.send("ack"); // Fetch consumed this chunk; allow one more.
+			}
+
+			function fail(error) {
+				if (ws.readyState === WebSocket.OPEN) {
+					ws.send(`error: ${String(error.message ?? error).slice(0, 1000)}`);
+					ws.close();
+				}
+			}
+
+			ws.onclose = () => {
+				cancelReader(reader);
+				aborter.abort();
+				pulled?.();
+			};
+			ws.onmessage = ({ data }) => {
+				try {
+					if (!ended && !chunk && data === "end") {
+						ended = true;
+						controller.close();
+						pulled?.();
+						ws.send("ack");
+					} else if (!ended && !chunk && data instanceof ArrayBuffer &&
+						data.byteLength > 0 && data.byteLength <= chunkSize) {
+						chunk = new Uint8Array(data);
+						deliver();
+					} else {
+						throw new Error("unexpected XHTTP upload frame");
+					}
+				} catch (error) {
+					fail(error);
+				}
+			};
+			ws.send("ok");
+
+			try {
+				const response = await fetchTask(task, {
+					...prepareRequestInit(task.extra), method: task.method, body,
+					duplex: "half", redirect: "error", signal: aborter.signal,
+				});
+				if (!response.ok) throw new Error(`HTTP status ${response.status}`);
+				if (!ended) throw new Error("upstream ended before upload completed");
+				reader = response.body?.getReader();
+				// Drain stream-up response padding without forwarding it to the tunnel.
+				while (reader && !(await reader.read()).done) {}
+				if (ws.readyState === WebSocket.OPEN) ws.send("end");
+				ws.close();
+			} catch (error) {
+				fail(error);
+			}
+		}
+
 		let check = function () {
 			if (clientIdleCount > 0) {
 				return;
 			}
 			clientIdleCount += 1;
-			console.log("Prepare", url);
 			let ws = new WebSocket(url);
 			// arraybuffer is significantly faster in chrome than default
 			// blob, tested with chrome 123
@@ -108,88 +255,14 @@
 						wss.close()
 					};
 				}
+				else if (task.streamRequest) {
+					void upload(ws, task);
+				}
 				else if (task.method == "GET" && task.streamResponse) {
-					(async () => {
-						const requestInit = prepareRequestInit(task.extra);
-
-						console.log("Dial GET", task.url);
-						ws.send("ok");
-						const controller = new AbortController();
-
-						/*
-						Aborting a streaming response in JavaScript
-						requires two levers to be pulled:
-
-						First, the streaming read itself has to be cancelled using
-						reader.cancel(), only then controller.abort() will actually work.
-
-						If controller.abort() alone is called while a
-						reader.read() is ongoing, it will block until the server closes the
-						response, the page is refreshed or the network connection is lost.
-						*/
-
-						let reader = null;
-						ws.onclose = (event) => {
-							try {
-								reader && reader.cancel();
-							} catch(e) {}
-
-							try {
-								controller.abort();
-							} catch(e) {}
-						};
-
-						try {
-							upstreamGetCount += 1;
-
-							requestInit.signal = controller.signal;
-							setCookiesFromTask(task);
-							const response = await fetch(task.url, requestInit);
-							clearCookiesFromTask(task);
-
-							const body = await response.body;
-							reader = body.getReader();
-
-							while (true) {
-								const { done, value } = await reader.read();
-								if (value) ws.send(value);  // don't send back "undefined" string when received nothing
-								if (done) break;
-							}
-						} finally {
-							upstreamGetCount -= 1;
-							console.log("Dial GET DONE, remaining: ", upstreamGetCount);
-							ws.close();
-						}
-					})();
+					void download(ws, task);
 				}
 				else if (!task.streamResponse) {
-					upstreamPostCount += 1;
-
-					const requestInit = prepareRequestInit(task.extra);
-					requestInit.method = task.method;
-
-					console.log("Dial", task.method, task.url);
-					ws.send("ok");
-					ws.onmessage = async (event) => {
-						try {
-							if (event.data.byteLength > 0) {
-								requestInit.body = event.data;
-							}
-							setCookiesFromTask(task);
-							const response = await fetch(task.url, requestInit);
-							clearCookiesFromTask(task);
-							if (response.ok) {
-								ws.send("ok");
-							} else {
-								console.error("bad status code");
-								ws.send("fail");
-							}
-						} finally {
-							upstreamPostCount -= 1;
-							console.log("Dial", task.method, "packet DONE, remaining: ", upstreamPostCount);
-							ws.close();
-						}
-					};
+					packet(ws, task);
 				}
 				else {
 					console.error(`Incorrect task method=${task.method} streamResponse=${task.streamResponse}.`);

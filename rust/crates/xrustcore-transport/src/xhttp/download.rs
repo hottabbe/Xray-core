@@ -27,11 +27,14 @@ type Lookup = Box<
         + Sync,
 >;
 
+struct Resolver {
+    lookup: Lookup,
+    upload_strategy: Option<DomainStrategy>,
+}
+
 tokio::task_local! {
-    // The registry hands all transports a single-endpoint DialContext. Scope
-    // the runtime resolver to this dial only; neither pools nor background
-    // drivers retain the dispatcher. Direct transport users use system DNS.
-    static DOWNLOAD_DNS: Lookup;
+    // Neither pools nor background drivers retain the runtime resolver.
+    static XHTTP_DNS: Resolver;
 }
 
 impl TransportRegistry {
@@ -79,9 +82,51 @@ impl TransportRegistry {
         F: Fn(Destination, DomainStrategy, Option<IpAddr>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = io::Result<Vec<IpAddr>>> + Send + 'static,
     {
-        let lookup: Lookup = Box::new(move |d, s, source| Box::pin(resolve(d, s, source)));
-        DOWNLOAD_DNS.scope(lookup, self.dial(ctx)).await
+        self.dial_with_xhttp_endpoint_resolver(ctx, None, resolve)
+            .await
     }
+
+    /// Also resolve the upload if it uses native HTTP. Choosing the HTTP
+    /// backend and deciding whether to resolve use the same browser snapshot.
+    pub async fn dial_with_xhttp_endpoint_resolver<F, Fut>(
+        &self,
+        ctx: DialContext,
+        upload_strategy: Option<DomainStrategy>,
+        resolve: F,
+    ) -> Result<BoxStream, TransportError>
+    where
+        F: Fn(Destination, DomainStrategy, Option<IpAddr>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = io::Result<Vec<IpAddr>>> + Send + 'static,
+    {
+        let resolver = Resolver {
+            lookup: Box::new(move |d, s, source| Box::pin(resolve(d, s, source))),
+            upload_strategy,
+        };
+        XHTTP_DNS.scope(resolver, self.dial(ctx)).await
+    }
+}
+
+pub(super) async fn resolve_upload(ctx: &mut DialContext) -> Result<(), TransportError> {
+    if let Ok(Some(strategy)) = XHTTP_DNS.try_with(|resolver| resolver.upload_strategy) {
+        resolve_endpoint(ctx, Some(strategy)).await?;
+    }
+    Ok(())
+}
+
+async fn resolve_endpoint(
+    ctx: &mut DialContext,
+    strategy: Option<DomainStrategy>,
+) -> Result<(), TransportError> {
+    ctx.prepare_socket_endpoint().await?;
+    if let Some(strategy) = strategy
+        && let Ok(result) = XHTTP_DNS.try_with(|resolver| {
+            let source = ctx.source_ip.filter(|_| ctx.proxy_tag().is_none());
+            (resolver.lookup)(ctx.socket_endpoint().clone(), strategy, source)
+        })
+    {
+        ctx.set_socket_ips(result.await?);
+    }
+    Ok(())
 }
 
 pub(super) fn restrict_proxy_source(ctx: &mut DialContext) {
@@ -186,19 +231,13 @@ impl Download {
         }
         ctx.proxy_source = parent.proxy_source;
         restrict_proxy_source(&mut ctx);
-        ctx.prepare_socket_endpoint().await?;
-        if let Some(opts) = &self.memory.sockopt
-            && opts.domain_strategy() != DomainStrategy::AsIs
-            && let Ok(result) = DOWNLOAD_DNS.try_with(|lookup| {
-                lookup(
-                    ctx.socket_endpoint().clone(),
-                    opts.domain_strategy(),
-                    ctx.source_ip,
-                )
-            })
-        {
-            ctx.set_socket_ips(result.await?);
-        }
+        let strategy = self
+            .memory
+            .sockopt
+            .as_ref()
+            .map(|opts| opts.domain_strategy())
+            .filter(|strategy| *strategy != DomainStrategy::AsIs);
+        resolve_endpoint(&mut ctx, strategy).await?;
         if self.settings.h3 {
             ctx.destination = quic::udp(&ctx.destination)?;
         }

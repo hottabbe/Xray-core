@@ -133,7 +133,13 @@ async fn server_h2_stream_limit_accounts_for_both_get_and_post() {
     timeout(LIMIT, async {
         for mode in ["stream-up", "packet-up"] {
             for limit in 1..=4 {
-                let (mut server, base) = pair(config(mode), "h2");
+                let (mut server, base) = pair(
+                    Config {
+                        h2_params: br#"{"StrictMaxConcurrentRequests":true}"#.to_vec(),
+                        ..config(mode)
+                    },
+                    "h2",
+                );
                 let mut cfg = config(mode);
                 cfg.h2_params = format!(r#"{{"maxConcurrentStreams":{limit}}}"#).into_bytes();
                 server.transport_settings = memory(cfg).transport_settings;

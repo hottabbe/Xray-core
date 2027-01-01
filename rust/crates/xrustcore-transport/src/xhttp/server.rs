@@ -372,7 +372,7 @@ impl Server {
                         HeaderValue::from_static("text/event-stream"),
                     );
                 }
-                permit.send(Ok(Stream::open(
+                permit.send(Ok(Box::new(Stream::new(
                     metadata,
                     peer,
                     source,
@@ -380,7 +380,7 @@ impl Server {
                     64 * 1024,
                     end,
                     false,
-                )));
+                ))));
             }
         }
         res.headers_mut()

@@ -256,7 +256,9 @@ async fn run(
                 {
                     return Err(io::Error::new(
                         io::ErrorKind::ConnectionAborted,
-                        format!("WebSocket close {}", u16::from(frame.code)),
+                        format!("WebSocket close {} {}", u16::from(frame.code), frame.reason)
+                            .trim_end()
+                            .to_owned(),
                     ));
                 }
             }
