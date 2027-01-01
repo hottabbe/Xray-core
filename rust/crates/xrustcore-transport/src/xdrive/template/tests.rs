@@ -28,6 +28,10 @@ fn jsonpath_is_object_only_and_substitution_is_not_recursive() {
         r#"{"content":"QQ==","key":"{other}"}"#
     );
     assert!(t.subst("{data}{data}", vars, 5).is_err());
+    assert_eq!(
+        t.subst("{secret00}{secret+0}{secret0}", vars, 80).unwrap(),
+        "{secret00}{secret+0}{other}"
+    );
 }
 
 #[test]

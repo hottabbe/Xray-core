@@ -2,6 +2,7 @@
 //! (not necessarily MD5) nor separate commit objects are part of the wire.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashSet},
     net::IpAddr,
     sync::Arc,
@@ -289,21 +290,32 @@ fn xml(data: &[u8]) -> Result<Document<'_>> {
     .map_err(|_| bad())
 }
 
-fn field<'a>(node: Node<'a, '_>, tag: &str) -> Result<&'a str> {
-    let mut elements = node.children().filter(|n| n.tag_name().name() == tag);
+fn field<'a>(node: Node<'a, '_>, tag: &str) -> Result<Cow<'a, str>> {
+    let mut elements = node
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == tag);
     let Some(value) = elements.next() else {
-        return Ok("");
+        return Ok(Cow::Borrowed(""));
     };
-    if elements.next().is_some() || value.children().any(|n| !n.is_text()) {
+    if elements.next().is_some() || value.children().any(|n| n.is_element()) {
         return Err(invalid_data("ambiguous S3 XML field"));
     }
-    Ok(value.text().unwrap_or_default())
+    let mut text = value
+        .children()
+        .filter(Node::is_text)
+        .filter_map(|n| n.text());
+    let mut result = Cow::Borrowed(text.next().unwrap_or_default());
+    for segment in text {
+        result.to_mut().push_str(segment);
+    }
+    Ok(result)
 }
 
 fn error_is(reply: &Response<Bytes>, codes: &[&str]) -> bool {
     xml(reply.body()).is_ok_and(|doc| {
         let root = doc.root_element();
-        root.tag_name().name() == "Error" && field(root, "Code").is_ok_and(|v| codes.contains(&v))
+        root.tag_name().name() == "Error"
+            && field(root, "Code").is_ok_and(|v| codes.contains(&v.as_ref()))
     })
 }
 
@@ -390,7 +402,7 @@ impl S3Storage {
                 let rest = key
                     .strip_prefix(prefix)
                     .ok_or_else(|| invalid_data("S3 key outside requested prefix"))?;
-                if key.len() > 1024 || !valid_name(key.strip_suffix('/').unwrap_or(key)) {
+                if key.len() > 1024 || !valid_name(key.strip_suffix('/').unwrap_or(&key)) {
                     return Err(invalid_data("invalid listed S3 key"));
                 }
                 if children {
@@ -398,26 +410,26 @@ impl S3Storage {
                         result.insert(name.to_owned());
                     }
                 } else if !directory {
-                    result.insert(key.to_owned());
+                    result.insert(key.into_owned());
                 }
                 if result.len() > MAX_ENTRIES {
                     return Err(invalid_data("too many S3 keys"));
                 }
             }
             match field(root, "IsTruncated")?.trim() {
-                "false" | "0" | "" => return Ok(result),
-                "true" | "1" => (),
+                "false" | "False" | "FALSE" | "f" | "F" | "0" | "" => return Ok(result),
+                "true" | "True" | "TRUE" | "t" | "T" | "1" => (),
                 _ => return Err(invalid_data("invalid S3 truncation flag")),
             }
             let next = field(root, "NextContinuationToken")?;
             if next.is_empty()
                 || next.len() > 4096
                 || seen.len() >= MAX_PAGES
-                || !seen.insert(next.to_owned())
+                || !seen.insert(next.to_string())
             {
                 return Err(invalid_data("S3 pagination did not advance"));
             }
-            token = next.to_owned();
+            token = next.into_owned();
         }
     }
 

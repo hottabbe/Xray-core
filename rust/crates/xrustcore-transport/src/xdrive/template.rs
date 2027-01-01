@@ -216,9 +216,15 @@ impl Template {
                     "pageToken" => vars.page,
                     "data" => vars.data,
                     "token" => vars.token,
-                    _ => self
-                        .secrets
-                        .get(key.strip_prefix("secret")?.parse::<usize>().ok()?)?,
+                    _ => {
+                        let index = key.strip_prefix("secret")?;
+                        if index.len() > 1 && index.starts_with('0')
+                            || !index.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            return None;
+                        }
+                        self.secrets.get(index.parse::<usize>().ok()?)?
+                    }
                 };
                 Some((value, rest))
             });
@@ -347,8 +353,10 @@ impl Service {
         let token =
             field(&response, path).ok_or_else(|| invalid_data("missing XDrive OAuth token"))?;
         let mut lifetime = walk(&response, &auth.expiry_path)
-            .and_then(Value::as_u64)
-            .filter(|&n| n > 0)
+            .and_then(Value::as_f64)
+            // Go's object-only JSON path decoder truncates fractional seconds.
+            .filter(|&n| n >= 1.0 && n < i64::MAX as f64)
+            .map(|n| n as u64)
             .unwrap_or(3600)
             .min(365 * 86400);
         if lifetime > 60 {
