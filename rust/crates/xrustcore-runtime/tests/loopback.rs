@@ -117,6 +117,53 @@ async fn tcp_loopback_chain_routes_and_preserves_payload_and_stats() {
 }
 
 #[tokio::test]
+async fn tcp_loopback_sniffing_without_client_payload_logs_both_hops() {
+    timeout(LIMIT, async {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = origin.local_addr().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let access = dir.path().join("access.log");
+        let runtime = build_runtime(json!({
+            "log":{"access":access},
+            "inbounds":[{"tag":"entry","listen":"127.0.0.1","port":0,"protocol":"socks"}],
+            "outbounds":[
+                {"tag":"direct","protocol":"freedom"},
+                {"tag":"loop","protocol":"loopback","settings":{
+                    "inboundTag":"hop","sniffing":{"enabled":true,"destOverride":["http"]}
+                }}
+            ],
+            "routing":{"rules":[
+                {"inboundTag":["entry"],"outboundTag":"loop"},
+                {"inboundTag":["hop"],"outboundTag":"direct"}
+            ]}
+        }));
+        runtime.start().await.unwrap();
+        let (mut client, status) = socks(runtime.local_addrs()[0].addr, &target.to_string()).await;
+        assert_eq!(status, Socks5ReplyCode::Success);
+        let (mut upstream, _) = origin.accept().await.unwrap();
+        upstream.write_all(b"greeting").await.unwrap();
+        let mut greeting = [0; 8];
+        client.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(&greeting, b"greeting");
+        runtime.close().await.unwrap();
+
+        let text = std::fs::read_to_string(access).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(
+            lines[0].contains(&format!("accepted tcp:{target} [entry -> loop]")),
+            "{text}"
+        );
+        assert!(
+            lines[1].contains(&format!("accepted tcp:{target} [hop -> direct]")),
+            "{text}"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn tcp_loopback_multiple_hops_and_cycle_guard() {
     timeout(LIMIT, async {
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -275,7 +322,10 @@ async fn udp_loopback_chain_freedom_echo() {
                 echo.send_to(&buffer[..size], peer).await.unwrap();
             }
         });
+        let dir = tempfile::tempdir().unwrap();
+        let access = dir.path().join("access.log");
         let runtime = build_runtime(json!({
+            "log":{"access":access},
             "inbounds":[{
                 "tag":"door","listen":"127.0.0.1","port":0,"protocol":"dokodemo-door",
                 "settings":{"network":"udp","address":"127.0.0.1","port":echo_addr.port()}
@@ -306,6 +356,19 @@ async fn udp_loopback_chain_freedom_echo() {
         }
         runtime.close().await.unwrap();
         echo_task.await.unwrap();
+        let text = std::fs::read_to_string(access).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        for (line, hop) in
+            lines
+                .into_iter()
+                .zip(["door -> loop1", "hop1 -> loop2", "hop2 -> direct"])
+        {
+            assert!(
+                line.contains(&format!("accepted udp:{echo_addr} [{hop}]")),
+                "{text}"
+            );
+        }
     })
     .await
     .unwrap();

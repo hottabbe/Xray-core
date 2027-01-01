@@ -206,6 +206,63 @@ async fn modern_single_user_all_methods_and_multi_user_eih() {
 }
 
 #[tokio::test]
+async fn modern_udp_link_idle_timeout_uses_the_authenticated_user_level() {
+    timeout(WAIT, async {
+        let echo = socket().await;
+        let target = destination(&echo);
+        let dir = tempfile::tempdir().unwrap();
+        let access = dir.path().join("access.log");
+        let mut cfg = server(
+            json!({"method":AES128,"password":KEY16,"network":"udp","users":[
+                {"password":OTHER16,"email":"short","level":4},
+                {"password":THIRD16,"email":"long","level":5}
+            ]}),
+            json!({}),
+        );
+        cfg["log"] = json!({"access":access});
+        cfg["inbounds"][0]["protocol"] = json!("shadowsocks-2022");
+        cfg["policy"] = json!({"levels":{"4":{"connIdle":1},"5":{"connIdle":10}}});
+        let proxy = runtime(cfg);
+        proxy.start().await.unwrap();
+        let peer = proxy.local_addrs()[0].addr;
+        let make_client = async |key| {
+            Shadowsocks2022UdpClient::from_key(
+                connected(peer).await,
+                CipherMethod::parse(AES128).unwrap(),
+                &format!("{KEY16}:{key}"),
+            )
+            .unwrap()
+        };
+        let short = make_client(OTHER16).await;
+        let long = make_client(THIRD16).await;
+        let exchange = async |client: &Shadowsocks2022UdpClient| {
+            client.send_to(&target, b"echo").await.unwrap();
+            serve_echo(&echo, b"echo").await;
+            assert_eq!(
+                client.recv_packet_vec().await.unwrap(),
+                (b"echo".to_vec(), target.clone())
+            );
+        };
+        exchange(&short).await;
+        exchange(&long).await;
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
+        exchange(&short).await;
+        exchange(&long).await;
+        proxy.shutdown().await.unwrap();
+
+        let text = std::fs::read_to_string(access).unwrap();
+        assert_eq!(text.matches("email: short").count(), 2, "{text}");
+        assert_eq!(text.matches("email: long").count(), 1, "{text}");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn modern_udp_revokes_active_sessions_and_reauthenticates_after_add() {
     timeout(WAIT, async {
         let echo = socket().await;
@@ -465,8 +522,7 @@ async fn socks_and_dokodemo_route_through_both_udp_outbounds() {
             let (_first_control, first_relay) = associate(addrs[0].addr, &first).await;
             let (_second_control, second_relay) = associate(addrs[0].addr, &second).await;
             let request = async |client: &UdpSocket, relay, origin: &UdpSocket, host: &str, payload: &[u8]| {
-                let source = destination(origin);
-                let mut target = source.clone();
+                let mut target = destination(origin);
                 target.address = xrustcore_net::Address::Domain(host.to_owned());
                 let mut packet = vec![];
                 socks::encode_udp_packet(&target, payload, &mut packet).unwrap();
@@ -481,7 +537,7 @@ async fn socks_and_dokodemo_route_through_both_udp_outbounds() {
                 let (size, sender) = client.recv_from(&mut buffer).await.unwrap();
                 assert_eq!(sender, relay);
                 let (reply_source, reply) = socks::decode_udp_packet(&buffer[..size]).unwrap();
-                assert_eq!(reply_source, source);
+                assert_eq!(reply_source, target);
                 assert_eq!(reply, payload);
                 Some(upstream)
             };

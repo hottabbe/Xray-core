@@ -16,7 +16,7 @@
 
 use std::{io, sync::Arc};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, copy_bidirectional, join};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, join};
 use tokio::net::TcpListener;
 use xrustcore_net::Destination;
 use xrustcore_transport::PrefixedStream;
@@ -26,7 +26,7 @@ use super::config::ShadowsocksServerConfig;
 use super::{
     AeadStreamReader, DecodedTcpRequest, ShadowsocksError, TAG_LEN, decode_tcp_request_header,
 };
-use crate::{Connector, ProxyError, timed};
+use crate::{Connector, ProxyError, relay::copy_with_policy, timed};
 
 /// Conservative upper bound for buffered request-header ciphertext.
 ///
@@ -80,7 +80,7 @@ where
                 header.pending_ciphertext,
             );
             let mut prefix = header.early_data;
-            let mut target = timed(
+            let target = timed(
                 config.handshake_timeout,
                 "dial",
                 connector.connect_with_payload(header.destination, &mut client_reader, &mut prefix),
@@ -90,11 +90,13 @@ where
             let salt = random_salt(user.method.iv_len())?;
             let client_writer =
                 AeadWriteHalf::new_server(client_write_half, user.method, user.master_key(), salt)?;
-            let mut client = PrefixedStream::new(prefix, join(client_reader, client_writer));
-            timed(config.relay_timeout, "relay", async {
-                copy_bidirectional(&mut client, &mut target).await?;
-                Ok(())
-            })
+            let client = PrefixedStream::new(prefix, join(client_reader, client_writer));
+            copy_with_policy(
+                client,
+                target,
+                connector.relay_policy(user.level),
+                config.relay_timeout,
+            )
             .await
         })
         .await

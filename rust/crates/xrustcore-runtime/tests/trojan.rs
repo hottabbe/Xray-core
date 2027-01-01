@@ -20,7 +20,7 @@ use xrustcore_proxy::{
         encode_request, encode_udp_packet,
     },
     trojan::{
-        RequestHeader, TrojanClientConfig, TrojanCommand, connect_trojan,
+        RequestHeader, TrojanClientConfig, TrojanCommand, connect_trojan, connect_trojan_udp,
         connect_trojan_with_early_data, encode_request_header,
     },
     vless::{VlessClientConfig, connect_vless, fallback::ProxyProtocolVersion},
@@ -454,6 +454,51 @@ async fn trojan_udp_roundtrip_through_runtime() {
         remote.shutdown().await.unwrap();
         assert!(local.local_addrs().is_empty());
         assert!(remote.local_addrs().is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn trojan_udp_expires_at_the_authenticated_users_idle_timeout() {
+    timeout(LIMIT, async {
+        let mut settings = server(json!({}));
+        settings["policy"] = json!({"levels":{"0":{"connIdle":10},"1":{"connIdle":1}}});
+        let proxy = runtime(settings);
+        proxy.start().await.unwrap();
+        let wire = TcpStream::connect(proxy.local_addrs()[0].addr)
+            .await
+            .unwrap();
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target: Destination = format!("udp:{}", echo.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let client = connect_trojan_udp(
+            wire,
+            &TrojanClientConfig::from_password(OTHER),
+            target.clone(),
+        )
+        .await
+        .unwrap();
+        client.send_to(&target, b"request").await.unwrap();
+        let mut buffer = [0; 32];
+        let (size, peer) = echo.recv_from(&mut buffer).await.unwrap();
+        assert_eq!(&buffer[..size], b"request");
+        echo.send_to(b"reply", peer).await.unwrap();
+        let (size, source) = client.recv_from(&mut buffer).await.unwrap();
+        assert_eq!(source, target);
+        assert_eq!(&buffer[..size], b"reply");
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
+        let result = timeout(Duration::from_secs(1), client.recv_from(&mut buffer))
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(xrustcore_proxy::ProxyError::Io(error))
+            if matches!(error.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset)));
+        proxy.shutdown().await.unwrap();
     })
     .await
     .unwrap();

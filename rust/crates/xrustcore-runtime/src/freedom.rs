@@ -159,10 +159,18 @@ impl FirewallRule {
         &self,
         logger: &RuntimeLogger,
         target: &Destination,
+        reply_source: &Destination,
     ) -> Box<dyn xrustcore_proxy::udp::UdpSession> {
         let delay = self.block_delay();
         self.log_block(logger, target, delay);
-        Box::new(BlockedUdp::new(self.reply.clone(), target.clone(), delay))
+        // Go's blackhole writes an unaddressed buffer. UDP inbounds use the
+        // requested destination as its source, even if a resolved or
+        // redirected address triggered the rule.
+        Box::new(BlockedUdp::new(
+            self.reply.clone(),
+            reply_source.clone(),
+            delay,
+        ))
     }
 }
 

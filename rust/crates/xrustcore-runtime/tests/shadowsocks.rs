@@ -64,6 +64,67 @@ fn runtime(value: Value) -> Runtime {
     Runtime::from_config_value(&ConfigValue::Json(value)).unwrap()
 }
 
+#[tokio::test]
+async fn tcp_relay_uses_authenticated_user_half_close_policy() {
+    timeout(WAIT, async {
+        for (credentials, settings) in [
+            (
+                LEGACY,
+                json!({"clients":[{"method":LEGACY.0,"password":LEGACY.1,"level":4}]}),
+            ),
+            (
+                (AES128, KEY16),
+                json!({"method":AES128,"password":KEY16,"level":4}),
+            ),
+        ] {
+            let origin = listener().await;
+            let mut cfg = server(settings, json!({}));
+            if credentials.0 == AES128 {
+                cfg["inbounds"][0]["protocol"] = json!("shadowsocks-2022");
+            }
+            cfg["outbounds"][0]["settings"]["userLevel"] = json!(5);
+            cfg["policy"] = json!({"levels":{
+                "0":{"downlinkOnly":10},
+                "4":{"connIdle":10,"downlinkOnly":1},
+                "5":{"connIdle":10,"downlinkOnly":10}
+            }});
+            let proxy = runtime(cfg);
+            proxy.start().await.unwrap();
+            let wire = TcpStream::connect(proxy.local_addrs()[0].addr)
+                .await
+                .unwrap();
+            let target = origin.local_addr().unwrap().to_string().parse().unwrap();
+            let mut client = connect(Box::new(wire), credentials, target, b"request").await;
+            let (mut upstream, _) = origin.accept().await.unwrap();
+            upstream.write_all(b"greeting").await.unwrap();
+            let mut greeting = [0; 8];
+            client.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(&greeting, b"greeting");
+            client.shutdown().await.unwrap();
+            let mut request = Vec::new();
+            upstream.read_to_end(&mut request).await.unwrap();
+            assert_eq!(request, b"request");
+
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(2)).await;
+            tokio::task::yield_now().await;
+            tokio::time::resume();
+            // The upstream write half is still open; only the level-4
+            // timeout may close the link this early.
+            assert_eq!(
+                timeout(Duration::from_secs(1), client.read(&mut [0; 1]))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+            proxy.shutdown().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
 async fn listener() -> TcpListener {
     TcpListener::bind("127.0.0.1:0").await.unwrap()
 }

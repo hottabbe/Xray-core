@@ -28,16 +28,19 @@ use super::{
     decode_request_header,
 };
 use crate::{
-    Connector, ProxyError, timed,
+    Connector, ProxyError,
+    relay::copy_with_policy,
+    timed,
     udp::{UdpConnector, UdpSession},
     vless::fallback::{
         DirectFallbackConnector, FallbackConnector, FallbackMetadata, FallbackRequest,
         http_request_path_incomplete, relay_fallback,
     },
+    vless::policy::PolicyClock,
 };
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, copy_bidirectional};
-use xrustcore_net::{Destination, Network};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use xrustcore_net::Network;
 use xrustcore_transport::PrefixedStream;
 
 /// Maximum encoded size of a Trojan request header.
@@ -203,27 +206,31 @@ where
                     };
                     return handle_udp_payload(
                         PrefixedStream::new(early_data, stream),
-                        header.destination,
                         udp_connector,
                         udp_source,
                         config.relay_timeout,
+                        connector
+                            .relay_policy(user.level)
+                            .map(|p| p.connection_idle),
                     )
                     .await;
                 }
             }
 
-            let mut target = timed(
+            let target = timed(
                 config.handshake_timeout,
                 "dial",
                 connector.connect_with_payload(header.destination, &mut stream, &mut early_data),
             )
             .await?;
 
-            let mut stream = PrefixedStream::new(early_data, stream);
-            timed(config.relay_timeout, "relay", async {
-                copy_bidirectional(&mut stream, &mut target).await?;
-                Ok::<(), ProxyError>(())
-            })
+            let stream = PrefixedStream::new(early_data, stream);
+            copy_with_policy(
+                stream,
+                target,
+                connector.relay_policy(user.level),
+                config.relay_timeout,
+            )
             .await
         })
         .await
@@ -231,14 +238,39 @@ where
 
 async fn handle_udp_payload<S>(
     stream: S,
-    _initial_target: Destination,
     udp_connector: &dyn UdpConnector,
     source: SocketAddr,
     relay_timeout: Duration,
+    connection_idle: Option<Duration>,
 ) -> Result<(), ProxyError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let clock = connection_idle.map(PolicyClock::new);
+    let relay = relay_udp(
+        stream,
+        udp_connector,
+        source,
+        relay_timeout,
+        clock.as_deref(),
+    );
+    if let Some(clock) = &clock {
+        tokio::select! {
+            () = clock.wait() => Err(ProxyError::Timeout("relay")),
+            result = relay => result,
+        }
+    } else {
+        relay.await
+    }
+}
+
+async fn relay_udp(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    udp_connector: &dyn UdpConnector,
+    source: SocketAddr,
+    relay_timeout: Duration,
+    clock: Option<&PolicyClock>,
+) -> Result<(), ProxyError> {
     let (read, mut write) = tokio::io::split(stream);
     let mut reader = UdpFrameReader::new(read);
 
@@ -254,6 +286,9 @@ where
         if destination.network != Network::Udp {
             return Err(TrojanError::NetworkMismatch(destination.network).into());
         }
+        if let Some(clock) = clock {
+            clock.touch();
+        }
         match udp_connector
             .connect_udp_with_payload(source, destination.clone(), &payload)
             .await
@@ -267,7 +302,7 @@ where
         }
     };
 
-    timed(relay_timeout, "relay", async {
+    let relay = async {
         let request = async {
             loop {
                 let Some((destination, payload)) = reader.read_packet().await? else {
@@ -275,6 +310,9 @@ where
                 };
                 if destination.network != Network::Udp {
                     return Err(TrojanError::NetworkMismatch(destination.network).into());
+                }
+                if let Some(clock) = clock {
+                    clock.touch();
                 }
                 session.send_to(&destination, &payload).await?;
             }
@@ -284,6 +322,9 @@ where
             loop {
                 let (size, destination) = session.recv_from(&mut buffer).await?;
                 write_udp_frame(&mut write, &destination, &buffer[..size]).await?;
+                if let Some(clock) = clock {
+                    clock.touch();
+                }
             }
         };
         tokio::select! {
@@ -291,8 +332,12 @@ where
             result = request => result,
             result = response => result,
         }
-    })
-    .await
+    };
+    if clock.is_some() {
+        relay.await
+    } else {
+        timed(relay_timeout, "relay", relay).await
+    }
 }
 
 enum HeaderOutcome {

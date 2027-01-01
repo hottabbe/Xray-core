@@ -155,7 +155,7 @@ async fn echo_round_trip(
     let (packet, sender) = recv(client).await;
     assert_eq!(sender, relay);
     let (source, payload) = decode_udp_packet(&packet).unwrap();
-    assert_eq!(source, destination(echo.local_addr().unwrap()));
+    assert_eq!(&source, target);
     assert_eq!(payload, data);
     from
 }
@@ -379,7 +379,12 @@ async fn socks_domain_rules_and_freedom_dns() {
 async fn freedom_redirect_applies_after_udp_routing() {
     let requested = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let target = destination(requested.local_addr().unwrap());
+    let target: Destination = format!(
+        "udp:redirect.invalid:{}",
+        requested.local_addr().unwrap().port()
+    )
+    .parse()
+    .unwrap();
     let mut config = socks_config(true);
     config["outbounds"] = json!([
         {"tag":"deny","protocol":"blackhole"},
@@ -718,35 +723,27 @@ async fn vless_udp443_policy_and_standalone_fallback_preserve_selected_outbound(
         server.start().await.unwrap();
         let (peer, mut accepts, relay) = observe_carriers(server.local_addrs()[0].addr).await;
         // Use the remote Freedom redirect so the test needs no bind on :443.
-        for (mux, port, allowed, multiplexed) in [
-            (json!({"maxInnerConns":4}), 443, false, false),
-            (json!({"hrayNoUdpMux":true}), 443, false, false),
+        for (mux, port, allowed) in [
+            (json!({"maxInnerConns":4}), 443, false),
+            (json!({"hrayNoUdpMux":true}), 443, false),
             (
                 json!({"xudpMaxInnerConns":4,"xudpProxyUDP443":"allow"}),
                 443,
-                true,
                 true,
             ),
             (
                 json!({"maxInnerConns":4,"xudpProxyUDP443":"skip"}),
                 443,
                 true,
-                false,
             ),
             (
                 json!({"maxInnerConns":4,"hrayNoUdpMux":true,"xudpProxyUDP443":"allow"}),
                 443,
                 true,
-                false,
             ),
-            (
-                json!({"maxInnerConns":4,"hrayNoUdpMux":true}),
-                444,
-                true,
-                false,
-            ),
-            (Value::Null, 443, true, false),
-            (json!({"xudpProxyUDP443":"reject"}), 443, true, false),
+            (json!({"maxInnerConns":4,"hrayNoUdpMux":true}), 444, true),
+            (Value::Null, 443, true),
+            (json!({"xudpProxyUDP443":"reject"}), 443, true),
         ] {
             let mut config = socks_config(true);
             config["outbounds"] = json!([vless_tunnel(peer, mux)]);
@@ -768,14 +765,7 @@ async fn vless_udp443_policy_and_standalone_fallback_preserve_selected_outbound(
                 echo.send_to(&payload, from).await.unwrap();
                 let (wire, _) = recv(&client).await;
                 let (source, response) = decode_udp_packet(&wire).unwrap();
-                assert_eq!(
-                    source,
-                    if multiplexed || port != 443 {
-                        destination(echo_addr)
-                    } else {
-                        target
-                    }
-                );
+                assert_eq!(source, target);
                 assert_eq!(response, b"udp policy");
                 assert_eq!(accepts.recv().await, Some(()));
             } else {

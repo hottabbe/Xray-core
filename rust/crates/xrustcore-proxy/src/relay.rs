@@ -13,6 +13,25 @@ use xrustcore_transport::BoxStream;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use xrustcore_transport::{AsyncStream, SpliceDirection, SplicePipe};
 
+use crate::{PolicyTimeouts, ProxyError, timed, vless::policy::relay_tcp_policy};
+
+pub(crate) async fn copy_with_policy(
+    mut inbound: impl AsyncRead + AsyncWrite + Unpin,
+    mut outbound: BoxStream,
+    policy: Option<PolicyTimeouts>,
+    standalone_timeout: std::time::Duration,
+) -> Result<(), ProxyError> {
+    if let Some(policy) = policy {
+        relay_tcp_policy(inbound, outbound, policy, "relay").await
+    } else {
+        timed(standalone_timeout, "relay", async {
+            tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await?;
+            Ok(())
+        })
+        .await
+    }
+}
+
 const INITIAL_BUFFER: usize = 8 * 1024;
 pub(crate) const MAX_BUFFER: usize = 64 * 1024;
 #[cfg(any(target_os = "linux", target_os = "android"))]

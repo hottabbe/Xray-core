@@ -60,6 +60,12 @@ pub trait Connector: Send + Sync {
     /// Called by an inbound after authenticating the link, before dispatch.
     fn authenticated(&self, _email: Option<&str>, _level: u32, _route: Option<u16>) {}
 
+    /// Optional per-user relay policy. Standalone handlers keep their
+    /// configured relay deadline when the connector has no policy manager.
+    fn relay_policy(&self, _level: u32) -> Option<crate::PolicyTimeouts> {
+        None
+    }
+
     /// Scope identity to one HTTP request, which may have different
     /// credentials from earlier requests on the same connection.
     fn authenticated_request(

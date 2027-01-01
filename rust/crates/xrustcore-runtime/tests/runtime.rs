@@ -878,14 +878,15 @@ async fn freedom_udp_blackhole_delivers_one_reply_then_closes_xudp() {
         resolved_rule["network"] = json!("udp");
         resolved_rule["ip"] = json!(["127.0.0.1/32"]);
         for (rule, targets) in [
-            (rule, ["udp:no-lookup.invalid:9", "udp:192.0.2.1:9"]),
+            (rule, ["udp:no-lookup.invalid:9", "udp:[::1]:9"]),
             (resolved_rule, ["udp:blocked.test:9", "udp:127.0.0.1:9"]),
         ] {
             let runtime = runtime(json!({
                 "dns":{"hosts":{"blocked.test":"127.0.0.1"}},
                 "inbounds":[{"listen":"127.0.0.1","port":0,"protocol":"vless",
                     "settings":{"decryption":"none","clients":[{"id":ID}]}}],
-                "outbounds":[{"protocol":"freedom","settings":{"domainStrategy":"ForceIPv4","firewall":[rule]}}]
+                "outbounds":[{"protocol":"freedom","settings":{"domainStrategy":"ForceIPv4","userLevel":1,"firewall":[rule]}}],
+                "policy":{"levels":{"1":{"connIdle":1}}}
             }));
             runtime.start().await.unwrap();
             let wire = TcpStream::connect(runtime.local_addrs()[0].addr).await.unwrap();
@@ -895,13 +896,10 @@ async fn freedom_udp_blackhole_delivers_one_reply_then_closes_xudp() {
                 let flow = mux.open_udp_session_with_global_id(target.clone(), global_id).await.unwrap();
                 flow.send_to(target.clone(), b"request").await.unwrap();
                 let (source, reply) = timeout(Duration::from_millis(750), flow.recv_packet()).await.unwrap().unwrap().unwrap();
-                let expected = if address.contains("blocked.test") {
-                    "udp:127.0.0.1:9".parse().unwrap()
-                } else {
-                    target
-                };
-                assert_eq!(source, expected);
+                assert_eq!(source, target);
                 assert_eq!(reply, b"blocked");
+                // Freedom's own shorter connIdle must not end the blackhole
+                // before the one-second reply grace and one-second delay.
                 assert!(timeout(Duration::from_millis(1200), flow.recv_packet()).await.is_err());
                 let terminal = timeout(Duration::from_secs(2), flow.recv_packet()).await.unwrap();
                 assert!(matches!(terminal, Ok(None) | Err(_)), "{terminal:?}");

@@ -2189,6 +2189,13 @@ impl RoutedConnector {
 
 #[async_trait]
 impl Connector for RoutedConnector {
+    fn relay_policy(&self, level: u32) -> Option<PolicyTimeouts> {
+        Some(crate::config::policy_timeouts(
+            self.dispatcher.user_stats.policy.as_ref(),
+            level,
+        ))
+    }
+
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn vision_splice_started(&self) {
         let _ = self.logger.log(Level::Debug, "CopyRawConn splice");
@@ -2497,6 +2504,7 @@ impl RoutedConnector {
                 sniffing,
             } = &outbound.handler
             {
+                connector.log(&original, &outbound, AccessStatus::Accepted, None);
                 if hop == MAX_LOOPBACK_HOPS {
                     return Err(io::Error::other("loopback routing loop detected").into());
                 }
@@ -2957,9 +2965,20 @@ impl UdpConnector for RoutedConnector {
         connector.inbound.source = Some(crate::inbound::endpoint(Network::Udp, source));
         connector.user = Arc::default();
         connector.authenticated(email, level, None);
-        connector
+        let session = connector
             .connect_udp_with_payload(source, target, payload)
-            .await
+            .await?;
+        if self.inbound.name != "shadowsocks-2022" {
+            return Ok(session);
+        }
+        // The authenticated SS2022 user's policy governs the dispatched link
+        // independently of the outbound policy and the codec's session table.
+        let idle =
+            crate::config::connection_idle(self.dispatcher.user_stats.policy.as_ref(), level);
+        Ok(
+            session
+                .map(|inner| Box::new(PolicyTimeoutUdp::new(inner, idle)) as Box<dyn UdpSession>),
+        )
     }
 
     async fn connect_udp(
@@ -3122,7 +3141,7 @@ impl RoutedConnector {
                 .prepare_outbound(outbound, session, target, is_upstream_query())
                 .await?;
             let dispatched_address = target.address.clone();
-            let udp_policy = match &outbound.handler {
+            let mut udp_policy = match &outbound.handler {
                 OutboundHandler::Freedom { policy, .. } => Some(*policy),
                 OutboundHandler::Vless(vless) => Some(vless.policy),
                 OutboundHandler::Vmess(vmess) => Some(vmess.policy),
@@ -3135,6 +3154,7 @@ impl RoutedConnector {
                     inbound_tag,
                     sniffing,
                 } => {
+                    self.log_from(&inbound, &original, outbound, AccessStatus::Accepted, None);
                     if hop >= MAX_LOOPBACK_HOPS {
                         return Err(io::Error::other("loopback routing loop detected").into());
                     }
@@ -3235,8 +3255,14 @@ impl RoutedConnector {
                 } => {
                     let result: Result<Option<Box<dyn UdpSession>>, ProxyError> = async {
                         self.log_from(&inbound, &original, outbound, AccessStatus::Accepted, None);
+                        let mut block = |rule: &FirewallRule, blocked: &Destination| {
+                            // Freedom only starts its connection-idle policy
+                            // after dialing; firewall blackholes time themselves.
+                            udp_policy = None;
+                            Ok(Some(rule.blocked_udp(&self.logger, blocked, &original)))
+                        };
                         if let Some(rule) = firewall.unconditional_block() {
-                            return Ok(Some(rule.blocked_udp(&self.logger, &target)));
+                            return block(rule, &target);
                         }
                         // Replies from the resolved socket belong to the requested
                         // synthetic endpoint (e.g. in a SOCKS UDP response header).
@@ -3281,7 +3307,7 @@ impl RoutedConnector {
                                                 address,
                                                 port: target.port,
                                             };
-                                            return Ok(Some(rule.blocked_udp(&self.logger, &blocked)));
+                                            return block(rule, &blocked);
                                         }
                                     }
                                 }
@@ -3293,7 +3319,7 @@ impl RoutedConnector {
                                         default_rule,
                                     ) && rule.is_block()
                                     {
-                                        return Ok(Some(rule.blocked_udp(&self.logger, &target)));
+                                        return block(rule, &target);
                                     }
                                 }
                             }
@@ -3324,7 +3350,7 @@ impl RoutedConnector {
                                     address,
                                     port,
                                 };
-                                return Ok(Some(rule.blocked_udp(&self.logger, &blocked)));
+                                 return block(rule, &blocked);
                             }
                         }
                         let remote_is_v6 = socket
@@ -3338,12 +3364,18 @@ impl RoutedConnector {
                             });
                         let noise = (!noises.is_empty() && override_port != 53)
                             .then(|| NoiseState::new(noises.clone(), remote_is_v6));
+                        let logical_source = if address.is_some() || override_port != 0 {
+                            Some(original.clone())
+                        } else if domain_target && reply_source.is_none() {
+                            Some(target)
+                        } else {
+                            None
+                        };
                         let session: Box<dyn UdpSession> = Box::new(FreedomUdp {
                             socket,
                             traffic: outbound.traffic.clone(),
                             reply_source,
-                            logical_source: (domain_target && stream.dialer_proxy().is_some() && reply_source.is_none())
-                                .then_some(target),
+                            logical_source,
                             firewall: firewall.clone(),
                             default_rule,
                             noise,
@@ -4097,8 +4129,8 @@ impl UdpSession for FreedomUdp {
 
     async fn recv_from(&self, buffer: &mut [u8]) -> Result<(usize, Destination), ProxyError> {
         let (size, source) = self.recv(buffer).await?;
-        // Never expose the packet adapter's virtual peer in a SOCKS or
-        // XUDP header when DNS is delegated to the tagged handler.
+        // Go restores the dialed domain and omits the upstream source on a
+        // redirect. A connected packet adapter may also report a virtual peer.
         let source = self
             .logical_source
             .clone()

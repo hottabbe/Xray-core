@@ -22,7 +22,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, copy_bidirectional, join};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, join};
 use tokio::net::TcpListener;
 use xrustcore_net::Destination;
 use xrustcore_transport::PrefixedStream;
@@ -33,7 +33,7 @@ use super::{
     AEAD_TAG_SIZE, AES_BLOCK_SIZE, REQUEST_HEADER_FIXED_CHUNK_LENGTH, Shadowsocks2022Error,
     StreamReader, decode_client_fixed_header, decode_client_request, decrypt_eih,
 };
-use crate::{Connector, ProxyError, timed};
+use crate::{Connector, ProxyError, relay::copy_with_policy, timed};
 
 const FIXED_CIPHER_LEN: usize = REQUEST_HEADER_FIXED_CHUNK_LENGTH + AEAD_TAG_SIZE;
 
@@ -67,7 +67,7 @@ where
         let mut client_reader =
             StreamReadHalf::new_server(client_read_half, header.reader, Vec::new());
         let mut prefix = header.early_data;
-        let mut target = timed(
+        let target = timed(
             config.handshake_timeout,
             "dial",
             connector.connect_with_payload(header.destination, &mut client_reader, &mut prefix),
@@ -81,11 +81,13 @@ where
             header.client_salt,
         );
 
-        let mut client = PrefixedStream::new(prefix, join(client_reader, client_writer));
-        timed(config.relay_timeout, "relay", async {
-            copy_bidirectional(&mut client, &mut target).await?;
-            Ok(())
-        })
+        let client = PrefixedStream::new(prefix, join(client_reader, client_writer));
+        copy_with_policy(
+            client,
+            target,
+            connector.relay_policy(header.level),
+            config.relay_timeout,
+        )
         .await
     };
     match lifecycle {
