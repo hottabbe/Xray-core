@@ -1340,7 +1340,7 @@ impl VlessOutbound {
                         "ok",
                         "stage=resume_validation",
                     );
-                    stream
+                    return Ok(stream);
                 }
             };
         }
