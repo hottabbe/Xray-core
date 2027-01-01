@@ -9,6 +9,7 @@ use xrustcore_session::CancellationToken;
 use crate::{BoxStream, DialerProxy, TransportError, address_port, raw};
 
 pub(in crate::tls::ech) struct ResolverDialer {
+    pub(super) default_socket: bool,
     options: DialOptions,
     tag: Option<String>,
     hook: Option<Arc<dyn DialerProxy>>,
@@ -74,6 +75,7 @@ impl ResolverDialer {
                 concurrency: happy.max_concurrent_try as usize,
             });
         Ok(Self {
+            default_socket: settings.is_none() && source_ip.is_none(),
             options: DialOptions {
                 source_ip: source_ip.filter(|_| tag.is_none()),
                 socket,

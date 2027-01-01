@@ -367,7 +367,7 @@ async fn dns_status_log_uses_masked_access_sink_without_recursive_upstream_loggi
     let upstream = MockUdp::start().await;
     let directory = tempfile::tempdir().unwrap();
     for (enabled, level, expected_records) in [
-        (true, "warning", 4),
+        (true, "warning", 6),
         (false, "warning", 0),
         (true, "none", 0),
     ] {
@@ -389,15 +389,17 @@ async fn dns_status_log_uses_masked_access_sink_without_recursive_upstream_loggi
             }));
         let (runtime, addr) = start(value).await;
         let socket = udp_client(addr).await;
-        for (name, code) in [
-            ("answer.test", RCode::NO_ERROR),
-            ("answer.test", RCode::NO_ERROR),
-            ("missing.test", RCode::NX_DOMAIN),
-            ("missing.test", RCode::NX_DOMAIN),
-            ("static.test", RCode::NO_ERROR),
+        for (name, code, count) in [
+            ("answer.test", RCode::NO_ERROR, 1),
+            ("answer.test", RCode::NO_ERROR, 1),
+            ("missing.test", RCode::NX_DOMAIN, 0),
+            ("missing.test", RCode::NX_DOMAIN, 0),
+            ("empty.test", RCode::NO_ERROR, 0),
+            ("empty.test", RCode::NO_ERROR, 0),
+            ("static.test", RCode::NO_ERROR, 1),
         ] {
             let reply = query_udp(&socket, &query(name, RecordType::A, 42), code).await;
-            assert_eq!(reply.answers.len(), usize::from(code == RCode::NO_ERROR));
+            assert_eq!(reply.answers.len(), count);
         }
         runtime.close().await.unwrap();
 
@@ -430,9 +432,15 @@ async fn dns_status_log_uses_masked_access_sink_without_recursive_upstream_loggi
                 lines[3],
                 format!("{prefix} cache HIT: missing.test. -> [] <rcode: 3>")
             );
+            assert!(lines[4].starts_with(&format!("{prefix} got answer: empty.test. -> [] ")));
+            assert!(lines[4].ends_with(" <app/dns/types: empty response>"));
+            assert_eq!(
+                lines[5],
+                format!("{prefix} cache HIT: empty.test. -> [] <app/dns/types: empty response>")
+            );
         }
     }
-    assert_eq!(upstream.seen.lock().unwrap().len(), 6);
+    assert_eq!(upstream.seen.lock().unwrap().len(), 9);
 }
 
 #[tokio::test]

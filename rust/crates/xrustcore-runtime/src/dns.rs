@@ -96,9 +96,14 @@ pub(crate) fn h2c_mitm(host: &Address) -> xrustcore_session::Mitm {
 
 #[async_trait]
 impl UpstreamDispatcher for DnsDispatch {
-    async fn h2c(&self, tag: &str, target: Destination) -> io::Result<Box<dyn DnsStream>> {
+    async fn h2c_target(
+        &self,
+        tag: &str,
+        target: Destination,
+        server_name: &Address,
+    ) -> io::Result<Box<dyn DnsStream>> {
         let mut connector = self.connector(tag)?;
-        connector.inbound.mitm = h2c_mitm(&target.address);
+        connector.inbound.mitm = h2c_mitm(server_name);
         let stream = UPSTREAM_QUERY
             .scope((), connector.connect_routed(target, None, "https"))
             .await

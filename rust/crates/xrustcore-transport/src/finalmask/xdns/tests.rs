@@ -221,6 +221,7 @@ fn doh_response<B>(request: &Request<B>, wire: &[u8]) -> Bytes {
     assert_eq!(request.headers()["content-type"], "application/dns-message");
     assert_eq!(request.headers()["accept"], "application/dns-message");
     assert_eq!(request.headers()["accept-encoding"], "gzip");
+    assert!(!request.headers().contains_key(http::header::USER_AGENT));
     let domains = [Domain::new(&domain(16)).unwrap()];
     let req = wire::request(&domains, wire).unwrap();
     assert_eq!(req.payload, b"one");
@@ -329,15 +330,30 @@ async fn doh_tls_http1_h2_and_h3() {
             } else {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let server = async {
+                    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+                    if protocol == "http/1.1" {
+                        let (s, _) = listener.accept().await.unwrap();
+                        let mut first = acceptor.accept(s).await.unwrap();
+                        assert_eq!(first.get_ref().1.alpn_protocol(), Some(b"http/1.1".as_slice()));
+                        use tokio::io::AsyncReadExt;
+                        assert!(matches!(first.read_u8().await, Err(e) if e.kind() == io::ErrorKind::UnexpectedEof));
+                    }
                     let (s, _) = listener.accept().await.unwrap();
-                    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls))
-                        .accept(s)
-                        .await
-                        .unwrap();
+                    let tls = acceptor.accept(s).await.unwrap();
                     assert_eq!(tls.get_ref().1.alpn_protocol(), Some(protocol.as_bytes()));
                     let service = hyper::service::service_fn(
                         |mut req: Request<hyper::body::Incoming>| async move {
                             let raw = req.body_mut().collect().await.unwrap().to_bytes();
+                            if !req.headers().contains_key(http::header::REFERER) {
+                                assert_eq!(req.method(), "POST");
+                                return Ok::<_, io::Error>(
+                                    Response::builder()
+                                        .status(307)
+                                        .header("location", "/dns-query?test=1")
+                                        .body(Full::new(Bytes::from_static(b"try again")))
+                                        .unwrap(),
+                                );
+                            }
                             Ok::<_, io::Error>(
                                 Response::builder()
                                     .header("content-encoding", "gzip")
@@ -356,6 +372,76 @@ async fn doh_tls_http1_h2_and_h3() {
                 }
             }
         }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn doh_fingerprint_selects_firefox_http2_settings() {
+    use tokio::io::AsyncReadExt;
+
+    time::timeout(Duration::from_secs(5), async {
+        let pair = rcgen::generate_simple_self_signed(vec!["loop.test".into()]).unwrap();
+        let ca = pair.cert.der().to_vec();
+        let server = crate::tls::h3_server(
+            tls::Config {
+                next_protocol: vec!["h2".into()],
+                certificate: vec![tls::Certificate {
+                    certificate: ca.clone(),
+                    key: pair.signing_key.serialize_der(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (incoming, _answers) = mpsc::channel(1);
+        let mut workers = JoinSet::new();
+        let tx = resolver::start(
+            &mut workers,
+            &BaseDialer::default(),
+            XdnsResolver {
+                r#type: "https".into(),
+                addr: format!("https://{}/dns-query", listener.local_addr().unwrap()),
+                worker: 1,
+                tls_config: Some(tls::Config {
+                    fingerprint: "firefox".into(),
+                    server_name: "loop.test".into(),
+                    next_protocol: vec!["h2".into()],
+                    disable_system_root: true,
+                    certificate: vec![tls::Certificate {
+                        certificate: ca,
+                        usage: tls::certificate::Usage::AuthorityVerify.into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            0,
+            incoming,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        tx.send(b"dns".to_vec()).await.unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_rustls::TlsAcceptor::from(Arc::new(server))
+            .accept(socket)
+            .await
+            .unwrap();
+        let mut preface = [0; 24];
+        socket.read_exact(&mut preface).await.unwrap();
+        assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        let mut header = [0; 9];
+        socket.read_exact(&mut header).await.unwrap();
+        assert_eq!(header[3], 4);
+        let mut settings = vec![0; usize::from(header[2])];
+        socket.read_exact(&mut settings).await.unwrap();
+        assert!(settings.as_chunks::<6>().0.contains(&[0, 4, 0, 2, 0, 0]));
     })
     .await
     .unwrap();

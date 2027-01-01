@@ -1,12 +1,4 @@
-use std::{
-    fmt,
-    net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::{fmt, net::SocketAddr, sync::Arc, time::Duration};
 
 use tokio::sync::Mutex;
 use xrustcore_net::Destination;
@@ -17,7 +9,6 @@ const DOQ_ALPN: &[u8] = b"doq";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 
 struct QuicConn {
-    id: u64,
     endpoint: quinn::Endpoint,
     conn: quinn::Connection,
 }
@@ -36,7 +27,6 @@ pub(crate) struct QuicClient {
     config: quinn::ClientConfig,
     bootstrap: Arc<Bootstrap>,
     state: Mutex<Option<QuicConn>>,
-    next_id: AtomicU64,
 }
 
 impl fmt::Debug for QuicClient {
@@ -67,7 +57,6 @@ impl QuicClient {
             config,
             bootstrap,
             state: Mutex::new(None),
-            next_id: AtomicU64::new(0),
         })
     }
 
@@ -79,53 +68,30 @@ impl QuicClient {
         frame.extend_from_slice(&length.to_be_bytes());
         frame.extend_from_slice(query);
 
-        let mut last = None;
-        for _ in 0..2 {
-            let (id, conn) = match self.acquire(timeout).await {
-                Ok(connection) => connection,
-                Err(error @ DnsError::Quic(_)) => {
-                    last = Some(error);
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            match exchange_quic(&conn, &frame).await {
-                Ok(reply) => return Ok(reply),
-                Err(error @ DnsError::Quic(_)) => {
-                    self.invalidate(id).await;
-                    last = Some(error);
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Err(last.unwrap_or(DnsError::Quic(String::from(
-            "DNS over QUIC connection failed",
-        ))))
+        let conn = self.acquire(timeout).await?;
+        // A reset or truncated response only fails this stream. Closing
+        // the connection would also discard unrelated in-flight queries.
+        exchange_quic(&conn, &frame).await
     }
 
-    async fn acquire(&self, timeout: Duration) -> Result<(u64, quinn::Connection), DnsError> {
+    async fn acquire(&self, timeout: Duration) -> Result<quinn::Connection, DnsError> {
         let mut state = self.state.lock().await;
         if let Some(connection) = state.as_ref()
             && connection.conn.close_reason().is_none()
         {
-            return Ok((connection.id, connection.conn.clone()));
+            return Ok(connection.conn.clone());
         }
         state.take();
-        let (conn, endpoint) = self.connect(timeout).await?;
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        // Go retries opening a new connection, not a query on an open stream.
+        let (conn, endpoint) = match self.connect(timeout).await {
+            Ok(connection) => connection,
+            Err(_) => self.connect(timeout).await?,
+        };
         *state = Some(QuicConn {
-            id,
             endpoint,
             conn: conn.clone(),
         });
-        Ok((id, conn))
-    }
-
-    async fn invalidate(&self, id: u64) {
-        let mut state = self.state.lock().await;
-        if state.as_ref().is_some_and(|connection| connection.id == id) {
-            state.take();
-        }
+        Ok(conn)
     }
 
     async fn connect(

@@ -25,22 +25,14 @@ fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-fn roots(extra: &[Vec<u8>]) -> Result<RootCertStore, DnsError> {
+fn roots() -> RootCertStore {
     let mut store = RootCertStore::empty();
     let native = rustls_native_certs::load_native_certs();
     let (added, _) = store.add_parsable_certificates(native.certs);
     if added == 0 {
         store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     }
-    for (index, bytes) in extra.iter().enumerate() {
-        if bytes.is_empty() {
-            return Err(DnsError::Tls(format!("extra TLS root #{index} is empty")));
-        }
-        store
-            .add(CertificateDer::from(bytes.clone()))
-            .map_err(|error| DnsError::Tls(format!("invalid extra TLS root #{index}: {error}")))?;
-    }
-    Ok(store)
+    store
 }
 
 fn client_config(
@@ -66,10 +58,25 @@ pub(crate) struct TlsContext {
 
 impl TlsContext {
     pub(crate) fn new(extra_roots: &[Vec<u8>]) -> Result<Self, DnsError> {
-        let roots = roots(extra_roots)?;
+        let mut roots = roots();
+        // Go's application DoQ resolver uses the bundled public CA set,
+        // independent of SSL_CERT_FILE and the operating system trust store.
+        let mut doq_roots = RootCertStore::empty();
+        doq_roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        for (index, bytes) in extra_roots.iter().enumerate() {
+            if bytes.is_empty() {
+                return Err(DnsError::Tls(format!("extra TLS root #{index} is empty")));
+            }
+            let cert = CertificateDer::from(bytes.as_slice());
+            for store in [&mut roots, &mut doq_roots] {
+                store.add(cert.clone()).map_err(|error| {
+                    DnsError::Tls(format!("invalid extra TLS root #{index}: {error}"))
+                })?;
+            }
+        }
         let dot = Arc::new(client_config(&roots, VERSIONS_BOTH, &[])?);
         let doh = Arc::new(client_config(&roots, VERSIONS_BOTH, &[b"h2", b"http/1.1"])?);
-        let mut quic_tls = client_config(&roots, VERSIONS_TLS13, &[b"doq"])?;
+        let mut quic_tls = client_config(&doq_roots, VERSIONS_TLS13, &[b"doq"])?;
         // QUIC has no TLS 1.2 fallback; keep the config explicitly TLS 1.3 only.
         quic_tls.enable_early_data = false;
         let crypto = QuicClientConfig::try_from(quic_tls)

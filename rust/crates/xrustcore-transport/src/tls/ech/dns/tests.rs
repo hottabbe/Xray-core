@@ -167,9 +167,60 @@ async fn follows_relative_and_cross_authority_redirects_without_resetting_method
         assert_eq!(request.bytes.is_empty(), method == Method::GET);
     }
     assert_eq!(first.bytes, keep.bytes);
+    assert_eq!(keep.peer, get.peer);
+    assert_eq!(get.peer, answer.peer, "redirects share one HTTP/2 socket");
     assert_eq!(answer.uri.path_and_query().unwrap(), "/answer?q=1");
     assert_eq!(keep.headers["referer"], format!("https://{addr}/start"));
     assert_eq!(get.headers["referer"], format!("https://{other}/keep"));
+}
+
+#[tokio::test]
+async fn h2c_sends_chromium_settings() {
+    use tokio::io::AsyncReadExt;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("h2c://{}/dns-query", listener.local_addr().unwrap());
+    timeout(Duration::from_secs(5), async {
+        let query = tokio::spawn(async move {
+            lookup(DOMAIN, &url, dialer(Some(&SocketConfig::default()), None)).await
+        });
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut preface = [0; 24];
+        socket.read_exact(&mut preface).await.unwrap();
+        assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        let mut header = [0; 9];
+        socket.read_exact(&mut header).await.unwrap();
+        assert_eq!(header, [0, 0, 24, 4, 0, 0, 0, 0, 0]);
+        let mut settings = [0; 24];
+        socket.read_exact(&mut settings).await.unwrap();
+        assert!(settings.as_chunks::<6>().0.contains(&[0, 4, 0, 96, 0, 0]));
+        query.abort();
+        assert!(query.await.unwrap_err().is_cancelled());
+        // Dropping discovery must also release the HTTP/2 driver and socket.
+        let mut trailing = Vec::new();
+        socket.read_to_end(&mut trailing).await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn default_resolver_reuses_h2c_across_discovery_queries() {
+    let (addr, seen, _server) = server(|_| Response::new(Full::new(reply().into()))).await;
+    let url = format!("h2c://{addr}/dns-query");
+    timeout(Duration::from_secs(5), async {
+        for _ in 0..2 {
+            assert_eq!(
+                lookup(DOMAIN, &url, dialer(None, None)).await.unwrap().0,
+                ECH
+            );
+        }
+    })
+    .await
+    .unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].peer, seen[1].peer);
 }
 
 #[tokio::test]

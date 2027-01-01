@@ -734,7 +734,7 @@ async fn wire_negatives_cache_for_default_ttl_and_ignore_authority_soa() {
         });
         let expected = if code == RCode::NO_ERROR {
             assert!(matches!(result, Err(DnsError::NoRecords)));
-            "empty response".to_owned()
+            "app/dns/types: empty response".to_owned()
         } else {
             assert!(matches!(result, Err(DnsError::ResponseCode(rcode)) if rcode == code));
             format!("rcode: {}", code.0)
@@ -822,7 +822,7 @@ async fn transport_timeout_emits_queried_error_without_negative_caching() {
     assert!(matches!(result, Err(DnsError::Timeout)));
     assert_eq!(
         logs.try_recv().unwrap().to_string(),
-        "UDP:127.0.0.1:53 got answer: timeout.test. -> [] 2s <record not found>"
+        "UDP:127.0.0.1:53 got answer: timeout.test. -> [] 2s <app/dns: record not found>"
     );
     lookup_a_with_reply(&client, &name, &mut requests, IPV4, 60).await;
     assert_eq!(logs.try_recv().unwrap().status, DnsStatus::Queried);
@@ -861,7 +861,7 @@ async fn system_queries_log_success_while_fakedns_answers_do_not_log() {
     );
     let event = logs.try_recv().unwrap();
     assert_eq!(event.server, "localhost");
-    assert_eq!(event.domain, "LocalHost.");
+    assert_eq!(event.domain, "LocalHost");
     assert_eq!(event.status, DnsStatus::Queried);
     assert!(logs.try_recv().is_err());
 }
@@ -1262,7 +1262,7 @@ async fn cold_fetch_uses_one_deadline_and_logs_failure_without_waiters() {
     let event = logs.recv().await.unwrap();
     assert_eq!(event.elapsed, Duration::from_secs(8));
     assert_eq!(event.status, DnsStatus::Queried);
-    assert_eq!(event.error.as_deref(), Some("record not found"));
+    assert_eq!(event.error.as_deref(), Some("app/dns: record not found"));
     assert!(event.ips.is_empty());
     assert!(ipv6.reply.is_closed());
     assert!(requests.try_recv().is_err());

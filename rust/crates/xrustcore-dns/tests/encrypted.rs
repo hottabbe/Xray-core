@@ -124,6 +124,7 @@ fn client_for(server: NameServer, roots: Vec<Vec<u8>>) -> DnsClient {
 enum Action {
     Reply(Vec<u8>),
     ReplyAndClose(Vec<u8>),
+    Reset,
     Stall,
 }
 
@@ -208,6 +209,7 @@ where
                             time::sleep(Duration::from_secs(2)).await;
                             return;
                         }
+                        Action::Reset => unreachable!("only QUIC resets individual streams"),
                     }
                 }
             });
@@ -493,6 +495,9 @@ where
                             }
                             Action::Stall => {
                                 time::sleep(Duration::from_secs(2)).await;
+                            }
+                            Action::Reset => {
+                                send.reset(1u32.into()).unwrap();
                             }
                         }
                     });
@@ -984,6 +989,83 @@ async fn doh_redirect_validates_new_authority_and_bounds_the_chain() {
             _ => assert!(matches!(answer, Err(DnsError::HttpRedirect)), "{answer:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn doh_pools_redirect_authorities_and_allows_stateful_self_redirects() {
+    let second = spawn_h2c_doh_server(standard_doh_handler(Arc::default())).await;
+    let second_port = second.addr.port();
+    let calls = AtomicUsize::new(0);
+    let first = spawn_h2c_doh_server(move |request| match request.path.as_str() {
+        "/repeat" if calls.fetch_add(1, Ordering::SeqCst) == 0 => redirect(307, "/repeat"),
+        "/repeat" => redirect(308, format!("https://localhost:{second_port}/dns-query")),
+        "/empty" => redirect(302, ""),
+        path => panic!("unexpected path {path}"),
+    })
+    .await;
+    let endpoint = |path| {
+        parsed_server(
+            &format!("h2c+local://127.0.0.1:{}/{path}", first.addr.port()),
+            Duration::from_secs(2),
+        )
+    };
+    let client = client_for(endpoint("repeat"), Vec::new());
+    for domain in ["first.test", "second.test"] {
+        assert_eq!(
+            client
+                .resolve_ip_with_strategy(domain, DomainStrategy::UseIPv4)
+                .await
+                .unwrap(),
+            [IpAddr::V4(IPV4)]
+        );
+    }
+    assert_eq!(first.connections.load(Ordering::SeqCst), 1);
+    assert_eq!(second.connections.load(Ordering::SeqCst), 1);
+    let empty = client_for(endpoint("empty"), Vec::new());
+    assert!(matches!(
+        empty
+            .resolve_ip_with_strategy("empty.test", DomainStrategy::UseIPv4)
+            .await,
+        Err(DnsError::HttpStatus(302))
+    ));
+}
+
+#[tokio::test]
+async fn doh_http1_drains_error_body_and_reuses_socket() {
+    let cert = test_cert(&["127.0.0.1"]);
+    let server = spawn_https_doh_server(&cert, &[b"http/1.1"], |request| {
+        let query = Message::parse(&request.body).unwrap();
+        if query.questions[0].name.as_str() == "failed.test." {
+            DohReply {
+                status: 503,
+                ..ok_reply(vec![0; 8192])
+            }
+        } else {
+            ok_reply(reply_for(&query))
+        }
+    })
+    .await;
+    let client = client_for(
+        parsed_server(
+            &format!("https://127.0.0.1:{}/dns-query", server.addr.port()),
+            Duration::from_secs(2),
+        ),
+        vec![cert.der],
+    );
+    assert!(matches!(
+        client
+            .resolve_ip_with_strategy("failed.test", DomainStrategy::UseIPv4)
+            .await,
+        Err(DnsError::HttpStatus(503))
+    ));
+    assert_eq!(
+        client
+            .resolve_ip_with_strategy("next.test", DomainStrategy::UseIPv4)
+            .await
+            .unwrap(),
+        [IpAddr::V4(IPV4)]
+    );
+    assert_eq!(server.connections.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -1773,6 +1855,41 @@ async fn doq_reconnects_after_connection_close() {
         [IpAddr::V4(IPV4)]
     );
     assert_eq!(server.connections.load(Ordering::SeqCst), 2);
+    assert_eq!(queries.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn doq_stream_reset_does_not_replay_or_drop_the_connection() {
+    let cert = test_cert(&["127.0.0.1"]);
+    let (server, queries) = spawn_doq_server(&cert, b"doq", |query| {
+        if query.questions[0].name.as_str() == "reset.test." {
+            Action::Reset
+        } else {
+            Action::Reply(reply_for(&query))
+        }
+    })
+    .await;
+    let client = client_for(
+        parsed_server(
+            &format!("quic+local://127.0.0.1:{}", server.addr.port()),
+            Duration::from_secs(2),
+        ),
+        vec![cert.der],
+    );
+    assert!(matches!(
+        client
+            .resolve_ip_with_strategy("reset.test", DomainStrategy::UseIPv4)
+            .await,
+        Err(DnsError::Quic(_))
+    ));
+    assert_eq!(
+        client
+            .resolve_ip_with_strategy("healthy.test", DomainStrategy::UseIPv4)
+            .await
+            .unwrap(),
+        [IpAddr::V4(IPV4)]
+    );
+    assert_eq!(server.connections.load(Ordering::SeqCst), 1);
     assert_eq!(queries.lock().unwrap().len(), 2);
 }
 

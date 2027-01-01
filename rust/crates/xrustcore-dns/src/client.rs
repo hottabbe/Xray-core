@@ -2195,18 +2195,21 @@ fn report_dns(
             Ok(records) => (records.ips.clone(), None),
             Err(error) => {
                 let error = match error {
-                    DnsError::NoRecords => "empty response".to_owned(),
+                    DnsError::NoRecords => "app/dns/types: empty response".to_owned(),
                     DnsError::ResponseCode(code) => format!("rcode: {}", code.0),
                     // A transport failure produces no Go IPRecord.
-                    _ => "record not found".to_owned(),
+                    _ => "app/dns: record not found".to_owned(),
                 };
                 (Vec::new(), Some(error))
             }
         };
-        let mut domain = name.to_owned();
-        if !domain.ends_with('.') {
-            domain.push('.');
-        }
+        let domain = if server.system {
+            name.strip_suffix('.').unwrap_or(name).to_owned()
+        } else if name.ends_with('.') {
+            name.to_owned()
+        } else {
+            format!("{name}.")
+        };
         sink.send(DnsEvent {
             server: server.log_name(),
             tag: server.tag.clone(),

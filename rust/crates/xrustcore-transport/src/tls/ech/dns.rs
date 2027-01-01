@@ -6,21 +6,23 @@ pub(super) use dial::ResolverDialer;
 #[cfg(test)]
 mod tests;
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock, Mutex},
+    time::Duration,
+};
 
 use bytes::Bytes;
-use http::{HeaderValue, Method, Request, StatusCode, Uri, header};
-use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    time::timeout,
-};
+use http::{Method, Request, StatusCode, Uri, header, uri::Authority};
+use http_body_util::Full;
+use tokio::time::timeout;
 use xrustcore_dns::wire::{
     MAX_MESSAGE_SIZE, Message, Name, OptOption, RCode, Record, RecordClass, RecordData, RecordType,
 };
 use xrustcore_net::{Address, Destination, Network, Port};
 use xrustcore_session::CancellationToken;
 use xrustcore_util::{
-    http::{self as http_util, Url, resolver},
+    http::{self as http_util, Url, h2, resolver},
     padding::h2_base62_pad,
     random_between,
 };
@@ -30,6 +32,25 @@ use crate::{TransportError, http_common::headers, tls::config};
 
 const INVALID: TransportError =
     TransportError::InvalidConfig("invalid ECH DNS response or endpoint");
+
+type Connections = tokio::sync::Mutex<HashMap<Authority, h2::Sender>>;
+
+fn connections(server: &str, dialer: &ResolverDialer) -> Arc<Connections> {
+    static DEFAULT: LazyLock<Mutex<HashMap<String, Arc<Connections>>>> =
+        LazyLock::new(Mutex::default);
+    // The default System dial has no source or routed stream to tie it to
+    // the calling lookup. Keep configured or proxied sockets query-scoped.
+    if dialer.default_socket {
+        let mut pools = DEFAULT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pool) = pools.get(server) {
+            return pool.clone();
+        }
+        if pools.len() < 64 {
+            return pools.entry(server.to_owned()).or_default().clone();
+        }
+    }
+    Arc::default()
+}
 
 pub(super) async fn lookup(
     domain: &str,
@@ -80,7 +101,8 @@ pub(super) async fn lookup(
                 }]),
             });
             let bytes = Bytes::from(query.to_bytes().map_err(|_| INVALID)?);
-            follow_redirects(&dialer, &cancel, initial, h2c, bytes).await?
+            let connections = connections(server, &dialer);
+            follow_redirects(&dialer, &cancel, initial, h2c, bytes, &connections).await?
         };
         answer(&response, &query)
     })
@@ -115,6 +137,7 @@ async fn follow_redirects(
     initial: Url,
     h2c: bool,
     query: Bytes,
+    connections: &Connections,
 ) -> Result<Vec<u8>, TransportError> {
     let mut defaults = HashMap::from([("Accept".into(), "application/dns-message".into())]);
     headers::defaults(&mut defaults, headers::Profile::Fetch);
@@ -144,13 +167,25 @@ async fn follow_redirects(
         let mut target = http_util::without_credentials(&url);
         target.set_fragment(None);
         let uri: Uri = target.as_str().parse().map_err(|_| INVALID)?;
-        let dest = destination(&uri, Network::Tcp, 443)?;
-        let tcp = dialer.tcp(dest, h2c, cancel).await?;
+        let authority = uri.authority().ok_or(INVALID)?.clone();
+        let sender = {
+            let mut connections = connections.lock().await;
+            match connections.get(&authority) {
+                Some(sender) if !sender.is_closed() => sender.clone(),
+                _ => {
+                    connections.retain(|_, sender| !sender.is_closed());
+                    let sender = connect(dialer, cancel, &uri, h2c).await?;
+                    if connections.len() < 16 {
+                        connections.insert(authority, sender.clone());
+                    }
+                    sender
+                }
+            }
+        };
         let mut request = Request::builder()
             .uri(uri)
             .method(method.clone())
-            .version(http::Version::HTTP_2)
-            .body(())
+            .body(Full::new(payload.clone()))
             .map_err(|_| INVALID)?;
         *request.headers_mut() = headers.clone();
         if let Some(auth) = http_util::basic_auth(&url) {
@@ -159,35 +194,20 @@ async fn follow_redirects(
                 .entry(header::AUTHORIZATION)
                 .or_insert(auth);
         }
-        if !payload.is_empty() {
-            request
-                .headers_mut()
-                .insert(header::CONTENT_LENGTH, HeaderValue::from(payload.len()));
-        }
         let gzip = resolver::request_gzip(&method, request.headers_mut());
-        let reply = if h2c {
-            doh(tcp, request, payload.clone(), gzip).await?
-        } else {
-            let host = request.uri().host().ok_or(INVALID)?;
-            let verifier = config::site_verifier().await?;
-            let browser = xrustcore_tls::browser::Client::new(config::server_name(host)?, verifier);
-            let spec = ClientHelloSpec::Chrome155;
-            let params = ClientHelloParams::new(spec, host).map_err(|_| INVALID)?;
-            let raw = build_client_hello(spec, &params).map_err(|_| INVALID)?;
-            let (tls, _) = browser
-                .connect(tcp, &raw, Some(params.keys), None)
+        let response = sender.exchange(request).await?;
+        let status = response.status();
+        let Some(location) = resolver::redirect_location(&response) else {
+            let body = resolver::read(response, gzip, MAX_MESSAGE_SIZE)
                 .await
-                .map_err(super::handshake)?;
-            if tls.negotiated().alpn.as_deref() != Some(b"h2") {
-                return Err(INVALID);
+                .map_err(std::io::Error::from)?;
+            if status != StatusCode::OK {
+                return Err(TransportError::HttpStatus(status.as_u16()));
             }
-            doh(tls, request, payload.clone(), gzip).await?
-        };
-        let (status, location) = match reply {
-            Reply::Redirect(status, location) => (status, location),
-            Reply::Answer(bytes) => return Ok(bytes),
+            return Ok(body);
         };
         let next = http_util::resolve_location(&url, &location)?;
+        resolver::drain_redirect(response.into_body()).await;
         if request_count == 10 {
             return Err(TransportError::InvalidConfig(
                 "stopped after 10 ECH DoH redirects",
@@ -210,55 +230,32 @@ async fn follow_redirects(
     unreachable!("redirect limit returns inside the loop")
 }
 
-enum Reply {
-    Answer(Vec<u8>),
-    Redirect(StatusCode, HeaderValue),
-}
-
-async fn doh(
-    io: impl AsyncRead + AsyncWrite + Unpin,
-    req: Request<()>,
-    payload: Bytes,
-    gzip: bool,
-) -> Result<Reply, TransportError> {
-    let (sender, connection) = h2::client::Builder::new()
-        .max_header_list_size(32 * 1024)
-        .enable_push(false)
-        .handshake(io)
-        .await?;
-    let request = async {
-        let mut sender = sender.ready().await?;
-        let (response, mut body) = sender.send_request(req, payload.is_empty())?;
-        if !payload.is_empty() {
-            body.send_data(payload, true)?;
-        }
-        let mut response = response.await?;
-        let status = response.status();
-        if matches!(status.as_u16(), 301..=303 | 307 | 308)
-            && let Some(location) = response
-                .headers()
-                .get(header::LOCATION)
-                .filter(|v| !v.is_empty())
-        {
-            return Ok(Reply::Redirect(status, location.clone()));
-        }
-        let mut bytes = resolver::Body::new(response.headers_mut(), gzip, MAX_MESSAGE_SIZE);
-        let mut body = response.into_body();
-        while let Some(chunk) = body.data().await {
-            let chunk = chunk?;
-            bytes.push(&chunk)?;
-            body.flow_control().release_capacity(chunk.len())?;
-        }
-        let bytes = bytes.finish()?;
-        if status != StatusCode::OK {
-            return Err(TransportError::HttpStatus(status.as_u16()));
-        }
-        Ok(Reply::Answer(bytes))
-    };
-    tokio::select! {
-        result = request => result,
-        result = connection => { result?; Err(INVALID) },
+async fn connect(
+    dialer: &ResolverDialer,
+    cancel: &CancellationToken,
+    uri: &Uri,
+    h2c: bool,
+) -> Result<h2::Sender, TransportError> {
+    let dest = destination(uri, Network::Tcp, 443)?;
+    let tcp = dialer.tcp(dest, h2c, cancel).await?;
+    let profile = h2::Config::chromium_doh();
+    if h2c {
+        return Ok(profile.handshake(tcp).await?);
     }
+    let host = uri.host().ok_or(INVALID)?;
+    let verifier = config::site_verifier().await?;
+    let browser = xrustcore_tls::browser::Client::new(config::server_name(host)?, verifier);
+    let spec = ClientHelloSpec::Chrome155;
+    let params = ClientHelloParams::new(spec, host).map_err(|_| INVALID)?;
+    let raw = build_client_hello(spec, &params).map_err(|_| INVALID)?;
+    let (tls, _) = browser
+        .connect(tcp, &raw, Some(params.keys), None)
+        .await
+        .map_err(super::handshake)?;
+    if tls.negotiated().alpn.as_deref() != Some(b"h2") {
+        return Err(INVALID);
+    }
+    Ok(profile.handshake(tls).await?)
 }
 
 fn answer(bytes: &[u8], query: &Message) -> Result<(Vec<u8>, Duration), TransportError> {

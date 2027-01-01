@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     fmt, io,
     sync::{
         Arc,
@@ -11,9 +11,9 @@ use std::{
 use bytes::Bytes;
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri,
-    header::{ACCEPT, CONTENT_TYPE, HOST, LOCATION, REFERER},
+    header::{ACCEPT, CONTENT_TYPE, HOST, REFERER},
 };
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full};
 use hyper::{body::Body as HttpBody, client::conn::http1};
 use hyper_util::rt::TokioIo;
 use rustls::ClientConfig;
@@ -21,11 +21,11 @@ use rustls_pki_types::ServerName;
 use tokio::{sync::Mutex, task::JoinHandle};
 use tokio_rustls::TlsConnector;
 use url::Url;
-use xrustcore_net::Destination;
+use xrustcore_net::{Address, Destination};
 use xrustcore_util::{
     browser::{HeaderTarget, HeaderVariant, try_default_headers},
     http::{
-        h2,
+        h2, resolve_location,
         resolver::{self, BodyError},
     },
     padding::h2_base62_pad,
@@ -105,6 +105,7 @@ pub(crate) struct DohClient {
     destination: Destination,
     url: DohUrl,
     full_uri: Uri,
+    mitm_host: Address,
     server_name: Option<ServerName<'static>>,
     tls: Option<Arc<ClientConfig>>,
     upstream: Upstream,
@@ -112,6 +113,7 @@ pub(crate) struct DohClient {
     h1_idle: Mutex<Option<(http1::SendRequest<Body>, Driver)>>,
     connecting: Mutex<()>,
     next_id: AtomicU64,
+    redirects: Mutex<HashMap<http::uri::Authority, Arc<Self>>>,
 }
 
 impl fmt::Debug for DohClient {
@@ -128,6 +130,7 @@ impl DohClient {
     pub(crate) async fn close_idle(&self) {
         self.state.lock().await.take();
         self.h1_idle.lock().await.take();
+        self.redirects.lock().await.clear();
     }
 
     pub(crate) fn new(
@@ -149,6 +152,7 @@ impl DohClient {
             (Some(server_name), Some(tls))
         };
         Ok(Self {
+            mitm_host: destination.address.clone(),
             destination,
             url,
             full_uri,
@@ -159,6 +163,7 @@ impl DohClient {
             h1_idle: Mutex::new(None),
             connecting: Mutex::new(()),
             next_id: AtomicU64::new(0),
+            redirects: Mutex::new(HashMap::new()),
         })
     }
 
@@ -168,13 +173,9 @@ impl DohClient {
         let mut method = Method::POST;
         let mut headers = request_headers()?;
         let mut referer = None;
-        let mut alternate: Option<Self> = None;
-        let mut seen = HashSet::new();
-        for _ in 0..MAX_REQUESTS {
-            if !seen.insert((uri.clone(), method.clone())) {
-                return Err(DnsError::HttpRedirect);
-            }
-            let client = alternate.as_ref().unwrap_or(self);
+        let mut alternate = None;
+        for hop in 0..MAX_REQUESTS {
+            let client = alternate.as_deref().unwrap_or(self);
             match client
                 .exchange(&uri, &method, &body, &headers, referer.as_ref(), timeout)
                 .await?
@@ -182,6 +183,9 @@ impl DohClient {
                 Reply::Answer(reply) => return Ok(reply),
                 Reply::Redirect(status, location) => {
                     let next = redirect_target(&uri, &location)?;
+                    if hop + 1 == MAX_REQUESTS {
+                        return Err(DnsError::HttpRedirect);
+                    }
                     if matches!(status.as_u16(), 301..=303) {
                         method = Method::GET;
                         body = Bytes::new();
@@ -195,7 +199,7 @@ impl DohClient {
                     if uri.authority() == self.full_uri.authority() {
                         alternate = None;
                     } else if uri.authority() != client.full_uri.authority() {
-                        alternate = Some(self.for_redirect(&uri)?);
+                        alternate = Some(self.for_redirect(&uri).await?);
                     }
                 }
             }
@@ -203,12 +207,16 @@ impl DohClient {
         Err(DnsError::HttpRedirect)
     }
 
-    fn for_redirect(&self, uri: &Uri) -> Result<Self, DnsError> {
-        let authority = uri.authority().ok_or(DnsError::HttpRedirect)?.as_str();
-        let (address, port, authority) =
-            parse_authority(authority, 443).map_err(|_| DnsError::HttpRedirect)?;
-        let url = DohUrl::new(authority, uri.path().to_owned(), self.url.h2c)?;
-        Self::new(
+    async fn for_redirect(&self, uri: &Uri) -> Result<Arc<Self>, DnsError> {
+        let authority = uri.authority().ok_or(DnsError::HttpRedirect)?;
+        let mut redirects = self.redirects.lock().await;
+        if let Some(client) = redirects.get(authority) {
+            return Ok(client.clone());
+        }
+        let (address, port, authority_text) =
+            parse_authority(authority.as_str(), 443).map_err(|_| DnsError::HttpRedirect)?;
+        let url = DohUrl::new(authority_text, uri.path().to_owned(), self.url.h2c)?;
+        let mut client = Self::new(
             Destination {
                 address,
                 port,
@@ -217,7 +225,15 @@ impl DohClient {
             url,
             self.tls.clone(),
             self.upstream.clone(),
-        )
+        )?;
+        client.mitm_host.clone_from(&self.mitm_host);
+        let client = Arc::new(client);
+        // A server can generate arbitrarily many redirect authorities.
+        // Bound retained pools without preventing the request from following.
+        if redirects.len() < 16 {
+            redirects.insert(authority.clone(), client.clone());
+        }
+        Ok(client)
     }
 
     async fn exchange(
@@ -255,17 +271,13 @@ impl DohClient {
                             self.request(uri, method, body, headers, referer, false)?,
                         )
                         .await;
+                    if !matches!(result, Err(Failure::Connection(_))) && !sender.is_closed() {
+                        *self.h1_idle.lock().await = Some((sender, driver));
+                    }
                     match result {
-                        Ok(reply) => {
-                            if !sender.is_closed() {
-                                *self.h1_idle.lock().await = Some((sender, driver));
-                            }
-                            return Ok(reply);
-                        }
+                        Ok(reply) => return Ok(reply),
                         Err(Failure::Terminal(error)) => return Err(error),
-                        Err(Failure::Connection(message)) => {
-                            last = Some(message);
-                        }
+                        Err(Failure::Connection(message)) => last = Some(message),
                     }
                 }
             }
@@ -314,7 +326,11 @@ impl DohClient {
             && let Some(dispatcher) = &self.upstream.dispatcher
         {
             let tcp = dispatcher
-                .h2c(&self.upstream.tag, self.destination.clone())
+                .h2c_target(
+                    &self.upstream.tag,
+                    self.destination.clone(),
+                    &self.mitm_host,
+                )
                 .await?;
             return Ok((tcp, true));
         }
@@ -457,15 +473,16 @@ impl DohClient {
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         let status = response.status();
-        if matches!(status.as_u16(), 301..=303 | 307 | 308)
-            && let Some(location) = response.headers().get(LOCATION).cloned()
-        {
-            // Read small redirect bodies so HTTP/1.1 keep-alive can reuse the
-            // socket; oversized bodies are dropped rather than drained.
-            let _ = Limited::new(response.into_body(), 2048).collect().await;
+        if let Some(location) = resolver::redirect_location(&response) {
+            resolver::drain_redirect(response.into_body()).await;
             return Ok(Reply::Redirect(status, location));
         }
         if status != StatusCode::OK {
+            // Go drains failed responses so that an HTTP/1.1 connection can
+            // still serve the next lookup. The enclosing DNS deadline
+            // bounds the read, and no response bytes are retained.
+            let mut body = response.into_body();
+            while let Some(Ok(_)) = body.frame().await {}
             return Err(Failure::Terminal(DnsError::HttpStatus(status.as_u16())));
         }
         // Go checks HTTP status and then passes the body to the DNS parser,
@@ -525,8 +542,7 @@ impl HeaderTarget for DohHeaders<'_> {
 
 fn redirect_target(current: &Uri, location: &HeaderValue) -> Result<Uri, DnsError> {
     let base = Url::parse(&current.to_string()).map_err(|_| DnsError::HttpRedirect)?;
-    let location = location.to_str().map_err(|_| DnsError::HttpRedirect)?;
-    let mut next = base.join(location).map_err(|_| DnsError::HttpRedirect)?;
+    let mut next = resolve_location(&base, location).map_err(|_| DnsError::HttpRedirect)?;
     if next.scheme() != "https" || !next.username().is_empty() || next.password().is_some() {
         return Err(DnsError::HttpRedirect);
     }

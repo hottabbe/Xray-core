@@ -35,6 +35,15 @@ pub trait UpstreamDispatcher: Send + Sync {
     async fn h2c(&self, tag: &str, target: Destination) -> io::Result<Box<dyn DnsStream>> {
         self.tcp(tag, "https", target).await
     }
+    /// A redirect changes the dial destination but not the configured MITM name.
+    async fn h2c_target(
+        &self,
+        tag: &str,
+        target: Destination,
+        _server_name: &Address,
+    ) -> io::Result<Box<dyn DnsStream>> {
+        self.h2c(tag, target).await
+    }
     async fn udp(&self, tag: &str, target: Destination) -> io::Result<Box<dyn DnsDatagram>>;
 }
 
