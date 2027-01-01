@@ -5,6 +5,9 @@
 //! DATA frames so that both `connect-ip` and Cloudflare's draft `cf-connect-ip`
 //! protocol (including setting 0x276) can be negotiated.
 
+#[cfg(test)]
+mod tests;
+
 use std::{
     collections::{HashMap, HashSet},
     io,
@@ -15,6 +18,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use h3::qpack::HeaderField;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use quinn::{Connection, RecvStream, SendStream, VarInt};
@@ -38,15 +42,24 @@ const STREAM_QPACK_DECODER: u64 = 0x03;
 const FRAME_DATA: u64 = 0x00;
 const FRAME_HEADERS: u64 = 0x01;
 const FRAME_SETTINGS: u64 = 0x04;
+const FRAME_GOAWAY: u64 = 0x07;
 const SETTING_MAX_FIELD_SECTION_SIZE: u64 = 0x06;
 const SETTING_ENABLE_CONNECT_PROTOCOL: u64 = 0x08;
 const SETTING_H3_DATAGRAM: u64 = 0x33;
 const SETTING_DATAGRAM_DRAFT: u64 = 0x276;
-const MAX_HEADERS: usize = 256 * 1024;
-const MAX_SETTINGS: u64 = 4096;
+const MAX_REQUEST_HEADERS: usize = 1 << 20;
+const MAX_RESPONSE_HEADERS: usize = 10 << 20;
+const MAX_SETTINGS: u64 = 8 << 10;
 const H3_NO_ERROR: u64 = 0x100;
+const H3_STREAM_CREATION_ERROR: u64 = 0x103;
 const H3_CLOSED_CRITICAL_STREAM: u64 = 0x104;
+const H3_FRAME_UNEXPECTED: u64 = 0x105;
+const H3_FRAME_ERROR: u64 = 0x106;
+const H3_ID_ERROR: u64 = 0x108;
+const H3_SETTINGS_ERROR: u64 = 0x109;
+const H3_MISSING_SETTINGS: u64 = 0x10a;
 const H3_MESSAGE_ERROR: u64 = 0x10e;
+const H3_DATAGRAM_ERROR: u64 = 0x33;
 
 fn io_other<E: std::fmt::Display>(error: E) -> io::Error {
     io::Error::other(error.to_string())
@@ -54,13 +67,6 @@ fn io_other<E: std::fmt::Display>(error: E) -> io::Error {
 
 fn invalid(message: &'static str) -> TransportError {
     TransportError::InvalidConfig(message)
-}
-
-/// Outgoing unidirectional streams that must remain open for the connection.
-pub(crate) struct UniGuard {
-    _control: SendStream,
-    _qpack_encoder: SendStream,
-    _qpack_decoder: SendStream,
 }
 
 fn put_varint(out: &mut Vec<u8>, value: u64) -> Result<(), TransportError> {
@@ -95,10 +101,12 @@ async fn write_frame(
     Ok(())
 }
 
-async fn open_local_streams(
+// Stateless QPACK needs no encoder/decoder streams. Like quic-go, only
+// consume one unidirectional stream credit for the control stream.
+async fn open_control_stream(
     conn: &Connection,
     pairs: &[(u64, u64)],
-) -> Result<UniGuard, TransportError> {
+) -> Result<SendStream, TransportError> {
     let mut control = conn
         .open_uni()
         .await
@@ -117,37 +125,13 @@ async fn open_local_streams(
         .await
         .map_err(|e| TransportError::Io(io_other(e)))?;
 
-    let mut qpack_encoder = conn
-        .open_uni()
-        .await
-        .map_err(|e| TransportError::Io(io_other(e)))?;
-    let mut ty = Vec::new();
-    put_varint(&mut ty, STREAM_QPACK_ENCODER)?;
-    qpack_encoder
-        .write_all(&ty)
-        .await
-        .map_err(|e| TransportError::Io(io_other(e)))?;
-    let mut qpack_decoder_stream = conn
-        .open_uni()
-        .await
-        .map_err(|e| TransportError::Io(io_other(e)))?;
-    ty.clear();
-    put_varint(&mut ty, STREAM_QPACK_DECODER)?;
-    qpack_decoder_stream
-        .write_all(&ty)
-        .await
-        .map_err(|e| TransportError::Io(io_other(e)))?;
-    Ok(UniGuard {
-        _control: control,
-        _qpack_encoder: qpack_encoder,
-        _qpack_decoder: qpack_decoder_stream,
-    })
+    Ok(control)
 }
 
 async fn read_exact_recv(recv: &mut RecvStream, buf: &mut [u8]) -> io::Result<()> {
     let mut offset = 0;
     while offset < buf.len() {
-        match recv.read(&mut buf[offset..]).await.map_err(io_other)? {
+        match recv.read(&mut buf[offset..]).await? {
             Some(0) | None => {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -162,7 +146,7 @@ async fn read_exact_recv(recv: &mut RecvStream, buf: &mut [u8]) -> io::Result<()
 
 async fn read_varint_opt(recv: &mut RecvStream) -> io::Result<Option<u64>> {
     let mut first = [0u8; 1];
-    match recv.read(&mut first).await.map_err(io_other)? {
+    match recv.read(&mut first).await? {
         None | Some(0) => return Ok(None),
         Some(_) => {}
     }
@@ -272,119 +256,141 @@ async fn drain_recv(mut recv: RecvStream, conn: Connection, cancel: Cancellation
     }
 }
 
-async fn control_stream_task(
+fn close_h3(conn: &Connection, code: u64) {
+    conn.close(VarInt::from_u64(code).unwrap_or(VarInt::MAX), b"");
+}
+
+async fn read_control(
     mut recv: RecvStream,
-    conn: Connection,
+    router: Arc<Router>,
     cancel: CancellationToken,
-    settings_tx: Option<oneshot::Sender<Result<PeerSettings, String>>>,
-) {
-    let mut settings_tx = settings_tx;
-    let mut got_settings = false;
+    settings_tx: Option<oneshot::Sender<PeerSettings>>,
+) -> Result<(), u64> {
+    let client = settings_tx.is_some();
+    let (frame_type, len) = read_frame_header_opt(&mut recv)
+        .await
+        .map_err(|_| H3_CLOSED_CRITICAL_STREAM)?
+        .ok_or(H3_CLOSED_CRITICAL_STREAM)?;
+    if frame_type != FRAME_SETTINGS {
+        return Err(H3_MISSING_SETTINGS);
+    }
+    let payload = read_payload(&mut recv, len, MAX_SETTINGS as usize)
+        .await
+        .map_err(|_| H3_FRAME_ERROR)?;
+    let settings = parse_settings(&payload).map_err(|_| H3_FRAME_ERROR)?;
+    if settings.datagrams && router.conn.max_datagram_size().is_none() {
+        return Err(H3_SETTINGS_ERROR);
+    }
+    if let Some(tx) = settings_tx {
+        let _ = tx.send(settings);
+    } else if settings.datagrams {
+        tokio::spawn(router.clone().run(cancel, false));
+    }
+    let mut last_goaway = u64::MAX;
     loop {
-        let header = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return,
-            _ = conn.closed() => return,
-            result = read_frame_header_opt(&mut recv) => result,
-        };
-        let Ok(Some((frame_type, len))) = header else {
-            if let Some(tx) = settings_tx.take() {
-                let _ = tx.send(Err("control stream closed before SETTINGS".into()));
-            }
-            let _ = recv.stop(VarInt::from_u64(H3_CLOSED_CRITICAL_STREAM).unwrap_or(VarInt::MAX));
-            return;
-        };
-        if !got_settings {
-            if frame_type != FRAME_SETTINGS || len > MAX_SETTINGS {
-                if let Some(tx) = settings_tx.take() {
-                    let _ = tx.send(Err("HTTP/3 stream did not start with SETTINGS".into()));
+        let (ty, len) = read_frame_header_opt(&mut recv)
+            .await
+            .map_err(|_| H3_CLOSED_CRITICAL_STREAM)?
+            .ok_or(H3_CLOSED_CRITICAL_STREAM)?;
+        match ty {
+            FRAME_SETTINGS | FRAME_HEADERS | FRAME_DATA => return Err(H3_FRAME_UNEXPECTED),
+            FRAME_GOAWAY => {
+                let payload = read_payload(&mut recv, len, 8)
+                    .await
+                    .map_err(|_| H3_FRAME_ERROR)?;
+                let mut input = payload.as_slice();
+                let id = varint::read(&mut input).map_err(|_| H3_FRAME_ERROR)?;
+                if !input.is_empty() {
+                    return Err(H3_FRAME_ERROR);
                 }
-                let _ =
-                    recv.stop(VarInt::from_u64(H3_CLOSED_CRITICAL_STREAM).unwrap_or(VarInt::MAX));
-                return;
-            }
-            let payload = match read_payload(&mut recv, len, MAX_SETTINGS as usize).await {
-                Ok(payload) => payload,
-                Err(error) => {
-                    if let Some(tx) = settings_tx.take() {
-                        let _ = tx.send(Err(error.to_string()));
-                    }
-                    return;
+                if (client && !id.is_multiple_of(4)) || id > last_goaway {
+                    return Err(H3_ID_ERROR);
                 }
-            };
-            match parse_settings(&payload) {
-                Ok(settings) => {
-                    if let Some(tx) = settings_tx.take() {
-                        let _ = tx.send(Ok(settings));
-                    }
-                    got_settings = true;
-                }
-                Err(error) => {
-                    if let Some(tx) = settings_tx.take() {
-                        let _ = tx.send(Err(error.to_string()));
-                    }
-                    return;
+                last_goaway = id;
+                // A MASQUE client opens exactly one request per connection.
+                // Let an active tunnel drain, but don't start one after GOAWAY.
+                if client
+                    && router
+                        .entries
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty()
+                {
+                    return Err(H3_NO_ERROR);
                 }
             }
-        } else {
-            if frame_type == FRAME_SETTINGS {
-                let _ =
-                    recv.stop(VarInt::from_u64(H3_CLOSED_CRITICAL_STREAM).unwrap_or(VarInt::MAX));
-                return;
-            }
-            let skip = tokio::select! {
-                biased;
-                () = cancel.cancelled() => return,
-                _ = conn.closed() => return,
-                result = skip_recv(&mut recv, len) => result,
-            };
-            if skip.is_err() {
-                return;
-            }
+            _ => skip_recv(&mut recv, len)
+                .await
+                .map_err(|_| H3_FRAME_ERROR)?,
         }
     }
 }
 
 async fn peer_uni_task(
-    conn: Connection,
+    router: Arc<Router>,
     cancel: CancellationToken,
-    settings_tx: Option<oneshot::Sender<Result<PeerSettings, String>>>,
+    settings_tx: Option<oneshot::Sender<PeerSettings>>,
 ) {
+    let conn = &router.conn;
+    let client = settings_tx.is_some();
     let mut settings_tx = settings_tx;
-    let mut saw_control = false;
+    let mut seen = HashSet::new();
+    // A peer may leave an earlier stream's type incomplete while it sends
+    // SETTINGS on another stream. Parse each prefix independently.
+    let mut pending = FuturesUnordered::new();
     loop {
-        let next = tokio::select! {
+        let (mut recv, stream_type) = tokio::select! {
             biased;
             () = cancel.cancelled() => break,
             _ = conn.closed() => break,
-            result = conn.accept_uni() => result,
-        };
-        let Ok(mut recv) = next else {
-            break;
-        };
-        let stream_type = tokio::select! {
-            biased;
-            () = cancel.cancelled() => break,
-            _ = conn.closed() => break,
-            result = read_varint_opt(&mut recv) => result,
+            Some(result) = pending.next(), if !pending.is_empty() => result,
+            result = conn.accept_uni() => {
+                let Ok(mut recv) = result else { break };
+                pending.push(async move {
+                    let ty = read_varint_opt(&mut recv).await;
+                    (recv, ty)
+                });
+                continue;
+            }
         };
         let Ok(Some(stream_type)) = stream_type else {
             continue;
         };
+        if matches!(
+            stream_type,
+            STREAM_CONTROL | STREAM_QPACK_ENCODER | STREAM_QPACK_DECODER
+        ) && !seen.insert(stream_type)
+        {
+            close_h3(conn, H3_STREAM_CREATION_ERROR);
+            return;
+        }
         match stream_type {
             STREAM_CONTROL => {
-                if saw_control {
-                    let _ = recv
-                        .stop(VarInt::from_u64(H3_CLOSED_CRITICAL_STREAM).unwrap_or(VarInt::MAX));
-                    continue;
-                }
-                saw_control = true;
                 let tx = settings_tx.take();
+                let router = router.clone();
                 let conn = conn.clone();
                 let cancel = cancel.clone();
                 tokio::spawn(async move {
-                    control_stream_task(recv, conn, cancel, tx).await;
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => (),
+                        _ = conn.closed() => (),
+                        result = read_control(recv, router, cancel.clone(), tx) => {
+                            if let Err(code) = result { close_h3(&conn, code); }
+                        }
+                    }
                 });
+            }
+            1 => {
+                close_h3(
+                    conn,
+                    if client {
+                        H3_ID_ERROR
+                    } else {
+                        H3_STREAM_CREATION_ERROR
+                    },
+                );
+                return;
             }
             STREAM_QPACK_ENCODER | STREAM_QPACK_DECODER => {
                 let conn = conn.clone();
@@ -394,12 +400,10 @@ async fn peer_uni_task(
                 });
             }
             _ => {
-                let _ = recv.stop(VarInt::from_u64(H3_NO_ERROR).unwrap_or(VarInt::MAX));
+                let _ =
+                    recv.stop(VarInt::from_u64(H3_STREAM_CREATION_ERROR).unwrap_or(VarInt::MAX));
             }
         }
-    }
-    if let Some(tx) = settings_tx.take() {
-        let _ = tx.send(Err("connection closed before SETTINGS".into()));
     }
 }
 
@@ -426,9 +430,9 @@ fn encode_header_block(fields: &[(&str, Vec<u8>)]) -> Result<Vec<u8>, TransportE
     Ok(block)
 }
 
-fn decode_header_block(block: &[u8]) -> Result<ParsedHeaders, TransportError> {
+fn decode_header_block(block: &[u8], limit: usize) -> Result<ParsedHeaders, TransportError> {
     let mut cursor = block;
-    let decoded = h3::qpack::decode_stateless(&mut cursor, MAX_HEADERS as u64)
+    let decoded = h3::qpack::decode_stateless(&mut cursor, limit as u64)
         .map_err(|_| invalid("failed to decode HTTP/3 headers"))?;
     if decoded.dyn_ref || !cursor.is_empty() {
         return Err(invalid("unsupported HTTP/3 header block"));
@@ -493,7 +497,10 @@ fn decode_header_block(block: &[u8]) -> Result<ParsedHeaders, TransportError> {
             }
             let value = HeaderValue::from_bytes(&field.value)
                 .map_err(|_| invalid("invalid HTTP/3 header value"))?;
-            parsed.headers.append(name, value);
+            parsed
+                .headers
+                .try_append(name, value)
+                .map_err(|_| invalid("too many HTTP/3 headers"))?;
         }
     }
     Ok(parsed)
@@ -524,22 +531,14 @@ fn fields_from_headers<'a>(
 
 pub(crate) struct H3Read {
     recv: RecvStream,
-    header: [u8; 8],
-    header_len: usize,
     data_remaining: u64,
-    skip_remaining: u64,
-    eof: bool,
 }
 
 impl H3Read {
     fn new(recv: RecvStream) -> Self {
         Self {
             recv,
-            header: [0u8; 8],
-            header_len: 0,
             data_remaining: 0,
-            skip_remaining: 0,
-            eof: false,
         }
     }
 }
@@ -555,7 +554,7 @@ impl TunnelRead for H3Read {
                 let max = buf
                     .len()
                     .min(self.data_remaining.min(usize::MAX as u64) as usize);
-                match self.recv.read(&mut buf[..max]).await.map_err(io_other)? {
+                match self.recv.read(&mut buf[..max]).await? {
                     Some(n) => {
                         self.data_remaining -= n as u64;
                         return Ok(n);
@@ -568,93 +567,19 @@ impl TunnelRead for H3Read {
                     }
                 }
             }
-            if self.skip_remaining > 0 {
-                let mut scratch = [0u8; 4096];
-                let max = scratch.len().min(self.skip_remaining as usize);
-                match self
-                    .recv
-                    .read(&mut scratch[..max])
-                    .await
-                    .map_err(io_other)?
-                {
-                    Some(n) => {
-                        self.skip_remaining -= n as u64;
-                        continue;
-                    }
-                    None => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "truncated HTTP/3 frame",
-                        ));
-                    }
-                }
-            }
-            if self.eof {
+            // Both the type and length may independently use 8-byte varints.
+            let Some((frame_type, len)) = read_frame_header_opt(&mut self.recv).await? else {
                 return Ok(0);
-            }
-            // Read a frame header one byte at a time to avoid consuming DATA.
-            if self.header_len >= self.header.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "HTTP/3 frame header too long",
-                ));
-            }
-            match self
-                .recv
-                .read(&mut self.header[self.header_len..self.header_len + 1])
-                .await
-                .map_err(io_other)?
-            {
-                None => {
-                    if self.header_len == 0 {
-                        self.eof = true;
-                        return Ok(0);
-                    }
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "truncated HTTP/3 frame header",
-                    ));
-                }
-                Some(_) => {
-                    self.header_len += 1;
-                }
-            }
-            let slice = &self.header[..self.header_len];
-            let (frame_type, type_len) = match varint::decode(slice) {
-                Ok(Some(value)) => value,
-                Ok(None) => continue,
-                Err(_) => {
+            };
+            match frame_type {
+                FRAME_DATA => self.data_remaining = len,
+                FRAME_SETTINGS | FRAME_GOAWAY => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "malformed HTTP/3 frame type",
+                        "control frame on HTTP/3 request stream",
                     ));
                 }
-            };
-            let rest = &slice[type_len..];
-            if rest.is_empty() {
-                continue;
-            }
-            let (len, len_len) = match varint::decode(rest) {
-                Ok(Some(value)) => value,
-                Ok(None) => continue,
-                Err(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "malformed HTTP/3 frame length",
-                    ));
-                }
-            };
-            if type_len + len_len != self.header_len {
-                continue;
-            }
-            self.header_len = 0;
-            if len == 0 {
-                continue;
-            }
-            if frame_type == FRAME_DATA {
-                self.data_remaining = len;
-            } else {
-                self.skip_remaining = len;
+                _ => skip_recv(&mut self.recv, len).await?,
             }
         }
     }
@@ -736,7 +661,7 @@ impl Router {
             .remove(&quarter);
     }
 
-    async fn run(self: Arc<Self>, cancel: CancellationToken) {
+    async fn run(self: Arc<Self>, cancel: CancellationToken, draft: bool) {
         loop {
             let data = tokio::select! {
                 biased;
@@ -747,8 +672,15 @@ impl Router {
                 },
             };
             let mut input: &[u8] = &data;
-            let Ok(quarter) = varint::read(&mut input) else {
-                continue;
+            let quarter = match varint::read(&mut input) {
+                Ok(id) if id < 1 << 60 => id,
+                // Cloudflare's draft receiver ignores malformed/unrelated
+                // datagrams. quic-go's RFC 9297 receiver closes on bad IDs.
+                _ if draft => continue,
+                _ => {
+                    close_h3(&self.conn, H3_DATAGRAM_ERROR);
+                    break;
+                }
             };
             let consumed = data.len() - input.len();
             let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -756,6 +688,10 @@ impl Router {
                 let _ = tx.try_send(data.slice(consumed..));
             }
         }
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 }
 
@@ -845,30 +781,28 @@ pub(crate) async fn client_connect(
 ) -> Result<H3TunnelParts, TransportError> {
     let warp = request.warp;
     let mut pairs = vec![
-        (SETTING_ENABLE_CONNECT_PROTOCOL, 1),
+        (SETTING_MAX_FIELD_SECTION_SIZE, MAX_RESPONSE_HEADERS as u64),
         (SETTING_H3_DATAGRAM, 1),
     ];
     if warp {
         pairs.push((SETTING_DATAGRAM_DRAFT, 1));
     }
-    let uni_guard = open_local_streams(&conn, &pairs).await?;
+    let uni_guard = open_control_stream(&conn, &pairs).await?;
     let (settings_tx, settings_rx) = oneshot::channel();
+    let router = Router::new(conn.clone());
     tokio::spawn(peer_uni_task(
-        conn.clone(),
+        router.clone(),
         cancel.clone(),
         Some(settings_tx),
     ));
-    let router = Router::new(conn.clone());
-    tokio::spawn(router.clone().run(cancel.clone()));
 
     let peer_settings = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(TransportError::Cancelled),
         _ = conn.closed() => return Err(invalid("HTTP/3 connection closed during SETTINGS")),
         result = settings_rx => match result {
-            Ok(Ok(settings)) => settings,
-            Ok(Err(_message)) => return Err(invalid("HTTP/3 peer SETTINGS failed")),
-            Err(_) => return Err(invalid("HTTP/3 SETTINGS task ended")),
+            Ok(settings) => settings,
+            Err(_) => return Err(invalid("HTTP/3 peer SETTINGS failed")),
         }
     };
     if !peer_settings.extended_connect && !warp {
@@ -888,6 +822,10 @@ pub(crate) async fn client_connect(
         result = conn.open_bi() => result.map_err(|e| TransportError::Io(io_other(e)))?,
     };
     let quarter = send.id().index();
+    // Install the receiver before sending HEADERS: an immediate reply can
+    // arrive on the datagram path before the response stream is polled.
+    let datagrams = router.register_with_receiver(quarter);
+    tokio::spawn(router.run(cancel.clone(), draft_datagrams));
     let pseudo = [
         (":method", "CONNECT"),
         (":scheme", "https"),
@@ -906,16 +844,28 @@ pub(crate) async fn client_connect(
             .map_err(TransportError::Io)?
             .ok_or_else(|| invalid("HTTP/3 connection closed before response"))?;
         if frame_type == FRAME_HEADERS {
-            let payload = read_payload(&mut recv, len, MAX_HEADERS)
+            let payload = read_payload(&mut recv, len, MAX_RESPONSE_HEADERS)
                 .await
                 .map_err(TransportError::Io)?;
             break payload;
+        }
+        if matches!(frame_type, FRAME_DATA | FRAME_SETTINGS | FRAME_GOAWAY) {
+            close_h3(&conn, H3_FRAME_UNEXPECTED);
+            return Err(invalid("expected HTTP/3 response HEADERS"));
         }
         skip_recv(&mut recv, len)
             .await
             .map_err(TransportError::Io)?;
     };
-    let parsed = decode_header_block(&headers_block)?;
+    let parsed = decode_header_block(&headers_block, MAX_RESPONSE_HEADERS)?;
+    if parsed.method.is_some()
+        || parsed.path.is_some()
+        || parsed.scheme.is_some()
+        || parsed.authority.is_some()
+        || parsed.protocol.is_some()
+    {
+        return Err(invalid("request pseudo-header in HTTP/3 response"));
+    }
     let status = parsed
         .status
         .ok_or_else(|| invalid("HTTP/3 response has no :status"))?;
@@ -923,7 +873,6 @@ pub(crate) async fn client_connect(
         return Err(TransportError::HttpStatus(status));
     }
 
-    let datagrams = router.register_with_receiver(quarter);
     let reader = H3Read::new(recv);
     let writer = H3Write { send };
     tokio::spawn(async move {
@@ -952,18 +901,16 @@ pub(super) async fn serve_connection(
     filter: Option<MasqueRequestFilter>,
 ) {
     let pairs = [
-        (SETTING_MAX_FIELD_SECTION_SIZE, MAX_HEADERS as u64),
-        (SETTING_ENABLE_CONNECT_PROTOCOL, 1),
+        (SETTING_MAX_FIELD_SECTION_SIZE, MAX_REQUEST_HEADERS as u64),
         (SETTING_H3_DATAGRAM, 1),
-        (SETTING_DATAGRAM_DRAFT, 1),
+        (SETTING_ENABLE_CONNECT_PROTOCOL, 1),
     ];
-    let uni_guard = match open_local_streams(&conn, &pairs).await {
+    let uni_guard = match open_control_stream(&conn, &pairs).await {
         Ok(guard) => guard,
         Err(_) => return,
     };
     let router = Router::new(conn.clone());
-    tokio::spawn(router.clone().run(cancel.clone()));
-    tokio::spawn(peer_uni_task(conn.clone(), cancel.clone(), None));
+    tokio::spawn(peer_uni_task(router.clone(), cancel.clone(), None));
     loop {
         let incoming = tokio::select! {
             biased;
@@ -1046,14 +993,20 @@ async fn handle_bidi(
             return Err(invalid("missing HTTP/3 request headers"));
         }
     };
-    if frame_type != FRAME_HEADERS || len > MAX_HEADERS as u64 {
+    if frame_type != FRAME_HEADERS || len > MAX_REQUEST_HEADERS as u64 {
         let _ = send.reset(VarInt::from_u64(H3_MESSAGE_ERROR).unwrap_or(VarInt::MAX));
         return Err(invalid("invalid HTTP/3 request frame"));
     }
-    let block = read_payload(&mut recv, len, MAX_HEADERS)
+    let block = read_payload(&mut recv, len, MAX_REQUEST_HEADERS)
         .await
         .map_err(TransportError::Io)?;
-    let parsed = decode_header_block(&block)?;
+    let parsed = match decode_header_block(&block, MAX_REQUEST_HEADERS) {
+        Ok(parsed) if parsed.status.is_none() => parsed,
+        _ => {
+            let _ = send.reset(VarInt::from_u64(H3_MESSAGE_ERROR).unwrap_or(VarInt::MAX));
+            return Err(invalid("invalid HTTP/3 request headers"));
+        }
+    };
     let method_text = parsed.method.as_deref().unwrap_or("");
     let method =
         Method::from_bytes(method_text.as_bytes()).map_err(|_| invalid("invalid HTTP/3 method"))?;
@@ -1131,6 +1084,7 @@ async fn handle_bidi(
         }
     };
     let quarter = recv.id().index();
+    let datagrams = router.register_with_receiver(quarter);
     let response_fields = vec![
         (":status", b"200".to_vec()),
         ("capsule-protocol", b"?1".to_vec()),
@@ -1141,7 +1095,6 @@ async fn handle_bidi(
         () = cancel.cancelled() => return Ok(()),
         result = write_frame(&mut send, FRAME_HEADERS, &response_block) => result?,
     }
-    let datagrams = router.register_with_receiver(quarter);
     let ip = ConnectIpConn::new(
         Box::new(H3Read::new(recv)),
         Box::new(H3Write { send }),

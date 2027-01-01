@@ -44,15 +44,19 @@ pub(crate) struct H2Read {
 #[async_trait]
 impl TunnelRead for H2Read {
     async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.pending.is_empty() {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        // An empty DATA frame without END_STREAM does not signal EOF.
+        while self.pending.is_empty() {
             match self.stream.data().await {
                 Some(Ok(data)) => self.pending = data,
+                Some(Err(error)) if error.is_reset() => {
+                    return Err(io::Error::new(io::ErrorKind::ConnectionReset, error));
+                }
                 Some(Err(error)) => return Err(io::Error::other(error)),
                 None => return Ok(0),
             }
-        }
-        if buf.is_empty() {
-            return Ok(0);
         }
         let n = buf.len().min(self.pending.len());
         buf[..n].copy_from_slice(&self.pending[..n]);

@@ -5,6 +5,9 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use super::config::{WarpSettings, validate_warp_public_key};
 use crate::{TransportError, tls::ClientIdentity};
 
+#[cfg(test)]
+pub(super) mod tests;
+
 /// Build the self-signed ECDSA P-256 client certificate carrying the WARP
 /// private key. Validity, serial number and empty subject follow Go's
 /// `warpCertificate`.

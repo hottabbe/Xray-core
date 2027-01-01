@@ -263,7 +263,19 @@ impl MasqueConn {
     }
 
     pub async fn write_packet(&self, packet: &[u8]) -> Result<WriteResult, ConnectIpError> {
-        self.ip.write_packet(packet).await
+        let result = self.ip.write_packet(packet).await;
+        // Client Conn.Write retires the transport on a failed send. A
+        // recoverable PacketTooBig is a successful write result here.
+        if result.is_err()
+            && self
+                .shutdown
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+        {
+            self.close().await;
+        }
+        result
     }
 
     pub fn max_packet_size(&self) -> usize {

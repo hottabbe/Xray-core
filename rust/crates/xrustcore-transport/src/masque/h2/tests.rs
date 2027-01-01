@@ -143,6 +143,54 @@ async fn client_applies_initial_and_updated_peer_stream_credit() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn empty_data_is_not_eof_and_close_interrupts_zero_window() {
+    let settings = settings(None);
+    let (mut client, mut peer, cancel) = client(&settings).await;
+    let connect =
+        tokio::spawn(async move { client.connect(&settings, "example.org", 443, cancel).await });
+    peer.write_all(&settings_frame(&[(8, 1), (4, 0)]))
+        .await
+        .unwrap();
+    assert_eq!(frame(&mut peer).await, ACK);
+    assert_eq!(frame(&mut peer).await[3], 1);
+    peer.write_all(&[0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88])
+        .await
+        .unwrap();
+    let tunnel = connect.await.unwrap().unwrap();
+    // Split a ROUTE_ADVERTISEMENT across two DATA frames with an empty
+    // non-final frame between them.
+    for data in [&[3u8][..], &[], &[0]] {
+        peer.write_all(&[0, 0, data.len() as u8, 0, 0, 0, 0, 0, 1])
+            .await
+            .unwrap();
+        peer.write_all(data).await.unwrap();
+    }
+    let ip = tunnel.connectip();
+    assert!(
+        timeout(Duration::from_secs(1), ip.routes())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    ip.advertise_route(&[]).unwrap();
+    yield_now().await;
+    timeout(Duration::from_secs(1), tunnel.close())
+        .await
+        .expect("close blocked on peer window");
+    // The driver can flush RST_STREAM before it is stopped.
+    let mut tail = Vec::new();
+    timeout(Duration::from_secs(1), peer.read_to_end(&mut tail))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        tail.is_empty() || tail.get(3) == Some(&3),
+        "unexpected DATA after zero window: {tail:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn client_keepalive_times_out_silent_tunnel_after_one_ping() {
     let settings = settings(Some(60));
     let (mut client, mut peer, cancel) = client(&settings).await;

@@ -76,7 +76,7 @@ impl Settings {
             }
         };
         if proto.path.is_empty() {
-            proto.path = DEFAULT_PATH.into();
+            proto.path = effective_warp_path(&proto).into();
         }
         let path = PathMatcher::parse(&proto.path)?;
         let headers = parse_headers(&proto.headers)?;
@@ -163,20 +163,24 @@ fn parse_headers(
     for (key, value) in headers {
         let name = HeaderName::from_bytes(key.as_bytes())
             .map_err(|_| InvalidConfig("invalid MASQUE header name"))?;
+        if matches!(name.as_str(), "host" | "capsule-protocol") {
+            return Err(InvalidConfig("reserved MASQUE header"));
+        }
+        let value = HeaderValue::from_str(value)
+            .map_err(|_| InvalidConfig("invalid MASQUE header value"))?;
+        // Both Go request writers omit connection-specific headers and
+        // calculate the body length themselves for CONNECT.
         if matches!(
             name.as_str(),
-            "host"
-                | "capsule-protocol"
+            "content-length"
                 | "connection"
                 | "transfer-encoding"
                 | "keep-alive"
                 | "proxy-connection"
                 | "upgrade"
         ) {
-            return Err(InvalidConfig("reserved MASQUE header"));
+            continue;
         }
-        let value = HeaderValue::from_str(value)
-            .map_err(|_| InvalidConfig("invalid MASQUE header value"))?;
         out.insert(name, value);
     }
     Ok(out)
@@ -192,12 +196,27 @@ fn parse_warp(warp: &masque::Warp) -> Result<WarpSettings, TransportError> {
     if warp.address.is_empty() {
         return Err(InvalidConfig("WARP needs an address"));
     }
-    let mut prefixes = Vec::with_capacity(warp.address.len());
+    let mut prefixes = Vec::new();
     let mut local_addrs = Vec::new();
     for item in &warp.address {
+        // netip.Prefix.Addr retains the host bits. Only the packet policy
+        // should be masked, never the address bound by the client stack.
+        let local: IpAddr = item
+            .split_once('/')
+            .map_or(item.as_str(), |(addr, _)| addr)
+            .parse()
+            .map_err(|_| InvalidConfig("invalid WARP address"))?;
+        if local_addrs
+            .iter()
+            .any(|addr: &IpAddr| addr.is_ipv4() == local.is_ipv4())
+        {
+            return Err(InvalidConfig(
+                "\"address\" in \"warp\" takes at most one IPv4 and one IPv6 address",
+            ));
+        }
         let prefix =
             IpPrefix::parse_unmasked(item).ok_or_else(|| InvalidConfig("invalid WARP address"))?;
-        local_addrs.push(prefix.addr());
+        local_addrs.push(local);
         prefixes.push(prefix);
     }
     Ok(WarpSettings {
@@ -227,8 +246,7 @@ impl PathMatcher {
         };
         let decoded_path = decode_component(raw_path, false)
             .ok_or_else(|| InvalidConfig("invalid MASQUE path"))?;
-        let query = parse_query(raw_query.unwrap_or(""))
-            .ok_or_else(|| InvalidConfig("invalid MASQUE path"))?;
+        let query = parse_query(raw_query.unwrap_or(""));
         Ok(Self {
             path: decoded_path,
             query,
@@ -245,34 +263,38 @@ impl PathMatcher {
         let Some(query) = query else {
             return self.query.is_empty();
         };
-        let Some(parsed) = parse_query(query) else {
-            return false;
-        };
-        parsed == self.query
+        parse_query(query) == self.query
     }
 }
 
-fn parse_query(raw: &str) -> Option<BTreeMap<String, Vec<String>>> {
+fn parse_query(raw: &str) -> BTreeMap<String, Vec<String>> {
     let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    if raw.is_empty() {
-        return Some(map);
-    }
     for pair in raw.split('&') {
-        if pair.is_empty() {
+        // net/url.URL.Query silently skips malformed pairs.
+        if pair.is_empty() || pair.contains(';') {
             continue;
         }
-        if pair.contains(';') {
-            return None;
-        }
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        let key = decode_component(key, true)?;
-        let value = decode_component(value, true)?;
-        map.entry(key).or_default().push(value);
+        if let (Some(key), Some(value)) =
+            (decode_component(key, true), decode_component(value, true))
+        {
+            map.entry(key).or_default().push(value);
+        }
     }
-    Some(map)
+    map
 }
 
 fn decode_component(value: &str, plus_space: bool) -> Option<String> {
+    let bytes = value.as_bytes();
+    for (index, _) in value.match_indices('%') {
+        if !bytes
+            .get(index + 1..index + 3)?
+            .iter()
+            .all(u8::is_ascii_hexdigit)
+        {
+            return None;
+        }
+    }
     let value = if plus_space {
         value.replace('+', " ")
     } else {
@@ -519,7 +541,18 @@ pub(crate) fn client_request(
     let warp = settings.warp.is_some();
     let protocol = if warp { "cf-connect-ip" } else { "connect-ip" };
     let mut headers = settings.headers.clone();
-    set_user_agent(&mut headers);
+    if headers.get("user-agent").is_some_and(|ua| ua == "golang") {
+        // setUserAgent deletes the header for "golang", causing the Go HTTP
+        // writer to supply its default. An explicit empty string omits it.
+        let default = if settings.uses_http2 {
+            "Go-http-client/2.0"
+        } else {
+            "quic-go HTTP/3"
+        };
+        headers.insert("user-agent", HeaderValue::from_static(default));
+    } else {
+        set_user_agent(&mut headers);
+    }
     if warp && settings.uses_http2 {
         // WARP over HTTP/2 uses classic CONNECT with Cf-Connect-Proto and no
         // Capsule-Protocol header.
@@ -544,47 +577,25 @@ pub(crate) fn client_request(
     })
 }
 
-/// Check a WARP public key DER has the P-256 SPKI shape accepted by schema.
+/// Go restricts the client private key to P-256, not the endpoint's SPKI.
+/// Parse the full DER (including algorithm and trailing bytes); the actual
+/// TLS handshake verifies possession of the exact pinned public key.
 pub(crate) fn validate_warp_public_key(der: &[u8]) -> Result<(), TransportError> {
-    fn tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-        let tag = *input.first()?;
-        let first = *input.get(1)?;
-        let (header, len) = if first < 0x80 {
-            (2usize, usize::from(first))
-        } else {
-            let count = usize::from(first & 0x7f);
-            if count == 0 || count > 4 || input.len() < 2 + count {
-                return None;
-            }
-            let mut len = 0usize;
-            for &b in &input[2..2 + count] {
-                len = (len << 8) | usize::from(b);
-            }
-            (2 + count, len)
-        };
-        let end = header.checked_add(len)?;
-        Some((tag, input.get(header..end)?, input.get(end..)?))
-    }
-    let (tag, seq, _) = tlv(der).ok_or(InvalidConfig("invalid WARP public key"))?;
-    if tag != 0x30 {
-        return Err(InvalidConfig("invalid WARP public key"));
-    }
-    let (tag, alg, rest) = tlv(seq).ok_or(InvalidConfig("invalid WARP public key"))?;
-    if tag != 0x30 {
-        return Err(InvalidConfig("invalid WARP public key"));
-    }
-    let (tag, oid, alg_rest) = tlv(alg).ok_or(InvalidConfig("invalid WARP public key"))?;
-    const EC_OID: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
-    if tag != 0x06 || oid != EC_OID {
-        return Err(InvalidConfig("invalid WARP public key"));
-    }
-    let (tag, curve, alg_rest) = tlv(alg_rest).ok_or(InvalidConfig("invalid WARP public key"))?;
-    const P256_OID: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
-    if tag != 0x06 || curve != P256_OID || !alg_rest.is_empty() {
-        return Err(InvalidConfig("invalid WARP public key"));
-    }
-    let (tag, bits, rest) = tlv(rest).ok_or(InvalidConfig("invalid WARP public key"))?;
-    if tag != 0x03 || !rest.is_empty() || bits.len() != 66 || bits[0] != 0 || bits[1] != 4 {
+    use rcgen::PublicKeyData;
+    let key = rcgen::SubjectPublicKeyInfo::from_der(der)
+        .map_err(|_| InvalidConfig("invalid WARP public key"))?;
+    let bytes = key.der_bytes();
+    let valid = if key.algorithm() == &rcgen::PKCS_ECDSA_P256_SHA256 {
+        bytes.len() == 65 && bytes[0] == 4 && bytes[1..].iter().any(|b| *b != 0)
+    } else if key.algorithm() == &rcgen::PKCS_ECDSA_P384_SHA384 {
+        bytes.len() == 97 && bytes[0] == 4 && bytes[1..].iter().any(|b| *b != 0)
+    } else if key.algorithm() == &rcgen::PKCS_ED25519 {
+        bytes.len() == 32
+    } else {
+        use rsa::pkcs1::DecodeRsaPublicKey;
+        rsa::PublicKey::from_pkcs1_der(bytes).is_ok()
+    };
+    if !valid || key.subject_public_key_info() != der {
         return Err(InvalidConfig("invalid WARP public key"));
     }
     Ok(())
@@ -644,6 +655,51 @@ mod tests {
         assert!(!q.matches("/masque", Some("target=*")));
         assert!(PathMatcher::parse("masque").is_err());
         assert!(PathMatcher::parse("/a#b").is_err());
+        assert!(PathMatcher::parse("/broken%").is_err());
+        let m = PathMatcher::parse("/ok?a=%ZZ&b=X&x=3;d=4").unwrap();
+        assert!(m.matches("/ok", Some("b=X")));
+        assert!(!m.matches("/ok", Some("b=%ZZ")));
+        assert!(!m.matches("/ok%", Some("b=X")));
+    }
+
+    #[test]
+    fn connect_headers_follow_go_writers() {
+        let mut settings = dummy_settings("/");
+        for h2 in [true, false] {
+            settings.uses_http2 = h2;
+            settings.headers = parse_headers(
+                &[
+                    ("User-Agent".into(), "golang".into()),
+                    ("Content-Length".into(), "92".into()),
+                    ("Connection".into(), "keep-alive".into()),
+                    ("Proxy-Connection".into(), "close".into()),
+                    ("Proxy-Authorization".into(), "Basic example".into()),
+                ]
+                .into(),
+            )
+            .unwrap();
+            let request = client_request(&settings, "example.org", 443).unwrap();
+            assert_eq!(request.headers.len(), 3);
+            assert_eq!(request.headers["proxy-authorization"], "Basic example");
+            assert_eq!(request.headers["capsule-protocol"], "?1");
+            assert_eq!(
+                request.headers["user-agent"],
+                if h2 {
+                    "Go-http-client/2.0"
+                } else {
+                    "quic-go HTTP/3"
+                }
+            );
+            settings
+                .headers
+                .insert("user-agent", HeaderValue::from_static(""));
+            assert!(
+                !client_request(&settings, "example.org", 443)
+                    .unwrap()
+                    .headers
+                    .contains_key("user-agent")
+            );
+        }
     }
 
     #[test]
