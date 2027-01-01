@@ -518,7 +518,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Wire<S> {
         }
         let n = buf.remaining().min(this.deliver.len());
         buf.put_slice(&this.deliver[..n]);
-        this.deliver.advance(n);
+        if n == this.deliver.len() {
+            // An empty Bytes can still hold the input allocation. Release
+            // it now so the next reserve can reclaim consumed capacity.
+            this.deliver.clear();
+        } else {
+            this.deliver.advance(n);
+        }
         Poll::Ready(Ok(()))
     }
 }
