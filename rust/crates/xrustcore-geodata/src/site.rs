@@ -13,14 +13,14 @@ struct SiteEntry {
 
 /// Membership in a union of domain patterns. Attribute-filtered views are
 /// built with [`Self::filtered`] for `geosite:code@attr1@attr2` rules.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct GeoSiteMatcher {
     pub(super) live: Option<crate::registry::LiveSite>,
     full: HashSet<String>,
     suffixes: HashSet<String>,
     substrings: Vec<String>,
     regexes: Vec<Regex>,
-    entries: Vec<SiteEntry>,
+    attributed: Vec<SiteEntry>,
 }
 
 impl GeoSiteMatcher {
@@ -66,44 +66,43 @@ impl GeoSiteMatcher {
             return live.filtered(attrs);
         }
         if attrs.is_empty() {
-            return Self::build(self.entries.clone());
+            return Ok(self.clone());
         }
         let wanted: Vec<&str> = attrs.split('@').collect();
         let entries = self
-            .entries
+            .attributed
             .iter()
             .filter(|entry| {
                 wanted
                     .iter()
                     .all(|want| entry.attributes.iter().any(|attribute| attribute == want))
             })
-            .cloned()
-            .collect();
+            .cloned();
         Self::build(entries)
     }
 
-    fn build(entries: Vec<SiteEntry>) -> Result<Self, MatcherError> {
-        let mut matcher = Self {
-            live: None,
-            full: HashSet::new(),
-            suffixes: HashSet::new(),
-            substrings: Vec::new(),
-            regexes: Vec::new(),
-            entries,
-        };
-        for (index, entry) in matcher.entries.iter().enumerate() {
-            match entry.kind {
+    fn build(entries: impl IntoIterator<Item = SiteEntry>) -> Result<Self, MatcherError> {
+        let mut matcher = Self::default();
+        for (index, entry) in entries.into_iter().enumerate() {
+            // Only attributed patterns can appear in a filtered view. Move
+            // other patterns directly into the indexes instead of keeping a
+            // second copy of their strings and entry metadata.
+            if !entry.attributes.is_empty() {
+                matcher.attributed.push(entry.clone());
+            }
+            let SiteEntry { kind, pattern, .. } = entry;
+            match kind {
                 Type::Regex => {
-                    let regex = Regex::new(&entry.pattern)
+                    let regex = Regex::new(&pattern)
                         .map_err(|source| MatcherError::Regex { index, source })?;
                     matcher.regexes.push(regex);
                 }
-                Type::Substr => matcher.substrings.push(entry.pattern.clone()),
+                Type::Substr => matcher.substrings.push(pattern),
                 Type::Domain => {
-                    matcher.suffixes.insert(entry.pattern.clone());
+                    matcher.suffixes.insert(pattern);
                 }
                 Type::Full => {
-                    matcher.full.insert(entry.pattern.clone());
+                    matcher.full.insert(pattern);
                 }
             }
         }
@@ -195,5 +194,29 @@ mod tests {
         assert!(!none.contains("attrs.example"));
         let empty = base.filtered("").unwrap();
         assert!(empty.contains("plain.example"));
+        assert!(empty.filtered("ads@cn").unwrap().contains("attrs.example"));
+    }
+
+    #[test]
+    fn filtering_preserves_distinct_attributes_on_duplicate_patterns() {
+        let base = GeoSiteMatcher::new([
+            domain("example.test", &[]),
+            domain("example.test", &["first"]),
+            domain("example.test", &["second"]),
+        ])
+        .unwrap();
+        assert!(base.contains("www.example.test"));
+        assert!(base.filtered("first").unwrap().contains("www.example.test"));
+        assert!(
+            base.filtered("second")
+                .unwrap()
+                .contains("www.example.test")
+        );
+        assert!(
+            !base
+                .filtered("first@second")
+                .unwrap()
+                .contains("www.example.test")
+        );
     }
 }

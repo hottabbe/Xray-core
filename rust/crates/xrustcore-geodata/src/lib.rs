@@ -10,7 +10,10 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use prost::Message;
+use prost::{
+    Message,
+    encoding::{DecodeContext, decode_key},
+};
 use thiserror::Error;
 
 pub use ip::GeoIpMatcher;
@@ -79,7 +82,9 @@ pub struct GeoIpDb {
 impl GeoIpDb {
     /// Decode and compile a protobuf GeoIPList. Empty bytes are a valid empty list.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, GeoDataError> {
-        Self::from_list(decode("GeoIP", bytes)?)
+        Self::compile(decode_entries("GeoIP", bytes, |list: &mut GeoIpList| {
+            list.entry.pop()
+        }))
     }
 
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, GeoDataError> {
@@ -87,13 +92,19 @@ impl GeoIpDb {
     }
 
     pub fn from_list(list: GeoIpList) -> Result<Self, GeoDataError> {
-        let entries = list.entry.into_iter().map(|entry| {
+        Self::compile(list.entry.into_iter().map(Ok))
+    }
+
+    fn compile(
+        entries: impl Iterator<Item = Result<GeoIp, GeoDataError>>,
+    ) -> Result<Self, GeoDataError> {
+        let entries = entries.map(|entry| {
             let GeoIp {
                 code,
                 cidr,
                 reverse_match,
-            } = entry;
-            (code, (cidr, reverse_match))
+            } = entry?;
+            Ok((code, (cidr, reverse_match)))
         });
         let matchers = compile_entries("GeoIP", entries, |(cidrs, reverse)| {
             GeoIpMatcher::new(cidrs, reverse)
@@ -150,7 +161,11 @@ pub struct GeoSiteDb {
 impl GeoSiteDb {
     /// Decode and compile a protobuf GeoSiteList. Empty bytes are a valid empty list.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, GeoDataError> {
-        Self::from_list(decode("GeoSite", bytes)?)
+        Self::compile(decode_entries(
+            "GeoSite",
+            bytes,
+            |list: &mut GeoSiteList| list.entry.pop(),
+        ))
     }
 
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, GeoDataError> {
@@ -158,10 +173,13 @@ impl GeoSiteDb {
     }
 
     pub fn from_list(list: GeoSiteList) -> Result<Self, GeoDataError> {
-        let entries = list
-            .entry
-            .into_iter()
-            .map(|entry| (entry.code, entry.domain));
+        Self::compile(list.entry.into_iter().map(Ok))
+    }
+
+    fn compile(
+        entries: impl Iterator<Item = Result<GeoSite, GeoDataError>>,
+    ) -> Result<Self, GeoDataError> {
+        let entries = entries.map(|entry| entry.map(|entry| (entry.code, entry.domain)));
         let matchers = compile_entries("GeoSite", entries, GeoSiteMatcher::new)?;
         Ok(Self { matchers })
     }
@@ -307,35 +325,62 @@ fn decode<T: Message + Default>(dataset: &'static str, bytes: &[u8]) -> Result<T
     T::decode(bytes).map_err(|source| GeoDataError::Decode { dataset, source })
 }
 
+// Decode entries one at a time so the raw protobuf tree for the whole asset
+// does not coexist with the compiled matchers. Use the generated decoder for
+// each field to preserve protobuf limits, unknown fields and error context.
+fn decode_entries<L: Message + Default, T>(
+    dataset: &'static str,
+    mut bytes: &[u8],
+    pop_entry: impl Fn(&mut L) -> Option<T>,
+) -> impl Iterator<Item = Result<T, GeoDataError>> {
+    let mut list = L::default();
+    let context = DecodeContext::default();
+    std::iter::from_fn(move || {
+        (!bytes.is_empty()).then(|| {
+            let (tag, wire_type) = decode_key(&mut bytes)?;
+            list.merge_field(tag, wire_type, &mut bytes, context.clone())?;
+            Ok(pop_entry(&mut list))
+        })
+    })
+    .filter_map(Result::transpose)
+    .map(move |entry| entry.map_err(|source| GeoDataError::Decode { dataset, source }))
+}
+
 fn compile_entries<T, M>(
     dataset: &'static str,
-    entries: impl Iterator<Item = (String, T)>,
+    entries: impl Iterator<Item = Result<(String, T), GeoDataError>>,
     compile: impl Fn(T) -> Result<M, MatcherError>,
 ) -> Result<HashMap<String, Arc<M>>, GeoDataError> {
     let mut matchers = HashMap::new();
-    for (index, (mut code, patterns)) in entries.enumerate() {
-        if code.is_empty() {
-            return Err(GeoDataError::EmptyCode { dataset, index });
-        }
-        code.make_ascii_lowercase();
-        match matchers.entry(code) {
-            Entry::Occupied(entry) => {
-                return Err(GeoDataError::DuplicateCode {
+    let mut validation = Ok(());
+    for (index, entry) in entries.enumerate() {
+        // A malformed protobuf takes precedence over matcher validation,
+        // even if its failing field occurs after the invalid entry.
+        let (mut code, patterns) = entry?;
+        validation = validation.and_then(|()| {
+            if code.is_empty() {
+                return Err(GeoDataError::EmptyCode { dataset, index });
+            }
+            code.make_ascii_lowercase();
+            match matchers.entry(code) {
+                Entry::Occupied(entry) => Err(GeoDataError::DuplicateCode {
                     dataset,
                     code: entry.key().clone(),
-                });
+                }),
+                Entry::Vacant(entry) => {
+                    let matcher =
+                        compile(patterns).map_err(|source| GeoDataError::InvalidEntry {
+                            dataset,
+                            code: entry.key().clone(),
+                            source,
+                        })?;
+                    entry.insert(Arc::new(matcher));
+                    Ok(())
+                }
             }
-            Entry::Vacant(entry) => {
-                let matcher = compile(patterns).map_err(|source| GeoDataError::InvalidEntry {
-                    dataset,
-                    code: entry.key().clone(),
-                    source,
-                })?;
-                entry.insert(Arc::new(matcher));
-            }
-        }
+        });
     }
-    Ok(matchers)
+    validation.map(|()| matchers)
 }
 
 fn normalize_ascii(input: &str) -> std::borrow::Cow<'_, str> {

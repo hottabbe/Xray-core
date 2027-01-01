@@ -56,7 +56,7 @@ pub struct Reload<'a> {
 
 #[derive(Debug)]
 pub(super) struct LiveIp(GeoRegistry, Arc<IpKey>);
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct LiveSite(GeoRegistry, Arc<SiteKey>);
 
 impl LiveIp {

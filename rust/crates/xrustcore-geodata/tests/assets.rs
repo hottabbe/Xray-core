@@ -364,6 +364,34 @@ fn invalid_protobuf_codes_and_cidrs() {
 }
 
 #[test]
+fn malformed_trailing_fields_take_priority_over_invalid_entries() {
+    let mut ip = GeoIpList {
+        entry: vec![GeoIp::default()],
+    }
+    .encode_to_vec();
+    let mut site = GeoSiteList {
+        entry: vec![GeoSite::default()],
+    }
+    .encode_to_vec();
+    ip.extend_from_slice(&[0x0a, 0x80]);
+    site.extend_from_slice(&[0x0a, 0x80]);
+    assert!(matches!(
+        GeoIpDb::from_bytes(&ip),
+        Err(GeoDataError::Decode {
+            dataset: "GeoIP",
+            ..
+        })
+    ));
+    assert!(matches!(
+        GeoSiteDb::from_bytes(&site),
+        Err(GeoDataError::Decode {
+            dataset: "GeoSite",
+            ..
+        })
+    ));
+}
+
+#[test]
 fn invalid_domains_report_the_failing_pattern() {
     let mut list = site_asset();
     list.entry[0].domain.push(pattern(Type::Regex, "["));
