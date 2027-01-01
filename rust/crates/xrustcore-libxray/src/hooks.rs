@@ -73,19 +73,28 @@ pub(crate) fn tun_fd_provider() -> Option<Arc<dyn TunFdProvider>> {
 }
 
 pub fn register_dialer_controller(controller: Option<ProtectFd>) {
-    with_state(|state| state.dialer_controller = controller.clone());
-    let socket_controller: Option<SocketController> = controller.map(|protect| {
-        Arc::new(move |fd, _network: Network, _address: SocketAddr| protect(fd)) as SocketController
+    // Publish the stored callback and the process-wide network hook as one
+    // serialized update so concurrent registrations cannot leave the two views
+    // pointing at different controllers.
+    with_state(|state| {
+        state.dialer_controller = controller.clone();
+        let socket_controller: Option<SocketController> = controller.map(|protect| {
+            Arc::new(move |fd, _network: Network, _address: SocketAddr| protect(fd))
+                as SocketController
+        });
+        xrustcore_net::set_dialer_controller(socket_controller);
     });
-    xrustcore_net::set_dialer_controller(socket_controller);
 }
 
 pub fn register_listener_controller(controller: Option<ProtectFd>) {
-    with_state(|state| state.listener_controller = controller.clone());
-    let socket_controller: Option<SocketController> = controller.map(|protect| {
-        Arc::new(move |fd, _network: Network, _address: SocketAddr| protect(fd)) as SocketController
+    with_state(|state| {
+        state.listener_controller = controller.clone();
+        let socket_controller: Option<SocketController> = controller.map(|protect| {
+            Arc::new(move |fd, _network: Network, _address: SocketAddr| protect(fd))
+                as SocketController
+        });
+        xrustcore_net::set_listener_controller(socket_controller);
     });
-    xrustcore_net::set_listener_controller(socket_controller);
 }
 
 struct ProcessFinderAdapter(ProcessFindCallback);
@@ -107,10 +116,10 @@ pub fn register_process_finder(finder: Option<ProcessFindCallback>, sdk_version:
     with_state(|state| {
         state.process_finder = finder.clone();
         state.process_finder_sdk_version = sdk_version;
+        let finder: Option<Arc<dyn CoreProcessFinder>> = finder
+            .map(|callback| Arc::new(ProcessFinderAdapter(callback)) as Arc<dyn CoreProcessFinder>);
+        xrustcore_net::set_process_finder(finder, sdk_version);
     });
-    let finder: Option<Arc<dyn CoreProcessFinder>> = finder
-        .map(|callback| Arc::new(ProcessFinderAdapter(callback)) as Arc<dyn CoreProcessFinder>);
-    xrustcore_net::set_process_finder(finder, sdk_version);
 }
 
 pub fn set_dns(controller: ProtectFd, server: &str) -> Result<(), String> {
@@ -690,6 +699,64 @@ mod tests {
 
         register_dialer_controller(None);
         register_listener_controller(None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repeated_registration_replaces_stored_and_network_hooks() {
+        let _lock = crate::xray::test_lock();
+        register_dialer_controller(None);
+        register_process_finder(None, 0);
+        reset_dns();
+
+        let first_calls = Arc::new(AtomicUsize::new(0));
+        let first_sink = first_calls.clone();
+        register_dialer_controller(Some(Arc::new(move |_| {
+            first_sink.fetch_add(1, Ordering::SeqCst);
+            true
+        })));
+        let second_calls = Arc::new(AtomicUsize::new(0));
+        let second_sink = second_calls.clone();
+        register_dialer_controller(Some(Arc::new(move |_| {
+            second_sink.fetch_add(1, Ordering::SeqCst);
+            true
+        })));
+        with_state(|state| assert!(state.dialer_controller.is_some()));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target: Destination = format!("tcp:{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let stream = crate::executor::block_on(
+            xrustcore_net::DialOptions {
+                connect_timeout: Duration::from_secs(2),
+                ..xrustcore_net::DialOptions::default()
+            }
+            .dial_tcp(&target),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(first_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(second_calls.load(Ordering::SeqCst), 1);
+        drop(stream);
+        drop(listener);
+
+        register_process_finder(Some(Arc::new(|_, _, _, _, _| 11)), 30);
+        register_process_finder(Some(Arc::new(|_, _, _, _, _| 22)), 30);
+        assert_eq!(
+            xrustcore_net::find_process("tcp", "127.0.0.1", 1, "127.0.0.1", 2)
+                .unwrap()
+                .pid,
+            22
+        );
+        register_process_finder(None, 0);
+        assert!(xrustcore_net::find_process("tcp", "127.0.0.1", 1, "127.0.0.1", 2).is_err());
+        register_dialer_controller(None);
+
+        let controller: ProtectFd = Arc::new(|_| true);
+        set_dns(controller.clone(), "127.0.0.1:53").unwrap();
+        set_dns(controller, "127.0.0.1:53").unwrap();
+        reset_dns();
+        assert!(xrustcore_net::system_resolver().is_none());
     }
 
     #[test]

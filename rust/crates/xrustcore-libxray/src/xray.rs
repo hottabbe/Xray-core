@@ -1168,6 +1168,39 @@ mod tests {
         assert!(!get_xray_state());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn repeated_run_stop_cycles_reinstall_hooks_and_restore_dns() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _lock = test_lock();
+        let _ = stop_xray();
+        crate::hooks::reset_dns();
+        crate::hooks::register_listener_controller(None);
+        let config = r#"{
+            "log":{"loglevel":"none"},
+            "inbounds":[{"listen":"127.0.0.1","port":0,"protocol":"socks"}],
+            "outbounds":[{"protocol":"freedom","tag":"direct"}]
+        }"#;
+        for _ in 0..2 {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let sink = calls.clone();
+            crate::hooks::register_listener_controller(Some(Arc::new(move |fd| {
+                assert!(fd >= 0);
+                sink.fetch_add(1, Ordering::SeqCst);
+                true
+            })));
+            crate::hooks::set_dns(Arc::new(|_| true), "127.0.0.1:53").unwrap();
+            run_xray(config).unwrap();
+            assert!(get_xray_state());
+            assert!(calls.load(Ordering::SeqCst) >= 1);
+            stop_xray().unwrap();
+            crate::hooks::reset_dns();
+            crate::hooks::register_listener_controller(None);
+            assert!(!get_xray_state());
+            assert!(xrustcore_net::system_resolver().is_none());
+        }
+    }
+
     #[test]
     fn runtime_lifecycle_and_test_xray_are_stateful() {
         let _lock = test_lock();
