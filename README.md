@@ -1,6 +1,5 @@
 # XRustCore
 
-[![XRustCore CI](https://github.com/hottabbe/Xray-core/actions/workflows/rust.yml/badge.svg?branch=rust)](https://github.com/hottabbe/Xray-core/actions/workflows/rust.yml)
 [![Rust MSRV 1.100+](https://img.shields.io/badge/rust-1.100%2B-orange?logo=rust)](rust/Cargo.toml)
 [![License: MPL 2.0](https://img.shields.io/badge/license-MPL--2.0-blue.svg)](LICENSE)
 

@@ -2,7 +2,7 @@
 
 XRustCore — реализация ядра Xray с расширениями Hray на Rust. Версия CLI:
 `xrustcore version`. Для исходного кода XRustCore и его лицензии MPL-2.0
-см. [репозиторий Xray-core](https://github.com/hottabbe/Xray-core) и файл
+см. [репозиторий XRustCore](https://github.com/hottabbe/Xray-core) и файл
 `LICENSE`. У собранного архива точная ревизия указана в `BUILD-INFO.txt`.
 
 Обзор проекта и структура репозитория — в [корневом README](../README.md),
