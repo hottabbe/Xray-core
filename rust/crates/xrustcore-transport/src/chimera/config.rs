@@ -269,17 +269,23 @@ impl ChimeraConfig {
             return Err(InvalidConfig("chimera: missing TLS settings"));
         }
         if let Some(t) = &tls {
-            if !t.ech_config_list.is_empty()
-                || !t.ech_server_keys.is_empty()
-                || t.ech_socket_settings.is_some()
-            {
+            if memory.tls.verification == PeerVerification::AllowInsecure {
+                return Err(InvalidConfig(
+                    "chimera: standard certificate verification required",
+                ));
+            }
+            if t.max_version == "1.2" && t.min_version == "1.2" && !t.ech_config_list.is_empty() {
+                return Err(InvalidConfig("ECH requires TLS 1.3"));
+            }
+            let dedicated = cfg.tls13_tunnel || cfg.tls13_full();
+            if dedicated && (!t.ech_config_list.is_empty() || !t.ech_server_keys.is_empty()) {
                 return Err(TransportError::UnsupportedSecurity(SecurityType::Ech));
             }
-            if memory.tls.verification == PeerVerification::AllowInsecure
-                || !t.verify_peer_cert_by_name.is_empty()
-                || !t.pinned_peer_cert_sha256.is_empty()
-                || !matches!(t.master_key_log.as_str(), "" | "none")
-            {
+            let same_name = cfg
+                .route12
+                .as_ref()
+                .is_some_and(|r| r.require_same_name || r.direct == Direct::ResumeOnly);
+            if (dedicated || same_name) && (custom_verification(t) || key_logging(t)) {
                 return Err(InvalidConfig(
                     "chimera: standard certificate verification without key logging required",
                 ));
@@ -343,19 +349,19 @@ impl ChimeraConfig {
                 return Err(InvalidConfig("chimera: route12 requires TLS 1.2 only"));
             }
         }
-        if t.certificate
-            .iter()
-            .any(|cert| !cert.key.is_empty() || !cert.key_path.is_empty())
-        {
-            return Err(InvalidConfig(
-                "chimera: client certificates are unsupported",
-            ));
-        }
         if let Some(route) = &self.route12 {
             route.check_identity(&t.server_name, &self.host, t.enable_session_resumption)?;
         }
         Ok(())
     }
+}
+
+fn custom_verification(tls: &tls::Config) -> bool {
+    !tls.verify_peer_cert_by_name.is_empty() || !tls.pinned_peer_cert_sha256.is_empty()
+}
+
+pub(super) fn key_logging(tls: &tls::Config) -> bool {
+    !matches!(tls.master_key_log.as_str(), "" | "none")
 }
 
 /// Verified name and HTTP authority are independent of the clear Route12 SNI.
@@ -375,6 +381,13 @@ impl ClientPlan {
         let (config, tls) = ChimeraConfig::parse(memory)?;
         config.client_tls(tls.as_ref(), true)?;
         let tls = tls.ok_or(InvalidConfig("chimera requires TLS security"))?;
+        // Go's strict authority check runs at dial time. On a listener the
+        // same settings never turn on client authentication.
+        if custom_verification(&tls) {
+            return Err(InvalidConfig(
+                "chimera: standard certificate verification required",
+            ));
+        }
         config.check_destination(dest)?;
         let name = if tls.server_name.is_empty() {
             dest.address.to_string()

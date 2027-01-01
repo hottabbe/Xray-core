@@ -2,34 +2,41 @@
 //! the caller's cancellation token or a strong reference to its profile.
 
 use std::{
+    fs::OpenOptions,
     io,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use tokio_util::either::Either;
 use x509_parser::parse_x509_certificate;
 use xrustcore_core::async_trait;
 use xrustcore_net::{DialOptions, Port};
+use xrustcore_proto::{TypedMessage, xray::transport::internet::tls as proto};
 use xrustcore_session::CancellationToken;
 use xrustcore_tls::browser::{Client, ClientStream, Session};
 use xrustcore_util::fill_random;
 use xrustcore_utls::{ClientHelloParams, ClientHelloSpec, ClientKeys, build_with_ticket};
+use zeroize::Zeroize;
 
 use super::{
     ClientPlan, Handshake, HttpClient, Purpose, VerifiedDial,
+    config::key_logging,
     route12::Offer,
     session::{ResumeError, SessionCache, TicketPool},
 };
 use crate::{
-    AsyncStream, BoxStream, DialContext, MemoryStreamConfig, StreamAddr, TransportError,
+    AsyncStream, BoxStream, DialContext, MemoryStreamConfig, SecurityType, StreamAddr,
+    TransportError,
     http_common::take_xff,
     raw,
     tls::{self, TlsInfo, TlsVersion},
 };
 
-type Socket = ClientStream<BoxStream>;
+type BrowserSocket = ClientStream<BoxStream>;
+type Socket = Either<BrowserSocket, BoxStream>;
 
-impl AsyncStream for Socket {
+impl AsyncStream for BrowserSocket {
     fn peer_addr(&self) -> io::Result<Option<StreamAddr>> {
         self.get_ref().peer_addr()
     }
@@ -54,9 +61,32 @@ impl AsyncStream for Socket {
     }
 }
 
+impl AsyncStream for Socket {
+    fn peer_addr(&self) -> io::Result<Option<StreamAddr>> {
+        match self {
+            Either::Left(browser) => browser.peer_addr(),
+            Either::Right(tls) => tls.peer_addr(),
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Option<StreamAddr>> {
+        match self {
+            Either::Left(browser) => browser.local_addr(),
+            Either::Right(tls) => tls.local_addr(),
+        }
+    }
+
+    fn tls_info(&self) -> Option<TlsInfo<'_>> {
+        match self {
+            Either::Left(browser) => browser.tls_info(),
+            Either::Right(tls) => tls.tls_info(),
+        }
+    }
+}
+
 pub struct TlsDial {
     raw: DialContext,
-    client: Client,
+    client: Either<Client, DialContext>,
     sessions: Option<SessionCache<Session>>,
     tickets: Option<TicketPool<Session>>,
 }
@@ -66,7 +96,7 @@ impl HttpClient<TlsDial> {
     /// Normal stream dials use the registry's profile-local pool.
     pub async fn prepare(ctx: &DialContext) -> Result<Self, TransportError> {
         let plan = ClientPlan::new(&ctx.stream_config, &ctx.destination)?;
-        let settings = ctx
+        let mut settings: proto::Config = ctx
             .stream_config
             .security_settings
             .as_ref()
@@ -74,9 +104,28 @@ impl HttpClient<TlsDial> {
                 "chimera requires TLS security",
             ))?
             .unpack()?;
-        let name = plan.verify_name.clone();
-        let client =
-            tokio::task::spawn_blocking(move || tls::browser_client(settings, &name)).await??;
+        // Xray's GetTLSConfig puts all certificate entries into the root pool.
+        // Encipherment/issuing keys belong to GetCertificate (the server side),
+        // not to GetClientCertificate. Never send these keys as client auth.
+        for cert in &mut settings.certificate {
+            cert.usage = proto::certificate::Usage::AuthorityVerify.into();
+            cert.key.zeroize();
+            cert.key_path.zeroize();
+        }
+        settings.ech_server_keys.zeroize();
+        if settings.ech_config_list.is_empty() {
+            settings.ech_socket_settings = None;
+        }
+        if key_logging(&settings) {
+            let path = settings.master_key_log.clone();
+            if !tokio::task::spawn_blocking(move || key_log_available(&path)).await? {
+                settings.master_key_log.clear();
+            } else if plan.config.route12.is_some() {
+                return Err(TransportError::InvalidConfig(
+                    "chimera: route12 does not allow TLS key logging",
+                ));
+            }
+        }
         let mut sockopt = ctx.stream_config.sockopt.clone();
         if let Some(opts) = &mut sockopt {
             take_xff(opts);
@@ -92,6 +141,31 @@ impl HttpClient<TlsDial> {
             }),
             ..ctx.clone()
         };
+        let client = if !settings.ech_config_list.is_empty() || key_logging(&settings) {
+            // ECH and key logging use the shared TLS connector, which supports
+            // both options and fails closed on ECH rejection. Route12 always
+            // stays on its signed browser ClientHello.
+            settings.server_name.clone_from(&plan.verify_name);
+            settings.fingerprint.clear();
+            // These preferences aren't copied into Go's uTLS config.
+            settings.curve_preferences.clear();
+            settings.cipher_suites.clear();
+            let tls_ctx = DialContext {
+                stream_config: Arc::new(MemoryStreamConfig {
+                    protocol_name: "chimera".into(),
+                    security_type: SecurityType::Tls,
+                    security_settings: Some(TypedMessage::pack(&settings)),
+                    ..Default::default()
+                }),
+                ..raw.clone()
+            };
+            Either::Right(tls_ctx)
+        } else {
+            let name = plan.verify_name.clone();
+            Either::Left(
+                tokio::task::spawn_blocking(move || tls::browser_client(settings, &name)).await??,
+            )
+        };
         let dial = TlsDial {
             raw,
             client,
@@ -100,6 +174,17 @@ impl HttpClient<TlsDial> {
         };
         Ok(Self::new(plan, dial))
     }
+}
+
+fn key_log_available(path: &str) -> bool {
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path).is_ok()
 }
 
 impl ClientPlan {
@@ -175,10 +260,12 @@ impl TlsDial {
         io: BoxStream,
         session: Option<&Session>,
         bootstrap: bool,
-    ) -> io::Result<(Handshake<Socket>, Option<Session>)> {
+    ) -> io::Result<(Handshake<BrowserSocket>, Option<Session>)> {
         let (raw, keys) = plan.hello(session.map_or(&[][..], Session::ticket), bootstrap)?;
-        let (socket, next) = self
-            .client
+        let Either::Left(client) = &self.client else {
+            return Err(io::ErrorKind::Unsupported.into());
+        };
+        let (socket, next) = client
             .connect(io, &raw, keys, session)
             .await
             .map_err(io::Error::from)?;
@@ -205,7 +292,7 @@ impl TlsDial {
         plan: &ClientPlan,
         purpose: Purpose,
         pool: &TicketPool<Session>,
-    ) -> Result<Handshake<Socket>, ResumeError> {
+    ) -> Result<Handshake<BrowserSocket>, ResumeError> {
         let port = plan
             .config
             .route12
@@ -256,28 +343,47 @@ impl VerifiedDial for TlsDial {
     type Socket = Socket;
 
     async fn connect(&self, plan: &ClientPlan, purpose: Purpose) -> io::Result<Handshake<Socket>> {
-        if let Some(pool) = &self.tickets {
-            return self
-                .resumed(plan, purpose, pool)
+        if let Either::Right(ctx) = &self.client {
+            let client = tls::Client::prepare(ctx).await.map_err(io::Error::other)?;
+            let raw = self.tcp(plan, purpose, None).await?;
+            let socket = client.connect(raw).await.map_err(io::Error::other)?;
+            return Ok(Handshake {
+                socket: Either::Right(socket),
+                // EMS and leaf SPKI are checked by Route12 only.
+                extended_master_secret: false,
+                leaf_spki: Vec::new(),
+            });
+        }
+        let result = if let Some(pool) = &self.tickets {
+            self.resumed(plan, purpose, pool)
                 .await
-                .map_err(io::Error::other);
-        }
-        let raw = self.tcp(plan, purpose, None).await?;
-        let session = self
-            .sessions
-            .as_ref()
-            .and_then(|s| s.get(plan.sni()))
-            .filter(|s| !s.expired());
-        let (result, ticket) = self.handshake(plan, raw, session.as_deref(), false).await?;
-        if let Some(cache) = &self.sessions
-            && (ticket.is_some() || !result.socket.negotiated().resumed)
-        {
-            cache.put(plan.sni().to_owned(), ticket);
-        }
-        Ok(result)
+                .map_err(io::Error::other)?
+        } else {
+            let raw = self.tcp(plan, purpose, None).await?;
+            let session = self
+                .sessions
+                .as_ref()
+                .and_then(|s| s.get(plan.sni()))
+                .filter(|s| !s.expired());
+            let (result, ticket) = self.handshake(plan, raw, session.as_deref(), false).await?;
+            if let Some(cache) = &self.sessions
+                && (ticket.is_some() || !result.socket.negotiated().resumed)
+            {
+                cache.put(plan.sni().to_owned(), ticket);
+            }
+            result
+        };
+        Ok(Handshake {
+            socket: Either::Left(result.socket),
+            extended_master_secret: result.extended_master_secret,
+            leaf_spki: result.leaf_spki,
+        })
     }
 
     fn export(&self, socket: &Socket, label: &[u8], context: &[u8]) -> io::Result<[u8; 26]> {
+        let Either::Left(socket) = socket else {
+            return Err(io::ErrorKind::Unsupported.into());
+        };
         let mut out = [0; 26];
         socket.negotiated().export(label, context, &mut out)?;
         Ok(out)

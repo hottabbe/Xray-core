@@ -364,7 +364,7 @@ fn destination_authority_and_host_ports() {
 }
 
 #[test]
-fn route12_accepts_tls_preferences_but_rejects_client_auth() {
+fn route12_accepts_tls_preferences_and_certificate_entries() {
     let cfg = Config {
         route12: Some(route("")),
         ..config()
@@ -380,12 +380,80 @@ fn route12_accepts_tls_preferences_but_rejects_client_auth() {
         certificate_path: "client.pem".into(),
         ..Default::default()
     });
-    assert!(matches!(
-        client(cfg, settings),
-        Err(TransportError::InvalidConfig(
-            "chimera: client certificates are unsupported"
-        ))
-    ));
+    client(cfg, settings).unwrap();
+}
+
+#[test]
+fn go_config_and_dial_boundaries_for_ordinary_tls() {
+    use serde_json::json;
+    use xrustcore_config::{ConfigValue, build_config};
+    use xrustcore_proto::xray::app::proxyman::SenderConfig;
+
+    // Paired with Go StreamConfig.Build -> Chimera.Dial: ordinary profile
+    // pins are accepted by Build and rejected by the strict authority check.
+    for (mode, field, value, builds, plans) in [
+        (
+            "stream-one",
+            "pinnedPeerCertSha256",
+            json!("ab".repeat(32)),
+            true,
+            false,
+        ),
+        (
+            "chimera-16kb",
+            "verifyPeerCertByName",
+            json!("entry.test"),
+            true,
+            false,
+        ),
+        ("stream-one", "allowInsecure", json!(true), false, false),
+        (
+            "chimera-16kb",
+            "masterKeyLog",
+            json!("unused.log"),
+            true,
+            true,
+        ),
+        ("stream-one", "echConfigList", json!("AQIE"), true, true),
+        ("stream-one", "echServerKeys", json!("AQIE"), true, true),
+    ] {
+        let mut settings = json!({
+            "minVersion": "1.2", "maxVersion": "1.3", "fingerprint": "yandex",
+            "alpn": ["h2"], "serverName": "entry.test"
+        });
+        settings[field] = value;
+        let built = build_config(&ConfigValue::Json(json!({
+            "outbounds": [{"protocol": "freedom", "streamSettings": {
+                "network": "chimera", "security": "tls",
+                "chimeraSettings": {"mode": mode, "host": "entry.test"},
+                "tlsSettings": settings
+            }}]
+        })));
+        assert_eq!(built.is_ok(), builds, "{field}");
+        if let Ok(built) = built {
+            let sender: SenderConfig = built.outbound[0]
+                .sender_settings
+                .as_ref()
+                .unwrap()
+                .unpack()
+                .unwrap();
+            let memory = MemoryStreamConfig::try_from(sender.stream_settings.unwrap()).unwrap();
+            memory.validate_chimera_settings().unwrap();
+            memory.validate_chimera_role(false).unwrap();
+            let dest = "127.0.0.1:443".parse().unwrap();
+            assert_eq!(ClientPlan::new(&memory, &dest).is_ok(), plans, "{field}");
+        }
+    }
+
+    let mut settings = tunnel();
+    settings.ech_socket_settings = Some(Default::default());
+    let cfg = Config {
+        route12: Some(route("tls13-full")),
+        ..config()
+    };
+    client(cfg.clone(), settings.clone()).unwrap();
+    settings.ech_server_keys = vec![1];
+    assert!(client(cfg, settings).is_err());
 }
 
 #[test]
@@ -427,10 +495,6 @@ fn strict_tls_matrix() {
         },
         tls::Config {
             ech_config_list: "invalid".into(),
-            ..tls()
-        },
-        tls::Config {
-            master_key_log: "keylog".into(),
             ..tls()
         },
         tls::Config {

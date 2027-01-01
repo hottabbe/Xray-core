@@ -22,6 +22,7 @@ use super::{
     Chimera, ChimeraConfig,
     breaker::{MAX_CHUNK, Operation, Sessions},
     companion::{self, HEADER, HEADER_TIMEOUT},
+    config::key_logging,
     connection::{self, Outgoing},
     h2::{self as wire, Incoming, Profile, Shared, Wire},
     probe::Probe,
@@ -93,6 +94,11 @@ async fn listen(
                     || t.max_version != "1.2"
                     || (!t.next_protocol.is_empty() && !t.next_protocol.iter().any(|p| p == "h2"))))
             || r.bootstrap_port == Some(ctx.bind.port.get())
+            || key_logging(t)
+            || !t.verify_peer_cert_by_name.is_empty()
+            || !t.pinned_peer_cert_sha256.is_empty()
+            || !t.ech_config_list.is_empty()
+            || !t.ech_server_keys.is_empty()
         {
             return Err(TransportError::InvalidConfig(
                 "incompatible Route12 listener policy",
@@ -100,6 +106,10 @@ async fn listen(
         }
     }
     if let Some(mut settings) = tls {
+        // Client ECH config and resolver socket settings have no listener
+        // semantics. Only the server keys should reach the TLS acceptor.
+        settings.ech_config_list.clear();
+        settings.ech_socket_settings = None;
         if cfg.tls13_tunnel || route.is_some() {
             // RAW hands the socket to our lazy TLS acceptor: checking
             // negotiated ALPN alone would miss unrecognized offers.
@@ -120,10 +130,22 @@ async fn listen(
             private_tls = Some(server);
             memory.security_type = SecurityType::None;
             memory.security_settings = None;
-        } else if settings.next_protocol.iter().any(|p| p == "h2")
-            && !settings.next_protocol.iter().any(|p| p == "http/1.1")
-        {
-            settings.next_protocol = vec!["h2".into(), "http/1.1".into()];
+        } else {
+            if settings.next_protocol.iter().any(|p| p == "h2")
+                && !settings.next_protocol.iter().any(|p| p == "http/1.1")
+            {
+                settings.next_protocol = vec!["h2".into(), "http/1.1".into()];
+            }
+            if !settings.ech_server_keys.is_empty() {
+                if xrustcore_tls::ech::ServerKeys::parse(&settings.ech_server_keys).is_ok() {
+                    // The shared RAW TLS acceptor negotiates ECH before
+                    // dispatching the connection to the Chimera HTTP relay.
+                    memory.protocol_name = "raw".into();
+                } else {
+                    tracing::warn!("ignoring invalid Chimera TLS ECH server keys");
+                    settings.ech_server_keys.clear();
+                }
+            }
             memory.security_settings = Some(TypedMessage::pack(&settings));
         }
     }

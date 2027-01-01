@@ -10,6 +10,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     time::timeout,
 };
+use tokio_util::either::Either;
 use xrustcore_util::base64;
 
 use super::*;
@@ -49,6 +50,134 @@ fn pair(version: &str, dedicated: bool) -> (tls::Config, tls::Config, String) {
     server.certificate[0].usage = tls::certificate::Usage::Encipherment.into();
     server.certificate[0].key = key.serialize_der();
     (server, client, pin)
+}
+
+#[tokio::test]
+async fn ordinary_tls_keylog_and_certificate_usages() {
+    let tmp = tempfile::tempdir().unwrap();
+    timeout(LIMIT, async {
+        let reg = TransportRegistry::new();
+        let (mut server, mut client, _) = pair("1.2", false);
+        server.max_version = "1.3".into();
+        server.ech_server_keys = vec![1, 2, 3];
+        server.ech_config_list = "not applicable on a listener".into();
+        server.pinned_peer_cert_sha256 = vec![vec![0; 32]];
+        server.verify_peer_cert_by_name = vec!["ignored-on-listener.test".into()];
+        let mut identity = server.certificate[0].clone();
+        // Use the encipherment entry as the sole trust anchor.
+        client.certificate[0] = identity.clone();
+        identity.usage = tls::certificate::Usage::AuthorityVerify.into();
+        client.ech_server_keys = vec![1, 2, 3];
+        let server_log = tmp.path().join("server.keys");
+        server.master_key_log = server_log.display().to_string();
+        let mut listener = reg.listen(listen(server, false)).await.unwrap();
+        for (mode, file) in [("", "stream.keys"), ("chimera-16kb", "breaker.keys")] {
+            let client_log = tmp.path().join(file);
+            client.master_key_log = client_log.display().to_string();
+            if !mode.is_empty() {
+                client.certificate[0] = identity.clone();
+            }
+            let cfg = Config {
+                mode: mode.into(),
+                ..config()
+            };
+            let socket = reg
+                .dial(dial(addr(&*listener), cfg, client.clone()))
+                .await
+                .unwrap();
+            let accepted = listener.accept().await.unwrap();
+            assert_eq!(socket.tls_info().unwrap().alpn, Some(&b"h2"[..]));
+            exchange(socket, accepted).await;
+            assert!(
+                std::fs::read_to_string(client_log)
+                    .unwrap()
+                    .starts_with("CLIENT_RANDOM ")
+            );
+        }
+        assert!(
+            std::fs::read_to_string(server_log)
+                .unwrap()
+                .starts_with("CLIENT_RANDOM ")
+        );
+        listener.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn split_route12_rejects_an_active_key_log() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, mut client, _) = pair("1.2", false);
+    let cfg = Config {
+        route12: Some(route("")),
+        ..config()
+    };
+    let addr = "127.0.0.1:443".parse().unwrap();
+    let file = tmp.path().join("route.keys");
+    client.master_key_log = file.display().to_string();
+    assert!(matches!(
+        HttpClient::prepare(&dial(addr, cfg.clone(), client.clone())).await,
+        Err(TransportError::InvalidConfig(
+            "chimera: route12 does not allow TLS key logging"
+        )),
+    ));
+    assert_eq!(std::fs::metadata(file).unwrap().len(), 0);
+
+    client.master_key_log = tmp.path().join("missing/route.keys").display().to_string();
+    HttpClient::prepare(&dial(addr, cfg, client)).await.unwrap();
+}
+
+#[tokio::test]
+async fn ordinary_chimera_ech_requires_acceptance() {
+    fn vector(out: &mut Vec<u8>, value: &[u8]) {
+        out.extend((value.len() as u16).to_be_bytes());
+        out.extend(value);
+    }
+
+    timeout(LIMIT, async {
+        let reg = TransportRegistry::new();
+        let (mut server, mut client, _) = pair("1.3", false);
+        // The outer name does not match the ordinary server's certificate.
+        let outer = b"outer.test";
+        let mut sk = [0; 32];
+        getrandom::fill(&mut sk).unwrap();
+        let pk =
+            xrustcore_tls::RealityServerConfig::new(String::new(), vec![], sk, vec![]).public_key();
+        let mut body = vec![42, 0, 32];
+        vector(&mut body, &pk);
+        vector(&mut body, &[0, 1, 0, 1]);
+        body.extend([32, outer.len() as u8]);
+        body.extend(outer);
+        body.extend([0, 0]);
+        let mut ech = vec![0xfe, 0x0d];
+        vector(&mut ech, &body);
+        let mut list = Vec::new();
+        vector(&mut list, &ech);
+        client.ech_config_list = base64::STANDARD.encode(&list);
+
+        let ordinary = reg.listen(listen(server.clone(), false)).await.unwrap();
+        assert!(
+            reg.dial(dial(addr(&*ordinary), config(), client.clone()))
+                .await
+                .is_err()
+        );
+        ordinary.close().await;
+
+        vector(&mut server.ech_server_keys, &sk);
+        vector(&mut server.ech_server_keys, &ech);
+        let mut listener = reg.listen(listen(server, false)).await.unwrap();
+        let socket = reg
+            .dial(dial(addr(&*listener), config(), client))
+            .await
+            .unwrap();
+        let accepted = listener.accept().await.unwrap();
+        assert_eq!(accepted.tls_info().unwrap().server_name, Some("entry.test"));
+        exchange(socket, accepted).await;
+        listener.close().await;
+    })
+    .await
+    .unwrap();
 }
 
 fn listen(tls: tls::Config, dedicated: bool) -> ListenContext {
@@ -235,6 +364,9 @@ async fn signed_offers_tls12_ems_tickets_and_tls13_exporter() {
                 let mut control = client.socket(Purpose::Companion).await.unwrap();
                 for round in 1..=3 {
                     companion::exchange_on(&mut control, "token", round, |io, label, context| {
+                        let Either::Left(io) = io else {
+                            unreachable!("dedicated TLS uses the browser backend");
+                        };
                         let mut out = [0; 26];
                         io.negotiated().export(label, context, &mut out)?;
                         Ok(out)
