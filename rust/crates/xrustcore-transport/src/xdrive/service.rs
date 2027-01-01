@@ -17,26 +17,30 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use async_compression::tokio::bufread::GzipDecoder;
 use bytes::Bytes;
+use futures_util::{StreamExt, stream, stream::BoxStream};
 use http::{
     HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri,
-    header::{CONTENT_LENGTH, DATE, HOST, LOCATION, RETRY_AFTER, USER_AGENT},
+    header::{CONTENT_ENCODING, CONTENT_LENGTH, DATE, HOST, LOCATION, RETRY_AFTER, USER_AGENT},
 };
 use http_body_util::{BodyExt, Full};
 use hyper::{body::Body as _, client::conn::http1};
 use hyper_util::rt::TokioIo;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use tokio::{
+    io::AsyncReadExt,
     sync::{Mutex, Notify, Semaphore},
     task::JoinHandle,
     time::{Instant, timeout},
 };
+use tokio_util::io::StreamReader;
 use xrustcore_net::{Address, Destination, Network, Port};
 use xrustcore_proto::{TypedMessage, xray::transport::internet::tls::Config};
 use xrustcore_session::CancellationToken;
 use xrustcore_util::{
     browser::{HeaderVariant, try_default_headers},
-    http::{h2, parse_url, redirect_headers, resolve_location},
+    http::{Url, h2, parse_url, redirect_headers, resolve_location, resolver::request_gzip},
 };
 
 use super::{InvalidConfig, Result, invalid_data};
@@ -113,6 +117,11 @@ pub(super) fn transient(error: &TransportError) -> bool {
         | TransportError::Quic(quinn::ConnectionError::TimedOut | quinn::ConnectionError::Reset)
         | TransportError::Http3(_)
         | TransportError::Http3Stream(_) => true,
+        TransportError::Http2(e) => {
+            e.is_io()
+                || e.is_go_away() && e.reason() == Some(::h2::Reason::NO_ERROR)
+                || e.is_remote() && e.reason() == Some(::h2::Reason::REFUSED_STREAM)
+        }
         TransportError::Io(e) => !matches!(
             e.kind(),
             io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput
@@ -473,7 +482,10 @@ enum Incoming {
     Hyper(hyper::body::Incoming),
     H2(h2::Incoming),
     H3(h3::Body),
+    Gzip(Box<Decoded>),
 }
+
+type Decoded = GzipDecoder<StreamReader<BoxStream<'static, io::Result<Bytes>>, Bytes>>;
 
 pub(super) struct Body {
     active: Option<Download>,
@@ -510,6 +522,19 @@ impl Download {
 }
 
 impl Incoming {
+    fn decompress(self) -> Self {
+        let chunks = stream::try_unfold(self, |mut body| async move {
+            let data = body.chunk().await.map_err(|error| match error {
+                TransportError::Io(error) => error,
+                error => io::Error::other(error),
+            })?;
+            Ok(data.map(|data| (data, body)))
+        });
+        let mut decoder = GzipDecoder::new(StreamReader::new(chunks.boxed()));
+        decoder.multiple_members(true);
+        Self::Gzip(Box::new(decoder))
+    }
+
     async fn chunk(&mut self) -> Result<Option<Bytes>> {
         loop {
             let data = match self {
@@ -525,6 +550,11 @@ impl Incoming {
                     Some(data) => Some(data),
                     None => return Ok(None),
                 },
+                Self::Gzip(body) => {
+                    let mut data = [0; 8192];
+                    let n = body.read(&mut data).await?;
+                    return Ok((n != 0).then(|| Bytes::copy_from_slice(&data[..n])));
+                }
             };
             if let Some(data) = data.filter(|data| !data.is_empty()) {
                 return Ok(Some(data));
@@ -575,6 +605,34 @@ impl Body {
     }
 }
 
+pub(super) fn redirect_location<B>(response: &Response<B>) -> Option<&HeaderValue> {
+    matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308)
+        .then(|| response.headers().get(LOCATION).filter(|v| !v.is_empty()))
+        .flatten()
+}
+
+pub(super) fn redirect_url(uri: &Uri, location: &HeaderValue) -> Result<(Url, Url)> {
+    let bad_url = |_| invalid_data("invalid XDrive redirect URL");
+    let previous = parse_url(&uri.to_string()).map_err(bad_url)?;
+    let mut next = resolve_location(&previous, location).map_err(bad_url)?;
+    next.set_fragment(None);
+    Ok((previous, next))
+}
+
+pub(super) async fn release_redirect(response: Response<Body>) {
+    // Like Go, only drain small bodies for connection reuse.
+    if response
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+        .is_none_or(|length| length <= 2048)
+    {
+        let mut body = response.into_body();
+        body.remaining = 2048;
+        let _ = body.collect().await;
+    }
+}
+
 impl Client {
     pub(super) async fn request(
         &self,
@@ -587,22 +645,16 @@ impl Client {
         let mut drop_body = false;
         for hop in 0..10 {
             let response = self.download(req.clone(), limit, None).await?;
-            let location = response.headers().get(LOCATION);
-            if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308)
-                || location.is_none_or(HeaderValue::is_empty)
-            {
+            let Some(location) = redirect_location(&response) else {
                 let (parts, body) = response.into_parts();
                 return Ok(Response::from_parts(parts, body.collect().await?));
-            }
+            };
             if hop == 9 {
                 return Err(invalid_data("stopped after 10 XDrive redirects"));
             }
-            let bad_url = |err| io::Error::new(io::ErrorKind::InvalidData, err);
-            let initial = parse_url(&initial_uri.to_string()).map_err(bad_url)?;
-            let previous = parse_url(&req.uri().to_string()).map_err(bad_url)?;
-            let mut next = resolve_location(&previous, location.expect("checked Location"))
-                .map_err(bad_url)?;
-            next.set_fragment(None);
+            let initial = parse_url(&initial_uri.to_string())
+                .map_err(|_| invalid_data("invalid XDrive redirect URL"))?;
+            let (previous, next) = redirect_url(req.uri(), location)?;
             let uri = next
                 .as_str()
                 .parse()
@@ -624,18 +676,7 @@ impl Client {
                 drop_body,
             )?;
             *req.uri_mut() = uri;
-            // Release the lease before the next request. Like Go, only
-            // drain small bodies for connection reuse.
-            if response
-                .headers()
-                .get(CONTENT_LENGTH)
-                .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
-                .is_none_or(|length| length <= 2048)
-            {
-                let mut body = response.into_body();
-                body.remaining = 2048;
-                let _ = body.collect().await;
-            }
+            release_redirect(response).await;
         }
         unreachable!("the last redirect returns an error")
     }
@@ -674,11 +715,9 @@ impl Client {
         let started = Instant::now();
         let mut conn = wait(rescue, async {
             let mut multiplexed = origin.multiplexed.lock().await;
-            if let Some(conn) = &mut *multiplexed
-                && conn.last_used.elapsed() < Duration::from_secs(300)
-                && let Some(request) = conn.multiplex()
-            {
-                conn.last_used = Instant::now();
+            // H2 tracks its own idle time, and QUIC negotiates an idle timeout.
+            // Time since the last checkout does not make an active body idle.
+            if let Some(request) = multiplexed.as_ref().and_then(Connection::multiplex) {
                 return Ok(request);
             }
             *multiplexed = None;
@@ -697,6 +736,7 @@ impl Client {
             Ok::<_, TransportError>(conn)
         })
         .await??;
+        let method = req.method().clone();
         let headers = req.headers_mut();
         headers
             .entry(USER_AGENT)
@@ -719,20 +759,37 @@ impl Client {
                 _ => {}
             }
         }
+        // The shared H2 codec handles this itself. On other versions opt in
+        // only if the caller did not specify an encoding or a byte range.
+        let gzip = !matches!(conn.sender, Sender::H2(_)) && request_gzip(&method, headers);
         let measure = media && req.method() == http::Method::GET;
-        let response = if let Sender::H3(channel) = &mut conn.sender {
+        let mut response = if let Sender::H3(channel) = &mut conn.sender {
             channel.exchange(req, rescue).await?.map(Incoming::H3)
         } else {
             wait(rescue, Self::exchange(&mut conn.sender, req)).await??
         };
+        let gzip = gzip
+            && response
+                .headers()
+                .get(CONTENT_ENCODING)
+                .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"gzip"));
+        if gzip {
+            response.headers_mut().remove(CONTENT_ENCODING);
+            response.headers_mut().remove(CONTENT_LENGTH);
+        }
         let success = response.status().is_success();
         Ok(response.map(|incoming| {
             // Metadata polling often gets an empty 404. Return these HTTP/1
             // sockets even when a caller handles the status without reading.
-            let finished = matches!(conn.sender, Sender::H1(_))
+            let finished = !gzip
+                && matches!(conn.sender, Sender::H1(_))
                 && matches!(&incoming, Incoming::Hyper(body) if body.is_end_stream());
             let download = Download {
-                incoming,
+                incoming: if gzip {
+                    incoming.decompress()
+                } else {
+                    incoming
+                },
                 conn,
                 origin,
                 lease,

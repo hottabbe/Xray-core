@@ -10,6 +10,15 @@ use xrustcore_proto::xray::transport::internet::splithttp::{RangeConfig, XmuxCon
 use super::*;
 use crate::xdrive::tests::cloud::{Reply, assert_chrome_fetch, mock, mock_h3, reply};
 
+fn storage_config() -> xrustcore_proto::xray::transport::internet::xdrive::Config {
+    xrustcore_proto::xray::transport::internet::xdrive::Config {
+        service: "google-drive".into(),
+        remote_folder: "folder".into(),
+        secrets: vec!["client".into(), "secret".into(), "refresh".into()],
+        ..Default::default()
+    }
+}
+
 fn redirects(seen: &mut Vec<Request<Bytes>>, req: Request<Bytes>) -> Reply {
     let (status, location) = match req.uri().path() {
         "/a/start" => (307, "replay"),
@@ -32,17 +41,7 @@ fn redirects(seen: &mut Vec<Request<Bytes>>, req: Request<Bytes>) -> Reply {
 }
 
 async fn redirect_client(fingerprint: &str) -> (Client, Arc<SyncMutex<Vec<Request<Bytes>>>>) {
-    let (mut memory, seen) = mock(
-        xrustcore_proto::xray::transport::internet::xdrive::Config {
-            service: "google-drive".into(),
-            remote_folder: "folder".into(),
-            secrets: vec!["client".into(), "secret".into(), "refresh".into()],
-            ..Default::default()
-        },
-        false,
-        redirects,
-    )
-    .await;
+    let (mut memory, seen) = mock(storage_config(), false, redirects).await;
     if !fingerprint.is_empty() {
         let memory = Arc::make_mut(&mut memory);
         memory.security_type = SecurityType::Tls;
@@ -217,6 +216,56 @@ async fn firefox_h2_profile_is_used_for_storage_requests() {
     assert_eq!(requests[0].headers()["accept-encoding"], "gzip");
 }
 
+fn gzip_reply(_: &mut (), request: Request<Bytes>) -> Reply {
+    use std::io::Write as _;
+
+    let expected = if request.uri().path() == "/explicit" {
+        "identity"
+    } else {
+        "gzip"
+    };
+    assert_eq!(request.headers()["accept-encoding"], expected);
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gzip.write_all(b"storage response").unwrap();
+    let mut response = reply(200, gzip.finish().unwrap());
+    response
+        .headers_mut()
+        .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    response
+}
+
+#[tokio::test]
+async fn h1_and_h3_decode_only_automatically_negotiated_gzip() {
+    let cfg = storage_config();
+    let (h1, _) = mock(cfg.clone(), false, gzip_reply).await;
+    let (h3, _, _endpoint) = mock_h3(cfg, gzip_reply).await;
+    for (memory, scheme) in [(h1, "http"), (h3, "https")] {
+        let client = Client::new(
+            memory,
+            Default::default(),
+            1,
+            &Pool::parse(None).unwrap(),
+            Role::Wal,
+            &[],
+        )
+        .await
+        .unwrap();
+        let get = |path| Request::get(format!("{scheme}://www.googleapis.com/{path}"));
+        let explicit = get("explicit")
+            .header("accept-encoding", "identity")
+            .body(Bytes::new())
+            .unwrap();
+        let raw = client.request(explicit, 128).await.unwrap();
+        assert_eq!(raw.headers()[CONTENT_ENCODING], "gzip");
+        assert!(raw.body().starts_with(b"\x1f\x8b"));
+        let auto = get("auto").body(Bytes::new()).unwrap();
+        let decoded = client.request(auto.clone(), 16).await.unwrap();
+        assert!(!decoded.headers().contains_key(CONTENT_ENCODING));
+        assert_eq!(decoded.body(), "storage response");
+        assert!(client.request(auto, 15).await.is_err());
+    }
+}
+
 const CHUNK: usize = 16 << 10;
 const COUNT: usize = 2048;
 const DATA: &[u8] = &[0xab; CHUNK];
@@ -261,6 +310,64 @@ fn generated(counter: &mut Arc<Produced>, req: Request<Bytes>) -> Reply {
         .header(http::header::CONTENT_LENGTH, CHUNK * COUNT)
         .body(StreamBody::new(body).boxed_unsync())
         .unwrap()
+}
+
+#[tokio::test]
+async fn h2_reuses_an_active_connection_after_the_idle_interval() {
+    let (memory, _) = mock(storage_config(), true, generated).await;
+    let pool = Pool::parse(None).unwrap();
+    let client = Client::new(memory, Default::default(), 2, &pool, Role::Wal, &[])
+        .await
+        .unwrap();
+    let request = |path| {
+        Request::get(format!("https://www.googleapis.com/{path}"))
+            .body(Bytes::new())
+            .unwrap()
+    };
+    let first = client
+        .download(request("large"), COUNT * CHUNK, None)
+        .await
+        .unwrap();
+    let origin = &first.body().active.as_ref().unwrap().origin;
+    let old = Instant::now() - Duration::from_secs(301);
+    origin.multiplexed.lock().await.as_mut().unwrap().last_used = old;
+    let second = client.request(request("small"), 2).await.unwrap();
+    assert_eq!(second.body(), "ok");
+    assert_eq!(
+        origin.multiplexed.lock().await.as_ref().unwrap().last_used,
+        old
+    );
+}
+
+#[tokio::test]
+async fn h2_retries_refused_streams_but_not_protocol_errors() {
+    for (reason, retry) in [
+        (::h2::Reason::REFUSED_STREAM, true),
+        (::h2::Reason::PROTOCOL_ERROR, false),
+    ] {
+        let (client, server) = tokio::io::duplex(16 << 10);
+        let server = tokio::spawn(async move {
+            let mut connection = ::h2::server::handshake(server).await.unwrap();
+            let (_, mut response) = connection.accept().await.unwrap().unwrap();
+            response.send_reset(reason);
+            let _ = connection.accept().await;
+        });
+        let sender = h2::Config::new(h2::Browser::Chromium)
+            .handshake(client)
+            .await
+            .unwrap();
+        let request = Request::get("https://www.googleapis.com/item")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let error = timeout(Duration::from_secs(2), sender.exchange(request))
+            .await
+            .unwrap()
+            .err()
+            .unwrap();
+        assert_eq!(error.reason(), Some(reason));
+        assert_eq!(transient(&error.into()), retry);
+        server.abort();
+    }
 }
 
 async fn bounded_downloads(version: Version) {
