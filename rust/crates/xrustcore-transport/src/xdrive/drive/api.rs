@@ -67,8 +67,18 @@ struct Priority;
 #[derive(Clone, Copy)]
 struct Media;
 
-fn quota(data: &[u8]) -> bool {
-    let Ok(payload) = serde_json::from_slice::<Value>(data) else {
+async fn quota(mut body: service::Body) -> bool {
+    // Go classifies a 403 using only the first 8 KiB. A long or interrupted
+    // error body must not turn a definite refusal into an ambiguous upload.
+    const LIMIT: usize = 8192;
+    let mut detail = Vec::new();
+    while detail.len() < LIMIT {
+        let Ok(Some(chunk)) = body.chunk(None).await else {
+            break;
+        };
+        detail.extend_from_slice(&chunk[..chunk.len().min(LIMIT - detail.len())]);
+    }
+    let Ok(payload) = serde_json::from_slice::<Value>(&detail) else {
         return false;
     };
     let error = &payload["error"];
@@ -441,7 +451,7 @@ impl Api {
                     || service::retryable(parts.status) && parts.headers.contains_key(RETRY_AFTER)
                 {
                     self.cooldown(parts.status, &parts.headers);
-                } else if parts.status == StatusCode::FORBIDDEN && quota(&body.collect().await?) {
+                } else if parts.status == StatusCode::FORBIDDEN && quota(body).await {
                     self.cooldown(parts.status, &parts.headers);
                     limited = true;
                 }

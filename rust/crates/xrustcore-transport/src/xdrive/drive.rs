@@ -25,7 +25,7 @@ use serde::{
 };
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use xrustcore_proto::xray::transport::internet::xdrive::Config;
 
 use super::{
@@ -534,21 +534,25 @@ impl DriveStorage {
             .body(body)
             .map_err(|_| invalid_data("invalid Drive file request"))?;
         let priority = binding.name.ends_with("~w");
-        let mut result = self
+        let result = self
             .api
             .buffered(req.clone(), 4096, priority, None, service::ATTEMPTS)
             .await;
+        let confirm_until = Instant::now() + RECONNECT_GRACE;
         if create && matches!(result, Err(TransportError::HttpStatus(500 | 502..=504))) {
             // A generated ID fences a single retry of a failed create. A
             // stalled replay must leave time for readback of that same ID.
-            if let Ok(replay) = timeout(RECONNECT_GRACE / 2, async {
+            if let Ok(Ok(replay)) = timeout(RECONNECT_GRACE / 2, async {
                 sleep(service::backoff(0)).await;
                 self.api.buffered(req, 4096, priority, None, 1).await
             })
             .await
+                && decode::<File>(replay.body()).is_ok_and(|f| f.id == binding.id)
             {
-                result = replay;
+                return Ok(());
             }
+            // A refusal of the replay says nothing about the original POST.
+            // Keep its ambiguous result so readback still runs.
         }
         let error = match result {
             Ok(r) if decode::<File>(r.body()).is_ok_and(|f| f.id == binding.id) => return Ok(()),
@@ -578,7 +582,7 @@ impl DriveStorage {
                 std::future::pending::<()>().await;
             }
         };
-        timeout(RECONNECT_GRACE, async {
+        timeout_at(confirm_until, async {
             tokio::select! {
                 biased;
                 () = received => Ok(()),

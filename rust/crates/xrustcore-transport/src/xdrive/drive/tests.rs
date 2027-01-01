@@ -3,6 +3,7 @@ use std::{
     sync::Mutex,
 };
 
+use futures_util::StreamExt;
 use http::{
     Version,
     header::{ACCEPT_ENCODING, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, ETAG, RANGE},
@@ -38,6 +39,7 @@ pub(super) struct Drive {
     ttl: Option<u64>,
     partial: bool,
     lost_create: bool,
+    duplicate_create_status: Option<u16>,
     pub(super) lost_patch: bool,
     ranges: usize,
     media_ranges: Vec<Option<String>>,
@@ -277,7 +279,7 @@ pub(super) fn handle(s: &mut Drive, r: Request<Bytes>) -> Reply {
                 assert!(id.is_empty());
                 let id = md["id"].as_str().unwrap().to_string();
                 if s.files.contains_key(&id) {
-                    return reply(409, "");
+                    return reply(s.duplicate_create_status.unwrap_or(409), "");
                 }
                 assert_eq!(md["mimeType"], "application/octet-stream");
                 if md["parents"] == json!([APP_DATA]) || md["parents"] == json!(["root"]) {
@@ -562,6 +564,27 @@ async fn long_quota_cooldown_does_not_hold_callers_or_send_more_requests() {
 }
 
 #[tokio::test]
+async fn drive_classifies_quota_without_waiting_for_the_rest_of_a_403_body() {
+    let (store, state) = setup(config()).await;
+    let mut detail = br#"{"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}"#.to_vec();
+    detail.resize(8192, b' ');
+    let chunks = futures_util::stream::iter([Ok(hyper::body::Frame::data(Bytes::from(detail)))])
+        .chain(futures_util::stream::pending());
+    let limited = http::Response::builder()
+        .status(403)
+        .header("retry-after", "120")
+        .body(StreamBody::new(chunks).boxed_unsync())
+        .unwrap();
+    state.lock().unwrap().faults.push_back(limited);
+    let result = timeout(Duration::from_secs(3), store.stream_ids())
+        .await
+        .unwrap();
+    assert!(matches!(result, Err(TransportError::HttpStatus(403))));
+    assert!(store.api.cooling());
+    assert_eq!(state.lock().unwrap().calls, 1);
+}
+
+#[tokio::test]
 async fn malformed_tokens_lists_ids_and_pagination() {
     let (store, state) = setup(config()).await;
     for body in [
@@ -801,7 +824,13 @@ async fn range_resume_tags_and_ambiguous_patch_readback() {
 #[tokio::test]
 async fn drive_replays_a_failed_create_with_the_same_id_then_verifies_media() {
     let (store, state) = setup(config()).await;
-    state.lock().unwrap().lost_create = true;
+    {
+        let mut state = state.lock().unwrap();
+        state.lost_create = true;
+        // A permission change may refuse the replay while the first write
+        // still exists and is readable.
+        state.duplicate_create_status = Some(403);
+    }
     let binding = Binding {
         id: "generated-file",
         name: "sessions~test".into(),
