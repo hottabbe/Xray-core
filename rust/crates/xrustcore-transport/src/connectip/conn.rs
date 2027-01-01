@@ -2,7 +2,6 @@
 //! and `address.go`).
 
 use std::{
-    collections::VecDeque,
     io,
     net::IpAddr,
     sync::{
@@ -12,6 +11,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use futures_util::FutureExt;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use xrustcore_core::async_trait;
 use xrustcore_session::CancellationToken;
@@ -156,7 +156,6 @@ struct Shared {
     reader_cancel: CancellationToken,
     write_done: Arc<AtomicBool>,
     write_notify: Arc<Notify>,
-    write_error: Arc<Mutex<Option<io::ErrorKind>>>,
     h3: bool,
     bare: bool,
 }
@@ -223,14 +222,9 @@ struct Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        self.shared
+            .signal_writer(WriterSignal::Abort(HTTP3_NO_ERROR));
         self.shared.reader_cancel.cancel();
-        let _ = self
-            .shared
-            .writer_signal
-            .send_replace(Some(WriterSignal::Abort(HTTP3_NO_ERROR)));
-        if let Some(datagrams) = &self.datagrams {
-            datagrams.close();
-        }
     }
 }
 
@@ -272,7 +266,6 @@ impl ConnectIpConn {
             reader_cancel: CancellationToken::new(),
             write_done: Arc::new(AtomicBool::new(false)),
             write_notify: Arc::new(Notify::new()),
-            write_error: Arc::new(Mutex::new(None)),
             h3,
             bare,
         };
@@ -296,8 +289,16 @@ impl ConnectIpConn {
         });
         let writer_shared = shared.clone();
         let writer_signal_rx = shared.writer_signal.subscribe();
+        let writer_datagrams = datagrams.clone();
         tokio::spawn(async move {
-            writer_task(writer_shared, writer, write_rx, writer_signal_rx).await;
+            writer_task(
+                writer_shared,
+                writer,
+                write_rx,
+                writer_signal_rx,
+                writer_datagrams,
+            )
+            .await;
         });
 
         let inner = Inner {
@@ -331,22 +332,36 @@ impl ConnectIpConn {
         wait_for_close(self.shared()).await;
     }
 
-    fn try_queue(&self, capsule: &Capsule) -> Result<(), ConnectIpError> {
-        if let Some(err) = self.close_error() {
-            return Err(err);
-        }
+    // Keep the lock across enqueue and the corresponding policy update.
+    // Concurrent callers must publish restrictions in the same order as
+    // their capsules, before any packet from the peer can be validated.
+    fn try_queue(
+        &self,
+        capsule: &Capsule,
+    ) -> Result<std::sync::MutexGuard<'_, State>, ConnectIpError> {
         let encoded = capsule.encoded().map_err(|e| self.capsule_error(e))?;
+        let state = self
+            .shared()
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(reason) = state.close {
+            return Err(ConnectIpError::Closed {
+                remote: reason.remote,
+            });
+        }
         match self.inner.write_tx.try_send(WriteCmd::Data {
             data: encoded,
             ack: None,
         }) {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(state),
             Err(mpsc::error::TrySendError::Full(_)) => {
+                drop(state);
                 self.shared().fail_local(HTTP3_EXCESSIVE_LOAD);
                 Err(ConnectIpError::QueueFull)
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                Err(self.closed_or(ConnectIpError::Protocol("tunnel writer is closed".into())))
+                Err(ConnectIpError::Protocol("tunnel writer is closed".into()))
             }
         }
     }
@@ -396,13 +411,7 @@ impl ConnectIpConn {
         let capsule = Capsule::RouteAdvertisement(capsule::RouteAdvertisementCapsule {
             routes: routes.to_vec(),
         });
-        self.try_queue(&capsule)?;
-        let mut state = self
-            .shared()
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        state.local_routes = routes.to_vec();
+        self.try_queue(&capsule)?.local_routes = routes.to_vec();
         Ok(())
     }
 
@@ -449,28 +458,8 @@ impl ConnectIpConn {
             request_ids: ids.clone(),
             prefixes: prefixes.to_vec(),
         });
-        let encoded = capsule.encoded().map_err(|e| self.capsule_error(e))?;
-        match self.inner.write_tx.try_send(WriteCmd::Data {
-            data: encoded,
-            ack: None,
-        }) {
-            Ok(()) => {
-                let mut state = self
-                    .shared()
-                    .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                state.last_address_request_id = next;
-                Ok(ids)
-            }
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.shared().fail_local(HTTP3_EXCESSIVE_LOAD);
-                Err(ConnectIpError::QueueFull)
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                Err(self.closed_or(ConnectIpError::Protocol("tunnel writer is closed".into())))
-            }
-        }
+        self.try_queue(&capsule)?.last_address_request_id = next;
+        Ok(ids)
     }
 
     /// Wait for the next ADDRESS_ASSIGN capsule from the peer.
@@ -560,12 +549,7 @@ impl ConnectIpConn {
         if let Some(err) = self.close_error() {
             return Err(err);
         }
-        self.try_queue(capsule)?;
-        let mut state = self
-            .shared()
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut state = self.try_queue(capsule)?;
         if !restrict_peer && state.peer_addresses.is_none() {
             return Ok(());
         }
@@ -604,9 +588,6 @@ impl ConnectIpConn {
             if let Some(err) = self.close_error() {
                 return Err(err);
             }
-            if let Some(routes) = rx.borrow_and_update().clone() {
-                return Ok(routes);
-            }
             tokio::select! {
                 biased;
                 result = rx.changed() => {
@@ -643,7 +624,7 @@ impl ConnectIpConn {
                         Err(DatagramError::Closed) => {
                             return Err(self.closed_or(ConnectIpError::Closed { remote: true }));
                         }
-                        Err(_) => continue,
+                        Err(error) => return Err(self.closed_or(ConnectIpError::Io(io::Error::other(error)))),
                     }
                 }
             } else {
@@ -691,35 +672,26 @@ impl ConnectIpConn {
             }
             other => ConnectIpError::MalformedDatagram(other.to_string()),
         })?;
-        let (assigned_addresses, local_routes, peer_addresses) = {
-            let state = self
-                .shared()
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            (
-                state.assigned_addresses.clone(),
-                state.local_routes.clone(),
-                state.peer_addresses.clone(),
-            )
-        };
-        if let Some(peer) = &peer_addresses
+        let state = self
+            .shared()
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(peer) = &state.peer_addresses
             && !peer.iter().any(|p| p.contains(header.source))
         {
             return Err(ConnectIpError::SourceNotAllowed(header.source));
         }
-        let mut allowed_dst = false;
-        if !assigned_addresses.is_empty() {
-            allowed_dst = assigned_addresses
-                .iter()
-                .any(|p| p.contains(header.destination));
-        }
+        let mut allowed_dst = state
+            .assigned_addresses
+            .iter()
+            .any(|p| p.contains(header.destination));
         if !allowed_dst {
             let is_icmp = match header.version {
                 IpVersion::V4 => header.protocol == IPPROTO_ICMP,
                 IpVersion::V6 => header.protocol == IPPROTO_ICMPV6,
             };
-            allowed_dst = local_routes.iter().any(|route| {
+            allowed_dst = state.local_routes.iter().any(|route| {
                 if route.start.is_ipv4() != header.destination.is_ipv4() {
                     return false;
                 }
@@ -759,7 +731,9 @@ impl ConnectIpConn {
                 Ok(()) => Ok(WriteResult::Sent),
                 Err(DatagramError::TooLarge { max_payload }) => {
                     let mtu = max_payload.saturating_sub(context_len);
-                    match compose_icmp_too_large_packet(packet, mtu as i64) {
+                    // Go mutates the IP header before attempting SendDatagram.
+                    // Quote that forwarded packet without changing the caller's buffer.
+                    match compose_icmp_too_large_packet(&outgoing, mtu as i64) {
                         Ok(icmp) => Ok(WriteResult::PacketTooBig(icmp)),
                         Err(IcmpError::MtuTooSmall(_)) => Err(ConnectIpError::MtuTooSmall(mtu)),
                         Err(_) => Ok(WriteResult::Dropped),
@@ -835,9 +809,10 @@ impl ConnectIpConn {
     /// Close the stream, stop the reader and wait for the writer to finish.
     pub async fn close(&self) {
         let shared = self.shared();
-        shared.set_close(false);
-        shared.signal_writer(WriterSignal::Finish);
-        self.inner.shared.reader_cancel.cancel();
+        if shared.set_close(false) {
+            shared.signal_writer(WriterSignal::Finish);
+            shared.reader_cancel.cancel();
+        }
         loop {
             if shared.write_done.load(Ordering::Acquire) {
                 return;
@@ -967,7 +942,11 @@ async fn reader_task(
         }
     };
     let Some(outcome) = outcome else {
-        reader.cancel_read(HTTP3_NO_ERROR);
+        let code = match *shared.writer_signal.borrow() {
+            Some(WriterSignal::Abort(code)) => code,
+            _ => HTTP3_NO_ERROR,
+        };
+        reader.cancel_read(code);
         return;
     };
     match outcome {
@@ -1006,22 +985,26 @@ async fn read_loop(ctx: &ReaderCtx, reader: &mut dyn TunnelRead) -> Result<(), R
             return Ok(());
         };
         let length = read_varint_required(reader).await?;
-        let Ok(length) = usize::try_from(length) else {
-            return Err(ReaderFail::protocol("capsule body too large"));
-        };
-        if length > MAX_CAPSULE_BODY {
-            return Err(ReaderFail::protocol("capsule body too large"));
+        // Discard unknown and oversized DATAGRAM capsules incrementally. The
+        // allocation bound applies only to capsule types we actually parse.
+        match type_id {
+            capsule::CAPSULE_TYPE_DATAGRAM
+                if !ctx.shared.h3 && length <= MAX_DATAGRAM_CAPSULE_SIZE as u64 => {}
+            capsule::CAPSULE_TYPE_ADDRESS_ASSIGN
+            | capsule::CAPSULE_TYPE_ADDRESS_REQUEST
+            | capsule::CAPSULE_TYPE_ROUTE_ADVERTISEMENT => {
+                if length > MAX_CAPSULE_BODY as u64 {
+                    return Err(ReaderFail::Limit);
+                }
+            }
+            _ => {
+                skip_body(reader, length).await?;
+                continue;
+            }
         }
+        let length = length as usize;
         match type_id {
             capsule::CAPSULE_TYPE_DATAGRAM => {
-                if length > MAX_DATAGRAM_CAPSULE_SIZE {
-                    skip_body(reader, length).await?;
-                    continue;
-                }
-                if ctx.shared.h3 {
-                    skip_body(reader, length).await?;
-                    continue;
-                }
                 let body = read_body(reader, length).await?;
                 if ctx.datagram_tx.send(body).await.is_err() {
                     return Ok(());
@@ -1057,9 +1040,7 @@ async fn read_loop(ctx: &ReaderCtx, reader: &mut dyn TunnelRead) -> Result<(), R
                     capsule::parse_route_advertisement(&body).map_err(map_capsule_error)?;
                 ctx.routes_tx.send_replace(Some(parsed.routes));
             }
-            _ => {
-                skip_body(reader, length).await?;
-            }
+            _ => unreachable!("unknown capsule was discarded"),
         }
     }
 }
@@ -1111,19 +1092,12 @@ async fn read_body(reader: &mut dyn TunnelRead, length: usize) -> Result<Vec<u8>
     Ok(body)
 }
 
-async fn skip_body(reader: &mut dyn TunnelRead, mut length: usize) -> Result<(), ReaderFail> {
+async fn skip_body(reader: &mut dyn TunnelRead, mut length: u64) -> Result<(), ReaderFail> {
     let mut scratch = [0u8; 4096];
     while length > 0 {
-        let take = length.min(scratch.len());
-        let mut offset = 0;
-        while offset < take {
-            let n = reader.read(&mut scratch[offset..take]).await?;
-            if n == 0 {
-                return Err(ReaderFail::protocol("unexpected end of stream"));
-            }
-            offset += n;
-        }
-        length -= take;
+        let take = length.min(scratch.len() as u64) as usize;
+        read_exact_reader(reader, &mut scratch[..take]).await?;
+        length -= take as u64;
     }
     Ok(())
 }
@@ -1135,47 +1109,46 @@ async fn writer_task(
     mut writer: Box<dyn TunnelWrite>,
     mut rx: mpsc::Receiver<WriteCmd>,
     mut signal_rx: watch::Receiver<Option<WriterSignal>>,
+    datagrams: Option<Arc<dyn DatagramTransport>>,
 ) {
-    let result: io::Result<()> = async {
-        loop {
-            let current = *signal_rx.borrow_and_update();
-            if let Some(signal) = current {
-                return apply_signal(signal, writer.as_mut(), &mut rx).await;
-            }
-            let command = tokio::select! {
-                biased;
-                changed = signal_rx.changed() => {
-                    if changed.is_err() {
-                        return Ok(());
-                    }
-                    let signal = *signal_rx.borrow_and_update();
-                    if let Some(signal) = signal {
-                        return apply_signal(signal, writer.as_mut(), &mut rx).await;
-                    }
-                    continue;
+    // Go's queueFin sets an immediate write deadline. A peer can withhold
+    // stream credit indefinitely, including midway through a capsule. Never
+    // retry a partial write or append FIN to an incomplete capsule.
+    let mut writing = false;
+    tokio::select! {
+        biased;
+        _ = signal_rx.wait_for(Option::is_some) => (),
+        failed = async {
+            while let Some(command) = rx.recv().await {
+                writing = true;
+                if write_command(writer.as_mut(), command).await.is_err() {
+                    return true;
                 }
-                command = rx.recv() => match command {
-                    Some(command) => command,
-                    None => {
-                        writer.finish().await?;
-                        return Ok(());
-                    }
-                },
-            };
-            write_command(writer.as_mut(), command).await?;
+                writing = false;
+            }
+            false
+        } => {
+            if failed && shared.set_close(true) {
+                shared.signal_writer(WriterSignal::Abort(HTTP3_EXCESSIVE_LOAD));
+                shared.reader_cancel.cancel();
+            }
+        }
+    };
+    match *signal_rx.borrow() {
+        Some(WriterSignal::Abort(code)) => writer.cancel_write(code),
+        _ if writing => writer.cancel_write(HTTP3_NO_ERROR),
+        _ => {
+            if !matches!(writer.finish().now_or_never(), Some(Ok(()))) {
+                writer.cancel_write(HTTP3_NO_ERROR);
+            }
         }
     }
-    .await;
-    let failed = result.as_ref().err().map(io::Error::kind);
-    if let Some(kind) = failed {
-        let mut slot = shared.write_error.lock().unwrap_or_else(|e| e.into_inner());
-        *slot = Some(kind);
+    drop(rx);
+    if let Some(datagrams) = datagrams {
+        datagrams.close();
     }
     shared.write_done.store(true, Ordering::Release);
     shared.write_notify.notify_waiters();
-    if failed.is_some() && shared.set_close(true) {
-        shared.reader_cancel.cancel();
-    }
 }
 
 async fn write_command(writer: &mut dyn TunnelWrite, command: WriteCmd) -> io::Result<()> {
@@ -1191,35 +1164,6 @@ async fn write_command(writer: &mut dyn TunnelWrite, command: WriteCmd) -> io::R
             Ok(())
         }
         None => outcome,
-    }
-}
-
-async fn apply_signal(
-    signal: WriterSignal,
-    writer: &mut dyn TunnelWrite,
-    rx: &mut mpsc::Receiver<WriteCmd>,
-) -> io::Result<()> {
-    match signal {
-        WriterSignal::Finish => {
-            let mut pending = VecDeque::new();
-            while let Ok(command) = rx.try_recv() {
-                pending.push_back(command);
-            }
-            for command in pending {
-                write_command(writer, command).await?;
-            }
-            writer.finish().await?;
-            Ok(())
-        }
-        WriterSignal::Abort(code) => {
-            while let Ok(WriteCmd::Data { ack, .. }) = rx.try_recv() {
-                if let Some(ack) = ack {
-                    let _ = ack.send(Err(io::ErrorKind::BrokenPipe));
-                }
-            }
-            writer.cancel_write(code);
-            Ok(())
-        }
     }
 }
 
@@ -1784,6 +1728,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn forwarded_fragment_and_ipv6_ptb_match_go_wire() {
+        // Go 1.27.3 connectip.Conn.WritePacket, StreamID=256 and QUIC
+        // payload=1283 (two quarter-ID bytes and one context byte).
+        let h = harness_datagrams(Some(1281), false);
+        let mut fragment = ipv4_packet(
+            64,
+            17,
+            "192.0.2.1".parse().unwrap(),
+            "198.51.100.1".parse().unwrap(),
+            &[1, 1, 1, 0],
+            &[0; 1400],
+        );
+        fragment[6..8].copy_from_slice(&0x2003u16.to_be_bytes());
+        let v6 = ipv6_packet(
+            64,
+            "2001:db8::1".parse().unwrap(),
+            "2001:db8::2".parse().unwrap(),
+            &[0; 1400],
+        );
+        for (packet, len, digest) in [
+            (
+                &fragment,
+                60,
+                "9cedd5d31f95442ec8bbadf258cc1124495b78293c9ac3582283475419ebbcf7",
+            ),
+            (
+                &v6,
+                1280,
+                "706d4cbf20b92ddfc99b734e3784d993ce30e0ac8e6b9936234f76e124ca3022",
+            ),
+        ] {
+            let WriteResult::PacketTooBig(icmp) = h.conn.write_packet(packet).await.unwrap() else {
+                panic!("expected ICMP Packet Too Big")
+            };
+            assert_eq!(icmp.len(), len);
+            assert_eq!(
+                data_encoding::HEXLOWER
+                    .encode(ring::digest::digest(&ring::digest::SHA256, &icmp).as_ref()),
+                digest
+            );
+        }
+        let small = harness_datagrams(Some(1280), false);
+        assert!(matches!(
+            small.conn.write_packet(&v6).await,
+            Err(ConnectIpError::MtuTooSmall(1279))
+        ));
+    }
+
+    #[tokio::test]
     async fn h3_read_packet_strips_context_and_skips_nonzero() {
         let DatagramHarness {
             conn,
@@ -1848,7 +1841,59 @@ mod tests {
             conn.assign_addresses(None),
             Err(ConnectIpError::Closed { .. })
         ));
-        gate.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(2), conn.close())
+            .await
+            .expect("queue overflow must interrupt a blocked write");
+        assert_eq!(writes.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn oversized_datagrams_and_unknown_capsules_are_streamed_past() {
+        let h = harness();
+        let mut wire = Vec::new();
+        for typ in [99, capsule::CAPSULE_TYPE_DATAGRAM] {
+            varint::push(&mut wire, typ).unwrap();
+            varint::push(&mut wire, (MAX_CAPSULE_BODY + 1) as u64).unwrap();
+            wire.resize(wire.len() + MAX_CAPSULE_BODY + 1, 0);
+        }
+        wire.extend_from_slice(&[1, 0]);
+        for chunk in wire.chunks(8191) {
+            h.feed.send(chunk.to_vec()).unwrap();
+        }
+        let assignment =
+            tokio::time::timeout(Duration::from_secs(2), h.conn.receive_address_assignment())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(assignment.is_empty());
+        assert!(!h.conn.is_closed());
+    }
+
+    #[tokio::test]
+    async fn write_failure_resets_both_halves_and_wakes_waiters() {
+        let h = harness();
+        drop(h.written);
+        h.conn.advertise_route(&[]).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            assert!(matches!(
+                h.conn.routes().await,
+                Err(ConnectIpError::Closed { remote: true })
+            ));
+            h.conn.close().await;
+            while h.read_cancelled.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            h.write_state.lock().unwrap().cancelled,
+            Some(HTTP3_EXCESSIVE_LOAD)
+        );
+        assert_eq!(
+            *h.read_cancelled.lock().unwrap(),
+            vec![HTTP3_EXCESSIVE_LOAD]
+        );
     }
 
     #[tokio::test]
@@ -1953,6 +1998,12 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(routes, vec![route2]);
+        assert!(
+            h.conn.routes().now_or_never().is_none(),
+            "route updates must be consumed once"
+        );
+        h.feed.send(vec![3, 0]).unwrap();
+        assert!(h.conn.routes().await.unwrap().is_empty());
 
         // assign_addresses with Some(&[]) restricts peer sources to none.
         h.conn.assign_addresses(Some(&[])).unwrap();
@@ -1974,6 +2025,94 @@ mod tests {
             _ = pending => panic!("packet should have been dropped"),
             _ = tokio::time::sleep(Duration::from_millis(80)) => {}
         }
+    }
+
+    #[tokio::test]
+    async fn route_protocol_and_source_policy_survive_rejection_and_withdrawal() {
+        let h = harness();
+        let peer = IpPrefix::parse("192.0.2.0/24").unwrap();
+        let dest = "198.51.100.1".parse().unwrap();
+        let allowed = "192.0.2.8".parse().unwrap();
+        let packet = |source, protocol| ipv4_packet(64, protocol, source, dest, &[], b"test");
+        h.conn
+            .advertise_route(&[IpRoute::new(dest, dest, 6)])
+            .unwrap();
+        h.conn.assign_addresses(Some(&[peer])).unwrap();
+        assert!(h.conn.validate_incoming(&packet(allowed, 6)).is_ok());
+        assert!(
+            h.conn
+                .validate_incoming(&packet(allowed, IPPROTO_ICMP))
+                .is_ok()
+        );
+        assert!(matches!(
+            h.conn.validate_incoming(&packet(allowed, 17)),
+            Err(ConnectIpError::DestinationNotAllowed(..))
+        ));
+        assert!(matches!(
+            h.conn.validate_incoming(&packet(dest, IPPROTO_ICMP)),
+            Err(ConnectIpError::SourceNotAllowed(..))
+        ));
+        h.conn
+            .set_assigned_addresses(vec![IpPrefix::new(dest, 32).unwrap()]);
+        assert!(h.conn.validate_incoming(&packet(allowed, 17)).is_ok());
+        h.feed.send(vec![1, 0]).unwrap();
+        assert!(
+            h.conn
+                .receive_address_assignment()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(h.conn.validate_incoming(&packet(allowed, 17)).is_err());
+        // A rejected request revokes a previously restricted peer, while
+        // explicitly assigning nil removes the restriction.
+        h.feed
+            .send(capsule_bytes(&Capsule::AddressRequest(
+                AddressRequestCapsule {
+                    prefixes: vec![REJECTED_V4],
+                    request_ids: vec![1],
+                },
+            )))
+            .unwrap();
+        let request = h.conn.receive_address_request().await.unwrap();
+        request.respond(&[None], &[]).unwrap();
+        assert!(matches!(
+            h.conn.validate_incoming(&packet(allowed, 6)),
+            Err(ConnectIpError::SourceNotAllowed(..))
+        ));
+        h.conn.assign_addresses(None).unwrap();
+        assert!(h.conn.validate_incoming(&packet(allowed, 6)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn address_limits_preserve_ids_and_abort_oversized_peer_requests() {
+        let h = harness();
+        let mut prefixes = vec![REJECTED_V6; MAX_ADDRESSES_PER_CAPSULE + 1];
+        assert!(matches!(
+            h.conn.request_addresses(&prefixes),
+            Err(ConnectIpError::CapsuleLimit(_))
+        ));
+        prefixes.pop();
+        let ids = h.conn.request_addresses(&prefixes).unwrap();
+        assert_eq!(
+            (ids[0], ids[ids.len() - 1]),
+            (1, MAX_ADDRESSES_PER_CAPSULE as u64)
+        );
+        let mut body = Vec::new();
+        for id in 1..=MAX_ADDRESSES_PER_CAPSULE + 1 {
+            varint::push(&mut body, id as u64).unwrap();
+            body.extend([4, 0, 0, 0, 0, 32]);
+        }
+        let mut wire = vec![2];
+        varint::push(&mut wire, body.len() as u64).unwrap();
+        wire.extend(body);
+        h.feed.send(wire).unwrap();
+        wait_closed(&h.conn).await;
+        h.conn.close().await;
+        assert_eq!(
+            h.write_state.lock().unwrap().cancelled,
+            Some(HTTP3_EXCESSIVE_LOAD)
+        );
     }
 
     #[tokio::test]
