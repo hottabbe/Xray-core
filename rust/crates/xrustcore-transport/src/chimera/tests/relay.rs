@@ -46,6 +46,8 @@ use crate::{
 
 const LIMIT: Duration = Duration::from_secs(10);
 
+mod bench;
+
 async fn listen(dir: &Path, cfg: Config, tls: Option<tls::Config>) -> Box<dyn Listener> {
     let dest = format!("unix:{}", dir.join("relay.sock").display())
         .parse()
