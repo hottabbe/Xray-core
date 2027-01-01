@@ -132,7 +132,7 @@ impl<S> MuxPool<S> {
                 let mut wait = state.dialing;
                 for entry in &mut state.carriers {
                     if entry.admitted >= self.max_reuse
-                        || entry.client.active_streams() >= self.options.max_streams
+                        || entry.client.active_streams() >= entry.client.max_streams()
                     {
                         continue;
                     }
