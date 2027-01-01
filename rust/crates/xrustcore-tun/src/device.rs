@@ -84,6 +84,8 @@ mod native {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
         Tun(tokio_tun::Tun),
         Queue(tokio_tun::TunQueue),
+        #[cfg(target_os = "linux")]
+        ExtendedQueue(super::linux_fd::ExtendedQueue),
     }
 
     /// A native TUN device implementing [`IpDevice`].
@@ -292,7 +294,18 @@ mod native {
                 ));
             }
             #[cfg(target_os = "linux")]
-            let interface = super::linux_fd::interface(fd.as_raw_fd(), false).ok();
+            let interface = match super::linux_fd::interface(fd.as_raw_fd(), false) {
+                Ok((interface, true)) => {
+                    let len = super::linux_fd::vnet_len(fd.as_raw_fd())?;
+                    if len > crate::VIRTIO_NET_HDR_LEN {
+                        super::linux_fd::interface(fd.as_raw_fd(), true)?;
+                        return Self::wrap_extended_fd(fd, interface, len);
+                    }
+                    Some(interface)
+                }
+                Ok((interface, false)) => Some(interface),
+                Err(_) => None,
+            };
             #[cfg(not(target_os = "linux"))]
             let interface = None;
             Self::wrap_fd(fd, interface)
@@ -308,7 +321,7 @@ mod native {
                 ));
             }
             let fd = super::linux_fd::duplicate(fd)?;
-            let interface = super::linux_fd::interface(fd.as_raw_fd(), true)?;
+            let (interface, has_vnet) = super::linux_fd::interface(fd.as_raw_fd(), true)?;
             if !expected_name.is_empty() && expected_name != interface.name {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -318,7 +331,30 @@ mod native {
                     ),
                 ));
             }
+            if has_vnet {
+                let len = super::linux_fd::vnet_len(fd.as_raw_fd())?;
+                if len > crate::VIRTIO_NET_HDR_LEN {
+                    return Self::wrap_extended_fd(fd, interface, len);
+                }
+            }
             Self::wrap_fd(fd, Some(interface))
+        }
+
+        #[cfg(target_os = "linux")]
+        fn wrap_extended_fd(
+            fd: std::os::fd::OwnedFd,
+            interface: InterfaceRef,
+            len: usize,
+        ) -> io::Result<Self> {
+            Ok(Self {
+                inner: Inner::ExtendedQueue(super::linux_fd::ExtendedQueue::new(fd, len)?),
+                interface: Some(interface),
+                closed: watch::channel(false).0,
+                is_closed: AtomicBool::new(false),
+                vnet_len: len,
+                offload_mask: 0,
+                pending_raw: Mutex::default(),
+            })
         }
 
         fn wrap_fd(fd: std::os::fd::OwnedFd, interface: Option<InterfaceRef>) -> io::Result<Self> {
@@ -372,6 +408,8 @@ mod native {
             let packet = match &self.inner {
                 Inner::Tun(tun) => tun.recv(buf).await?,
                 Inner::Queue(queue) => queue.recv(buf).await?,
+                #[cfg(target_os = "linux")]
+                Inner::ExtendedQueue(queue) => return queue.recv(buf).await,
             };
             #[cfg(any(target_os = "android", target_os = "ios"))]
             let packet = match &self.inner {
@@ -410,6 +448,7 @@ mod native {
                 return match &self.inner {
                     Inner::Tun(tun) => tun.send(packet).await,
                     Inner::Queue(queue) => queue.send(packet).await,
+                    Inner::ExtendedQueue(queue) => queue.send(Some(header), payload).await,
                 };
             }
             #[cfg(not(target_os = "linux"))]
@@ -423,6 +462,8 @@ mod native {
             match &self.inner {
                 Inner::Tun(tun) => tun.send(payload).await,
                 Inner::Queue(queue) => queue.send(payload).await,
+                #[cfg(target_os = "linux")]
+                Inner::ExtendedQueue(queue) => queue.send(None, payload).await,
             }
             #[cfg(any(target_os = "android", target_os = "ios"))]
             match &self.inner {
