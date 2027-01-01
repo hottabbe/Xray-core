@@ -106,10 +106,11 @@ mod tests {
     use xrustcore_transport::MemoryStreamConfig;
 
     fn stream(protocol: &str, security: &str) -> MemoryStreamConfig {
-        let mut config = MemoryStreamConfig::default();
-        config.protocol_name = protocol.into();
-        config.security_type = security.parse().unwrap();
-        config
+        MemoryStreamConfig {
+            protocol_name: protocol.into(),
+            security_type: security.parse().unwrap(),
+            ..MemoryStreamConfig::default()
+        }
     }
 
     #[test]
