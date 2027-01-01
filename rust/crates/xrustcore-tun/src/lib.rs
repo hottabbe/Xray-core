@@ -26,7 +26,14 @@
 //! subject to `max_handshakes` and `max_accept_backlog`.
 
 #![cfg_attr(
-    not(any(windows, target_os = "freebsd", target_os = "linux")),
+    not(any(
+        windows,
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "ios",
+        target_os = "linux",
+        target_os = "macos"
+    )),
     forbid(unsafe_code)
 )]
 #![deny(unsafe_code)]
