@@ -37,8 +37,9 @@ dependencies are not pulled into XRustCore's dependency graph.
 - `src/connection/streams/{mod,recv,state}.rs`, `src/connection/datagrams.rs`
   and `src/config/transport.rs`: optional `receive_window_limits` for RTT-based
   credit growth and `datagram_send_queue_limit` for frame-count backpressure.
-- `src/connection/streams/{mod,state}.rs`: allocate remote stream slots on
-  first frame or accept, including implicitly opened streams, instead of
+- `src/connection/{mod,streams/mod,streams/state}.rs`: allocate remote stream
+  slots on first frame, accept or direct stream handle access (including
+  before a rejected 0-RTT stream is reopened), instead of
   preallocating and iterating up to the configured limit. Track touched IDs
   in ranges to preserve closed streams and cap cumulative MAX_STREAMS at
   2^60. This permits Go-sized incoming stream limits without proportional

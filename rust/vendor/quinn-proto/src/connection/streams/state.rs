@@ -387,9 +387,7 @@ impl StreamsState {
     /// Process incoming `STOP_SENDING` frame
     #[allow(unreachable_pub)] // fuzzing only
     pub fn received_stop_sending(&mut self, id: StreamId, error_code: VarInt) {
-        if id.initiator() != self.side && id.index() < self.max_remote[id.dir() as usize] {
-            self.materialize_remote(id);
-        }
+        self.materialize_remote(id);
         let max_send_data = self.max_send_data(id);
         let stream = match self
             .send
@@ -1000,9 +998,11 @@ impl StreamsState {
         expanded
     }
 
-    pub(super) fn materialize_remote(&mut self, id: StreamId) {
+    pub(in crate::connection) fn materialize_remote(&mut self, id: StreamId) {
         let dir = id.dir() as usize;
-        if id.index() >= self.next_reported_remote[dir]
+        if id.initiator() != self.side
+            && id.index() < self.max_remote[dir]
+            && id.index() >= self.next_reported_remote[dir]
             && self.materialized_remote[dir].insert_one(id.index())
         {
             self.insert(true, id);
