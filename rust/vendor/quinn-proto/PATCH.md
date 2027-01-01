@@ -46,8 +46,12 @@ dependencies are not pulled into XRustCore's dependency graph.
   handshake memory or CPU cost.
 - `src/config/mod.rs`, `src/endpoint.rs`: `send_stateless_resets(false)`
   disables responses to unknown connections. Peer resets are still accepted.
-- `src/config/mod.rs`, `src/connection/mod.rs`: opt-in `direct_rebinding`
-  follows authenticated short packets without a path probe or CID change.
+- `src/config/mod.rs`, `src/{endpoint,shared,connection/mod}.rs`: opt-in
+  `direct_rebinding` follows authenticated short packets without a path probe
+  or CID change. Carry each datagram's local destination through coalesced
+  packet handling so a wildcard listener changes its reply source along with
+  its remote peer, like quic-go `ChangeRemoteAddr(addr, info)`. Neither
+  address changes on failed authentication, malformed frames or replay.
 - `src/connection/{mod,paths,go_recovery}.rs`, `src/congestion.rs`: quic-go
   RTT samples, handshake idle and total deadlines, receive-driven keepalive,
   initial PTO, capped backoff, 1-RTT probe PN gap, STREAM and CRYPTO probe
