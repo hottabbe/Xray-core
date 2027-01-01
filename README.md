@@ -1,5 +1,6 @@
 # XRustCore
 
+[![XRustCore CI](https://github.com/hottabbe/Xray-core/actions/workflows/rust.yml/badge.svg?branch=rust)](https://github.com/hottabbe/Xray-core/actions/workflows/rust.yml)
 [![Rust MSRV 1.100+](https://img.shields.io/badge/rust-1.100%2B-orange?logo=rust)](rust/Cargo.toml)
 [![License: MPL 2.0](https://img.shields.io/badge/license-MPL--2.0-blue.svg)](LICENSE)
 
@@ -139,6 +140,21 @@ scripts/diff-compat.sh /path/to/xray-hray rust/target/release/xrustcore
 39 детерминированных wire-векторов, golden-файлы и межъязыковые сценарии
 Go↔Rust. Точный перечень поддерживаемых возможностей и известных границ
 задокументирован в [`rust/COMPATIBILITY.md`](rust/COMPATIBILITY.md).
+
+## Сборки и CI
+
+- [XRustCore CI](https://github.com/hottabbe/Xray-core/actions/workflows/rust.yml):
+  форматирование, strict Clippy, MSRV 1.100.0, `cargo-audit`, тесты workspace,
+  сборка Linux-пакетов и Go-оракул.
+- [Успешная сборка `dae548fc` с `oracle=true`](https://github.com/hottabbe/Xray-core/actions/runs/53141059706):
+  в артефактах запуска лежат `xrustcore-x86_64-unknown-linux-gnu` и
+  `xrustcore-x86_64-unknown-linux-musl` (внутри `tar.gz` и `SHA256SUMS`).
+- В этом запуске Go-оракул прошёл **137/137** конфигов и **39/39**
+  wire-векторов, `diff-compat` — **137/137**, а workspace-тесты, MSRV,
+  аудит зависимостей и упаковка — успешно.
+- Android libXray AAR собирается скриптом
+  [`scripts/build-libxray-android.sh`](scripts/build-libxray-android.sh);
+  инструкция и проверка JNI — в [разделе Android libXray](#android-libxray-aar).
 
 ## Документация
 
