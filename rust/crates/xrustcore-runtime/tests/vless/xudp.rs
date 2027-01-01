@@ -40,13 +40,13 @@ async fn tls_inbound_xudp_routes_target_changes_and_transfers_associations() {
         let a = first.open_udp_session_with_global_id(domain.clone(), id).await.unwrap();
         let b = second.open_udp_session_with_global_id(domain.clone(), id).await.unwrap();
         let exchange = async |flow: &xrustcore_mux::MuxUdpSocket, echo: &UdpSocket, dest: Destination, payload: &[u8]| {
-            flow.send_to(dest, payload).await.unwrap();
+            flow.send_to(dest.clone(), payload).await.unwrap();
             let mut buf = [0; 32];
             let (size, from) = echo.recv_from(&mut buf).await.unwrap();
             assert_eq!(&buf[..size], payload);
             echo.send_to(&buf[..size], from).await.unwrap();
             let (src, body) = flow.recv_packet().await.unwrap().unwrap();
-            assert_eq!(src, format!("udp:{}", echo.local_addr().unwrap()).parse().unwrap());
+            assert_eq!(src, dest);
             assert_eq!(body, payload);
             from
         };

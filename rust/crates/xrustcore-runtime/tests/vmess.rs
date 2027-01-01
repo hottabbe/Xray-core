@@ -677,7 +677,7 @@ async fn vmess_inbound_udp_and_xudp_use_runtime_dns_and_blackhole() {
         assert_ne!(standalone_source, mux_source);
         assert_eq!(
             flow.recv_packet().await.unwrap().unwrap(),
-            (blocked.clone(), b"xudp".to_vec())
+            (target.clone(), b"xudp".to_vec())
         );
 
         flow.send_to(blocked.clone(), b"must be dropped")
@@ -724,27 +724,14 @@ async fn vmess_outbound_udp_paths_and_443_policy() {
         let client_addr = client.local_addr().unwrap();
         let mut door = inbound("door", "dokodemo-door");
         door["settings"] = json!({"network":"udp","address":"echo.test","port":53});
-        for (settings, port, expected_source) in [
-            (
-                Value::Null,
-                53,
-                "udp:echo.test:53".parse::<Destination>().unwrap(),
-            ),
-            (
-                Value::Null,
-                1234,
-                format!("udp:{echo_addr}").parse().unwrap(),
-            ),
+        for (settings, port) in [
+            (Value::Null, 53),
+            (Value::Null, 1234),
             (
                 json!({"xudpMaxInnerConns":2,"xudpProxyUDP443":"allow"}),
                 443,
-                format!("udp:{echo_addr}").parse().unwrap(),
             ),
-            (
-                json!({"maxInnerConns":2,"xudpProxyUDP443":"skip"}),
-                443,
-                "udp:echo.test:443".parse().unwrap(),
-            ),
+            (json!({"maxInnerConns":2,"xudpProxyUDP443":"skip"}), 443),
         ] {
             let tap = if settings["xudpMaxInnerConns"].is_number() {
                 Some(listener().await)
@@ -794,7 +781,7 @@ async fn vmess_outbound_udp_paths_and_443_policy() {
                 assert_eq!(from, relay);
                 assert_eq!(
                     decode_udp_packet(&buf[..size]).unwrap(),
-                    (expected_source.clone(), payload)
+                    (target.clone(), payload)
                 );
             }
             client.send_to(b"dokodemo", addrs[1].addr).await.unwrap();
