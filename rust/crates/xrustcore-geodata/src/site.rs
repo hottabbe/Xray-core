@@ -50,23 +50,38 @@ pub(crate) struct DomainIndex {
     kinds: Vec<u8>,
     slots: Vec<u32>,
     mul: u64,
+    mul2: u64,
 }
 
 impl Default for DomainIndex {
     fn default() -> Self {
-        Self::with_multiplier(random_multiplier())
+        Self::with_capacity(random_multiplier(), 0)
     }
 }
 
 impl DomainIndex {
-    fn with_multiplier(mul: u64) -> Self {
+    fn with_capacity(mul: u64, hint: usize) -> Self {
+        let mut ends = Vec::new();
+        let mut fingerprints = Vec::new();
+        let mut kinds = Vec::new();
+        let mut data = String::new();
+        let mut slots = Vec::new();
+        if hint > 0 {
+            ends.reserve(hint);
+            fingerprints.reserve(hint);
+            kinds.reserve(hint);
+            data.reserve(hint.saturating_mul(12));
+            let needed = hint.saturating_mul(10) / 7 + 1;
+            slots = vec![0u32; needed.next_power_of_two().max(8)];
+        }
         Self {
-            data: String::new(),
-            ends: Vec::new(),
-            fingerprints: Vec::new(),
-            kinds: Vec::new(),
-            slots: Vec::new(),
+            data,
+            ends,
+            fingerprints,
+            kinds,
+            slots,
             mul,
+            mul2: mul.wrapping_mul(mul),
         }
     }
 
@@ -212,15 +227,35 @@ pub(crate) struct SiteBuilder {
 
 impl SiteBuilder {
     pub(crate) fn new() -> Self {
+        Self::with_hint(0)
+    }
+
+    pub(crate) fn with_hint(hint: usize) -> Self {
         let mul = random_multiplier();
         Self {
-            domains: DomainIndex::with_multiplier(mul),
+            domains: DomainIndex::with_capacity(mul, hint),
             substrings: SubstrMatcher::default(),
             regexes: Vec::new(),
             regex_indices: Vec::new(),
             attributed: Vec::new(),
             index: 0,
         }
+    }
+
+    pub(crate) fn check_pending_regexes(&self) -> Result<(), MatcherError> {
+        for (pattern, &index) in self.regexes.iter().zip(&self.regex_indices) {
+            if let Err(error) = regex_syntax::ParserBuilder::new()
+                .utf8(true)
+                .build()
+                .parse(pattern)
+            {
+                return Err(MatcherError::Regex {
+                    index,
+                    source: regex::Error::Syntax(error.to_string()),
+                });
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn push(
@@ -231,18 +266,29 @@ impl SiteBuilder {
     ) -> Result<(), MatcherError> {
         let index = self.index;
         self.index += 1;
+        let mut lowered_domain = None;
         let valid = match kind {
             Type::Regex => !pattern.is_empty(),
             Type::Substr => !pattern.is_empty() && pattern.bytes().all(is_name_byte),
-            Type::Domain | Type::Full => is_domain(pattern),
+            Type::Domain | Type::Full => match validate_domain(pattern) {
+                DomainClass::Invalid => false,
+                DomainClass::Lowercase => true,
+                DomainClass::Uppercase => {
+                    lowered_domain = Some(pattern.to_ascii_lowercase());
+                    true
+                }
+            },
         };
         if !valid {
+            self.check_pending_regexes()?;
             return Err(MatcherError::DomainPattern {
                 index,
                 pattern: pattern.to_owned(),
             });
         }
-        let lowered = if kind != Type::Regex && pattern.bytes().any(|b| b.is_ascii_uppercase()) {
+        let lowered = if let Some(lowered) = lowered_domain {
+            Cow::Owned(lowered)
+        } else if kind != Type::Regex && pattern.bytes().any(|b| b.is_ascii_uppercase()) {
             Cow::Owned(pattern.to_ascii_lowercase())
         } else {
             Cow::Borrowed(pattern)
@@ -260,16 +306,6 @@ impl SiteBuilder {
         }
         match kind {
             Type::Regex => {
-                if let Err(error) = regex_syntax::ParserBuilder::new()
-                    .utf8(true)
-                    .build()
-                    .parse(pattern)
-                {
-                    return Err(MatcherError::Regex {
-                        index,
-                        source: regex::Error::Syntax(error.to_string()),
-                    });
-                }
                 self.regexes.push(pattern.to_owned());
                 self.regex_indices.push(index);
             }
@@ -292,9 +328,11 @@ impl SiteBuilder {
             _ => match RegexSet::new(&self.regexes) {
                 Ok(set) => SiteRegexes::Set(set),
                 Err(_) => {
-                    // A combined set can exceed its size heuristic where the
-                    // individual expressions are valid; preserve per-pattern
-                    // diagnostics and fall back to separate matchers.
+                    // Validate syntax per pattern first to preserve the
+                    // original domain-index error order, then compile each
+                    // pattern to distinguish an aggregate-size failure (which
+                    // falls back to separate matchers) from a real error.
+                    self.check_pending_regexes()?;
                     let mut regexes = Vec::with_capacity(self.regexes.len());
                     for (pattern, &index) in self.regexes.iter().zip(&self.regex_indices) {
                         regexes.push(
@@ -351,10 +389,16 @@ impl GeoSiteMatcher {
     pub fn new(domains: impl IntoIterator<Item = Domain>) -> Result<Self, MatcherError> {
         let mut builder = SiteBuilder::new();
         for domain in domains {
-            let kind = Type::try_from(domain.r#type).map_err(|_| MatcherError::DomainType {
-                index: builder.index,
-                kind: domain.r#type,
-            })?;
+            let kind = match Type::try_from(domain.r#type) {
+                Ok(kind) => kind,
+                Err(_) => {
+                    builder.check_pending_regexes()?;
+                    return Err(MatcherError::DomainType {
+                        index: builder.index,
+                        kind: domain.r#type,
+                    });
+                }
+            };
             let attributes = domain
                 .attribute
                 .into_iter()
@@ -417,12 +461,34 @@ impl GeoSiteMatcher {
             let domains = &self.domains;
             let bytes = domain.as_bytes();
             let mul = domains.mul;
+            let mul2 = domains.mul2;
             let mut hash = 0u64;
-            for index in (0..bytes.len()).rev() {
-                let byte = bytes[index];
+            let mut index = bytes.len();
+            while index >= 2 {
+                let i = index - 1;
+                let (right, left) = (bytes[i], bytes[i - 1]);
+                if right != b'.' && left != b'.' {
+                    hash = hash
+                        .wrapping_mul(mul2)
+                        .wrapping_add(u64::from(right).wrapping_mul(mul))
+                        .wrapping_add(u64::from(left));
+                    index -= 2;
+                    continue;
+                }
+                if right == b'.'
+                    && i + 1 < bytes.len()
+                    && domains.contains_hash(hash, &domain[i + 1..], DOMAIN_KIND)
+                {
+                    return true;
+                }
+                hash = hash.wrapping_mul(mul).wrapping_add(u64::from(right));
+                index -= 1;
+            }
+            if index == 1 {
+                let byte = bytes[0];
                 if byte == b'.'
-                    && index + 1 < bytes.len()
-                    && domains.contains_hash(hash, &domain[index + 1..], DOMAIN_KIND)
+                    && bytes.len() > 1
+                    && domains.contains_hash(hash, &domain[1..], DOMAIN_KIND)
                 {
                     return true;
                 }
@@ -436,74 +502,90 @@ impl GeoSiteMatcher {
     }
 }
 
-/// Byte classes for one-pass domain validation: 0 = invalid, 1 = ordinary
-/// name byte, 2 = ASCII uppercase letter, 4 = label separator.
-static DOMAIN_CLASS: [u8; 256] = {
-    let mut table = [0u8; 256];
-    let mut byte = 0usize;
-    while byte < 256 {
-        let value = byte as u8;
-        table[byte] = if value == b'.' {
-            4
-        } else if value == b'-'
-            || value == b'_'
-            || value.is_ascii_digit()
-            || value.is_ascii_lowercase()
-        {
-            1
-        } else if value.is_ascii_uppercase() {
-            3
-        } else {
-            0
-        };
-        byte += 1;
-    }
-    table
-};
-
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DomainClass {
     Invalid,
     Lowercase,
     Uppercase,
 }
 
+/// Byte flags for branchless validation: 1 = invalid, 2 = ASCII uppercase.
+static DOMAIN_FLAGS: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut byte = 0usize;
+    while byte < 256 {
+        let value = byte as u8;
+        table[byte] = if value.is_ascii_uppercase() {
+            2
+        } else if value.is_ascii_lowercase()
+            || value.is_ascii_digit()
+            || value == b'-'
+            || value == b'_'
+            || value == b'.'
+        {
+            0
+        } else {
+            1
+        };
+        byte += 1;
+    }
+    table
+};
+
 #[inline]
 fn validate_domain(domain: &str) -> DomainClass {
-    let bytes = domain.as_bytes();
-    if bytes.is_empty() {
+    let trimmed = domain.strip_suffix('.').unwrap_or(domain);
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() || bytes.len() > 253 {
         return DomainClass::Invalid;
     }
-    let validation_end = if bytes[bytes.len() - 1] == b'.' {
-        bytes.len() - 1
-    } else {
-        bytes.len()
-    };
-    if validation_end == 0 || validation_end > 253 {
+    let mut flags = 0u8;
+    for &byte in bytes {
+        flags |= DOMAIN_FLAGS[byte as usize];
+    }
+    if flags & 1 != 0 {
         return DomainClass::Invalid;
+    }
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    #[inline]
+    fn dot_mask(word: u64) -> u64 {
+        !((word ^ ONES.wrapping_mul(u64::from(b'.'))).wrapping_add(ONES.wrapping_mul(0x7f))) & HIGH
     }
     let mut label_len = 0usize;
-    let mut uppercase = false;
-    for &byte in &bytes[..validation_end] {
-        let class = DOMAIN_CLASS[byte as usize];
-        if class == 0 {
-            return DomainClass::Invalid;
+    let mut bad = 0u8;
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        let mut dots = dot_mask(word);
+        if dots == 0 {
+            label_len += 8;
+            continue;
         }
-        if class == 4 {
-            if label_len == 0 || label_len > 63 {
-                return DomainClass::Invalid;
-            }
+        let mut start = 0usize;
+        while dots != 0 {
+            let j = (dots.trailing_zeros() / 8) as usize;
+            let len = label_len + (j - start);
+            bad |= u8::from(len == 0 || len > 63);
+            label_len = 0;
+            start = j + 1;
+            dots &= dots - 1;
+        }
+        label_len = 8 - start;
+    }
+    for &byte in tail {
+        if byte == b'.' {
+            bad |= u8::from(label_len == 0 || label_len > 63);
             label_len = 0;
         } else {
-            if class == 3 {
-                uppercase = true;
-            }
             label_len += 1;
         }
     }
-    if label_len == 0 || label_len > 63 {
+    bad |= u8::from(label_len == 0 || label_len > 63);
+    if bad != 0 {
         return DomainClass::Invalid;
     }
-    if uppercase {
+    if flags & 2 != 0 {
         DomainClass::Uppercase
     } else {
         DomainClass::Lowercase
@@ -512,13 +594,6 @@ fn validate_domain(domain: &str) -> DomainClass {
 
 fn is_name_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
-}
-
-fn is_domain(name: &str) -> bool {
-    let name = name.strip_suffix('.').unwrap_or(name);
-    name.len() <= 253
-        && name.bytes().all(is_name_byte)
-        && name.split('.').all(|label| (1..=63).contains(&label.len()))
 }
 
 #[cfg(test)]
@@ -566,6 +641,236 @@ mod tests {
         let empty = base.filtered("").unwrap();
         assert!(empty.contains("plain.example"));
         assert!(empty.filtered("ads@cn").unwrap().contains("attrs.example"));
+    }
+
+    #[derive(Default)]
+    struct RefMatcher {
+        patterns: Vec<(Type, String, Option<Regex>)>,
+    }
+
+    impl RefMatcher {
+        fn push(&mut self, kind: Type, value: &str) {
+            let regex = if kind == Type::Regex {
+                Some(Regex::new(value).unwrap())
+            } else {
+                None
+            };
+            self.patterns
+                .push((kind, value.to_ascii_lowercase(), regex));
+        }
+
+        fn contains(&self, query: &str) -> bool {
+            if ref_validate(query) == DomainClass::Invalid {
+                return false;
+            }
+            let lowered = query.to_ascii_lowercase();
+            self.patterns
+                .iter()
+                .any(|(kind, pattern, regex)| match kind {
+                    Type::Full => lowered == *pattern,
+                    Type::Domain => {
+                        lowered == *pattern
+                            || lowered
+                                .match_indices('.')
+                                .any(|(dot, _)| &lowered[dot + 1..] == pattern)
+                    }
+                    Type::Substr => lowered.contains(pattern),
+                    Type::Regex => regex.as_ref().unwrap().is_match(&lowered),
+                })
+        }
+    }
+
+    fn ref_validate(domain: &str) -> DomainClass {
+        let trimmed = domain.strip_suffix('.').unwrap_or(domain);
+        if trimmed.is_empty() || trimmed.len() > 253 {
+            return DomainClass::Invalid;
+        }
+        if !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return DomainClass::Invalid;
+        }
+        if !trimmed
+            .split('.')
+            .all(|label| (1..=63).contains(&label.len()))
+        {
+            return DomainClass::Invalid;
+        }
+        if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            DomainClass::Uppercase
+        } else {
+            DomainClass::Lowercase
+        }
+    }
+
+    #[test]
+    fn validation_and_paired_lookup_match_reference() {
+        let mut cases: Vec<String> = vec![
+            String::new(),
+            ".".into(),
+            "..".into(),
+            "a".into(),
+            "a.".into(),
+            "a..".into(),
+            ".a".into(),
+            "a..b".into(),
+            "A.B".into(),
+            "bücher.example".into(),
+            "invalid name.test".into(),
+            "a/b".into(),
+            "a_b-c.example".into(),
+            "xyz.abc".into(),
+            "a.b.c.d.e.f".into(),
+        ];
+        for len in [7usize, 8, 9, 15, 16, 17, 63, 64, 65, 253, 254] {
+            if len <= 63 {
+                cases.push("a".repeat(len));
+            }
+            let label = "a".repeat(len.min(63));
+            let mut name = label;
+            let mut remaining = len.saturating_sub(name.len());
+            while remaining > 1 {
+                let take = (remaining - 1).min(63);
+                name.push('.');
+                name.push_str(&"b".repeat(take));
+                remaining -= take + 1;
+            }
+            cases.push(name);
+        }
+        for pos in [0usize, 1, 7, 8, 15, 16, 63, 64] {
+            let mut bytes = "abcdefghijklmnop".repeat(4).into_bytes();
+            if pos < bytes.len() {
+                bytes[pos] = b'.';
+            }
+            cases.push(String::from_utf8(bytes).unwrap());
+        }
+        let alphabet = b"abz09-_.AZ/ :@";
+        let mut state = 0x1234_5678u32;
+        for len in 0..300usize {
+            let mut s = String::new();
+            for _ in 0..len {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                s.push(alphabet[(state as usize) % alphabet.len()] as char);
+            }
+            cases.push(s);
+        }
+        for case in &cases {
+            assert_eq!(
+                validate_domain(case),
+                ref_validate(case),
+                "validation mismatch for {case:?}"
+            );
+        }
+
+        let mut patterns = RefMatcher::default();
+        let mut domains = Vec::new();
+        let specs: Vec<(Type, String)> = vec![
+            (Type::Domain, "example.com".into()),
+            (Type::Domain, "a.b".into()),
+            (Type::Domain, "trailing.test.".into()),
+            (Type::Domain, "A.B".into()),
+            (Type::Full, "exact.example".into()),
+            (Type::Full, "abc".into()),
+            (Type::Substr, "needle".into()),
+            (Type::Regex, r"^rx[0-9]+\.test$".into()),
+        ];
+        for (kind, value) in &specs {
+            patterns.push(*kind, value);
+            domains.push(Domain {
+                r#type: *kind as i32,
+                value: value.clone(),
+                attribute: vec![],
+            });
+        }
+        let matcher = GeoSiteMatcher::new(domains).unwrap();
+        let queries = [
+            "example.com",
+            "www.example.com",
+            "x.a.b",
+            "child.trailing.test.",
+            "trailing.test",
+            "A.B",
+            "EXACT.EXAMPLE",
+            "abc",
+            "abcd",
+            "pre.needle.post",
+            "rx42.test",
+            "bad domain.example.com",
+            ".example.com",
+            "example.com..",
+            "www.example.com.",
+            "bücher.example.com",
+            "EXAMPLE.COM",
+            "a..b",
+        ];
+        for query in queries {
+            assert_eq!(
+                matcher.contains(query),
+                patterns.contains(query),
+                "lookup mismatch for {query:?}"
+            );
+        }
+        let mut state = 0x9e37_79b9u32;
+        for _ in 0..2000 {
+            let mut query = String::new();
+            let len = (state as usize % 40) + 1;
+            for _ in 0..len {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let allowed = b"abcxyz019-_.AZ";
+                query.push(allowed[(state as usize) % allowed.len()] as char);
+            }
+            assert_eq!(
+                matcher.contains(&query),
+                patterns.contains(&query),
+                "lookup mismatch for {query:?}"
+            );
+        }
+        assert_eq!(validate_domain(&"a".repeat(64)), DomainClass::Invalid);
+        assert_eq!(validate_domain(&"A".repeat(63)), DomainClass::Uppercase);
+        assert_eq!(validate_domain(&"a.".repeat(5)), DomainClass::Lowercase);
+        assert_eq!(validate_domain("a.."), DomainClass::Invalid);
+    }
+
+    #[test]
+    fn deferred_regex_validation_preserves_error_order() {
+        let regex = |value: &str| Domain {
+            r#type: Type::Regex as i32,
+            value: value.into(),
+            attribute: vec![],
+        };
+        let domain = |value: &str| Domain {
+            r#type: Type::Domain as i32,
+            value: value.into(),
+            attribute: vec![],
+        };
+        let error = GeoSiteMatcher::new([regex("["), domain("bad domain")]).unwrap_err();
+        assert!(
+            matches!(error, MatcherError::Regex { index: 0, .. }),
+            "{error:?}"
+        );
+        let error = GeoSiteMatcher::new([domain("bad domain"), regex("[")]).unwrap_err();
+        assert!(
+            matches!(error, MatcherError::DomainPattern { index: 0, .. }),
+            "{error:?}"
+        );
+        let error = GeoSiteMatcher::new([
+            regex("["),
+            Domain {
+                r#type: 99,
+                value: "ok".into(),
+                attribute: vec![],
+            },
+        ])
+        .unwrap_err();
+        assert!(
+            matches!(error, MatcherError::Regex { index: 0, .. }),
+            "{error:?}"
+        );
     }
 
     #[test]

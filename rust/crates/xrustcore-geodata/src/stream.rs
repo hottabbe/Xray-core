@@ -925,12 +925,18 @@ fn parse_domain(buf: &[u8], builder: &mut SiteBuilder) -> Result<(), BodyError> 
             _ => skip_field(wire_type, tag, &mut buf, DecodeContext::default())?,
         }
     }
-    let kind_type = Type::try_from(kind).map_err(|_| {
-        BodyError::Matcher(MatcherError::DomainType {
-            index: builder.index,
-            kind,
-        })
-    })?;
+    let kind_type = match Type::try_from(kind) {
+        Ok(kind) => kind,
+        Err(_) => {
+            builder
+                .check_pending_regexes()
+                .map_err(BodyError::Matcher)?;
+            return Err(BodyError::Matcher(MatcherError::DomainType {
+                index: builder.index,
+                kind,
+            }));
+        }
+    };
     builder
         .push(kind_type, value.unwrap_or(""), attributes)
         .map_err(BodyError::Matcher)
@@ -938,7 +944,8 @@ fn parse_domain(buf: &[u8], builder: &mut SiteBuilder) -> Result<(), BodyError> 
 
 fn parse_site_body(body: &[u8]) -> Result<SiteBuilder, BodyError> {
     let mut buf = body;
-    let mut builder = SiteBuilder::new();
+    let hint = (body.len() / 16).min(131_072);
+    let mut builder = SiteBuilder::with_hint(hint);
     while !buf.is_empty() {
         let (tag, wire_type) = decode_key(&mut buf)?;
         match tag {
