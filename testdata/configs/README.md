@@ -67,8 +67,9 @@ RFC 7748 из `vless-reality.json`; WARP в `masque-warp-xmux.json` —
 его через форматтер, удаляющий дубликаты.
 
 Граница: принятие схемы не подтверждает работу DNS, ОС, облака или
-рукопожатия. В частности, Go принимает строку `tls://` в DNS, но DoT
-реализует только XRustCore. REALITY поверх WS/HTTPUpgrade — расширение
+рукопожатия. В конфиге DNS `tls://` и `quic://` переходят на обычный UDP
+с исходной строкой как адресом, как в Go. DoT и `quic://` как DoQ
+доступны через низкоуровневый Rust API `NameServer::parse`. REALITY поверх WS/HTTPUpgrade — расширение
 Rust вне общего корпуса. `route12d -check` проверяется отдельно в
 `rust/crates/xrustcore-route12d/tests/interop_go.rs`.
 

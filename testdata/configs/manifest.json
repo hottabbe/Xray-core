@@ -7,7 +7,7 @@
   {"file":"chimera-route12-full.json","format":"json","expected":"pass","notes":"Route12 full-or-resume with browser offer, pins and max-feed companion profile."},
   {"file":"chimera-route12-tickets.json","format":"json","expected":"pass","notes":"No TLS 1.3 offer, maximum resume-only ticket limits, pipelined 16 KB breaker and 64 KiB observatory probe URL."},
   {"file":"chimera-tls13.json","format":"json","expected":"pass","notes":"Dedicated Chimera TLS 1.3 tunnel and Route12 tls13-full client with max-chat companion profile."},
-  {"file":"dns-encrypted-servers.json","format":"json","expected":"pass","notes":"DoH, local DoQ, and tls:// name (DoT semantics Rust-only); scoped tags, per-server strategy, timeout and IP filters."},
+  {"file":"dns-encrypted-servers.json","format":"json","expected":"pass","notes":"DoH, local DoQ, and tls:// classic UDP fallback; scoped tags, per-server strategy, timeout and IP filters."},
   {"file":"dns-fake-sniff.json","format":"json","expected":"pass","notes":"Single-pool FakeDNS, fake+others sniffing, route-only dispatch and ordered hosts."},
   {"file":"dns-fakedns.yaml","format":"yaml","expected":"pass","notes":"YAML anchors, dual-stack FakeDNS, named DNS servers, static hosts and query options."},
   {"file":"dns-loopback.toml","format":"toml","expected":"pass","notes":"Dokodemo UDP entry, routing through loopback to DNS outbound, static host."},

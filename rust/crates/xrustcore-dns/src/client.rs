@@ -109,6 +109,7 @@ pub struct NameServer {
     local: bool,
     tag: String,
     quic_url: Option<String>,
+    classic_url: bool,
 }
 
 impl NameServer {
@@ -142,6 +143,7 @@ impl NameServer {
             local: false,
             tag: String::new(),
             quic_url: None,
+            classic_url: false,
         }
     }
 
@@ -174,8 +176,10 @@ impl NameServer {
     }
 
     /// Parses a nameserver endpoint:
-    /// `udp://`, `tcp://`, `tls://`, `https://`, `h2c://`, `quic://` (and
-    /// Go's `+local` aliases), plain `host[:port]`, `localhost`, or `fakedns`.
+    /// `udp://`, `tcp://`, `https://` and `h2c://` (including `+local` variants),
+    /// `quic+local://`, plain `host[:port]`, `localhost`, or `fakedns`.
+    /// This low-level API also opts in to Rust's `tls://` and bare `quic://`
+    /// transports; Go's application configuration does not dispatch them.
     /// `fakedns` requires a FakeDNS holder and must be built with
     /// [`NameServer::fake_dns`] instead.
     pub fn parse(endpoint: &str) -> Result<Self, DnsError> {
@@ -202,12 +206,36 @@ impl NameServer {
             ));
         }
         let server = if endpoint.contains("://") {
-            parse_url(endpoint)?
+            parse_url(endpoint, false)?
         } else {
             parse_plain(endpoint)?
         };
         server.validate()?;
         Ok(server)
+    }
+
+    /// Dispatch an application DNS URL as Go does. For unrecognized schemes,
+    /// the entire URL is the classic UDP host, and the protobuf endpoint's
+    /// port is used rather than the port inside the URL.
+    pub fn from_config_url(endpoint: Destination) -> Result<Self, DnsError> {
+        let Address::Domain(url) = &endpoint.address else {
+            return Err(DnsError::InvalidNameServer);
+        };
+        match parse_url(url, true) {
+            Ok(server) => {
+                server.validate()?;
+                Ok(server)
+            }
+            Err(DnsError::UnsupportedNameServerScheme) if endpoint.network == Network::Udp => {
+                xrustcore_util::http::parse_url(url)
+                    .map_err(|_| DnsError::InvalidNameServerUrl("invalid classic DNS URL"))?;
+                Ok(Self {
+                    classic_url: true,
+                    ..Self::new(endpoint)
+                })
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Delegate resolution to the system resolver, without a DNS wire cache.
@@ -270,7 +298,8 @@ impl NameServer {
         {
             return Err(DnsError::InvalidNameServer);
         }
-        if let Address::Domain(host) = &self.destination.address
+        if !self.classic_url
+            && let Address::Domain(host) = &self.destination.address
             && (!matches!(Address::parse_host(host), Ok(Address::Domain(_)))
                 || !host.is_ascii()
                 || host != host.trim()
@@ -667,16 +696,19 @@ pub(crate) fn parse_authority(
     Ok((address, port, authority_text))
 }
 
-fn parse_url(endpoint: &str) -> Result<NameServer, DnsError> {
+fn parse_url(endpoint: &str, production: bool) -> Result<NameServer, DnsError> {
+    if endpoint.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err(DnsError::InvalidNameServerUrl("invalid DNS nameserver URL"));
+    }
     let (scheme, rest) = endpoint
         .split_once("://")
         .ok_or(DnsError::InvalidNameServerUrl("missing scheme"))?;
     let scheme = scheme.to_ascii_lowercase();
     let default_port = match scheme.as_str() {
         "udp" | "udp+local" | "tcp" | "tcp+local" => 53,
-        "tls" => 853,
+        "tls" | "quic" if !production => 853,
         "https" | "https+local" | "h2c" | "h2c+local" => 443,
-        "quic" | "quic+local" => 853,
+        "quic+local" => 853,
         _ => return Err(DnsError::UnsupportedNameServerScheme),
     };
     if rest.contains('#') {
@@ -2376,6 +2408,45 @@ mod tests {
         sync::OnceLock,
         task::{Context, Poll, Waker},
     };
+
+    #[test]
+    fn config_urls_dispatch_like_go_and_keep_classic_udp_targets_verbatim() {
+        for (scheme, local, network) in [
+            ("udp", false, Network::Udp),
+            ("udp+local", true, Network::Udp),
+            ("tcp", false, Network::Tcp),
+            ("tcp+local", true, Network::Tcp),
+            ("https", false, Network::Tcp),
+            ("https+local", true, Network::Tcp),
+            ("h2c", false, Network::Tcp),
+            ("h2c+local", true, Network::Tcp),
+            ("quic+local", true, Network::Udp),
+        ] {
+            let server = NameServer::from_config_url(Destination {
+                address: Address::Domain(format!("{scheme}://resolver.test:8443/path")),
+                network: Network::Udp,
+                port: Port::new(9953),
+            })
+            .unwrap();
+            assert_eq!(server.local, local, "{scheme}");
+            assert_eq!(server.destination.network, network, "{scheme}");
+            assert_eq!(
+                server.destination.address,
+                Address::Domain("resolver.test".into())
+            );
+            assert_eq!(server.destination.port.get(), 8443, "{scheme}");
+        }
+        for scheme in ["quic", "tls", "tls+local", "ftp"] {
+            let endpoint = Destination {
+                address: Address::Domain(format!("{scheme}://resolver.test:8443/path")),
+                network: Network::Udp,
+                port: Port::new(9953),
+            };
+            let server = NameServer::from_config_url(endpoint.clone()).unwrap();
+            assert!(server.is_routed() && matches!(server.transport, Transport::Udp));
+            assert_eq!(server.destination, endpoint);
+        }
+    }
 
     #[test]
     fn a_rejected_spawn_leaves_no_pending_fetch() {

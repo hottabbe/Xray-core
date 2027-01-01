@@ -758,7 +758,11 @@ fn nameserver(
             if let ip_or_domain::Address::Domain(host) = &address
                 && host.contains("://")
             {
-                NameServer::parse(host)?
+                NameServer::from_config_url(Destination::new(
+                    network,
+                    Address::Domain(host.clone()),
+                    port,
+                )?)?
             } else {
                 let address = match address {
                     ip_or_domain::Address::Ip(ip) => parse_ip(&ip)?.into(),

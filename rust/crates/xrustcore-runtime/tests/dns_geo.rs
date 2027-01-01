@@ -613,30 +613,46 @@ async fn tcp_nameserver_domain_selection_and_cache_disable() {
     echo.abort();
 }
 
-#[test]
-fn unsupported_dns_transports_are_configuration_errors() {
-    for address in ["ftp://127.0.0.1", "foo://127.0.0.1"] {
+#[tokio::test]
+async fn unrecognized_nameserver_urls_route_as_classic_udp() {
+    let dns = MockDns::udp().await;
+    let (port, echo) = echo_server().await;
+    for scheme in ["quic", "tls", "tls+local", "ftp", "foo"] {
+        let address = format!("{scheme}://resolver.test:8443/path");
         let mut value = config();
-        value["dns"] = json!({"servers":[address]});
-        let error = Runtime::from_config_value(&ConfigValue::Json(value))
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(
-            error.contains("nameserver") && error.contains("supported"),
-            "{error}"
-        );
+        value["dns"] = json!({
+            "queryStrategy":"UseIPv4",
+            "servers":[{"address":address,"port":dns.port,"tag":"dns-bootstrap"}],
+        });
+        value["outbounds"].as_array_mut().unwrap().push(json!({
+            "tag":"bootstrap","protocol":"freedom","settings":{"redirect":"127.0.0.1:0"},
+        }));
+        value["routing"] = json!({"rules":[
+            {"inboundTag":["dns-bootstrap"],"network":"udp",
+             "port":dns.port.to_string(),"outboundTag":"bootstrap"},
+            {"inboundTag":["dns-bootstrap"],"outboundTag":"deny"},
+        ]});
+        let runtime = runtime(value);
+        runtime.start().await.unwrap();
+        let proxy = runtime.local_addrs()[0].addr;
+        assert!(request(proxy, "through-udp.test", port).await, "{scheme}");
+        runtime.shutdown().await.unwrap();
     }
+    assert_eq!(dns.queries(), ["through-udp.test."; 5]);
+    echo.abort();
 }
 
 #[test]
-fn encrypted_dns_nameserver_urls_are_accepted() {
+fn recognized_dns_nameserver_urls_are_accepted() {
     for address in [
+        "udp://127.0.0.1:5353",
+        "udp+local://127.0.0.1:5353",
+        "tcp://127.0.0.1:5353",
+        "tcp+local://127.0.0.1:5353",
         "https://127.0.0.1/dns-query",
         "https+local://127.0.0.1:8443/dns-query?x=1",
         "h2c://127.0.0.1:8080/dns-query",
-        "tls://127.0.0.1",
-        "quic://127.0.0.1",
+        "h2c+local://127.0.0.1:8080/dns-query",
         "quic+local://127.0.0.1:8853",
     ] {
         let mut value = config();
