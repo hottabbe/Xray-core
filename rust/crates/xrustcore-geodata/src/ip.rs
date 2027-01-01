@@ -17,46 +17,11 @@ impl GeoIpMatcher {
         cidrs: impl IntoIterator<Item = Cidr>,
         reverse_match: bool,
     ) -> Result<Self, MatcherError> {
-        let mut ipv4 = Vec::new();
-        let mut ipv6 = Vec::new();
-        for (index, cidr) in cidrs.into_iter().enumerate() {
-            let (address, width) = match cidr.ip.as_slice() {
-                &[a, b, c, d] => (u128::from(u32::from_be_bytes([a, b, c, d])), 32),
-                bytes => {
-                    let octets =
-                        <[u8; 16]>::try_from(bytes).map_err(|_| MatcherError::IpLength {
-                            index,
-                            length: bytes.len(),
-                        })?;
-                    (u128::from_be_bytes(octets), 128)
-                }
-            };
-            if cidr.prefix > width {
-                return Err(MatcherError::IpPrefix {
-                    index,
-                    prefix: cidr.prefix,
-                    max: width,
-                });
-            }
-            // A mapped prefix wholly inside ::ffff:0:0/96 represents IPv4.
-            let host_bits = width - cidr.prefix;
-            let mapped = width == 128
-                && host_bits <= 32
-                && Ipv6Addr::from_bits(address).to_ipv4_mapped().is_some();
-            if width == 32 || mapped {
-                ipv4.push(IpRange::new(address & u128::from(u32::MAX), host_bits));
-            } else {
-                ipv6.push(IpRange::new(address, host_bits));
-            }
+        let mut builder = IpBuilder::new(reverse_match);
+        for cidr in cidrs {
+            builder.push(&cidr.ip, cidr.prefix)?;
         }
-        merge_ranges(&mut ipv4);
-        merge_ranges(&mut ipv6);
-        Ok(Self {
-            live: None,
-            ipv4,
-            ipv6,
-            reverse_match,
-        })
+        Ok(builder.finish())
     }
 
     /// Test a single address. IPv4-mapped IPv6 addresses use the IPv4 set.
@@ -89,6 +54,74 @@ impl GeoIpMatcher {
             .get(index)
             .is_some_and(|range| range.first <= address);
         (!ranges.is_empty()).then_some(matched)
+    }
+}
+
+/// Incremental CIDR-to-range builder shared by owned and streaming loaders.
+pub(crate) struct IpBuilder {
+    ipv4: Vec<IpRange>,
+    ipv6: Vec<IpRange>,
+    reverse_match: bool,
+    index: usize,
+}
+
+impl IpBuilder {
+    pub(crate) fn new(reverse_match: bool) -> Self {
+        Self {
+            ipv4: Vec::new(),
+            ipv6: Vec::new(),
+            reverse_match,
+            index: 0,
+        }
+    }
+
+    pub(crate) fn push(&mut self, ip: &[u8], prefix: u32) -> Result<(), MatcherError> {
+        let index = self.index;
+        self.index += 1;
+        let (address, width) = match ip {
+            &[a, b, c, d] => (u128::from(u32::from_be_bytes([a, b, c, d])), 32),
+            bytes => {
+                let octets = <[u8; 16]>::try_from(bytes).map_err(|_| MatcherError::IpLength {
+                    index,
+                    length: bytes.len(),
+                })?;
+                (u128::from_be_bytes(octets), 128)
+            }
+        };
+        if prefix > width {
+            return Err(MatcherError::IpPrefix {
+                index,
+                prefix,
+                max: width,
+            });
+        }
+        // A mapped prefix wholly inside ::ffff:0:0/96 represents IPv4.
+        let host_bits = width - prefix;
+        let mapped = width == 128
+            && host_bits <= 32
+            && Ipv6Addr::from_bits(address).to_ipv4_mapped().is_some();
+        if width == 32 || mapped {
+            self.ipv4
+                .push(IpRange::new(address & u128::from(u32::MAX), host_bits));
+        } else {
+            self.ipv6.push(IpRange::new(address, host_bits));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_reverse_match(&mut self, reverse_match: bool) {
+        self.reverse_match = reverse_match;
+    }
+
+    pub(crate) fn finish(mut self) -> GeoIpMatcher {
+        merge_ranges(&mut self.ipv4);
+        merge_ranges(&mut self.ipv6);
+        GeoIpMatcher {
+            live: None,
+            ipv4: self.ipv4,
+            ipv6: self.ipv6,
+            reverse_match: self.reverse_match,
+        }
     }
 }
 

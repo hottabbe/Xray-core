@@ -97,10 +97,8 @@ impl GeodataService {
             .asset_path(&self.executable_dir, Path::new(file))
             .map_err(|error| format!("{error}"))?;
         let mut data = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        data.load_geoip(file, &path)
-            .map_err(|error| format!("{path:?}: {error}"))?;
-        data.shared_geoip_in(file, code)
-            .ok_or_else(|| format!("{path:?}: unknown GeoIP code {code:?}"))
+        data.load_geoip_code(file, &path, code)
+            .map_err(|error| format!("{path:?}: {error}"))
     }
 
     fn load_geosite(
@@ -123,10 +121,8 @@ impl GeodataService {
                 .asset_path(&self.executable_dir, Path::new(file))
                 .map_err(|error| format!("{error}"))?;
             let mut data = self.data.lock().unwrap_or_else(|e| e.into_inner());
-            data.load_geosite(file, &path)
-                .map_err(|error| format!("{path:?}: {error}"))?;
-            data.shared_geosite_in(file, code)
-                .ok_or_else(|| format!("{path:?}: unknown GeoSite code {code:?}"))?
+            data.load_geosite_code(file, &path, code)
+                .map_err(|error| format!("{path:?}: {error}"))?
         };
         if attrs.is_empty() {
             Ok(matcher)

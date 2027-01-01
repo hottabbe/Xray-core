@@ -3,6 +3,7 @@
 mod ip;
 mod registry;
 mod site;
+mod stream;
 
 use std::collections::{HashMap, hash_map::Entry};
 use std::io;
@@ -21,6 +22,11 @@ pub use registry::{GeoRegistry, Reload};
 pub use site::GeoSiteMatcher;
 pub use xrustcore_proto::xray::common::geodata::{
     Cidr, Domain, GeoIp, GeoIpList, GeoSite, GeoSiteList, domain,
+};
+
+use stream::{
+    ScanMode, decode_ip_entry_cidrs, decode_ip_entry_matcher, decode_site_entry, finish_scan,
+    scan_bytes, scan_file,
 };
 
 /// Failure to load or compile a GeoIP or GeoSite database.
@@ -95,6 +101,33 @@ impl GeoIpDb {
         Self::compile(list.entry.into_iter().map(Ok))
     }
 
+    /// Decode and compile only the requested entry of an encoded GeoIPList.
+    pub fn matcher_from_bytes(bytes: &[u8], code: &str) -> Result<GeoIpMatcher, GeoDataError> {
+        if code.is_empty() {
+            return Err(GeoDataError::UnknownCode {
+                dataset: "GeoIP",
+                code: String::new(),
+            });
+        }
+        let outcome = scan_bytes("GeoIP", bytes, code, ScanMode::Validate)?;
+        finish_scan("GeoIP", code, outcome, decode_ip_entry_matcher)
+    }
+
+    /// Read a size-limited GeoIP asset and compile only the requested entry.
+    pub fn matcher_from_file(
+        path: impl AsRef<Path>,
+        code: &str,
+    ) -> Result<GeoIpMatcher, GeoDataError> {
+        if code.is_empty() {
+            return Err(GeoDataError::UnknownCode {
+                dataset: "GeoIP",
+                code: String::new(),
+            });
+        }
+        let outcome = scan_file("GeoIP", path.as_ref(), code, ScanMode::Validate)?;
+        finish_scan("GeoIP", code, outcome, decode_ip_entry_matcher)
+    }
+
     fn compile(
         entries: impl Iterator<Item = Result<GeoIp, GeoDataError>>,
     ) -> Result<Self, GeoDataError> {
@@ -124,13 +157,26 @@ impl GeoIpDb {
     /// Go `loadIP` used by `IPReg.BuildIPMatcher` (for example by firewalls and
     /// finalmask filters), which only takes `GeoIP.Cidr`.
     pub fn cidrs_from_bytes(bytes: &[u8], code: &str) -> Result<Vec<Cidr>, GeoDataError> {
-        Self::cidrs_from_list(decode("GeoIP", bytes)?, code)
+        if code.is_empty() {
+            return Err(GeoDataError::UnknownCode {
+                dataset: "GeoIP",
+                code: String::new(),
+            });
+        }
+        let outcome = scan_bytes("GeoIP", bytes, code, ScanMode::FirstMatch)?;
+        finish_scan("GeoIP", code, outcome, decode_ip_entry_cidrs)
     }
 
     /// Like [`Self::cidrs_from_bytes`], reading a size-limited asset file.
     pub fn cidrs_from_file(path: impl AsRef<Path>, code: &str) -> Result<Vec<Cidr>, GeoDataError> {
-        let bytes = read("GeoIP", path.as_ref())?;
-        Self::cidrs_from_bytes(&bytes, code)
+        if code.is_empty() {
+            return Err(GeoDataError::UnknownCode {
+                dataset: "GeoIP",
+                code: String::new(),
+            });
+        }
+        let outcome = scan_file("GeoIP", path.as_ref(), code, ScanMode::FirstMatch)?;
+        finish_scan("GeoIP", code, outcome, decode_ip_entry_cidrs)
     }
 
     pub fn cidrs_from_list(list: GeoIpList, code: &str) -> Result<Vec<Cidr>, GeoDataError> {
@@ -184,6 +230,33 @@ impl GeoSiteDb {
         Ok(Self { matchers })
     }
 
+    /// Decode and compile only the requested entry of an encoded GeoSiteList.
+    pub fn matcher_from_bytes(bytes: &[u8], code: &str) -> Result<GeoSiteMatcher, GeoDataError> {
+        if code.is_empty() {
+            return Err(GeoDataError::UnknownCode {
+                dataset: "GeoSite",
+                code: String::new(),
+            });
+        }
+        let outcome = scan_bytes("GeoSite", bytes, code, ScanMode::Validate)?;
+        finish_scan("GeoSite", code, outcome, decode_site_entry)
+    }
+
+    /// Read a size-limited GeoSite asset and compile only the requested entry.
+    pub fn matcher_from_file(
+        path: impl AsRef<Path>,
+        code: &str,
+    ) -> Result<GeoSiteMatcher, GeoDataError> {
+        if code.is_empty() {
+            return Err(GeoDataError::UnknownCode {
+                dataset: "GeoSite",
+                code: String::new(),
+            });
+        }
+        let outcome = scan_file("GeoSite", path.as_ref(), code, ScanMode::Validate)?;
+        finish_scan("GeoSite", code, outcome, decode_site_entry)
+    }
+
     pub fn get(&self, code: &str) -> Option<&GeoSiteMatcher> {
         self.matchers
             .get(normalize_ascii(code).as_ref())
@@ -201,6 +274,8 @@ pub struct GeoData {
     site: GeoSiteDb,
     external_ip: HashMap<String, GeoIpDb>,
     external_site: HashMap<String, GeoSiteDb>,
+    selective_ip: HashMap<(String, String), Arc<GeoIpMatcher>>,
+    selective_site: HashMap<(String, String), Arc<GeoSiteMatcher>>,
 }
 
 impl GeoData {
@@ -284,19 +359,87 @@ impl GeoData {
         Ok(())
     }
 
+    /// Load a single GeoIP code from an asset file, caching the compiled
+    /// matcher for later lookups through [`Self::shared_geoip_in`].
+    pub fn load_geoip_code(
+        &mut self,
+        file: &str,
+        path: &Path,
+        code: &str,
+    ) -> Result<Arc<GeoIpMatcher>, GeoDataError> {
+        let normalized = normalize_ascii(code).into_owned();
+        if let Some(matcher) = self
+            .selective_ip
+            .get(&(file.to_owned(), normalized.clone()))
+        {
+            return Ok(matcher.clone());
+        }
+        if let Some(matcher) = self
+            .external_ip
+            .get(file)
+            .and_then(|db| db.matchers.get(normalized.as_str()))
+        {
+            return Ok(matcher.clone());
+        }
+        let matcher = Arc::new(GeoIpDb::matcher_from_file(path, code)?);
+        self.selective_ip
+            .insert((file.to_owned(), normalized), matcher.clone());
+        Ok(matcher)
+    }
+
+    /// Load a single GeoSite code from an asset file, caching the compiled
+    /// matcher for later lookups through [`Self::shared_geosite_in`].
+    pub fn load_geosite_code(
+        &mut self,
+        file: &str,
+        path: &Path,
+        code: &str,
+    ) -> Result<Arc<GeoSiteMatcher>, GeoDataError> {
+        let normalized = normalize_ascii(code).into_owned();
+        if let Some(matcher) = self
+            .selective_site
+            .get(&(file.to_owned(), normalized.clone()))
+        {
+            return Ok(matcher.clone());
+        }
+        if let Some(matcher) = self
+            .external_site
+            .get(file)
+            .and_then(|db| db.matchers.get(normalized.as_str()))
+        {
+            return Ok(matcher.clone());
+        }
+        let matcher = Arc::new(GeoSiteDb::matcher_from_file(path, code)?);
+        self.selective_site
+            .insert((file.to_owned(), normalized), matcher.clone());
+        Ok(matcher)
+    }
+
     pub fn shared_geoip_in(&self, file: &str, code: &str) -> Option<Arc<GeoIpMatcher>> {
-        self.external_ip
-            .get(file)?
-            .matchers
-            .get(normalize_ascii(code).as_ref())
+        let normalized = normalize_ascii(code);
+        if let Some(matcher) = self
+            .external_ip
+            .get(file)
+            .and_then(|db| db.matchers.get(normalized.as_ref()))
+        {
+            return Some(matcher.clone());
+        }
+        self.selective_ip
+            .get(&(file.to_owned(), normalized.into_owned()))
             .cloned()
     }
 
     pub fn shared_geosite_in(&self, file: &str, code: &str) -> Option<Arc<GeoSiteMatcher>> {
-        self.external_site
-            .get(file)?
-            .matchers
-            .get(normalize_ascii(code).as_ref())
+        let normalized = normalize_ascii(code);
+        if let Some(matcher) = self
+            .external_site
+            .get(file)
+            .and_then(|db| db.matchers.get(normalized.as_ref()))
+        {
+            return Some(matcher.clone());
+        }
+        self.selective_site
+            .get(&(file.to_owned(), normalized.into_owned()))
             .cloned()
     }
 
@@ -319,10 +462,6 @@ fn read(dataset: &'static str, path: &Path) -> Result<Vec<u8>, GeoDataError> {
             path: path.to_owned(),
             source,
         })
-}
-
-fn decode<T: Message + Default>(dataset: &'static str, bytes: &[u8]) -> Result<T, GeoDataError> {
-    T::decode(bytes).map_err(|source| GeoDataError::Decode { dataset, source })
 }
 
 // Decode entries one at a time so the raw protobuf tree for the whole asset

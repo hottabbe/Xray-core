@@ -113,13 +113,8 @@ impl GeoRegistry {
     fn load_ip(&self, key: &IpKey, cache: &mut GeoData) -> Result<Arc<GeoIpMatcher>, GeoDataError> {
         match key {
             IpKey::Entry(file, code) => {
-                cache.load_geoip(file, &self.path(file, "GeoIP")?)?;
-                cache
-                    .shared_geoip_in(file, code)
-                    .ok_or_else(|| GeoDataError::UnknownCode {
-                        dataset: "GeoIP",
-                        code: code.clone(),
-                    })
+                let path = self.path(file, "GeoIP")?;
+                cache.load_geoip_code(file, &path, code)
             }
             IpKey::Union {
                 entries,
@@ -149,13 +144,8 @@ impl GeoRegistry {
         key: &SiteKey,
         cache: &mut GeoData,
     ) -> Result<Arc<GeoSiteMatcher>, GeoDataError> {
-        cache.load_geosite(&key.file, &self.path(&key.file, "GeoSite")?)?;
-        let base = cache
-            .shared_geosite_in(&key.file, &key.code)
-            .ok_or_else(|| GeoDataError::UnknownCode {
-                dataset: "GeoSite",
-                code: key.code.clone(),
-            })?;
+        let path = self.path(&key.file, "GeoSite")?;
+        let base = cache.load_geosite_code(&key.file, &path, &key.code)?;
         if key.attrs.is_empty() {
             return Ok(base);
         }

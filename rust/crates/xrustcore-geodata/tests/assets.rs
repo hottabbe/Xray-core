@@ -445,3 +445,368 @@ fn every_prefix_and_pseudorandom_bytes_are_safe() {
         let _ = GeoSiteDb::from_bytes(&bytes);
     }
 }
+
+fn wrap_entry(body: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x0a];
+    let mut len = body.len();
+    loop {
+        let mut byte = (len & 0x7f) as u8;
+        len >>= 7;
+        if len != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if len == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(body);
+    out
+}
+
+fn wrap_field(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![(tag << 3) | 2];
+    let mut len = body.len();
+    loop {
+        let mut byte = (len & 0x7f) as u8;
+        len >>= 7;
+        if len != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if len == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(body);
+    out
+}
+
+#[test]
+fn selective_loaders_match_whole_databases() {
+    let site_bytes = site_asset().encode_to_vec();
+    let whole = GeoSiteDb::from_bytes(&site_bytes).unwrap();
+    for code in ["example", "EXAMPLE", "eXaMpLe", "empty"] {
+        let selected = GeoSiteDb::matcher_from_bytes(&site_bytes, code).unwrap();
+        let expected = whole.get(code).unwrap();
+        for name in [
+            "lookKEYWORDhere.test",
+            "www.Sub.Example.Com",
+            "EXACT.net",
+            "Rx42.Test",
+            "outside.test",
+        ] {
+            assert_eq!(
+                selected.contains(name),
+                expected.contains(name),
+                "{code}: {name}"
+            );
+        }
+    }
+    assert!(matches!(
+        GeoSiteDb::matcher_from_bytes(&site_bytes, "missing"),
+        Err(GeoDataError::UnknownCode { dataset: "GeoSite", code }) if code == "missing"
+    ));
+    assert!(matches!(
+        GeoSiteDb::matcher_from_bytes(&site_bytes, ""),
+        Err(GeoDataError::UnknownCode {
+            dataset: "GeoSite",
+            ..
+        })
+    ));
+
+    let ip_bytes = ip_asset().encode_to_vec();
+    let whole_ip = GeoIpDb::from_bytes(&ip_bytes).unwrap();
+    for code in ["private", "PRIVATE", "reverse"] {
+        let selected = GeoIpDb::matcher_from_bytes(&ip_bytes, code).unwrap();
+        let expected = whole_ip.get(code).unwrap();
+        for address in [
+            "10.1.2.3",
+            "9.255.255.255",
+            "192.0.2.128",
+            "::ffff:10.0.0.1",
+        ] {
+            assert_eq!(
+                selected.contains(ip(address)),
+                expected.contains(ip(address)),
+                "{code}: {address}"
+            );
+        }
+    }
+    assert_eq!(
+        GeoIpDb::cidrs_from_bytes(&ip_bytes, "private").unwrap(),
+        [cidr("10.31.17.31", 8), cidr("fd12:3456::1", 32)]
+    );
+    assert!(matches!(
+        GeoIpDb::matcher_from_bytes(&ip_bytes, "missing"),
+        Err(GeoDataError::UnknownCode { dataset: "GeoIP", code }) if code == "missing"
+    ));
+}
+
+#[test]
+fn selective_loader_skips_unselected_bodies_but_checks_framing() {
+    let mut asset = wrap_entry(
+        &GeoSite {
+            code: "GOOD".into(),
+            domain: vec![pattern(Type::Domain, "good.example")],
+        }
+        .encode_to_vec(),
+    );
+    asset.extend(wrap_entry(
+        &GeoSite {
+            code: "BAD".into(),
+            domain: vec![pattern(Type::Regex, "[")],
+        }
+        .encode_to_vec(),
+    ));
+    // The whole database rejects the unrelated invalid regex; the selective
+    // reader follows Go's streaming loader and only compiles GOOD.
+    assert!(matches!(
+        GeoSiteDb::from_bytes(&asset),
+        Err(GeoDataError::InvalidEntry { code, .. }) if code == "bad"
+    ));
+    let good = GeoSiteDb::matcher_from_bytes(&asset, "good").unwrap();
+    assert!(good.contains("www.good.example"));
+    assert!(matches!(
+        GeoSiteDb::matcher_from_bytes(&asset, "bad"),
+        Err(GeoDataError::InvalidEntry { code, source: MatcherError::Regex { index: 0, .. }, .. }) if code == "bad"
+    ));
+
+    // Unknown top-level fields remain accepted, and a malformed trailing
+    // top-level field still takes decode precedence.
+    let mut guarded = vec![0x12, 0x01, 0x00];
+    guarded.extend_from_slice(&wrap_entry(
+        &GeoSite {
+            code: "GOOD".into(),
+            domain: vec![pattern(Type::Full, "full.example")],
+        }
+        .encode_to_vec(),
+    ));
+    let guarded_matcher = GeoSiteDb::matcher_from_bytes(&guarded, "good").unwrap();
+    assert!(guarded_matcher.contains("full.example"));
+    let mut trailing = guarded.clone();
+    trailing.extend_from_slice(&[0x0a, 0x80]);
+    assert!(matches!(
+        GeoSiteDb::matcher_from_bytes(&trailing, "good"),
+        Err(GeoDataError::Decode {
+            dataset: "GeoSite",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn selective_loader_validation_errors_and_precedence() {
+    let valid = wrap_entry(
+        &GeoSite {
+            code: "DUP".into(),
+            domain: vec![],
+        }
+        .encode_to_vec(),
+    );
+    let empty = wrap_entry(&GeoSite::default().encode_to_vec());
+    let mut duplicate = valid.clone();
+    duplicate.extend_from_slice(&wrap_entry(
+        &GeoSite {
+            code: "dup".into(),
+            domain: vec![],
+        }
+        .encode_to_vec(),
+    ));
+    assert!(matches!(
+        GeoSiteDb::matcher_from_bytes(&duplicate, "dup"),
+        Err(GeoDataError::DuplicateCode { dataset: "GeoSite", code }) if code == "dup"
+    ));
+
+    let mut empty_first = empty.clone();
+    empty_first.extend_from_slice(&wrap_entry(
+        &GeoSite {
+            code: "BAD".into(),
+            domain: vec![pattern(Type::Domain, "not valid domain")],
+        }
+        .encode_to_vec(),
+    ));
+    assert!(matches!(
+        GeoSiteDb::matcher_from_bytes(&empty_first, "bad"),
+        Err(GeoDataError::EmptyCode { index: 0, .. })
+    ));
+    let mut empty_after = wrap_entry(
+        &GeoSite {
+            code: "BAD".into(),
+            domain: vec![pattern(Type::Domain, "not valid domain")],
+        }
+        .encode_to_vec(),
+    );
+    empty_after.extend_from_slice(&empty);
+    assert!(matches!(
+        GeoSiteDb::matcher_from_bytes(&empty_after, "bad"),
+        Err(GeoDataError::InvalidEntry { .. })
+    ));
+    let mut invalid_then_duplicate = wrap_entry(
+        &GeoSite {
+            code: "BAD".into(),
+            domain: vec![pattern(Type::Domain, "not valid domain")],
+        }
+        .encode_to_vec(),
+    );
+    invalid_then_duplicate.extend_from_slice(&wrap_entry(
+        &GeoSite {
+            code: "bad".into(),
+            domain: vec![],
+        }
+        .encode_to_vec(),
+    ));
+    assert!(matches!(
+        GeoSiteDb::matcher_from_bytes(&invalid_then_duplicate, "bad"),
+        Err(GeoDataError::InvalidEntry { .. })
+    ));
+}
+
+#[test]
+fn selective_loader_handles_reordered_fields_unknown_fields_and_fallback() {
+    // Put the code field after a domain and an unknown field.
+    let domain = wrap_field(2, &pattern(Type::Domain, "Late.COM").encode_to_vec());
+    let code = wrap_b0("LATE");
+    let mut body = domain.clone();
+    body.extend_from_slice(&[0x50, 0x01]); // unknown field 10, varint
+    body.extend_from_slice(&code);
+    let asset = wrap_entry(&body);
+    let matcher = GeoSiteDb::matcher_from_bytes(&asset, "late").unwrap();
+    assert!(matcher.contains("www.late.com"));
+    assert!(!matcher.contains("not late"));
+
+    // Invalid UTF-8 in a selected domain value falls back to the generated
+    // decoder and reports a decode error.
+    let mut raw_domain = vec![0x12, 0x01, 0xff];
+    let mut bad_body = wrap_b0("BADUTF");
+    bad_body.extend(wrap_field(2, &raw_domain));
+    raw_domain.clear();
+    assert!(matches!(
+        GeoSiteDb::matcher_from_bytes(&wrap_b0("BADUTF"), "badutf"),
+        Err(GeoDataError::UnknownCode { .. })
+    ));
+    let bad_asset = wrap_entry(&bad_body);
+    assert!(matches!(
+        GeoSiteDb::matcher_from_bytes(&bad_asset, "badutf"),
+        Err(GeoDataError::Decode {
+            dataset: "GeoSite",
+            ..
+        })
+    ));
+    let mut truncated_body = wrap_b0("TRUNC");
+    truncated_body.extend_from_slice(&[0x12, 0x05, 0x0a]);
+    assert!(matches!(
+        GeoSiteDb::matcher_from_bytes(&wrap_entry(&truncated_body), "trunc"),
+        Err(GeoDataError::Decode {
+            dataset: "GeoSite",
+            ..
+        })
+    ));
+
+    // Reordered GeoIP fields and raw CIDR behavior on duplicate/empty codes.
+    let mut first = GeoIp {
+        code: "DUP".into(),
+        cidr: vec![cidr("192.0.2.0", 24)],
+        reverse_match: true,
+    };
+    let mut entry_body = Vec::new();
+    for c in first.cidr.clone() {
+        entry_body.extend(wrap_field(2, &{
+            let mut b = wrap_field(1, &c.ip);
+            let mut prefix = vec![0x10];
+            prefix.push(c.prefix as u8);
+            b.extend_from_slice(&prefix);
+            b
+        }));
+    }
+    entry_body.extend(wrap_b0("DUP"));
+    entry_body.extend_from_slice(&[0x18, 0x01]);
+    first.code.clear();
+    let mut reordered_asset = wrap_entry(&entry_body);
+    let matcher = GeoIpDb::matcher_from_bytes(&reordered_asset, "dup").unwrap();
+    assert!(!matcher.contains(ip("192.0.2.128")));
+    assert!(!matcher.contains(ip("192.0.2.0")));
+    assert!(matcher.contains(ip("203.0.113.1")));
+    reordered_asset.clear();
+
+    let mut duplicate = wrap_entry(
+        &GeoIp {
+            code: "DUP".into(),
+            cidr: vec![cidr("192.0.2.0", 24)],
+            reverse_match: false,
+        }
+        .encode_to_vec(),
+    );
+    duplicate.extend_from_slice(&wrap_entry(
+        &GeoIp {
+            code: "dup".into(),
+            cidr: vec![cidr("198.51.100.0", 24)],
+            reverse_match: false,
+        }
+        .encode_to_vec(),
+    ));
+    assert_eq!(
+        GeoIpDb::cidrs_from_bytes(&duplicate, "dup").unwrap(),
+        [cidr("192.0.2.0", 24)]
+    );
+    assert!(matches!(
+        GeoIpDb::matcher_from_bytes(&duplicate, "dup"),
+        Err(GeoDataError::DuplicateCode { dataset: "GeoIP", code }) if code == "dup"
+    ));
+    let mut empty_first = wrap_entry(&GeoIp::default().encode_to_vec());
+    empty_first.extend_from_slice(&wrap_entry(
+        &GeoIp {
+            code: "PRIVATE".into(),
+            cidr: vec![cidr("10.0.0.0", 8)],
+            reverse_match: false,
+        }
+        .encode_to_vec(),
+    ));
+    assert_eq!(
+        GeoIpDb::cidrs_from_bytes(&empty_first, "private").unwrap(),
+        [cidr("10.0.0.0", 8)]
+    );
+}
+
+fn wrap_b0(value: &str) -> Vec<u8> {
+    wrap_field(1, value.as_bytes())
+}
+
+#[test]
+fn selective_file_loader_accepts_lua_guard_and_enforces_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("geosite.dat");
+    let mut bytes = b"\x12\x01\x00".to_vec();
+    bytes.extend(site_asset().encode_to_vec());
+    std::fs::write(&path, &bytes).unwrap();
+    let matcher = GeoSiteDb::matcher_from_file(&path, "example").unwrap();
+    assert!(matcher.contains("www.example.com"));
+    let ip_path = dir.path().join("geoip.dat");
+    let mut ip_bytes = b"\x12\x01\x00".to_vec();
+    ip_bytes.extend(ip_asset().encode_to_vec());
+    std::fs::write(&ip_path, &ip_bytes).unwrap();
+    assert_eq!(
+        GeoIpDb::cidrs_from_file(&ip_path, "private").unwrap().len(),
+        2
+    );
+    let oversized = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(oversized.path(), &bytes).unwrap();
+    oversized
+        .as_file()
+        .set_len(xrustcore_util::input::GEODATA_LIMIT as u64 + 4)
+        .unwrap();
+    assert!(matches!(
+        GeoSiteDb::matcher_from_file(oversized.path(), "example"),
+        Err(GeoDataError::Read { .. })
+    ));
+    let plain_oversized = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(plain_oversized.path(), site_asset().encode_to_vec()).unwrap();
+    plain_oversized
+        .as_file()
+        .set_len(xrustcore_util::input::GEODATA_LIMIT as u64 + 1)
+        .unwrap();
+    assert!(matches!(
+        GeoSiteDb::matcher_from_file(plain_oversized.path(), "example"),
+        Err(GeoDataError::Read { .. })
+    ));
+}

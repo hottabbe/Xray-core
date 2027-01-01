@@ -3659,6 +3659,7 @@ version = "0.1.0"
 dependencies = [
  "prost",
  "regex",
+ "regex-syntax",
  "tempfile",
  "thiserror 2.0.27",
  "xrustcore-proto",

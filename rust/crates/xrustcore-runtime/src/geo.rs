@@ -14,6 +14,7 @@ pub(crate) struct GeoAssets<'a> {
     executable_dir: PathBuf,
     pub(crate) data: GeoData,
     pub(crate) registry: Option<GeoRegistry>,
+    raw_ip: std::collections::HashMap<(String, String), Vec<Cidr>>,
 }
 
 impl<'a> GeoAssets<'a> {
@@ -23,6 +24,7 @@ impl<'a> GeoAssets<'a> {
             executable_dir: executable_dir(),
             data: GeoData::default(),
             registry: None,
+            raw_ip: std::collections::HashMap::new(),
         }
     }
 
@@ -40,20 +42,23 @@ impl<'a> GeoAssets<'a> {
         }
         let path = self.env.asset_path(&self.executable_dir, Path::new(file))?;
         self.data
-            .load_geoip(file, &path)
-            .map_err(|error| format!("{path:?}: {error}"))?;
-        self.data
-            .shared_geoip_in(file, &rule.code)
-            .ok_or_else(|| format!("{path:?}: unknown GeoIP code {:?}", rule.code).into())
+            .load_geoip_code(file, &path, &rule.code)
+            .map_err(|error| format!("{path:?}: {error}").into())
     }
 
     /// Go's Freedom firewall compiles IP rules by unioning raw GeoIP CIDRs
     /// and ignoring the dataset entry's own reverse flag.
-    pub(crate) fn firewall_ip_cidrs(&self, rule: &GeoIpRule) -> SettingsResult<Vec<Cidr>> {
+    pub(crate) fn firewall_ip_cidrs(&mut self, rule: &GeoIpRule) -> SettingsResult<Vec<Cidr>> {
         let file = ip_file(rule);
+        let key = (file.to_owned(), rule.code.to_ascii_lowercase());
+        if let Some(cidrs) = self.raw_ip.get(&key) {
+            return Ok(cidrs.clone());
+        }
         let path = self.env.asset_path(&self.executable_dir, Path::new(file))?;
-        GeoIpDb::cidrs_from_file(&path, &rule.code)
-            .map_err(|error| format!("{path:?}: {error}").into())
+        let cidrs = GeoIpDb::cidrs_from_file(&path, &rule.code)
+            .map_err(|error| format!("{path:?}: {error}"))?;
+        self.raw_ip.insert(key, cidrs.clone());
+        Ok(cidrs)
     }
 
     pub(crate) fn site(
@@ -70,11 +75,8 @@ impl<'a> GeoAssets<'a> {
         } else {
             let path = self.env.asset_path(&self.executable_dir, Path::new(file))?;
             self.data
-                .load_geosite(file, &path)
-                .map_err(|error| format!("{path:?}: {error}"))?;
-            self.data
-                .shared_geosite_in(file, code)
-                .ok_or_else(|| format!("{path:?}: unknown GeoSite code {code:?}"))?
+                .load_geosite_code(file, &path, code)
+                .map_err(|error| format!("{path:?}: {error}"))?
         };
         let matcher =
             if rule.attrs.is_empty() {

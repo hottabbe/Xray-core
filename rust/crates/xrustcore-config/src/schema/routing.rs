@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    io::{BufReader, Read, Seek},
+    io::{BufRead, BufReader, Seek},
     path::Path,
 };
 
@@ -25,32 +25,81 @@ fn check_asset(platform: &PlatformEnv, file: &str, code: &str) -> Result<()> {
     let path = platform
         .asset_path(&executable_dir(), Path::new(file))
         .map_err(invalid)?;
-    let (asset, meta) = open_geodata_file(&path).context(format_args!("failed to open {file}"))?;
-    let mut reader = BufReader::new(asset);
+    let (mut asset, meta) =
+        open_geodata_file(&path).context(format_args!("failed to open {file}"))?;
+    let start = asset.stream_position().map_err(invalid)?;
+    let mut remaining = meta.len().saturating_sub(start);
+    let mut reader = BufReader::with_capacity(64 * 1024, asset);
     let mut header = [0u8; 257];
-    while reader.stream_position().map_err(invalid)? < meta.len() {
-        let mut byte = [0u8];
-        reader.read_exact(&mut byte).map_err(invalid)?;
-        let tag = byte[0];
+    let read_byte = |reader: &mut BufReader<_>, remaining: &mut u64| -> std::io::Result<u8> {
+        if *remaining == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+        }
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+        }
+        let byte = buf[0];
+        reader.consume(1);
+        *remaining -= 1;
+        Ok(byte)
+    };
+    let read_exact =
+        |reader: &mut BufReader<_>, remaining: &mut u64, out: &mut [u8]| -> std::io::Result<()> {
+            let mut filled = 0;
+            while filled < out.len() {
+                if *remaining == 0 {
+                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+                }
+                let buf = reader.fill_buf()?;
+                if buf.is_empty() {
+                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+                }
+                let take = (out.len() - filled).min(buf.len());
+                out[filled..filled + take].copy_from_slice(&buf[..take]);
+                reader.consume(take);
+                filled += take;
+                *remaining -= take as u64;
+            }
+            Ok(())
+        };
+    let skip =
+        |reader: &mut BufReader<_>, remaining: &mut u64, mut count: u64| -> std::io::Result<()> {
+            while count > 0 {
+                if *remaining < count {
+                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+                }
+                let take = {
+                    let buf = reader.fill_buf()?;
+                    if buf.is_empty() {
+                        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+                    }
+                    usize::try_from(count.min(buf.len() as u64)).unwrap_or(buf.len())
+                };
+                reader.consume(take);
+                count -= take as u64;
+                *remaining -= take as u64;
+            }
+            Ok(())
+        };
+    while remaining > 0 {
+        let tag = read_byte(&mut reader, &mut remaining).map_err(invalid)?;
         let mut size = 0u64;
         for shift in (0..64).step_by(7) {
-            reader.read_exact(&mut byte).map_err(invalid)?;
-            if shift == 63 && byte[0] > 1 {
+            let byte = read_byte(&mut reader, &mut remaining).map_err(invalid)?;
+            if shift == 63 && byte > 1 {
                 return Err(invalid("geodata length overflow"));
             }
-            size |= u64::from(byte[0] & 127) << shift;
-            if byte[0] < 128 {
+            size |= u64::from(byte & 127) << shift;
+            if byte < 128 {
                 break;
             }
         }
-        let remaining = meta
-            .len()
-            .saturating_sub(reader.stream_position().map_err(invalid)?);
         if size == 0 || size > remaining {
             return Err(invalid("invalid geodata entry length"));
         }
         let n = size.min(header.len() as u64).min(code.len() as u64 + 2) as usize;
-        reader.read_exact(&mut header[..n]).map_err(invalid)?;
+        read_exact(&mut reader, &mut remaining, &mut header[..n]).map_err(invalid)?;
         if tag == 10
             && n >= 2
             && header[0] == 10
@@ -59,8 +108,7 @@ fn check_asset(platform: &PlatformEnv, file: &str, code: &str) -> Result<()> {
         {
             return Ok(());
         }
-        let skip = i64::try_from(size - n as u64).map_err(invalid)?;
-        reader.seek_relative(skip).map_err(invalid)?;
+        skip(&mut reader, &mut remaining, size - n as u64).map_err(invalid)?;
     }
     Err(invalid(format!(
         "failed to check code {code} from {file} > EOF"
