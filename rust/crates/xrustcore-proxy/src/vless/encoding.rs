@@ -3,6 +3,10 @@ use xrustcore_proto::Message;
 
 pub use xrustcore_proto::xray::proxy::vless::encoding::Addons;
 
+use super::capabilities::{
+    CapabilitiesError, Envelope, Kind, Offer, OfferScan, ResponseScan, parse_offer_from_addons,
+    scan_response,
+};
 use super::uuid::Uuid;
 
 /// VLESS wire protocol version.
@@ -86,6 +90,9 @@ pub enum VlessError {
     /// The Addons protobuf payload could not be decoded.
     #[error("invalid VLESS addons protobuf: {0}")]
     Addons(String),
+    /// An explicitly requested XRustCore marker could not be encoded.
+    #[error(transparent)]
+    Capabilities(#[from] CapabilitiesError),
     /// The destination network does not match the VLESS command.
     #[error("destination network {0} does not match the VLESS command")]
     NetworkMismatch(Network),
@@ -142,6 +149,23 @@ pub fn encode_request_header(
     header: &RequestHeader,
     output: &mut Vec<u8>,
 ) -> Result<(), VlessError> {
+    encode_request(header, None, output)
+}
+
+/// Encodes a request with one XRustCore OFFER. Leaves `output` unchanged on error.
+pub fn encode_request_header_with_extension(
+    header: &RequestHeader,
+    extension: &Envelope,
+    output: &mut Vec<u8>,
+) -> Result<(), VlessError> {
+    encode_request(header, Some(extension), output)
+}
+
+fn encode_request(
+    header: &RequestHeader,
+    extension: Option<&Envelope>,
+    output: &mut Vec<u8>,
+) -> Result<(), VlessError> {
     let start = output.len();
     let result = (|| {
         if header.version != VLESS_VERSION {
@@ -149,7 +173,7 @@ pub fn encode_request_header(
         }
         output.push(header.version);
         output.extend_from_slice(header.uuid.as_bytes());
-        encode_header_addons(&header.addons, output)?;
+        encode_header_addons(&header.addons, extension, Kind::Offer, output)?;
         output.push(header.command.as_u8());
         if !matches!(header.command, RequestCommand::Mux | RequestCommand::Rvs) {
             let expected = header.command.network();
@@ -211,11 +235,38 @@ pub fn decode_request_header(input: &[u8]) -> Result<(RequestHeader, usize), Vle
     ))
 }
 
+/// Decodes the standard request and scans its original Addons for an OFFER.
+pub fn decode_request_header_with_extension(
+    input: &[u8],
+) -> Result<(RequestHeader, usize, OfferScan), VlessError> {
+    let (header, consumed) = decode_request_header(input)?;
+    let length = usize::from(input[17]);
+    let offer = parse_offer_from_addons(&input[18..18 + length]);
+    Ok((header, consumed, offer))
+}
+
 /// Encodes a VLESS response header and appends it to `output`.
 ///
 /// The function leaves `output` unchanged on error.
 pub fn encode_response_header(
     header: &ResponseHeader,
+    output: &mut Vec<u8>,
+) -> Result<(), VlessError> {
+    encode_response(header, None, output)
+}
+
+/// Encodes a response with one XRustCore ACCEPT. Leaves `output` unchanged on error.
+pub fn encode_response_header_with_extension(
+    header: &ResponseHeader,
+    extension: &Envelope,
+    output: &mut Vec<u8>,
+) -> Result<(), VlessError> {
+    encode_response(header, Some(extension), output)
+}
+
+fn encode_response(
+    header: &ResponseHeader,
+    extension: Option<&Envelope>,
     output: &mut Vec<u8>,
 ) -> Result<(), VlessError> {
     let start = output.len();
@@ -224,7 +275,7 @@ pub fn encode_response_header(
             return Err(VlessError::InvalidVersion(header.version));
         }
         output.push(header.version);
-        encode_header_addons(&header.addons, output)
+        encode_header_addons(&header.addons, extension, Kind::Accept, output)
     })();
     if result.is_err() {
         output.truncate(start);
@@ -253,18 +304,54 @@ pub fn decode_response_header(
     Ok((ResponseHeader { version, addons }, consumed))
 }
 
-fn encode_header_addons(addons: &Addons, output: &mut Vec<u8>) -> Result<(), VlessError> {
-    if addons.flow == XRV_FLOW {
-        let encoded = addons.encode_to_vec();
-        let length =
-            u8::try_from(encoded.len()).map_err(|_| VlessError::AddonsTooLarge(encoded.len()))?;
-        output.push(length);
-        output.extend_from_slice(&encoded);
-        Ok(())
+/// Decodes the standard response and borrows its original Addons protobuf bytes.
+pub fn decode_response_header_with_extension(
+    input: &[u8],
+    expected_version: u8,
+) -> Result<(ResponseHeader, usize, &[u8]), VlessError> {
+    let (header, consumed) = decode_response_header(input, expected_version)?;
+    Ok((header, consumed, &input[2..consumed]))
+}
+
+/// Decodes the standard response before checking its raw Addons. An ACCEPT
+/// without an outstanding OFFER is ignored; any explicit Flow/Seed is rejected
+/// by the negotiation result regardless of the presence of a marker.
+pub fn decode_response_header_negotiated(
+    input: &[u8],
+    expected_version: u8,
+    offer: Option<&Offer>,
+) -> Result<(ResponseHeader, usize, ResponseScan), VlessError> {
+    let (header, consumed, raw) = decode_response_header_with_extension(input, expected_version)?;
+    Ok((header, consumed, scan_response(raw, offer)))
+}
+
+fn encode_header_addons(
+    addons: &Addons,
+    extension: Option<&Envelope>,
+    kind: Kind,
+    output: &mut Vec<u8>,
+) -> Result<(), VlessError> {
+    let base = if addons.flow == XRV_FLOW {
+        addons.encode_to_vec()
     } else {
-        output.push(0);
-        Ok(())
+        Vec::new()
+    };
+    if base.len() > MAX_ADDONS_LEN {
+        return Err(VlessError::AddonsTooLarge(base.len()));
     }
+    let field = extension
+        .map(|envelope| envelope.encode_field(kind))
+        .transpose()?
+        .unwrap_or_default();
+    let total = base
+        .len()
+        .checked_add(field.len())
+        .ok_or(VlessError::AddonsTooLarge(usize::MAX))?;
+    let length = u8::try_from(total).map_err(|_| VlessError::AddonsTooLarge(total))?;
+    output.push(length);
+    output.extend_from_slice(&base);
+    output.extend_from_slice(&field);
+    Ok(())
 }
 
 fn decode_header_addons(input: &mut &[u8]) -> Result<Addons, VlessError> {

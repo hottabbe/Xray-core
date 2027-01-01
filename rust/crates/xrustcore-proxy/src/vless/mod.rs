@@ -1,6 +1,7 @@
 //! VLESS wire codecs, encryption, UUID helpers, fallback, TCP (with XTLS
 //! Vision)/UDP/Mux and reverse handlers.
 
+pub mod capabilities;
 pub mod client;
 mod encoding;
 pub mod encryption;
@@ -19,8 +20,11 @@ pub use client::{
 };
 pub use encoding::{
     Addons, MAX_ADDONS_LEN, MAX_UDP_PAYLOAD, RequestCommand, RequestHeader, ResponseHeader,
-    VLESS_VERSION, VlessError, XRV_FLOW, decode_request_header, decode_response_header,
-    decode_udp_packet, encode_request_header, encode_response_header, encode_udp_packet,
+    VLESS_VERSION, VlessError, XRV_FLOW, decode_request_header,
+    decode_request_header_with_extension, decode_response_header,
+    decode_response_header_negotiated, decode_response_header_with_extension, decode_udp_packet,
+    encode_request_header, encode_request_header_with_extension, encode_response_header,
+    encode_response_header_with_extension, encode_udp_packet,
 };
 pub use fallback::{
     DirectFallbackConnector, FallbackConfig, FallbackConnector, FallbackError, FallbackMetadata,
