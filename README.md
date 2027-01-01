@@ -1,3 +1,8 @@
+> [!IMPORTANT]
+> **This is the Go reference branch (`main`).**
+> Active development of **XRustCore** — the Rust implementation of Xray/Hray — is on the [`rust` branch](https://github.com/hottabbe/Xray-core/tree/rust), which is the default branch.
+> Start with the [XRustCore README](https://github.com/hottabbe/Xray-core/blob/rust/README.md) and [compatibility matrix](https://github.com/hottabbe/Xray-core/blob/rust/rust/COMPATIBILITY.md).
+
 # Project X
 
 [Project X](https://github.com/XTLS) originates from XTLS protocol, providing a set of network tools such as [Xray-core](https://github.com/XTLS/Xray-core) and [REALITY](https://github.com/XTLS/REALITY).
