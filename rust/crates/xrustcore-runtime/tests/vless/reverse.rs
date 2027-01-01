@@ -205,7 +205,7 @@ async fn live_reverse_handlers_follow_account_and_worker_lifetimes() {
             })
             .await
             .unwrap_err();
-        assert_eq!(error.code(), Code::AlreadyExists);
+        assert_eq!(error.code(), Code::Unknown);
         public_api
             .alter_inbound(AlterInboundRequest {
                 tag: "public".into(),

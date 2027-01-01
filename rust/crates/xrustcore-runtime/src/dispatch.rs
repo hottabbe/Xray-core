@@ -11,10 +11,9 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
-    sync::{Mutex, Notify, OnceCell, broadcast, watch},
+    sync::{Mutex, Notify, OnceCell, watch},
     time::{Instant, timeout},
 };
-use xrustcore_api::routing::RoutingContext;
 use xrustcore_apps::{
     log::{AccessRecord, AccessStatus, Level},
     observatory::ObservationStore,
@@ -1603,7 +1602,6 @@ impl Outbound {
 
 pub(crate) struct Dispatcher {
     pub(crate) routing: Arc<RoutingState>,
-    pub(crate) events: broadcast::Sender<RoutingContext>,
     pub(crate) user_stats: UserStats,
     pub(crate) dns: Arc<DnsClient>,
     pub(crate) fake_dns: Option<Arc<FakeDnsHolder>>,
@@ -1632,7 +1630,6 @@ impl Dispatcher {
         ));
         Self {
             routing,
-            events: broadcast::channel(128).0,
             user_stats,
             dns,
             fake_dns,
@@ -1729,7 +1726,6 @@ impl Dispatcher {
     ) -> Option<Arc<Outbound>> {
         context.user_level = (user_level & 0xffff) as u16;
         let table = self.routing.snapshot();
-        let mut group = None;
         let outbound = if let Some(script) = table.script.as_ref() {
             // Like Go's PickRoute, a script bypasses static rules and their webhooks.
             let input = crate::routing::script_input(&context);
@@ -1754,7 +1750,6 @@ impl Dispatcher {
             }
         } else if let Some(router) = &table.compiled {
             let route = self.match_route(router, context).await;
-            group = route.balancer_tag;
             if route.used_default {
                 table.default.as_ref()
             } else {
@@ -1766,11 +1761,6 @@ impl Dispatcher {
         } else {
             table.default.as_ref()
         }?;
-        if self.events.receiver_count() > 0 {
-            let _ = self
-                .events
-                .send(routing_event(context, &outbound.tag, group, user_level));
-        }
         Some(outbound.clone())
     }
 
@@ -2034,61 +2024,6 @@ impl Dispatcher {
                 pool.clear();
             }
         }
-    }
-}
-
-fn routing_event(
-    context: RouteContext<'_>,
-    tag: &str,
-    group: Option<&str>,
-    user_level: u32,
-) -> RoutingContext {
-    use xrustcore_proto::xray::common::net::Network as ProtoNetwork;
-    let ip = |destination: Option<&Destination>| -> Vec<Vec<u8>> {
-        match destination.map(|dest| &dest.address) {
-            Some(Address::Ipv4(ip)) => vec![ip.octets().to_vec()],
-            Some(Address::Ipv6(ip)) => vec![ip.octets().to_vec()],
-            _ => Vec::new(),
-        }
-    };
-    let port = |destination: Option<&Destination>| {
-        destination.map_or(0, |dest| u32::from(dest.port.get()))
-    };
-    let source = context.inbound.and_then(|inbound| inbound.source.as_ref());
-    let local = context.inbound.and_then(|inbound| inbound.local.as_ref());
-    let target = context.dial_target();
-    RoutingContext {
-        inbound_tag: context
-            .inbound
-            .map_or_else(String::new, |inbound| inbound.tag.clone()),
-        network: match context.network() {
-            Some(Network::Tcp) => ProtoNetwork::Tcp as i32,
-            Some(Network::Udp) => ProtoNetwork::Udp as i32,
-            Some(Network::Unix) => ProtoNetwork::Unix as i32,
-            _ => ProtoNetwork::Unknown as i32,
-        },
-        source_i_ps: ip(source),
-        target_i_ps: ip(target),
-        local_i_ps: ip(local),
-        source_port: port(source),
-        target_port: port(target),
-        local_port: port(local),
-        target_domain: context.domain().unwrap_or_default().into(),
-        protocol: context.protocol().unwrap_or_default().into(),
-        user: context.user.unwrap_or_default().into(),
-        user_level,
-        attributes: context
-            .content
-            .into_iter()
-            .flat_map(|content| content.attributes.iter::<String>())
-            .map(|(key, value)| (key.to_owned(), value.clone()))
-            .collect(),
-        outbound_group_tags: group.into_iter().map(str::to_owned).collect(),
-        outbound_tag: tag.into(),
-        vless_route: context
-            .inbound
-            .and_then(|inbound| inbound.vless_route)
-            .map_or(0, |port| u32::from(port.get())),
     }
 }
 

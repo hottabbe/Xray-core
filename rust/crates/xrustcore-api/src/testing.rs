@@ -132,11 +132,7 @@ impl HandlerBackend for MemoryBackend {
         if email.is_empty() {
             Ok(inbound.users.values().cloned().collect())
         } else {
-            let user = inbound
-                .users
-                .get(email)
-                .ok_or_else(|| Status::not_found("user not found"))?;
-            Ok(vec![user.clone()])
+            Ok(inbound.users.get(email).cloned().into_iter().collect())
         }
     }
 
@@ -184,6 +180,9 @@ impl RoutingBackend for MemoryBackend {
     }
 
     async fn remove_rule(&self, tag: &str) -> ApiResult<()> {
+        if tag.is_empty() {
+            return Err(Status::unknown("app/router: empty tag name!"));
+        }
         self.routing
             .lock()
             .await
@@ -240,7 +239,7 @@ impl RoutingBackend for MemoryBackend {
             .balancers
             .get(tag)
             .cloned()
-            .ok_or_else(|| Status::not_found("balancer not found"))
+            .ok_or_else(|| Status::unknown("app/router: cannot find tag"))
     }
 
     async fn override_balancer_target(&self, tag: &str, target: &str) -> ApiResult<()> {
@@ -248,7 +247,7 @@ impl RoutingBackend for MemoryBackend {
         let balancer = table
             .balancers
             .get_mut(tag)
-            .ok_or_else(|| Status::not_found("balancer not found"))?;
+            .ok_or_else(|| Status::unknown("app/router: cannot find tag"))?;
         balancer.r#override = Some(OverrideInfo {
             target: target.into(),
         });

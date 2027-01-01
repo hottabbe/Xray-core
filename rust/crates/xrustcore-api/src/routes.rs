@@ -1,13 +1,15 @@
 use std::{pin::Pin, sync::Arc, time::Duration};
 
 use futures_util::{StreamExt, stream};
-use tokio::sync::broadcast;
-use tokio_stream::{Stream, wrappers::BroadcastStream};
+use tokio_stream::Stream;
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status, async_trait};
-use xrustcore_proto::xray::app::router;
+use xrustcore_proto::{Name, xray::app::router};
 
-use crate::{ApiResult, routing::routing_service_server::RoutingService, routing::*};
+use crate::{
+    ApiResult, RoutingStatsChannel, proto_error, routing::routing_service_server::RoutingService,
+    routing::*,
+};
 
 /// Operates on the runtime's routing table. Return the complete route from
 /// `test_route`; publication and per-subscriber projections happen afterwards.
@@ -51,7 +53,7 @@ pub trait RoutingBackend: Send + Sync {
 
 pub(crate) struct Routes {
     pub backend: Arc<dyn RoutingBackend>,
-    pub events: Option<broadcast::Sender<RoutingContext>>,
+    pub events: Option<Arc<RoutingStatsChannel>>,
     pub shutdown: CancellationToken,
 }
 
@@ -112,17 +114,11 @@ impl RoutingService for Routes {
         &self,
         request: Request<SubscribeRoutingStatsRequest>,
     ) -> ApiResult<Response<Self::SubscribeRoutingStatsStream>> {
-        let events = self
-            .events
-            .as_ref()
-            .ok_or_else(|| Status::unimplemented("Routing statistics not enabled."))?;
+        let events = self.events.as_ref().ok_or_else(|| {
+            Status::unknown("app/router/command: Routing statistics not enabled.")
+        })?;
         let select = projection(&request.get_ref().field_selectors);
-        // No forwarding task: cancellation drops the receiver, and a slow
-        // consumer gets a terminal error instead of silently missing routes.
-        let routes = BroadcastStream::new(events.subscribe()).map(move |item| {
-            item.map(&select)
-                .map_err(|_| Status::resource_exhausted("routing subscriber lagged"))
-        });
+        let routes = events.subscribe()?.map(move |route| Ok(select(route)));
         let stop = self.shutdown.clone().cancelled_owned();
         let stream: Self::SubscribeRoutingStatsStream = match stream_timeout(&request) {
             None => Box::pin(routes.take_until(stop)),
@@ -164,8 +160,13 @@ impl RoutingService for Routes {
         if req.publish_result
             && let Some(events) = &self.events
         {
-            // A test is successful even when no one is currently subscribed.
-            let _ = events.send(route.clone());
+            // Go's four-second publish context outlives the initiating RPC,
+            // but a blocking channel delays the response until ingress accepts.
+            let (events, published) = (events.clone(), route.clone());
+            let _ = tokio::spawn(async move {
+                events.publish(published, Duration::from_secs(4)).await;
+            })
+            .await;
         }
         Ok(Response::new(projection(&req.field_selectors)(route)))
     }
@@ -201,9 +202,16 @@ impl RoutingService for Routes {
         let req = request.into_inner();
         let config = req
             .config
-            .ok_or_else(|| Status::invalid_argument("missing routing config"))?
+            .ok_or_else(|| Status::unknown("proto: not found"))?;
+        if config.r#type != router::Config::full_name() {
+            config
+                .unpack_dynamic()
+                .map_err(|error| Status::unknown(proto_error(error)))?;
+            return Err(Status::unknown("app/router: AddRule: config type error"));
+        }
+        let config = config
             .unpack::<router::Config>()
-            .map_err(|_| Status::invalid_argument("expected xray.app.router.Config"))?;
+            .map_err(|error| Status::unknown(proto_error(error)))?;
         self.backend.add_rule(config, req.should_append).await?;
         Ok(Response::new(AddRuleResponse {}))
     }
@@ -213,9 +221,6 @@ impl RoutingService for Routes {
         request: Request<RemoveRuleRequest>,
     ) -> ApiResult<Response<RemoveRuleResponse>> {
         let tag = request.into_inner().rule_tag;
-        if tag.is_empty() {
-            return Err(Status::invalid_argument("empty tag name!"));
-        }
         self.backend.remove_rule(&tag).await?;
         Ok(Response::new(RemoveRuleResponse {}))
     }

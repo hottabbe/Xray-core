@@ -15,16 +15,16 @@ const SIZE_CLASSES: [u16; 61] = [
 ];
 
 #[derive(Default)]
-pub(super) struct Memory {
-    pub(super) anonymous_resident: i64,
+pub(crate) struct Memory {
+    pub(crate) anonymous_resident: i64,
     pub(super) data: i64,
-    virtual_size: i64,
+    pub(crate) virtual_size: i64,
     stack: i64,
     pub(super) threads: i64,
 }
 
 impl Memory {
-    pub(super) fn read() -> Self {
+    pub(crate) fn read() -> Self {
         let Ok(status) = proc_text("/proc/self/status", 16 * 1024) else {
             return Self::default();
         };

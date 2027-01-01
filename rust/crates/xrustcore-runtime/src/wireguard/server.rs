@@ -60,9 +60,6 @@ impl Server {
     }
 
     pub(crate) async fn remove_user(&self, email: String) -> Result<(), Status> {
-        if email.is_empty() {
-            return Err(Status::invalid_argument("Email must not be empty."));
-        }
         self.edit(Change::Remove(email)).await
     }
 

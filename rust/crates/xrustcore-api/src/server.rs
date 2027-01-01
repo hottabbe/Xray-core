@@ -8,7 +8,7 @@ use std::{
 use futures_util::StreamExt;
 use http_body_util::{BodyStream, StreamBody};
 use thiserror::Error;
-use tokio::{net::TcpListener, sync::broadcast};
+use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
 use tonic::{
@@ -23,7 +23,7 @@ use tower::{Service, util::MapRequestLayer};
 use xrustcore_proto::{FILE_DESCRIPTOR_SET, xray::core::app::observatory::ObservationResult};
 
 use crate::{
-    ApiResult, HandlerBackend, RoutingBackend, StatsBackend,
+    ApiResult, HandlerBackend, RoutingBackend, RoutingStatsChannel, StatsBackend,
     handler::handler_service_server::HandlerServiceServer,
     handlers::Handlers,
     logger::{
@@ -35,7 +35,7 @@ use crate::{
         *,
     },
     routes,
-    routing::{RoutingContext, routing_service_server::RoutingServiceServer},
+    routing::routing_service_server::RoutingServiceServer,
     statistics::Statistics,
     stats::stats_service_server::StatsServiceServer,
 };
@@ -171,9 +171,9 @@ pub struct ApiServer {
     pub handlers: Option<Arc<dyn HandlerBackend>>,
     pub stats: Option<Arc<dyn StatsBackend>>,
     pub routing: Option<Arc<dyn RoutingBackend>>,
-    /// Optional bounded channel shared with the dispatcher. Disabled by default,
-    /// as in the Go commander. Subscribers are independent of TestRoute callers.
-    pub routing_stats: Option<broadcast::Sender<RoutingContext>>,
+    /// Optional publication channel for `TestRoute`, as in Go's
+    /// `NewRoutingServer`. The production commander leaves it unset.
+    pub routing_stats: Option<Arc<RoutingStatsChannel>>,
     pub logger: Option<Arc<dyn LoggerBackend>>,
     pub observatory: Option<Arc<dyn ObservatoryBackend>>,
     /// Both v1 and v1alpha. Set from `ReflectionConfig` when wiring a commander.

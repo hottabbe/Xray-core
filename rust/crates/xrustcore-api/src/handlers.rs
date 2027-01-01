@@ -9,7 +9,7 @@ use xrustcore_proto::{
     },
 };
 
-use crate::{ApiResult, handler::handler_service_server::HandlerService, handler::*};
+use crate::{ApiResult, handler::handler_service_server::HandlerService, handler::*, proto_error};
 
 /// Dynamic handlers owned by the instance. The adapter decodes operation
 /// envelopes; the manager validates the proxy-specific settings and accounts.
@@ -54,7 +54,9 @@ pub trait HandlerBackend: Send + Sync {
 
     /// No concrete OutboundOperation is defined by the reference schemas.
     async fn alter_outbound(&self, _tag: &str, _operation: TypedMessage) -> ApiResult<()> {
-        Err(Status::unimplemented("no supported outbound operations"))
+        Err(Status::unknown(
+            "app/proxyman/command: not an outbound operation",
+        ))
     }
 
     /// Exclude the commander's synthetic gRPC outbound.
@@ -65,17 +67,14 @@ pub trait HandlerBackend: Send + Sync {
 
 pub(crate) struct Handlers(pub Arc<dyn HandlerBackend>);
 
-fn tag(value: &str) -> ApiResult<&str> {
-    if value.is_empty() {
-        return Err(Status::invalid_argument("missing handler tag"));
-    }
-    Ok(value)
-}
+const COMMAND: &str = "app/proxyman/command";
 
 fn operation(value: Option<TypedMessage>) -> ApiResult<TypedMessage> {
-    value
-        .filter(|v| !v.r#type.is_empty())
-        .ok_or_else(|| Status::invalid_argument("missing operation"))
+    value.ok_or_else(|| unknown_operation("proto: not found"))
+}
+
+fn unknown_operation(error: &str) -> Status {
+    Status::unknown(format!("{COMMAND}: unknown operation > {error}"))
 }
 
 #[async_trait]
@@ -87,7 +86,7 @@ impl HandlerService for Handlers {
         let inbound = request
             .into_inner()
             .inbound
-            .ok_or_else(|| Status::invalid_argument("missing inbound"))?;
+            .ok_or_else(|| Status::unknown("missing inbound"))?;
         self.0.add_inbound(inbound).await?;
         Ok(Response::new(AddInboundResponse {}))
     }
@@ -96,7 +95,7 @@ impl HandlerService for Handlers {
         &self,
         request: Request<RemoveInboundRequest>,
     ) -> ApiResult<Response<RemoveInboundResponse>> {
-        self.0.remove_inbound(tag(&request.get_ref().tag)?).await?;
+        self.0.remove_inbound(&request.get_ref().tag).await?;
         Ok(Response::new(RemoveInboundResponse {}))
     }
 
@@ -105,28 +104,26 @@ impl HandlerService for Handlers {
         request: Request<AlterInboundRequest>,
     ) -> ApiResult<Response<AlterInboundResponse>> {
         let req = request.into_inner();
-        let tag = tag(&req.tag)?;
+        let tag = &req.tag;
         let op = operation(req.operation)?;
         if op.r#type == AddUserOperation::full_name() {
             let user = op
                 .unpack::<AddUserOperation>()
-                .map_err(|_| Status::invalid_argument("invalid AddUserOperation"))?
+                .map_err(|error| unknown_operation(proto_error(error)))?
                 .user
-                .ok_or_else(|| Status::invalid_argument("missing user"))?;
-            if user.account.as_ref().is_none_or(|a| a.r#type.is_empty()) {
-                return Err(Status::invalid_argument("missing user account"));
-            }
+                .unwrap_or_default();
             self.0.add_user(tag, user).await?;
         } else if op.r#type == RemoveUserOperation::full_name() {
             let op = op
                 .unpack::<RemoveUserOperation>()
-                .map_err(|_| Status::invalid_argument("invalid RemoveUserOperation"))?;
-            if op.email.is_empty() {
-                return Err(Status::invalid_argument("missing user email"));
-            }
+                .map_err(|error| unknown_operation(proto_error(error)))?;
             self.0.remove_user(tag, &op.email).await?;
         } else {
-            return Err(Status::invalid_argument("not an inbound operation"));
+            op.unpack_dynamic()
+                .map_err(|error| unknown_operation(proto_error(error)))?;
+            return Err(Status::unknown(format!(
+                "{COMMAND}: not an inbound operation"
+            )));
         }
         Ok(Response::new(AlterInboundResponse {}))
     }
@@ -151,7 +148,11 @@ impl HandlerService for Handlers {
         request: Request<GetInboundUserRequest>,
     ) -> ApiResult<Response<GetInboundUserResponse>> {
         let req = request.into_inner();
-        let users = self.0.inbound_users(tag(&req.tag)?, &req.email).await?;
+        let mut users = self.0.inbound_users(&req.tag, &req.email).await?;
+        if !req.email.is_empty() && users.is_empty() {
+            // Go serializes its singleton nil *User as a zero-length message.
+            users.push(User::default());
+        }
         Ok(Response::new(GetInboundUserResponse { users }))
     }
 
@@ -159,10 +160,7 @@ impl HandlerService for Handlers {
         &self,
         request: Request<GetInboundUserRequest>,
     ) -> ApiResult<Response<GetInboundUsersCountResponse>> {
-        let count = self
-            .0
-            .inbound_users_count(tag(&request.get_ref().tag)?)
-            .await?;
+        let count = self.0.inbound_users_count(&request.get_ref().tag).await?;
         Ok(Response::new(GetInboundUsersCountResponse { count }))
     }
 
@@ -173,7 +171,7 @@ impl HandlerService for Handlers {
         let outbound = request
             .into_inner()
             .outbound
-            .ok_or_else(|| Status::invalid_argument("missing outbound"))?;
+            .ok_or_else(|| Status::unknown("missing outbound"))?;
         self.0.add_outbound(outbound).await?;
         Ok(Response::new(AddOutboundResponse {}))
     }
@@ -182,7 +180,7 @@ impl HandlerService for Handlers {
         &self,
         request: Request<RemoveOutboundRequest>,
     ) -> ApiResult<Response<RemoveOutboundResponse>> {
-        self.0.remove_outbound(tag(&request.get_ref().tag)?).await?;
+        self.0.remove_outbound(&request.get_ref().tag).await?;
         Ok(Response::new(RemoveOutboundResponse {}))
     }
 
@@ -191,9 +189,11 @@ impl HandlerService for Handlers {
         request: Request<AlterOutboundRequest>,
     ) -> ApiResult<Response<AlterOutboundResponse>> {
         let req = request.into_inner();
-        self.0
-            .alter_outbound(tag(&req.tag)?, operation(req.operation)?)
-            .await?;
+        let operation = operation(req.operation)?;
+        operation
+            .unpack_dynamic()
+            .map_err(|error| unknown_operation(proto_error(error)))?;
+        self.0.alter_outbound(&req.tag, operation).await?;
         Ok(Response::new(AlterOutboundResponse {}))
     }
 

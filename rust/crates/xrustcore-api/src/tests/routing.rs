@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use tokio::{sync::broadcast, time::timeout};
+use tokio::time::timeout;
 use tonic::Code;
 use xrustcore_proto::{
     Name, TypedMessage,
@@ -8,7 +8,9 @@ use xrustcore_proto::{
 };
 
 use super::{LIMIT, Running};
-use crate::{ApiServer, routing::*, testing::MemoryBackend};
+use crate::{
+    ApiServer, RoutingStatsChannel, RoutingStatsConfig, routing::*, testing::MemoryBackend,
+};
 
 fn rule(tag: &str, append: bool) -> AddRuleRequest {
     let config = router::Config {
@@ -97,13 +99,18 @@ async fn typed_rules_replace_append_remove_and_override_balancers() {
         })
         .await
         .unwrap_err();
-    assert_eq!(missing.code(), Code::NotFound);
+    assert_eq!(missing.code(), Code::Unknown);
+    assert_eq!(missing.message(), "app/router: cannot find tag");
     running.shutdown().await;
 }
 
 #[tokio::test]
 async fn routing_projections_are_independent_and_shutdown_drains_a_live_stream() {
-    let events = broadcast::channel(8).0;
+    let events = Arc::new(RoutingStatsChannel::new(RoutingStatsConfig {
+        subscriber_limit: 2,
+        blocking: true,
+        ..Default::default()
+    }));
     let mut running = Running::start(ApiServer {
         routing_stats: Some(events.clone()),
         ..Arc::new(MemoryBackend::default()).server()
@@ -130,6 +137,15 @@ async fn routing_projections_are_independent_and_shutdown_drains_a_live_stream()
         .await
         .unwrap()
         .into_inner();
+    let limited = client
+        .subscribe_routing_stats(SubscribeRoutingStatsRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(limited.code(), Code::Unknown);
+    assert_eq!(
+        limited.message(),
+        "app/stats: Number of subscribers has reached limit"
+    );
     let context = RoutingContext {
         inbound_tag: "in".into(),
         outbound_tag: "forged".into(),
@@ -173,7 +189,7 @@ async fn routing_projections_are_independent_and_shutdown_drains_a_live_stream()
     );
     drop(stream);
     timeout(LIMIT, async {
-        while events.receiver_count() != 1 {
+        while events.subscriber_count() != 1 {
             tokio::task::yield_now().await;
         }
     })
@@ -187,12 +203,12 @@ async fn routing_projections_are_independent_and_shutdown_drains_a_live_stream()
             .unwrap()
             .is_none()
     );
-    assert_eq!(events.receiver_count(), 0);
+    assert_eq!(events.subscriber_count(), 0);
 }
 
 #[tokio::test]
 async fn idle_subscriptions_expire_after_response_headers_and_release_the_receiver() {
-    let events = broadcast::channel(8).0;
+    let events = Arc::new(RoutingStatsChannel::new(RoutingStatsConfig::default()));
     let mut running = Running::start(ApiServer {
         routing_stats: Some(events.clone()),
         ..Arc::new(MemoryBackend::default()).server()
@@ -209,30 +225,7 @@ async fn idle_subscriptions_expire_after_response_headers_and_release_the_receiv
         .into_inner();
     let err = timeout(LIMIT, stream.message()).await.unwrap().unwrap_err();
     assert_eq!(err.code(), Code::DeadlineExceeded);
-    assert_eq!(events.receiver_count(), 0);
-    running.shutdown().await;
-}
-
-#[tokio::test]
-async fn subscribers_that_overrun_the_bounded_channel_are_disconnected() {
-    let events = broadcast::channel(1).0;
-    let mut running = Running::start(ApiServer {
-        routing_stats: Some(events.clone()),
-        ..Arc::new(MemoryBackend::default()).server()
-    })
-    .await;
-    let mut stream = running
-        .api
-        .routing
-        .subscribe_routing_stats(SubscribeRoutingStatsRequest::default())
-        .await
-        .unwrap()
-        .into_inner();
-    // Both sends precede the receiver's next poll on this current-thread runtime.
-    events.send(RoutingContext::default()).unwrap();
-    events.send(RoutingContext::default()).unwrap();
-    let error = timeout(LIMIT, stream.message()).await.unwrap().unwrap_err();
-    assert_eq!(error.code(), Code::ResourceExhausted);
+    assert_eq!(events.subscriber_count(), 0);
     running.shutdown().await;
 }
 
@@ -244,7 +237,11 @@ async fn disabled_stream_missing_probe_and_typed_rule_errors() {
         .subscribe_routing_stats(SubscribeRoutingStatsRequest::default())
         .await
         .unwrap_err();
-    assert_eq!(error.code(), Code::Unimplemented);
+    assert_eq!(error.code(), Code::Unknown);
+    assert_eq!(
+        error.message(),
+        "app/router/command: Routing statistics not enabled."
+    );
     let error = client
         .test_route(TestRouteRequest::default())
         .await
@@ -254,13 +251,19 @@ async fn disabled_stream_missing_probe_and_typed_rule_errors() {
         error.message(),
         "app/router/command: Invalid routing request."
     );
-    for config in [
-        None,
-        Some(TypedMessage::pack(&RoutingContext::default())),
-        Some(TypedMessage {
-            r#type: router::Config::full_name(),
-            value: vec![0xff],
-        }),
+    for (config, message) in [
+        (None, "proto: not found"),
+        (
+            Some(TypedMessage::pack(&RoutingContext::default())),
+            "app/router: AddRule: config type error",
+        ),
+        (
+            Some(TypedMessage {
+                r#type: router::Config::full_name(),
+                value: vec![0xff],
+            }),
+            "proto: cannot parse invalid wire-format data",
+        ),
     ] {
         let error = client
             .add_rule(AddRuleRequest {
@@ -269,7 +272,8 @@ async fn disabled_stream_missing_probe_and_typed_rule_errors() {
             })
             .await
             .unwrap_err();
-        assert_eq!(error.code(), Code::InvalidArgument);
+        assert_eq!(error.code(), Code::Unknown);
+        assert_eq!(error.message(), message);
     }
     assert_eq!(
         client
@@ -277,7 +281,7 @@ async fn disabled_stream_missing_probe_and_typed_rule_errors() {
             .await
             .unwrap_err()
             .code(),
-        Code::InvalidArgument
+        Code::Unknown
     );
     assert_eq!(
         client
@@ -285,7 +289,7 @@ async fn disabled_stream_missing_probe_and_typed_rule_errors() {
             .await
             .unwrap_err()
             .code(),
-        Code::NotFound
+        Code::Unknown
     );
     running.shutdown().await;
 }

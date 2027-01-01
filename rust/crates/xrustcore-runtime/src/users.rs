@@ -188,7 +188,37 @@ impl LiveProtocol {
 }
 
 fn unsupported() -> Status {
-    Status::failed_precondition("proxy is not a UserManager")
+    Status::unknown("app/proxyman/command: proxy is not a UserManager")
+}
+
+pub(crate) fn ensure_user_account(user: &User) -> Result<(), Status> {
+    let account = user.account.as_ref().ok_or_else(|| {
+        Status::unknown(
+            "app/proxyman/command: failed to parse user > common/protocol: Account is missing",
+        )
+    })?;
+    account.unpack_dynamic().map_err(|error| {
+        let cause = match error {
+            xrustcore_proto::TypedMessageError::UnknownType(_) => "proto: not found",
+            _ => "proto: cannot parse invalid wire-format data",
+        };
+        Status::unknown(format!(
+            "app/proxyman/command: failed to parse user > {cause}"
+        ))
+    })?;
+    Ok(())
+}
+
+fn validator_name(protocol: &Protocol) -> &'static str {
+    match protocol {
+        Protocol::Vless { .. } => "proxy/vless",
+        Protocol::Vmess(_) => "proxy/vmess/inbound",
+        Protocol::Trojan(_) => "proxy/trojan",
+        Protocol::Shadowsocks(_) => "proxy/shadowsocks",
+        Protocol::Shadowsocks2022(_) => "proxy/shadowsocks_2022",
+        Protocol::Masque(_) => "proxy/masque",
+        _ => "app/proxyman/command",
+    }
 }
 
 fn same_email(protocol: &Protocol, user: &User, email: &str) -> bool {
@@ -232,15 +262,21 @@ impl InboundConfig {
         } = &mut *active;
         let mut next = protocol.as_ref().clone();
         let users = users.as_mut().ok_or_else(unsupported)?;
+        ensure_user_account(&user)?;
         if !matches!(next, Protocol::Shadowsocks(_) | Protocol::Hysteria(_))
             && !user.email.is_empty()
             && users
                 .iter()
                 .any(|other| same_email(&next, other, &user.email))
         {
-            return Err(Status::already_exists(format!(
-                "User {} already exists.",
-                user.email
+            let message = if matches!(next, Protocol::Shadowsocks2022(_) | Protocol::Masque(_)) {
+                format!("user {} already exists", user.email)
+            } else {
+                format!("User {} already exists.", user.email)
+            };
+            return Err(Status::unknown(format!(
+                "{}: {message}",
+                validator_name(&next)
             )));
         }
         let index = if let Protocol::Vless {
@@ -250,7 +286,7 @@ impl InboundConfig {
             let (mut parsed, account) = parse_inbound_vless_user(user.clone()).map_err(invalid)?;
             if parsed.flow.is_some() {
                 if self.stream.protocol_name == "xdrive" {
-                    return Err(Status::invalid_argument(
+                    return Err(Status::unknown(
                         "the xdrive transport doesn't support VLESS flow",
                     ));
                 }
@@ -266,7 +302,7 @@ impl InboundConfig {
             let account = user
                 .account
                 .as_ref()
-                .ok_or_else(|| Status::invalid_argument("MASQUE user has no account"))?
+                .ok_or_else(|| Status::unknown("MASQUE user has no account"))?
                 .unpack::<masque::Account>()
                 .map_err(|error| invalid(error.into()))?;
             masque_users
@@ -339,9 +375,6 @@ impl InboundConfig {
         email: &str,
         detach: impl FnOnce(&[Arc<PublicPortal>]) -> Result<(), Status>,
     ) -> Result<(), Status> {
-        if email.is_empty() {
-            return Err(Status::invalid_argument("Email must not be empty."));
-        }
         let masque_tunnels = self.protocol.masque_tunnel_registry();
         let mut active = self
             .protocol
@@ -355,11 +388,28 @@ impl InboundConfig {
         } = &mut *active;
         let mut next = protocol.as_ref().clone();
         let users = users.as_mut().ok_or_else(unsupported)?;
+        let validator = validator_name(&next);
+        if email.is_empty() {
+            let message = match next {
+                Protocol::Hysteria(_) | Protocol::Masque(_) => None,
+                Protocol::Shadowsocks2022(_) => Some("email must not be empty"),
+                _ => Some("Email must not be empty."),
+            };
+            if let Some(message) = message {
+                return Err(Status::unknown(format!("{validator}: {message}")));
+            }
+        }
         let Some(index) = users.iter().position(|user| same_email(&next, user, email)) else {
             return if matches!(next, Protocol::Hysteria(_)) {
                 Ok(())
             } else {
-                Err(Status::not_found(format!("User {email} not found.")))
+                let message = if matches!(next, Protocol::Shadowsocks2022(_) | Protocol::Masque(_))
+                {
+                    format!("user {email} not found")
+                } else {
+                    format!("User {email} not found.")
+                };
+                Err(Status::unknown(format!("{validator}: {message}")))
             };
         };
         match &mut next {
@@ -457,5 +507,5 @@ impl InboundConfig {
 }
 
 fn invalid(error: Box<dyn std::error::Error + Send + Sync>) -> Status {
-    Status::invalid_argument(error.to_string())
+    Status::unknown(error.to_string())
 }

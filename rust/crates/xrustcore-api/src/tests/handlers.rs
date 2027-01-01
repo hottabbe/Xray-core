@@ -81,8 +81,13 @@ async fn inbound_user_operations_round_trip_typed_accounts_and_hide_settings_on_
     let remove = TypedMessage::pack(&RemoveUserOperation { email: user.email });
     client.alter_inbound(req(remove)).await.unwrap();
     assert_eq!(
-        client.get_inbound_users(query).await.unwrap_err().code(),
-        Code::NotFound
+        client
+            .get_inbound_users(query)
+            .await
+            .unwrap()
+            .into_inner()
+            .users,
+        [User::default()]
     );
     client
         .remove_inbound(RemoveInboundRequest { tag: "in".into() })
@@ -131,7 +136,11 @@ async fn outbounds_delegate_and_unsupported_operations_have_a_status() {
         })
         .await
         .unwrap_err();
-    assert_eq!(error.code(), Code::Unimplemented);
+    assert_eq!(error.code(), Code::Unknown);
+    assert_eq!(
+        error.message(),
+        "app/proxyman/command: not an outbound operation"
+    );
     let remove = RemoveOutboundRequest {
         tag: "direct".into(),
     };
@@ -153,7 +162,7 @@ async fn malformed_operation_envelopes_and_absent_messages_are_rejected_without_
             .await
             .unwrap_err()
             .code(),
-        Code::InvalidArgument
+        Code::Unknown
     );
     assert_eq!(
         client
@@ -161,7 +170,7 @@ async fn malformed_operation_envelopes_and_absent_messages_are_rejected_without_
             .await
             .unwrap_err()
             .code(),
-        Code::InvalidArgument
+        Code::Unknown
     );
     assert_eq!(
         client
@@ -169,7 +178,7 @@ async fn malformed_operation_envelopes_and_absent_messages_are_rejected_without_
             .await
             .unwrap_err()
             .code(),
-        Code::InvalidArgument
+        Code::NotFound
     );
     assert_eq!(
         client
@@ -180,25 +189,32 @@ async fn malformed_operation_envelopes_and_absent_messages_are_rejected_without_
             .await
             .unwrap_err()
             .code(),
-        Code::InvalidArgument
+        Code::Unknown
     );
-    for operation in [
-        None,
-        Some(TypedMessage::default()),
-        Some(TypedMessage::pack(&AddUserOperation::default())),
-        Some(TypedMessage::pack(&AddUserOperation {
-            user: Some(User::default()),
-        })),
-        Some(TypedMessage::pack(&RemoveUserOperation::default())),
-        Some(TypedMessage::pack(&User::default())),
-        Some(TypedMessage {
-            r#type: AddUserOperation::full_name(),
-            value: vec![0x80; 1024],
-        }),
-        Some(TypedMessage {
-            r#type: RemoveUserOperation::full_name(),
-            value: vec![10, 1, 0xff],
-        }),
+    let unknown = "app/proxyman/command: unknown operation > proto: not found";
+    let malformed =
+        "app/proxyman/command: unknown operation > proto: cannot parse invalid wire-format data";
+    for (operation, message) in [
+        (None, unknown),
+        (Some(TypedMessage::default()), unknown),
+        (
+            Some(TypedMessage::pack(&User::default())),
+            "app/proxyman/command: not an inbound operation",
+        ),
+        (
+            Some(TypedMessage {
+                r#type: AddUserOperation::full_name(),
+                value: vec![0x80; 1024],
+            }),
+            malformed,
+        ),
+        (
+            Some(TypedMessage {
+                r#type: RemoveUserOperation::full_name(),
+                value: vec![10, 1, 0xff],
+            }),
+            malformed,
+        ),
     ] {
         let error = client
             .alter_inbound(AlterInboundRequest {
@@ -207,7 +223,8 @@ async fn malformed_operation_envelopes_and_absent_messages_are_rejected_without_
             })
             .await
             .unwrap_err();
-        assert_eq!(error.code(), Code::InvalidArgument);
+        assert_eq!(error.code(), Code::Unknown);
+        assert_eq!(error.message(), message);
     }
     client
         .list_outbounds(ListOutboundsRequest {})

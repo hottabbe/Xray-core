@@ -21,8 +21,8 @@ use xrustcore_proto::xray::{
     core::OutboundHandlerConfig,
 };
 use xrustcore_router::{
-    BalancerConfig, Conditions, HealthSnapshot, LeastLoadConfig, RouteContext, Router,
-    RouterConfig, RuleConfig, Strategy, StrategyCost,
+    BalancerConfig, ConditionError, Conditions, HealthSnapshot, LeastLoadConfig, RouteContext,
+    Router, RouterConfig, RouterError, RuleConfig, Strategy, StrategyCost,
 };
 use xrustcore_session::CancellationToken;
 use xrustcore_util::{
@@ -46,6 +46,8 @@ use crate::{
     geo::{GeoAssets, ip_file, site_file},
     log::RuntimeLogger,
 };
+
+pub(crate) const NO_CLUE: &str = "common: not enough information for making a decision";
 
 #[derive(Clone)]
 pub(crate) struct RouteTable {
@@ -238,7 +240,7 @@ impl RoutingState {
     pub(crate) fn update_rules(
         &self,
         retain_webhooks: bool,
-        edit: impl FnOnce(&mut router::Config, &mut HashMap<String, String>),
+        edit: impl FnOnce(&mut router::Config, &mut HashMap<String, String>) -> Result<(), Status>,
     ) -> Result<(), Status> {
         let _update = self.updates.lock().unwrap_or_else(|e| e.into_inner());
         let current = self.snapshot();
@@ -246,13 +248,19 @@ impl RoutingState {
         let config = next
             .config
             .as_mut()
-            .ok_or_else(|| Status::failed_precondition("routing app is not configured"))?;
-        edit(config, &mut next.overrides);
+            .ok_or_else(|| Status::unknown(NO_CLUE))?;
+        edit(config, &mut next.overrides)?;
         if retain_webhooks && next.config == current.config && next.overrides == current.overrides {
             return Ok(());
         }
         next.rebuild(&current.deferred_tags(), &self.env)
-            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            .map_err(|error| match error {
+                RuntimeError::Config(message) => Status::unknown(format!(
+                    "app/router: {}",
+                    message.strip_prefix("routing: ").unwrap_or(&message)
+                )),
+                error => Status::unknown(error.to_string()),
+            })?;
         let mut removed = current.webhooks.clone();
         if retain_webhooks {
             // Append and remove keep the existing rule order and their notifier
@@ -321,7 +329,10 @@ impl RoutingState {
         let _update = self.updates.lock().unwrap_or_else(|e| e.into_inner());
         let current = self.snapshot();
         if current.tagged(&config.tag).is_some() {
-            return Err(Status::already_exists("outbound tag already exists"));
+            return Err(Status::unknown(format!(
+                "multierr: app/proxyman/outbound: existing tag found: {} | ",
+                config.tag
+            )));
         }
         let mut next = current.edit();
         let mut outbound = build()?;
@@ -329,7 +340,7 @@ impl RoutingState {
         tags.extend((!config.tag.is_empty()).then(|| config.tag.clone()));
         // Validate the new matcher before registering stats or exposing the handler.
         next.recompile(tags, &current.deferred_tags(), &self.env)
-            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            .map_err(|error| Status::unknown(error.to_string()))?;
         next.webhooks = current.webhooks.clone();
         init(&mut outbound);
         let outbound = Arc::new(outbound);
@@ -357,15 +368,13 @@ impl RoutingState {
             return Ok(None);
         };
         if !current.configs.iter().any(|config| config.tag == tag) {
-            return Err(Status::failed_precondition(
+            return Err(Status::unknown(
                 "cannot remove an application-owned outbound",
             ));
         }
         if matches!(&outbound.handler, crate::dispatch::OutboundHandler::Vless(vless) if vless.reverse.is_some())
         {
-            return Err(Status::failed_precondition(
-                "cannot remove a VLESS reverse outbound",
-            ));
+            return Err(Status::unknown("cannot remove a VLESS reverse outbound"));
         }
         let mut next = current.edit();
         next.outbounds.retain(|out| out.tag != tag);
@@ -376,7 +385,7 @@ impl RoutingState {
         let mut deferred = current.deferred_tags();
         deferred.push(tag.to_owned());
         next.rebuild(&deferred, &self.env)
-            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            .map_err(|error| Status::unknown(error.to_string()))?;
         next.webhooks = current.webhooks.clone();
         let mut active = self.current.write().unwrap_or_else(|e| e.into_inner());
         outbound.close_preconnects();
@@ -1297,7 +1306,7 @@ fn compile(
         let mut rule_tags = std::collections::HashSet::new();
         for rule in &config.rule {
             if !rule.rule_tag.is_empty() && !rule_tags.insert(&rule.rule_tag) {
-                return Err(format!("duplicate ruleTag {:?}", rule.rule_tag).into());
+                return Err(format!("duplicate ruleTag {}", rule.rule_tag).into());
             }
         }
         let rules = config
@@ -1364,7 +1373,18 @@ fn compile(
                     ..RouterConfig::default()
                 },
                 Some(Arc::new(geo.data)),
-            )?,
+            )
+            .map_err(|error| match error {
+                RouterError::DuplicateTag {
+                    kind: "balancer", ..
+                } => "duplicate balancer tag".into(),
+                RouterError::UnknownBalancer { tag, .. } => format!("balancer {tag} not found"),
+                RouterError::RuleCondition {
+                    source: ConditionError::Empty,
+                    ..
+                } => "this rule has no effective fields".into(),
+                error => error.to_string(),
+            })?,
             strategy,
         )))
     })();

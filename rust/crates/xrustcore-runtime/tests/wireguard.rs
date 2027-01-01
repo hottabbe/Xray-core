@@ -772,7 +772,7 @@ async fn check_live_users(
                     .await
                     .unwrap_err()
                     .code(),
-                Code::AlreadyExists
+                Code::Unknown
             );
         }
         assert_eq!(
@@ -781,7 +781,7 @@ async fn check_live_users(
                 .await
                 .unwrap_err()
                 .code(),
-            Code::InvalidArgument
+            Code::Unknown
         );
     }
     let user = api

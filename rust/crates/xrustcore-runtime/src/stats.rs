@@ -7,6 +7,7 @@ use std::{
 };
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use xrustcore_api::{ApiResult, OnlineUsers, StatsBackend, stats::SysStatsResponse, tonic::Status};
 use xrustcore_apps::stats::{
     Counter, Direction, OnlineSession, StatsRegistry, inbound_traffic, outbound_traffic,
     user_traffic,
@@ -18,6 +19,32 @@ use xrustcore_proxy::{AsyncStream, BoxStream, ProxyError, udp::UdpSession};
 use xrustcore_transport::{HysteriaDatagram, HysteriaIdentity, StreamAddr, tls::TlsInfo};
 
 use crate::hray::FlowLog;
+
+pub(crate) struct SystemStats(pub(crate) Arc<StatsRegistry>);
+
+#[async_trait]
+impl StatsBackend for SystemStats {
+    fn counters(&self) -> &StatsRegistry {
+        &self.0
+    }
+
+    async fn online(&self, email: Option<&str>) -> ApiResult<OnlineUsers> {
+        Ok(self.0.online_snapshot(email))
+    }
+
+    async fn system_stats(&self, uptime: u32) -> ApiResult<SysStatsResponse> {
+        let mut response = self.0.system_stats(uptime).await?;
+        let memory = tokio::task::spawn_blocking(crate::metrics::process::Memory::read)
+            .await
+            .map_err(|_| Status::internal("process memory statistics task failed"))?;
+        // Same sources as /debug/vars and pprof. Procfs cannot distinguish
+        // Rust heap allocations from other anonymous memory. It does not
+        // count allocation/free events or objects, and Rust has no GC.
+        response.alloc = memory.anonymous_resident.max(0) as u64;
+        response.sys = memory.virtual_size.max(0) as u64;
+        Ok(response)
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Traffic {

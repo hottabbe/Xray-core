@@ -136,7 +136,7 @@ async fn remove_user_closes_vision_and_udp_carriers_for_that_account() {
                 .await
                 .unwrap_err()
                 .code(),
-            Code::AlreadyExists
+            Code::Unknown
         );
 
         let vision = VlessClientConfig::new(ID.parse().unwrap()).with_flow("xtls-rprx-vision");

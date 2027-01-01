@@ -48,7 +48,7 @@ use crate::{
     log::RuntimeLogger,
     observatory::observation_result,
     reverse::ReversePortal,
-    stats::Traffic,
+    stats::{SystemStats, Traffic},
     tagged::TaggedIo,
 };
 
@@ -188,12 +188,12 @@ impl CommanderConfig {
         };
         if enabled(Service::Stats) {
             // Go exposes system statistics even with a no-op stats manager.
-            server.stats = Some(
+            server.stats = Some(Arc::new(SystemStats(
                 settings
                     .stats
                     .clone()
                     .unwrap_or_else(|| Arc::new(StatsRegistry::new())),
-            );
+            )));
         }
         if enabled(Service::Handler) {
             server.handlers = Some(Arc::new(Handlers {
@@ -211,12 +211,15 @@ impl CommanderConfig {
                     tokio::task::spawn_blocking(move || log.restart())
                         .await
                         .map_err(|_| Status::internal("logger restart task failed"))?
-                        .map_err(|error| Status::internal(error.to_string()))
+                        .map_err(|error| {
+                            Status::unknown(format!(
+                                "app/log/command: failed to start logger > {error}"
+                            ))
+                        })
                 }
             }));
         }
         if enabled(Service::Routing) {
-            server.routing_stats = Some(dispatcher.events.clone());
             server.routing = Some(Arc::new(Routing {
                 dispatcher,
                 logger: log.clone(),
@@ -415,9 +418,11 @@ impl Handlers {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .find(|inbound| inbound.config.tag == tag)
+            .find(|inbound| !tag.is_empty() && inbound.config.tag == tag)
             .map(|inbound| inbound.inbound.clone())
-            .ok_or_else(|| Status::not_found("unknown inbound tag"))
+            .ok_or_else(|| Status::unknown(format!(
+                "app/proxyman/command: failed to get handler: {tag} > app/proxyman/inbound: handler not found: {tag}"
+            )))
     }
 
     fn running(&self) -> ApiResult<&CancellationToken> {
@@ -433,9 +438,15 @@ impl Handlers {
         config: InboundHandlerConfig,
         cancel: CancellationToken,
     ) -> ApiResult<()> {
+        if config.proxy_settings.is_none() {
+            return Err(Status::unknown("core: missing inbound proxy configuration"));
+        }
         let cancel = cancel.child_token();
         if !config.tag.is_empty() && self.inbound(&config.tag).is_ok() {
-            return Err(Status::already_exists("inbound tag already exists"));
+            return Err(Status::unknown(format!(
+                "app/proxyman/inbound: existing tag found: {}",
+                config.tag
+            )));
         }
         let settings = self.settings.clone();
         let (config, mut inbound) = tokio::task::spawn_blocking(move || {
@@ -448,20 +459,18 @@ impl Handlers {
                 &settings.env,
                 settings.dns_may_use_system_resolver,
             )
-            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            .map_err(|error| Status::unknown(error.to_string()))?;
             Ok::<_, Status>((config, Arc::new(inbound)))
         })
         .await
         .map_err(|_| Status::internal("inbound build task failed"))??;
         if inbound.protocol.snapshot().requires_startup_platform() {
-            return Err(Status::failed_precondition(
-                "TUN requires startup platform setup",
-            ));
+            return Err(Status::unknown("TUN requires startup platform setup"));
         }
         let bound = inbound
             .bind(&self.dispatcher, &self.logger, None, &cancel)
             .await
-            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+            .map_err(|error| Status::unknown(error.to_string()))?;
         let portals = inbound.protocol.reverse_portals();
         let handlers = self.clone();
         let registered = tokio::task::spawn_blocking(move || {
@@ -500,11 +509,9 @@ impl Handlers {
     async fn close_inbound(&self, tag: &str) -> ApiResult<()> {
         let inbound = self
             .inbound(tag)
-            .map_err(|_| Status::unknown("not enough information for making a decision"))?;
+            .map_err(|_| Status::unknown(crate::routing::NO_CLUE))?;
         if inbound.protocol.snapshot().requires_startup_platform() {
-            return Err(Status::failed_precondition(
-                "TUN is owned by startup platform setup",
-            ));
+            return Err(Status::unknown("TUN is owned by startup platform setup"));
         }
         let portals = inbound.protocol.reverse_portals();
         let handlers = self.clone();
@@ -544,14 +551,12 @@ impl Handlers {
             let group = match snapshot.tagged(tag).map(|outbound| &outbound.handler) {
                 Some(OutboundHandler::ReversePortal(portal)) => portal.clone(),
                 Some(_) => {
-                    return Err(Status::already_exists(format!(
+                    return Err(Status::unknown(format!(
                         "reverse portal conflicts with outbound {tag:?}"
                     )));
                 }
                 None if snapshot.default.is_none() => {
-                    return Err(Status::failed_precondition(
-                        "VLESS reverse requires a default outbound",
-                    ));
+                    return Err(Status::unknown("VLESS reverse requires a default outbound"));
                 }
                 None => Arc::default(),
             };
@@ -696,7 +701,11 @@ impl HandlerBackend for Handlers {
             if let crate::inbound::Protocol::WireGuard(server) =
                 inbound.protocol.snapshot().as_ref()
             {
-                return server.add_user(user).await;
+                crate::users::ensure_user_account(&user)?;
+                return server
+                    .add_user(user)
+                    .await
+                    .map_err(|error| Status::unknown(error.message()));
             }
             tokio::task::spawn_blocking(move || {
                 inbound.add_user(user, |portals| handlers.attach_portals(portals))
@@ -714,7 +723,10 @@ impl HandlerBackend for Handlers {
             if let crate::inbound::Protocol::WireGuard(server) =
                 inbound.protocol.snapshot().as_ref()
             {
-                return server.remove_user(email).await;
+                return server
+                    .remove_user(email)
+                    .await
+                    .map_err(|error| Status::unknown(error.message()));
             }
             tokio::task::spawn_blocking(move || {
                 inbound.remove_user(&email, |portals| handlers.detach_portals(portals))
@@ -726,6 +738,11 @@ impl HandlerBackend for Handlers {
     }
 
     async fn add_outbound(&self, config: OutboundHandlerConfig) -> ApiResult<()> {
+        if config.proxy_settings.is_none() {
+            return Err(Status::unknown(
+                "core: missing outbound proxy configuration",
+            ));
+        }
         self.edit(move |handlers, cancel| async move {
             let dispatcher = handlers.dispatcher.clone();
             let settings = handlers.settings.clone();
@@ -743,7 +760,7 @@ impl HandlerBackend for Handlers {
                                 .with_registry(settings.registry.clone()),
                             &settings.env,
                         )
-                        .map_err(|error| Status::invalid_argument(error.to_string()))
+                        .map_err(|error| Status::unknown(error.to_string()))
                     },
                     |outbound| {
                         outbound.traffic = Traffic::outbound(
@@ -763,6 +780,9 @@ impl HandlerBackend for Handlers {
     }
 
     async fn remove_outbound(&self, tag: &str) -> ApiResult<()> {
+        if tag.is_empty() {
+            return Err(Status::unknown(crate::routing::NO_CLUE));
+        }
         let tag = tag.to_owned();
         self.edit(move |handlers, _| async move {
             let routing = handlers.dispatcher.routing.clone();
@@ -775,7 +795,7 @@ impl HandlerBackend for Handlers {
                         .map(|outbound| &outbound.handler),
                     Some(OutboundHandler::ReversePortal(_))
                 ) {
-                    return Err(Status::failed_precondition(
+                    return Err(Status::unknown(
                         "remove the VLESS reverse users or their inbound",
                     ));
                 }
@@ -791,7 +811,7 @@ impl HandlerBackend for Handlers {
                 outbound
                     .stop_reverse()
                     .await
-                    .map_err(|error| Status::internal(error.to_string()))?;
+                    .map_err(|error| Status::unknown(error.to_string()))?;
                 outbound.stop_preconnects().await;
                 if let OutboundHandler::WireGuard(client) = &outbound.handler {
                     client.shutdown().await;
@@ -804,14 +824,6 @@ impl HandlerBackend for Handlers {
         })
         .await
     }
-
-    async fn alter_outbound(
-        &self,
-        _tag: &str,
-        _operation: xrustcore_proto::TypedMessage,
-    ) -> ApiResult<()> {
-        Err(Status::invalid_argument("not an outbound operation"))
-    }
 }
 
 struct Routing {
@@ -823,7 +835,10 @@ impl Routing {
     async fn update_rules(
         &self,
         retain_webhooks: bool,
-        edit: impl FnOnce(&mut app::router::Config, &mut std::collections::HashMap<String, String>)
+        edit: impl FnOnce(
+            &mut app::router::Config,
+            &mut std::collections::HashMap<String, String>,
+        ) -> ApiResult<()>
         + Send
         + 'static,
     ) -> ApiResult<()> {
@@ -891,6 +906,7 @@ impl RoutingBackend for Routing {
             // Go reloads rules and balancers without changing the domain strategy or script.
             current.rule.extend(config.rule);
             current.balancing_rule.extend(config.balancing_rule);
+            Ok(())
         })
         .await
     }
@@ -898,7 +914,11 @@ impl RoutingBackend for Routing {
     async fn remove_rule(&self, tag: &str) -> ApiResult<()> {
         let tag = tag.to_owned();
         self.update_rules(true, move |config, _| {
-            config.rule.retain(|rule| rule.rule_tag != tag)
+            if tag.is_empty() {
+                return Err(Status::unknown("app/router: empty tag name!"));
+            }
+            config.rule.retain(|rule| rule.rule_tag != tag);
+            Ok(())
         })
         .await
     }
@@ -959,7 +979,7 @@ impl RoutingBackend for Routing {
         for (key, value) in &context.attributes {
             content.attributes.insert(key.clone(), value.clone());
         }
-        let no_match = || Status::unknown("common: not enough information for making a decision");
+        let no_match = || Status::unknown(crate::routing::NO_CLUE);
         let route_context = RouteContext {
             inbound: Some(&inbound),
             user: Some(&context.user),

@@ -4,6 +4,7 @@
 mod client;
 mod handlers;
 mod routes;
+mod routing_stats;
 mod server;
 mod statistics;
 
@@ -15,6 +16,7 @@ mod tests;
 pub use client::ApiClient;
 pub use handlers::HandlerBackend;
 pub use routes::RoutingBackend;
+pub use routing_stats::{RoutingStatsChannel, RoutingStatsConfig};
 pub use server::{ApiServer, LoggerBackend, ObservatoryBackend, ServerError};
 pub use statistics::{OnlineUsers, StatsBackend};
 pub use tonic;
@@ -22,6 +24,13 @@ pub use tonic;
 /// Backend errors are returned to the caller as-is. Use gRPC status codes
 /// and avoid including credentials or raw configurations in errors.
 pub type ApiResult<T> = Result<T, tonic::Status>;
+
+fn proto_error(error: xrustcore_proto::TypedMessageError) -> &'static str {
+    match error {
+        xrustcore_proto::TypedMessageError::UnknownType(_) => "proto: not found",
+        _ => "proto: cannot parse invalid wire-format data",
+    }
+}
 
 pub mod handler {
     pub use xrustcore_proto::xray::app::proxyman::command::*;

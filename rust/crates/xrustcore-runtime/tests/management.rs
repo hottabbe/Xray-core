@@ -1,5 +1,6 @@
 use std::{net::SocketAddr, time::Duration};
 
+use prost::Message;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -70,6 +71,143 @@ fn tunnel(tag: &str, port: u16, target: SocketAddr) -> Value {
 
 async fn client(addr: SocketAddr) -> ApiClient {
     ApiClient::connect(&addr.to_string(), LIMIT).await.unwrap()
+}
+
+#[tokio::test]
+async fn go_command_error_statuses_and_missing_user_wire_shape() {
+    let runtime = runtime(json!({
+        "api":{"tag":"api","listen":"127.0.0.1:0","services":["HandlerService","StatsService"]},
+        "inbounds":[{"tag":"users","listen":"127.0.0.1","port":0,"protocol":"vless","settings":{
+            "decryption":"none","clients":[{"email":"alice","id":"11111111-2222-4333-8444-555555555555"}]
+        }}],
+        "outbounds":[{"tag":"direct","protocol":"freedom"}]
+    })).unwrap();
+    runtime.start().await.unwrap();
+    let mut api = client(runtime.api_addrs()[0]).await;
+    let lookup = |tag: &str, email: &str| GetInboundUserRequest {
+        tag: tag.into(),
+        email: email.into(),
+    };
+    let alter = |operation| AlterInboundRequest {
+        tag: "users".into(),
+        operation: Some(operation),
+    };
+    for (status, code, message) in [
+        (
+            api.handler
+                .get_inbound_users(lookup("absent", ""))
+                .await
+                .unwrap_err(),
+            Code::Unknown,
+            "app/proxyman/command: failed to get handler: absent > app/proxyman/inbound: handler not found: absent",
+        ),
+        (
+            api.handler
+                .remove_inbound(RemoveInboundRequest {
+                    tag: "absent".into(),
+                })
+                .await
+                .unwrap_err(),
+            Code::Unknown,
+            "common: not enough information for making a decision",
+        ),
+        (
+            api.handler
+                .alter_inbound(alter(TypedMessage::pack(&RemoveUserOperation::default())))
+                .await
+                .unwrap_err(),
+            Code::Unknown,
+            "proxy/vless: Email must not be empty.",
+        ),
+        (
+            api.handler
+                .alter_inbound(alter(TypedMessage::pack(&RemoveUserOperation {
+                    email: "absent".into(),
+                })))
+                .await
+                .unwrap_err(),
+            Code::Unknown,
+            "proxy/vless: User absent not found.",
+        ),
+        (
+            api.handler
+                .alter_inbound(alter(TypedMessage::pack(&AddUserOperation {
+                    user: Some(User::default()),
+                })))
+                .await
+                .unwrap_err(),
+            Code::Unknown,
+            "app/proxyman/command: failed to parse user > common/protocol: Account is missing",
+        ),
+        (
+            api.handler
+                .alter_inbound(alter(TypedMessage {
+                    r#type: "fake.operation".into(),
+                    value: vec![],
+                }))
+                .await
+                .unwrap_err(),
+            Code::Unknown,
+            "app/proxyman/command: unknown operation > proto: not found",
+        ),
+        (
+            api.stats
+                .get_stats(GetStatsRequest {
+                    name: "absent".into(),
+                    reset: false,
+                })
+                .await
+                .unwrap_err(),
+            Code::NotFound,
+            "absent not found.",
+        ),
+    ] {
+        assert_eq!(status.code(), code);
+        assert_eq!(status.message(), message);
+    }
+
+    let all = api
+        .handler
+        .get_inbound_users(lookup("users", ""))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(all.users.len(), 1);
+    assert_eq!(all.users[0].email, "alice");
+    let duplicate = api
+        .handler
+        .alter_inbound(alter(TypedMessage::pack(&AddUserOperation {
+            user: Some(all.users[0].clone()),
+        })))
+        .await
+        .unwrap_err();
+    assert_eq!(duplicate.code(), Code::Unknown);
+    assert_eq!(
+        duplicate.message(),
+        "proxy/vless: User alice already exists."
+    );
+    let missing = api
+        .handler
+        .get_inbound_users(lookup("users", "absent"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(missing.users, [User::default()]);
+    assert_eq!(missing.encode_to_vec(), [0x0a, 0x00]);
+    api.handler
+        .alter_inbound(alter(TypedMessage::pack(&RemoveUserOperation {
+            email: "alice".into(),
+        })))
+        .await
+        .unwrap();
+    let empty = api
+        .handler
+        .get_inbound_users(lookup("users", ""))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(empty.encode_to_vec().is_empty());
+    runtime.shutdown().await.unwrap();
 }
 
 async fn traffic(addr: SocketAddr, origin: &TcpListener) {
@@ -143,6 +281,12 @@ async fn live_services_read_runtime_state_and_rotate_the_access_log() {
         let system = api.stats.get_sys_stats(SysStatsRequest {}).await.unwrap().into_inner();
         assert!(system.num_goroutine > 0);
         assert_eq!(system.num_gc, 0);
+        assert_eq!(system.pause_total_ns, 0);
+        #[cfg(target_os = "linux")]
+        {
+            assert!(system.alloc > 0);
+            assert!(system.sys >= system.alloc);
+        }
 
         let tags = api.handler.list_inbounds(ListInboundsRequest { is_only_tags: true })
             .await.unwrap().into_inner().inbounds;
@@ -162,10 +306,10 @@ async fn live_services_read_runtime_state_and_rotate_the_access_log() {
         assert!(users[0].account.is_some());
         assert_eq!(api.handler.get_inbound_users_count(user.clone()).await.unwrap().into_inner().count, 2);
         user.tag = "tunnel".into();
-        assert_eq!(api.handler.get_inbound_users(user).await.unwrap_err().code(), Code::FailedPrecondition);
+        assert_eq!(api.handler.get_inbound_users(user).await.unwrap_err().code(), Code::Unknown);
         std::fs::rename(&access_log, &rotated).unwrap();
         std::fs::create_dir(&access_log).unwrap();
-        assert_eq!(api.logger.restart_logger(RestartLoggerRequest {}).await.unwrap_err().code(), Code::Internal);
+        assert_eq!(api.logger.restart_logger(RestartLoggerRequest {}).await.unwrap_err().code(), Code::Unknown);
         traffic(proxy, &origin).await;
         let old_contents = std::fs::read_to_string(&rotated).unwrap();
         assert_eq!(old_contents.lines().count(), 3);
@@ -217,7 +361,7 @@ async fn live_inbound_bind_rollback_and_removal_preserve_other_listeners() {
         let mut api = client(runtime.api_addrs()[0]).await;
         let mut invalid = add_inbound(tunnel("new", 0, target));
         invalid.inbound.as_mut().unwrap().receiver_settings = None;
-        assert_eq!(api.handler.add_inbound(invalid).await.unwrap_err().code(), Code::InvalidArgument);
+        assert_eq!(api.handler.add_inbound(invalid).await.unwrap_err().code(), Code::Unknown);
 
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = tcp.local_addr().unwrap();
@@ -225,7 +369,7 @@ async fn live_inbound_bind_rollback_and_removal_preserve_other_listeners() {
         drop(tcp);
         let mut both = tunnel("new", addr.port(), target);
         both["settings"]["network"] = json!("tcp,udp");
-        assert_eq!(api.handler.add_inbound(add_inbound(both.clone())).await.unwrap_err().code(), Code::FailedPrecondition);
+        assert_eq!(api.handler.add_inbound(add_inbound(both.clone())).await.unwrap_err().code(), Code::Unknown);
         TcpListener::bind(addr).await.unwrap();
         assert_eq!(runtime.local_addrs().len(), 1);
         assert!(runtime.stats().unwrap().get("inbound>>>new>>>traffic>>>uplink").is_none());
@@ -237,7 +381,7 @@ async fn live_inbound_bind_rollback_and_removal_preserve_other_listeners() {
             other.add_inbound(add_inbound(both)),
         );
         assert!(one.is_ok() || two.is_ok());
-        assert_eq!(one.err().or_else(|| two.err()).unwrap().code(), Code::AlreadyExists);
+        assert_eq!(one.err().or_else(|| two.err()).unwrap().code(), Code::Unknown);
         assert_eq!(runtime.local_addrs().len(), 3);
         traffic(addr, &origin).await;
         let mut active = TcpStream::connect(addr).await.unwrap();
@@ -408,12 +552,6 @@ async fn scripted_routes_survive_rule_reload_and_publish_once_per_loopback_hop()
                 .rule_tag,
             "shared"
         );
-        let mut events = api
-            .routing
-            .subscribe_routing_stats(SubscribeRoutingStatsRequest::default())
-            .await
-            .unwrap()
-            .into_inner();
         let probe = api
             .routing
             .test_route(TestRouteRequest {
@@ -439,17 +577,9 @@ async fn scripted_routes_survive_rule_reload_and_publish_once_per_loopback_hop()
             .unwrap()
             .into_inner();
         assert_eq!(probe.outbound_tag, "direct");
-        assert_eq!(events.message().await.unwrap().unwrap(), probe);
         traffic(runtime.local_addrs()[0].addr, &origin).await;
-        for (inbound, outbound) in [("entry", "loop"), ("again", "direct")] {
-            let event = events.message().await.unwrap().unwrap();
-            assert_eq!(event.inbound_tag, inbound);
-            assert_eq!(event.outbound_tag, outbound);
-            assert!(event.outbound_group_tags.is_empty());
-        }
         tokio::select! {
             _ = webhook.accept() => panic!("a script tag must not trigger a static rule webhook"),
-            _ = events.message() => panic!("duplicate routing event"),
             _ = sleep(Duration::from_millis(200)) => {}
         }
         runtime.shutdown().await.unwrap();
@@ -495,12 +625,14 @@ async fn live_route_edits_are_atomic_and_affect_dispatch() {
             })),
             should_append: append,
         };
-        assert_eq!(api.routing.add_rule(add("missing", false)).await.unwrap_err().code(), Code::InvalidArgument);
+        assert_eq!(api.routing.add_rule(add("missing", false)).await.unwrap_err().code(), Code::Unknown);
         assert_eq!(api.routing.list_rule(ListRuleRequest {}).await.unwrap().into_inner().rules.len(), 1);
         traffic(proxy, &origin).await;
 
         api.routing.add_rule(add("reject", true)).await.unwrap();
-        assert_eq!(api.routing.add_rule(add("direct", true)).await.unwrap_err().code(), Code::InvalidArgument);
+        let duplicate = api.routing.add_rule(add("direct", true)).await.unwrap_err();
+        assert_eq!(duplicate.code(), Code::Unknown);
+        assert!(duplicate.message().starts_with("app/router: duplicate ruleTag "));
         let mut denied = TcpStream::connect(proxy).await.unwrap();
         assert_eq!(denied.read(&mut [0]).await.unwrap(), 0);
         let route = TestRouteRequest {
@@ -542,9 +674,6 @@ async fn test_route_matches_each_address_group_and_projects_full_lists() {
             .await.unwrap().into_inner().balancer.unwrap();
         assert_eq!(info.r#override.unwrap().target, "candidate-b");
         assert_eq!(info.principle_target.unwrap().tag, ["candidate-a", "candidate-b"]);
-        let mut events = api.subscribe_routing_stats(SubscribeRoutingStatsRequest {
-            field_selectors: vec!["port".into(), "user".into(), "outbound".into()],
-        }).await.unwrap().into_inner();
         let v6 = |ip: &str| ip.parse::<std::net::Ipv6Addr>().unwrap().octets().to_vec();
         let probe = RoutingContext {
             source_i_ps: vec![v6("2001:db8:9::1"), vec![1, 2, 3], vec![192, 0, 2, 8]],
@@ -573,7 +702,12 @@ async fn test_route_matches_each_address_group_and_projects_full_lists() {
             outbound_tag: "candidate-b".into(),
             ..Default::default()
         });
-        assert_eq!(events.message().await.unwrap().unwrap(), RoutingContext {
+        let numbers = api.test_route(TestRouteRequest {
+            routing_context: Some(probe.clone()),
+            field_selectors: vec!["port".into(), "user".into(), "outbound".into()],
+            ..Default::default()
+        }).await.unwrap().into_inner();
+        assert_eq!(numbers, RoutingContext {
             source_port: 1234, local_port: 8080, target_port: 443, user_level: 7,
             outbound_tag: "candidate-b".into(), ..Default::default()
         });
@@ -594,7 +728,6 @@ async fn test_route_matches_each_address_group_and_projects_full_lists() {
             .await.unwrap_err();
         assert_eq!(empty.message(), "app/router: balancing strategy returns empty tag");
         api.test_route(request(probe, false)).await.unwrap();
-        assert!(timeout(Duration::from_millis(100), events.message()).await.is_err());
         runtime.shutdown().await.unwrap();
     }).await.unwrap();
 }
@@ -652,16 +785,7 @@ async fn live_outbounds_overrides_and_routing_stream_share_a_snapshot() {
         let override_target = |target: &str| OverrideBalancerTargetRequest {
             balancer_tag: "pool".into(), target: target.into(),
         };
-        let mut events = api.routing.subscribe_routing_stats(SubscribeRoutingStatsRequest {
-            field_selectors: ["inbound", "network", "ip_", "port", "outbound"].map(str::to_owned).into(),
-        }).await.unwrap().into_inner();
         traffic(proxy, &origin).await;
-        let first = events.message().await.unwrap().unwrap();
-        assert_eq!(first.inbound_tag, "tunnel");
-        assert_eq!(first.outbound_tag, "candidate");
-        assert_eq!(first.outbound_group_tags, ["pool"]);
-        assert_eq!(first.source_i_ps, [vec![127, 0, 0, 1]]);
-        assert_eq!(first.target_port, u32::from(origin.local_addr().unwrap().port()));
 
         let add = |protocol: &str| {
             let built = build_config_with_env(&ConfigValue::Json(json!({
@@ -671,12 +795,16 @@ async fn live_outbounds_overrides_and_routing_stream_share_a_snapshot() {
         };
         let mut invalid = add("freedom");
         invalid.outbound.as_mut().unwrap().proxy_settings = None;
-        assert_eq!(api.handler.add_outbound(invalid).await.unwrap_err().code(), Code::InvalidArgument);
+        let error = api.handler.add_outbound(invalid).await.unwrap_err();
+        assert_eq!(error.code(), Code::Unknown);
+        assert_eq!(error.message(), "core: missing outbound proxy configuration");
         assert!(config.stats().unwrap().get("outbound>>>candidate-new>>>traffic>>>uplink").is_none());
         let mut other = api.handler.clone();
         let (one, two) = tokio::join!(api.handler.add_outbound(add("blackhole")), other.add_outbound(add("blackhole")));
         assert!(one.is_ok() || two.is_ok());
-        assert_eq!(one.err().or_else(|| two.err()).unwrap().code(), Code::AlreadyExists);
+        let error = one.err().or_else(|| two.err()).unwrap();
+        assert_eq!(error.code(), Code::Unknown);
+        assert_eq!(error.message(), "multierr: app/proxyman/outbound: existing tag found: candidate-new | ");
         let info = |tag: &str| GetBalancerInfoRequest { tag: tag.into() };
         let targets = api.routing.get_balancer_info(info("pool")).await.unwrap().into_inner()
             .balancer.unwrap().principle_target.unwrap().tag;
@@ -688,10 +816,9 @@ async fn live_outbounds_overrides_and_routing_stream_share_a_snapshot() {
             email: "someone".into(),
         }))] {
             let request = AlterOutboundRequest { tag: "candidate-new".into(), operation };
-            assert_eq!(api.handler.alter_outbound(request).await.unwrap_err().code(), Code::InvalidArgument);
+            assert_eq!(api.handler.alter_outbound(request).await.unwrap_err().code(), Code::Unknown);
         }
         assert_eq!(TcpStream::connect(proxy).await.unwrap().read(&mut [0]).await.unwrap(), 0);
-        assert_eq!(events.message().await.unwrap().unwrap().outbound_tag, "candidate-new");
 
         let remove = RemoveOutboundRequest { tag: "candidate-new".into() };
         api.handler.remove_outbound(remove.clone()).await.unwrap();
@@ -700,16 +827,12 @@ async fn live_outbounds_overrides_and_routing_stream_share_a_snapshot() {
         assert_eq!(api.handler.list_outbounds(ListOutboundsRequest {}).await.unwrap().into_inner().outbounds.len(), 1);
         api.routing.override_balancer_target(override_target("")).await.unwrap();
         traffic(proxy, &origin).await;
-        assert_eq!(events.message().await.unwrap().unwrap().outbound_tag, "candidate");
-        drop(events);
-        let mut shutdown_stream = api.routing.subscribe_routing_stats(SubscribeRoutingStatsRequest::default()).await.unwrap().into_inner();
         config.shutdown().await.unwrap();
-        assert!(shutdown_stream.message().await.unwrap().is_none());
     }).await.unwrap();
 }
 
 #[tokio::test]
-async fn stalled_routing_subscriber_does_not_block_publishing() {
+async fn production_routing_service_has_no_stats_channel() {
     timeout(LIMIT, async {
         let config = runtime(json!({
             "api":{"tag":"api","listen":"127.0.0.1:0","services":["RoutingService"]},
@@ -718,48 +841,23 @@ async fn stalled_routing_subscriber_does_not_block_publishing() {
         }))
         .unwrap();
         config.start().await.unwrap();
-        let addr = config.api_addrs()[0];
-        let channel = Endpoint::from_shared(format!("http://{addr}"))
-            .unwrap()
-            .initial_stream_window_size(1024)
-            .connect()
-            .await
-            .unwrap();
-        let mut stalled = ApiClient::from_channel(channel)
-            .routing
+        let mut api = client(config.api_addrs()[0]).await.routing;
+        let error = api
             .subscribe_routing_stats(SubscribeRoutingStatsRequest::default())
             .await
-            .unwrap()
-            .into_inner();
-        let mut writer = client(addr).await.routing;
+            .unwrap_err();
+        assert_eq!(error.code(), Code::Unknown);
+        assert_eq!(error.message(), "app/router/command: Routing statistics not enabled.");
         let request = TestRouteRequest {
             routing_context: Some(RoutingContext {
                 inbound_tag: "test".into(),
-                attributes: [("payload".to_owned(), "x".repeat(8192))].into(),
                 ..Default::default()
             }),
             publish_result: true,
             field_selectors: vec!["outbound".into()],
         };
-        for _ in 0..256 {
-            let result = writer
-                .test_route(request.clone())
-                .await
-                .unwrap()
-                .into_inner();
-            assert_eq!(result.outbound_tag, "direct");
-            assert!(result.attributes.is_empty());
-        }
-        loop {
-            match stalled.message().await {
-                Ok(Some(_)) => {}
-                Ok(None) => panic!("expected lag to produce a gRPC status"),
-                Err(error) => {
-                    assert_eq!(error.code(), Code::ResourceExhausted);
-                    break;
-                }
-            }
-        }
+        let result = api.test_route(request).await.unwrap().into_inner();
+        assert_eq!(result.outbound_tag, "direct");
         config.shutdown().await.unwrap();
     })
     .await
@@ -915,15 +1013,9 @@ async fn authenticated_socks_and_http_logins_are_used_as_user_stats_labels() {
                 "settings":{"auth":"password","accounts":[{"user":USER,"pass":ADDED_PASSWORD}],"userLevel":7}
             }))).await.unwrap();
         }
-        let mut events = api.routing.subscribe_routing_stats(SubscribeRoutingStatsRequest {
-            field_selectors: vec!["user".into()],
-        }).await.unwrap().into_inner();
         for info in proxy.local_addrs() {
             let mut active = authenticated_tcp(&info.tag, info.addr, target.clone()).await.unwrap();
             echo_roundtrip(active.as_mut()).await.unwrap();
-            let event = events.message().await.unwrap().unwrap();
-            assert_eq!(event.user, USER);
-            assert_eq!(event.user_level, 7);
             let request = GetStatsRequest { name:format!("user>>>{USER}>>>online"), reset:false };
             assert_eq!(api.stats.get_stats_online(request).await.unwrap().into_inner().stat.unwrap().value, 1);
         }
@@ -993,7 +1085,7 @@ async fn live_user_mutations_and_online_stats_use_authenticated_sessions() {
             assert_eq!((traffic.uplink, traffic.downlink), (8, 8), "{protocol}");
             let operation = alter(&RemoveUserOperation { email: USER.to_uppercase() });
             api.handler.alter_inbound(operation.clone()).await.unwrap();
-            assert_eq!(api.handler.alter_inbound(operation).await.unwrap_err().code(), Code::NotFound);
+            assert_eq!(api.handler.alter_inbound(operation).await.unwrap_err().code(), Code::Unknown);
             assert_eq!(api.handler.get_inbound_users_count(count).await.unwrap().into_inner().count, 1);
             for connection in [&mut active, &mut second] {
                 let result = timeout(Duration::from_secs(1), connection.read(&mut [0])).await;

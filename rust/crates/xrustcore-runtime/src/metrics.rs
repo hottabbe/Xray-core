@@ -44,7 +44,7 @@ const HTML: &str = "text/html; charset=utf-8";
 const JSON: &str = "application/json; charset=utf-8";
 
 mod pprof;
-mod process;
+pub(crate) mod process;
 
 pub(crate) struct MetricsConfig {
     tag: String,
