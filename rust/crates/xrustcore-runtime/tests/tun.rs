@@ -646,7 +646,7 @@ async fn udp_full_cone_multiple_destinations_and_stats() {
 }
 
 #[tokio::test]
-async fn udp_full_cone_preserves_explicit_socks_reply_source() {
+async fn udp_full_cone_routes_socks_once_and_preserves_reply_sources() {
     use xrustcore_net::{Destination, Network, Port};
     use xrustcore_proxy::socks::{decode_udp_packet, encode_udp_packet};
 
@@ -656,7 +656,10 @@ async fn udp_full_cone_preserves_explicit_socks_reply_source() {
         let control_port = control.local_addr().unwrap().port();
         let relay_port = relay.local_addr().unwrap().port().to_be_bytes();
         let target: SocketAddr = "203.0.113.10:53".parse().unwrap();
+        let next: SocketAddr = "203.0.113.11:5353".parse().unwrap();
         let responder: SocketAddr = "198.51.100.20:5353".parse().unwrap();
+        let mut utp_syn = [0; 20];
+        utp_syn[0] = 0x41;
         let proxy = tokio::spawn(async move {
             let (mut stream, _) = control.accept().await.unwrap();
             let mut hello = [0; 3];
@@ -671,35 +674,79 @@ async fn udp_full_cone_preserves_explicit_socks_reply_source() {
                 .await
                 .unwrap();
             let mut buf = [0; 256];
-            let (len, peer) = relay.recv_from(&mut buf).await.unwrap();
-            let (destination, payload) = decode_udp_packet(&buf[..len]).unwrap();
-            assert_eq!(destination.socket_addr(), Some(target));
-            assert_eq!(payload, b"request");
-            let from = Destination::new(
+            let ip_source = Destination::new(
                 Network::Udp,
                 responder.ip().into(),
                 Port::new(responder.port()),
             )
             .unwrap();
-            let mut reply = Vec::new();
-            encode_udp_packet(&from, b"reply", &mut reply).unwrap();
-            relay.send_to(&reply, peer).await.unwrap();
+            let domain_source = Destination::new(
+                Network::Udp,
+                xrustcore_net::Address::Domain("reply.example".into()),
+                Port::new(5353),
+            )
+            .unwrap();
+            let mut association = None;
+            for (expected, data, from) in [
+                (target, utp_syn.as_slice(), ip_source),
+                (next, b"request", domain_source),
+            ] {
+                let (len, peer) = relay.recv_from(&mut buf).await.unwrap();
+                assert_eq!(*association.get_or_insert(peer), peer);
+                let (destination, payload) = decode_udp_packet(&buf[..len]).unwrap();
+                assert_eq!(destination.socket_addr(), Some(expected));
+                assert_eq!(payload, data);
+                let mut reply = Vec::new();
+                encode_udp_packet(&from, b"reply", &mut reply).unwrap();
+                relay.send_to(&reply, peer).await.unwrap();
+            }
             // Keep the UDP association alive until runtime shutdown.
             let _ = stream.read(&mut buf).await;
         });
-        let config = base_config(
+        let mut config = base_config(
             settings(),
-            json!([{
-                "protocol": "socks",
-                "settings": {"address": "127.0.0.1", "port": control_port}
-            }]),
+            json!([
+                {"tag": "block", "protocol": "blackhole"},
+                {"tag": "relay", "protocol": "socks",
+                    "settings": {"address": "127.0.0.1", "port": control_port}}
+            ]),
         );
+        config["inbounds"][0]["settings"]["userLevel"] = json!(7);
+        config["inbounds"][0]["sniffing"] = json!({"enabled": true});
+        config["routing"] = json!({"rules": [
+            {"type": "field", "network": "udp", "port": 53, "userLevel": 7,
+                "protocol": ["bittorrent"], "inboundTag": ["tun"], "outboundTag": "relay"},
+            {"type": "field", "network": "udp", "port": 5353, "outboundTag": "block"},
+        ]});
+        config["stats"] = json!({});
+        config["policy"] = json!({"system": {
+            "statsInboundUplink": true, "statsInboundDownlink": true,
+            "statsOutboundUplink": true, "statsOutboundDownlink": true
+        }});
         let harness = Harness::start(config, vec!["10.0.0.2".parse().unwrap()]).await;
         let socket = harness.client().dial_udp().await.unwrap();
-        socket.send_to(b"request", target).await.unwrap();
-        let (reply, from) = socket.recv_from().await.unwrap();
-        assert_eq!(reply, b"reply");
-        assert_eq!(from, responder);
+        for (destination, data, reply_source) in [
+            (target, utp_syn.as_slice(), responder),
+            (next, b"request", target),
+        ] {
+            socket.send_to(data, destination).await.unwrap();
+            let (reply, from) = socket.recv_from().await.unwrap();
+            assert_eq!(reply, b"reply");
+            assert_eq!(from, reply_source);
+        }
+        let other_flow = harness.client().dial_udp().await.unwrap();
+        other_flow.send_to(b"request", next).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(100), other_flow.recv_from())
+                .await
+                .is_err()
+        );
+        let stats = harness.runtime.stats().unwrap().snapshot();
+        assert_eq!(stats["inbound>>>tun>>>traffic>>>uplink"], 34);
+        assert_eq!(stats["inbound>>>tun>>>traffic>>>downlink"], 10);
+        assert_eq!(stats["outbound>>>relay>>>traffic>>>uplink"], 27);
+        assert_eq!(stats["outbound>>>relay>>>traffic>>>downlink"], 10);
+        assert_eq!(stats["outbound>>>block>>>traffic>>>uplink"], 0);
         harness.stop().await;
         proxy.await.unwrap();
     })
@@ -1301,10 +1348,16 @@ async fn hray_udp443_icmp_debug_log_is_one_line_per_rejected_packet() {
             2,
             "{contents}"
         );
-        assert!(contents.contains("[Debug] hray.udp443.icmp"), "{contents}");
-        assert!(contents.contains("hray.icmp.reject443"), "{contents}");
         assert!(
-            contents.contains("[Debug] hray.uplink.pacing kib_per_sec=64"),
+            contents.contains("[Debug] proxy/tun: hray.udp443.icmp"),
+            "{contents}"
+        );
+        assert!(
+            contents.contains("[Debug] proxy/tun: hray.icmp.reject443"),
+            "{contents}"
+        );
+        assert!(
+            contents.contains("[Debug] proxy/tun: hray.uplink.pacing kib_per_sec=64"),
             "{contents}"
         );
     })

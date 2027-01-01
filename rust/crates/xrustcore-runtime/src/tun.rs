@@ -23,13 +23,16 @@ use xrustcore_buf::IdleTimeout;
 use xrustcore_core::{CancellationToken, ComponentResult};
 use xrustcore_net::Network;
 use xrustcore_proto::xray::{app::policy, proxy::tun as proto};
-use xrustcore_proxy::{Connector, ProxyError, udp::UdpConnector};
+use xrustcore_proxy::{
+    Connector, ProxyError,
+    udp::{UdpConnector, UdpSession},
+};
 use xrustcore_transport::PrefixedStream;
 #[cfg(unix)]
 use xrustcore_tun::NativeTun;
 use xrustcore_tun::{
-    Config, DEFAULT_UDP_IDLE_TIMEOUT, IncomingTcp, IncomingUdp, InterfaceRef, IpDevice, IpPrefix,
-    LARGE_RECEIVE_WINDOW, LARGE_SEND_BUFFER, Reject443Event, Stack,
+    Config, DEFAULT_UDP_IDLE_TIMEOUT, IncomingDatagram, IncomingTcp, IncomingUdp, InterfaceRef,
+    IpDevice, IpPrefix, LARGE_RECEIVE_WINDOW, LARGE_SEND_BUFFER, Reject443Event, Stack, UdpFlow,
 };
 use xrustcore_util::{PlatformEnv, Uuid};
 
@@ -684,10 +687,17 @@ pub(crate) async fn open(
             .max_send_buffer(LARGE_SEND_BUFFER)
             .egress_gro(true);
     }
+    if let Some(pacer) = &config.pacer {
+        let _ = logger.log(
+            Level::Debug,
+            format_args!("proxy/tun: hray.uplink.pacing kib_per_sec={}", pacer.kibps),
+        );
+    }
     if config.reject_udp_443 {
+        let _ = logger.log(Level::Debug, "proxy/tun: hray.icmp.reject443");
         let log = logger.clone();
         stack_config = stack_config.reject_udp_443_event(Reject443Event::new(move || {
-            let _ = log.log(Level::Debug, "hray.udp443.icmp");
+            let _ = log.log(Level::Debug, "proxy/tun: hray.udp443.icmp");
         }));
     }
     stack_config.local_addresses = config.addresses.clone();
@@ -772,15 +782,6 @@ pub(crate) async fn serve(
         device,
         mut platform,
     } = binding;
-    if let Some(pacer) = &config.pacer {
-        let _ = logger.log(
-            Level::Debug,
-            format_args!("hray.uplink.pacing kib_per_sec={}", pacer.kibps),
-        );
-    }
-    if config.reject_udp_443 {
-        let _ = logger.log(Level::Debug, "hray.icmp.reject443");
-    }
     let flow_cancel = cancel.child_token();
     let (mut tcp, mut udp) = (JoinSet::new(), JoinSet::new());
     let mut accept_tcp = Box::pin(stack.accept_tcp());
@@ -919,7 +920,6 @@ async fn serve_udp(
         destination: first_destination,
         flow,
     } = connection;
-    let flow = Arc::new(flow);
     let source = flow.source();
     if !admitted(&config, source, first_destination) {
         let _ = logger.log(
@@ -929,7 +929,6 @@ async fn serve_udp(
                 inbound.tag
             ),
         );
-        flow.close();
         return Ok(());
     }
     let connector = connector(
@@ -941,9 +940,54 @@ async fn serve_udp(
         source,
         cancel.clone(),
     );
-    let (reply_tx, mut reply_rx) = mpsc::channel::<(Vec<u8>, SocketAddr)>(REPLY_QUEUE);
+    let first = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Ok(()),
+        datagram = flow.recv() => match datagram {
+            Ok(datagram) => datagram,
+            Err(_) => return Ok(()),
+        },
+    };
+    connector.inbound_datagram(true, first.data.len());
+    let Some(session) = open_udp_target(
+        &connector,
+        source,
+        &first,
+        config.handshake_timeout,
+        &cancel,
+    )
+    .await
+    else {
+        return Ok(());
+    };
+    if session.supports_target_change() || session.rejection().is_some() {
+        relay_udp_flow(
+            &flow,
+            &connector,
+            session.as_ref(),
+            first,
+            config.idle_timeout,
+            &cancel,
+        )
+        .await;
+        return Ok(());
+    }
+
+    // Some UDP adapters only expose a fixed-target session. Preserve their
+    // existing per-target delivery until they can carry destination metadata.
+    let (reply_tx, mut reply_rx) = mpsc::channel(REPLY_QUEUE);
     let mut targets = HashMap::<SocketAddr, mpsc::Sender<Vec<u8>>>::new();
     let mut tasks: JoinSet<()> = JoinSet::new();
+    let (sender, receiver) = mpsc::channel(UDP_QUEUE);
+    targets.insert(first_destination, sender);
+    tasks.spawn(relay_udp_target(
+        session,
+        first,
+        receiver,
+        reply_tx.clone(),
+        config.idle_timeout,
+        cancel.clone(),
+    ));
     let idle = sleep(config.idle_timeout);
     tokio::pin!(idle);
     loop {
@@ -954,11 +998,12 @@ async fn serve_udp(
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {
                 targets.retain(|_, sender| !sender.is_closed());
             }
-            Some((payload, from)) = reply_rx.recv() => {
-                connector.inbound_datagram(false, payload.len());
+            Some((payload, from, destination)) = reply_rx.recv() => {
+                let from = udp_reply_source(from, source, destination);
                 if flow.send_from(&payload, from).await.is_err() {
                     break;
                 }
+                connector.inbound_datagram(false, payload.len());
                 idle.as_mut().reset(Instant::now() + config.idle_timeout);
             }
             datagram = flow.recv() => match datagram {
@@ -972,7 +1017,6 @@ async fn serve_udp(
                         }
                     } else if targets.len() < MAX_UDP_DESTINATIONS {
                         let (sender, receiver) = mpsc::channel(UDP_QUEUE);
-                        let _ = sender.try_send(datagram.data);
                         targets.insert(destination, sender);
                         let connector = connector.clone();
                         let reply = reply_tx.clone();
@@ -980,17 +1024,18 @@ async fn serve_udp(
                         let handshake_timeout = config.handshake_timeout;
                         let idle_timeout = config.idle_timeout;
                         tasks.spawn(async move {
-                            relay_udp_target(
-                                connector,
+                            if let Some(session) = open_udp_target(
+                                &connector,
                                 source,
-                                destination,
-                                receiver,
-                                reply,
+                                &datagram,
                                 handshake_timeout,
-                                idle_timeout,
-                                task_cancel,
+                                &task_cancel,
                             )
-                            .await;
+                            .await {
+                                relay_udp_target(
+                                    session, datagram, receiver, reply, idle_timeout, task_cancel,
+                                ).await;
+                            }
                         });
                     }
                 }
@@ -1000,40 +1045,100 @@ async fn serve_udp(
     }
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
-    flow.close();
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn relay_udp_target(
-    connector: Arc<RoutedConnector>,
+fn udp_reply_source(
+    from: xrustcore_net::Destination,
     source: SocketAddr,
-    destination: SocketAddr,
-    mut packets: mpsc::Receiver<Vec<u8>>,
-    reply: mpsc::Sender<(Vec<u8>, SocketAddr)>,
+    fallback: SocketAddr,
+) -> SocketAddr {
+    // Domain replies carry no IP that can go on the wire. Go falls back to
+    // the original target in that case.
+    from.socket_addr()
+        .map(|from| SocketAddr::new(from.ip().to_canonical(), from.port()))
+        .filter(|from| {
+            from.port() != 0
+                && !from.ip().is_unspecified()
+                && xrustcore_tun::ip::addresses_allowed(from.ip(), source.ip())
+        })
+        .unwrap_or(fallback)
+}
+
+async fn open_udp_target(
+    connector: &RoutedConnector,
+    source: SocketAddr,
+    first: &IncomingDatagram,
     handshake_timeout: Duration,
+    cancel: &CancellationToken,
+) -> Option<Box<dyn UdpSession>> {
+    let target = endpoint(Network::Udp, first.destination);
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        result = timeout(
+            handshake_timeout,
+            connector.connect_udp_with_payload(source, target, &first.data),
+        ) => result.ok()?.ok()?,
+    }
+}
+
+async fn relay_udp_flow(
+    flow: &UdpFlow,
+    connector: &RoutedConnector,
+    session: &dyn UdpSession,
+    first: IncomingDatagram,
+    idle_timeout: Duration,
+    cancel: &CancellationToken,
+) {
+    let uplink = async {
+        let mut datagram = first;
+        loop {
+            let target = endpoint(Network::Udp, datagram.destination);
+            if !matches!(
+                timeout(idle_timeout, session.send_to(&target, &datagram.data)).await,
+                Ok(Ok(()))
+            ) {
+                break;
+            }
+            let Ok(next) = flow.recv().await else { break };
+            connector.inbound_datagram(true, next.data.len());
+            datagram = next;
+        }
+    };
+    let downlink = async {
+        let mut buffer = vec![0u8; UDP_BUFFER];
+        while let Ok((size, from)) = session.recv_from(&mut buffer).await {
+            let from = udp_reply_source(from, flow.source(), flow.destination());
+            let payload = &buffer[..size.min(buffer.len())];
+            if flow.send_from(payload, from).await.is_err() {
+                break;
+            }
+            connector.inbound_datagram(false, payload.len());
+        }
+    };
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => (),
+        () = uplink => (),
+        () = downlink => (),
+    }
+}
+
+type UdpReply = (Vec<u8>, xrustcore_net::Destination, SocketAddr);
+
+async fn relay_udp_target(
+    session: Box<dyn UdpSession>,
+    first: IncomingDatagram,
+    mut packets: mpsc::Receiver<Vec<u8>>,
+    reply: mpsc::Sender<UdpReply>,
     idle_timeout: Duration,
     cancel: CancellationToken,
 ) {
-    let target = endpoint(Network::Udp, destination);
-    let Some(first) = packets.recv().await else {
-        return;
-    };
-    let session = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return,
-        result = timeout(
-            handshake_timeout,
-            connector.connect_udp_with_payload(source, target, &first),
-        ) => match result {
-            Ok(Ok(Some(session))) => session,
-            _ => return,
-        },
-    };
     let sent = tokio::select! {
         biased;
         () = cancel.cancelled() => return,
-        result = timeout(idle_timeout, session.send(&first)) => result,
+        result = timeout(idle_timeout, session.send(&first.data)) => result,
     };
     if !matches!(sent, Ok(Ok(()))) {
         return;
@@ -1056,16 +1161,7 @@ async fn relay_udp_target(
             result = timeout(idle_timeout, session.recv_from(&mut buffer)) => match result {
                 Ok(Ok((size, from))) => {
                     let payload = buffer[..size.min(buffer.len())].to_vec();
-                    // Outbounds that relay endpoint metadata (e.g. SOCKS or
-                    // XUDP) can reply from a different peer. A local redirect
-                    // or non-IP endpoint still needs a usable IP on the TUN.
-                    let from = from.socket_addr()
-                        .map(|from| SocketAddr::new(from.ip().to_canonical(), from.port()))
-                        .filter(|from| from.port() != 0
-                            && !from.ip().is_unspecified()
-                            && xrustcore_tun::ip::addresses_allowed(from.ip(), source.ip()))
-                        .unwrap_or(destination);
-                    if reply.try_send((payload, from)).is_err() && reply.is_closed() {
+                    if reply.try_send((payload, from, first.destination)).is_err() && reply.is_closed() {
                         break;
                     }
                 }
@@ -1380,6 +1476,43 @@ mod tests {
         assert_eq!(full.await.unwrap(), Duration::from_millis(250));
         let elapsed = Instant::now() - start;
         assert!((Duration::from_millis(281)..=Duration::from_millis(283)).contains(&elapsed));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hray_udp443_rejects_while_the_tcp_bucket_is_empty() {
+        use xrustcore_tun::{
+            MemoryTun,
+            ip::{PROTO_ICMP, PROTO_UDP, build_ip_packet, parse_ip_packet},
+            udp::build_udp_datagram,
+        };
+
+        let cancel = CancellationToken::new();
+        let pacer = Arc::new(HrayUplinkPacer::new(32));
+        pacer.acquire(PACER_CHUNK, &cancel).await.unwrap();
+        let start = Instant::now();
+        let tcp_wait = tokio::spawn(wait_or_cancel(pacer, PACER_CHUNK, cancel));
+        let device = MemoryTun::new(8);
+        let stack = Stack::start(Config::local().reject_udp_443(true), device.clone()).unwrap();
+
+        let src = "10.0.0.2".parse().unwrap();
+        let dst = "192.0.2.1".parse().unwrap();
+        let udp = build_udp_datagram(src, dst, 12345, 443, b"quic").unwrap();
+        let packet = build_ip_packet(src, dst, PROTO_UDP, &udp).unwrap();
+        for _ in 0..8 {
+            device.inject(packet.clone()).await.unwrap();
+        }
+        for _ in 0..8 {
+            let reply = timeout(Duration::from_millis(50), device.recv_outbound())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(parse_ip_packet(&reply).unwrap().protocol, PROTO_ICMP);
+        }
+        assert_eq!(Instant::now(), start);
+        assert!(!tcp_wait.is_finished());
+        tcp_wait.await.unwrap().unwrap();
+        assert_eq!(Instant::now() - start, Duration::from_millis(250));
+        stack.close().await;
     }
 
     #[test]

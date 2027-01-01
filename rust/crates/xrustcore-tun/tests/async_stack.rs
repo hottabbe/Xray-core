@@ -11,6 +11,69 @@ use xrustcore_tun::{Config, DeviceError, Error, IncomingDatagram, MemoryTun, Sta
 
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 
+#[tokio::test(start_paused = true)]
+async fn reject443_event_follows_the_device_write_attempt() {
+    use tokio::sync::{Notify, mpsc};
+    use xrustcore_tun::{IpDevice, Reject443Event};
+
+    struct GatedDevice {
+        packets: MemoryTun,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl IpDevice for GatedDevice {
+        async fn read_packet(&self) -> Result<Vec<u8>, DeviceError> {
+            self.packets.read_packet().await
+        }
+
+        async fn write_packet(&self, packet: &[u8]) -> Result<(), DeviceError> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            self.packets.write_packet(packet).await
+        }
+
+        async fn close(&self) {
+            self.packets.close();
+        }
+    }
+
+    let packets = MemoryTun::new(4);
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (events, mut observed) = mpsc::unbounded_channel();
+    let stack = Stack::start(
+        Config::local()
+            .reject_udp_443(true)
+            .reject_udp_443_event(Reject443Event::new(move || events.send(()).unwrap())),
+        GatedDevice {
+            packets: packets.clone(),
+            entered: entered.clone(),
+            release: release.clone(),
+        },
+    )
+    .unwrap();
+    packets
+        .inject(udp_packet(
+            addr("10.0.0.2:12345"),
+            addr("192.0.2.1:443"),
+            b"rejected",
+        ))
+        .await
+        .unwrap();
+    timeout(IO_TIMEOUT, entered.notified()).await.unwrap();
+    assert!(matches!(
+        observed.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    release.notify_one();
+    timeout(IO_TIMEOUT, observed.recv()).await.unwrap().unwrap();
+    assert!(packets.try_recv_outbound().is_ok());
+    assert!(observed.try_recv().is_err());
+    stack.close().await;
+}
+
 fn pair(config_a: Config, config_b: Config) -> (Stack, Stack, MemoryTun, MemoryTun) {
     let tun_a = MemoryTun::new(4096);
     let tun_b = MemoryTun::new(4096);

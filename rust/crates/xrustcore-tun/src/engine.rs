@@ -10,7 +10,7 @@ use std::{
 use crate::{
     async_stack::TunPacket,
     config::{Config, Mode},
-    egress::Egress,
+    egress::{Egress, OutgoingPacket},
     error::{Error, PacketError, Result},
     icmp::{
         build_echo_reply, build_icmpv4_port_unreachable, build_icmpv6_port_unreachable,
@@ -194,6 +194,10 @@ impl Engine {
 
     /// Drains one outgoing IP packet.
     pub fn poll_transmit(&mut self) -> Option<Vec<u8>> {
+        self.poll_outgoing().map(|packet| packet.bytes)
+    }
+
+    pub(crate) fn poll_outgoing(&mut self) -> Option<OutgoingPacket> {
         self.egress.poll_transmit()
     }
 
@@ -457,14 +461,19 @@ impl Engine {
             // is dropped without an ICMPv6 reply and without the event log.
             if let (IpAddr::V4(src), IpAddr::V4(dst)) = (source, destination) {
                 let quote = synthetic_quote(version, source, destination, PROTO_UDP, payload);
-                if let Ok(error) = build_icmpv4_port_unreachable(dst, src, &quote) {
-                    let _ = self.egress.write_ip(
-                        &self.config,
-                        PROTO_ICMP,
-                        destination,
-                        source,
-                        &error[IPV4_HEADER..],
-                    );
+                if let Ok(error) = build_icmpv4_port_unreachable(dst, src, &quote)
+                    && self
+                        .egress
+                        .write_ip(
+                            &self.config,
+                            PROTO_ICMP,
+                            destination,
+                            source,
+                            &error[IPV4_HEADER..],
+                        )
+                        .is_ok()
+                {
+                    self.egress.mark_reject_udp_443();
                 }
                 if let Some(event) = &self.config.reject_udp_443_event {
                     event.emit();

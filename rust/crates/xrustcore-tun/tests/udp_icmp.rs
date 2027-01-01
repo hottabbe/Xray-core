@@ -236,7 +236,12 @@ fn closed_udp_port_icmp_error_and_hray_reject443() {
     let error = parse_icmp_error(ip.payload, false).unwrap();
     assert_eq!((error.icmp_type, error.code), (3, 3));
     assert!(error.is_unreachable());
-    assert!(error.quoted.len() >= 28);
+    assert_eq!(error.quoted.len(), 28);
+    assert_eq!(&error.quoted[..10], &[0x45, 0, 0, 36, 0, 0, 0, 0, 64, 17]);
+    assert_eq!(
+        xrustcore_tun::checksum::internet_checksum(&error.quoted[..20]),
+        0
+    );
     assert_eq!(&error.quoted[12..16], &[10, 0, 0, 2]);
     assert_eq!(&error.quoted[16..20], &[149, 154, 167, 35]);
     assert_eq!(
@@ -264,20 +269,25 @@ fn closed_udp_port_icmp_error_and_hray_reject443() {
             .seed(11),
     )
     .unwrap();
-    let mut ids = Vec::new();
-    for _ in 0..2 {
+    let mut last_id: Option<u16> = None;
+    for port in 12_345..12_425 {
         engine
             .input_packet(
-                &udp_packet(addr("10.0.0.2:12345"), addr("149.154.167.35:443"), b"x"),
+                &udp_packet(SocketAddr::new(src.ip(), port), dst, b"x"),
                 Duration::from_millis(1),
             )
             .unwrap();
         let packets = drain(&mut engine);
         assert_eq!(packets.len(), 1);
-        ids.push(u16::from_be_bytes(packets[0][4..6].try_into().unwrap()));
+        let response = &packets[0];
+        let id = u16::from_be_bytes(response[4..6].try_into().unwrap());
+        if let Some(previous) = last_id {
+            assert_eq!(id, previous.wrapping_add(1));
+        }
+        last_id = Some(id);
+        assert_eq!(&response[48..50], &port.to_be_bytes());
     }
-    assert_eq!(ids[1], ids[0].wrapping_add(1));
-    assert_eq!(events.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(events.load(std::sync::atomic::Ordering::SeqCst), 80);
     engine
         .input_packet(
             &udp_packet(addr("10.0.0.2:12345"), addr("149.154.167.35:8443"), b"x"),
@@ -285,7 +295,7 @@ fn closed_udp_port_icmp_error_and_hray_reject443() {
         )
         .unwrap();
     assert!(drain(&mut engine).is_empty());
-    assert_eq!(events.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(events.load(std::sync::atomic::Ordering::SeqCst), 80);
     engine
         .input_packet(
             &udp_packet(addr("[fd00::2]:12345"), addr("[2001:db8::1]:443"), b"x"),
@@ -293,7 +303,7 @@ fn closed_udp_port_icmp_error_and_hray_reject443() {
         )
         .unwrap();
     assert!(drain(&mut engine).is_empty());
-    assert_eq!(events.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(events.load(std::sync::atomic::Ordering::SeqCst), 80);
 
     // Closed port on a configured local address in dial-only mode.
     for (local, remote, target, v6) in [

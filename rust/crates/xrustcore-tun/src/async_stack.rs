@@ -15,6 +15,7 @@ use tokio::{
 
 use crate::{
     config::Config,
+    egress::OutgoingPacket,
     engine::Engine,
     error::{Error, Result},
     gro::GroCoalescer,
@@ -118,7 +119,7 @@ pub trait IpDevice: Send + Sync + 'static {
     fn interface_ref(&self) -> Option<InterfaceRef> {
         None
     }
-    /// Linux virtio-net header size in bytes (10, or 0 when framing is raw).
+    /// Linux virtio-net header size in bytes (0 when framing is raw).
     fn vnet_hdr_len(&self) -> usize {
         0
     }
@@ -511,19 +512,19 @@ impl Stack {
     /// Starts a stack on the current Tokio runtime using `device` for raw IP
     /// packets. Requires an active Tokio runtime (returns `Error::Config`
     /// otherwise instead of panicking).
-    pub fn start<D>(config: Config, device: D) -> Result<Self>
+    pub fn start<D>(mut config: Config, device: D) -> Result<Self>
     where
         D: IpDevice + 'static,
     {
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|_| Error::Config("Stack::start requires a Tokio runtime"))?;
         let egress_gro = config.egress_gro;
+        let reject_udp_443_event = config.reject_udp_443_event.take();
         let mut engine = Engine::new(config)?;
         let device: Arc<dyn IpDevice> = Arc::new(device);
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CAPACITY);
         let (packet_tx, packet_rx) = mpsc::channel(PACKET_CAPACITY);
-        let (out_tx, out_rx): (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) =
-            mpsc::channel(OUTPUT_CAPACITY);
+        let (out_tx, out_rx) = mpsc::channel::<OutgoingPacket>(OUTPUT_CAPACITY);
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<Engine>();
         let (wake_tx, wake_rx) = mpsc::unbounded_channel::<()>();
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -589,59 +590,59 @@ impl Stack {
         let writer = runtime.spawn(async move {
             let mut out_rx = out_rx;
             let mut coalescer = GroCoalescer::new();
+            let mut pending = None;
             'writer: loop {
-                if use_gro {
-                    let first = tokio::select! {
+                let first = match pending.take() {
+                    Some(packet) => packet,
+                    None => tokio::select! {
                         biased;
                         _ = writer_cancel.changed() => break 'writer,
                         packet = out_rx.recv() => match packet {
                             Some(packet) => packet,
                             None => break 'writer,
                         },
+                    },
+                };
+                if !use_gro || first.reject_udp_443 {
+                    let result = tokio::select! {
+                        biased;
+                        _ = writer_cancel.changed() => break 'writer,
+                        result = writer_device.write_packet(&first.bytes) => result,
                     };
-                    let mut batch = Vec::with_capacity(64);
-                    batch.push(first);
-                    while batch.len() < 64 {
-                        match out_rx.try_recv() {
-                            Ok(packet) => batch.push(packet),
-                            Err(_) => break,
-                        }
+                    // Go logs the rejection after attempting the write,
+                    // including when the write itself fails.
+                    if first.reject_udp_443
+                        && let Some(event) = &reject_udp_443_event
+                    {
+                        event.emit();
                     }
-                    let packets = coalescer.coalesce_with_features(batch, gro_features);
-                    let mut failed = false;
-                    for packet in packets {
-                        let result = tokio::select! {
-                            biased;
-                            _ = writer_cancel.changed() => break 'writer,
-                            result = writer_device.write_tun_packet(packet) => result,
-                        };
-                        if result.is_err() {
-                            failed = true;
-                            break;
-                        }
-                    }
-                    if failed {
+                    if result.is_err() {
                         let _ = writer_cmd.send(Command::DeviceClosed).await;
                         return;
                     }
-                } else {
-                    tokio::select! {
+                    continue;
+                }
+                let mut batch = Vec::with_capacity(64);
+                batch.push(first.bytes);
+                while batch.len() < 64 {
+                    match out_rx.try_recv() {
+                        Ok(packet) if packet.reject_udp_443 => {
+                            pending = Some(packet);
+                            break;
+                        }
+                        Ok(packet) => batch.push(packet.bytes),
+                        Err(_) => break,
+                    }
+                }
+                for packet in coalescer.coalesce_with_features(batch, gro_features) {
+                    let result = tokio::select! {
                         biased;
                         _ = writer_cancel.changed() => break 'writer,
-                        packet = out_rx.recv() => match packet {
-                            Some(packet) => {
-                                let result = tokio::select! {
-                                    biased;
-                                    _ = writer_cancel.changed() => break 'writer,
-                                    result = writer_device.write_packet(&packet) => result,
-                                };
-                                if result.is_err() {
-                                    let _ = writer_cmd.send(Command::DeviceClosed).await;
-                                    return;
-                                }
-                            }
-                            None => break 'writer,
-                        }
+                        result = writer_device.write_tun_packet(packet) => result,
+                    };
+                    if result.is_err() {
+                        let _ = writer_cmd.send(Command::DeviceClosed).await;
+                        return;
                     }
                 }
             }
@@ -777,7 +778,7 @@ async fn run_actor(
     mut packet_rx: mpsc::Receiver<Vec<u8>>,
     mut cmd_rx: mpsc::Receiver<Command>,
     mut wake_rx: mpsc::UnboundedReceiver<()>,
-    out_tx: mpsc::Sender<Vec<u8>>,
+    out_tx: mpsc::Sender<OutgoingPacket>,
     shutdown_tx: oneshot::Sender<Engine>,
     mut cancel_rx: watch::Receiver<bool>,
     cancel_tx: watch::Sender<bool>,
@@ -785,10 +786,10 @@ async fn run_actor(
 ) {
     let mut pending_tcp: VecDeque<oneshot::Sender<Result<IncomingTcp>>> = VecDeque::new();
     let mut pending_udp: VecDeque<oneshot::Sender<Result<IncomingUdp>>> = VecDeque::new();
-    let mut pending_out: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut pending_out = VecDeque::new();
     'outer: loop {
         while pending_out.len() < MAX_PENDING_OUTPUT {
-            match engine.poll_transmit() {
+            match engine.poll_outgoing() {
                 Some(packet) => pending_out.push_back(packet),
                 None => break,
             }

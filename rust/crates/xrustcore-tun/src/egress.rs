@@ -14,9 +14,14 @@ use crate::{
 };
 
 pub(crate) struct Egress {
-    out: VecDeque<Vec<u8>>,
+    out: VecDeque<OutgoingPacket>,
     rng: Rng,
     identification: [u32; 64],
+}
+
+pub(crate) struct OutgoingPacket {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) reject_udp_443: bool,
 }
 
 impl Egress {
@@ -36,7 +41,7 @@ impl Egress {
         &mut self.rng
     }
 
-    pub(crate) fn poll_transmit(&mut self) -> Option<Vec<u8>> {
+    pub(crate) fn poll_transmit(&mut self) -> Option<OutgoingPacket> {
         self.out.pop_front()
     }
 
@@ -49,7 +54,16 @@ impl Egress {
     }
 
     pub(crate) fn push_packet(&mut self, packet: Vec<u8>) {
-        self.out.push_back(packet);
+        self.out.push_back(OutgoingPacket {
+            bytes: packet,
+            reject_udp_443: false,
+        });
+    }
+
+    pub(crate) fn mark_reject_udp_443(&mut self) {
+        if let Some(packet) = self.out.back_mut() {
+            packet.reject_udp_443 = true;
+        }
     }
 
     fn next_identification(&mut self, destination: IpAddr) -> u32 {
@@ -105,10 +119,10 @@ impl Egress {
                 if packet.len() > config.mtu {
                     let fragments = fragment_packet(&packet, config.mtu, Some(id))?;
                     for fragment in fragments {
-                        self.out.push_back(fragment);
+                        self.push_packet(fragment);
                     }
                 } else {
-                    self.out.push_back(packet);
+                    self.push_packet(packet);
                 }
                 Ok(())
             }
@@ -123,10 +137,10 @@ impl Egress {
                 if packet.len() > config.mtu {
                     let fragments = fragment_packet(&packet, config.mtu, Some(id))?;
                     for fragment in fragments {
-                        self.out.push_back(fragment);
+                        self.push_packet(fragment);
                     }
                 } else {
-                    self.out.push_back(packet);
+                    self.push_packet(packet);
                 }
                 Ok(())
             }
@@ -184,7 +198,7 @@ impl Egress {
                 );
                 packet[..20].copy_from_slice(&header);
                 packet[20..].copy_from_slice(segment);
-                self.out.push_back(packet);
+                self.push_packet(packet);
                 Ok(())
             }
             (IpAddr::V6(src), IpAddr::V6(dst)) => {
@@ -202,7 +216,7 @@ impl Egress {
                 write_ipv6_header(&mut header, src, dst, PROTO_TCP, payload_len, 64);
                 packet[..40].copy_from_slice(&header);
                 packet[40..].copy_from_slice(segment);
-                self.out.push_back(packet);
+                self.push_packet(packet);
                 Ok(())
             }
             _ => Err(Error::Packet(crate::PacketError::Length)),
