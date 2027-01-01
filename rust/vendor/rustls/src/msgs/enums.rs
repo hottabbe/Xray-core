@@ -146,6 +146,7 @@ enum_builder! {
         RenegotiationInfo => 0xff01,
         TransportParametersDraft => 0xffa5,
         ApplicationSettings => 0x44cd,
+        ApplicationSettingsOld => 0x4469,
         TrustAnchors => 0xca34,
         EncryptedClientHello => 0xfe0d, // https://datatracker.ietf.org/doc/html/draft-ietf-tls-esni-18#section-11.1
         EncryptedClientHelloOuterExtensions => 0xfd00, // https://datatracker.ietf.org/doc/html/draft-ietf-tls-esni-18#section-5.1
@@ -287,6 +288,7 @@ impl NamedGroup {
                 | Self::MLKEM768
                 | Self::MLKEM1024
                 | Self::secp256r1MLKEM768
+                | Self::secp384r1MLKEM1024
                 | Self::X25519MLKEM768
         )
     }

@@ -1,7 +1,11 @@
 //! TLS 1.3 key shares. REALITY authenticates with just one X25519 component;
 //! the TLS key schedule uses the entire negotiated secret.
 
-use ml_kem::{Decapsulate, DecapsulationKey768, EncapsulationKey768, KeyExport, TryKeyInit};
+use ml_kem::{
+    Decapsulate, DecapsulationKey768, DecapsulationKey1024, EncapsulationKey768,
+    EncapsulationKey1024, KeyExport, TryKeyInit,
+};
+use p521::{ecdh::EphemeralSecret, elliptic_curve::Generate};
 use ring::{agreement, rand::SystemRandom};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
@@ -10,8 +14,13 @@ use crate::{ClientHelloSpec, Error, Result, random};
 
 pub const X25519: u16 = 29;
 pub const X25519_MLKEM768: u16 = 4588;
+pub const X25519_KYBER: u16 = 0x6399;
 pub const P256: u16 = 23;
 pub const P384: u16 = 24;
+pub const P521: u16 = 25;
+pub const P256_MLKEM768: u16 = 4587;
+pub const P384_MLKEM1024: u16 = 4589;
+pub const MLKEM1024: u16 = 514;
 pub(crate) const EK_LEN: usize = 1184;
 const CT_LEN: usize = 1088;
 
@@ -59,13 +68,37 @@ impl Hybrid {
     }
 }
 
+enum Extra {
+    P521(EphemeralSecret),
+    Kem768(Box<DecapsulationKey768>),
+    Kem1024(Box<DecapsulationKey1024>),
+}
+
+fn p521() -> Result<(EphemeralSecret, Vec<u8>)> {
+    let key = EphemeralSecret::try_generate().map_err(|_| Error::Entropy)?;
+    let public = p521::Sec1Point::from(key.public_key()).as_bytes().to_vec();
+    Ok((key, public))
+}
+
+fn p521_dh(key: EphemeralSecret, peer: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    if peer.len() != 133 || peer[0] != 4 {
+        return Err(Error::KeyShare);
+    }
+    let peer = p521::PublicKey::from_sec1_bytes(peer).map_err(|_| Error::KeyShare)?;
+    Ok(Zeroizing::new(
+        key.diffie_hellman(&peer).raw_secret_bytes().to_vec(),
+    ))
+}
+
 /// One offer's ephemeral secrets. Consumed on completion of key agreement.
+#[derive(Default)]
 pub struct ClientKeys {
     pub(crate) spec: Option<ClientHelloSpec>,
     classical: Option<StaticSecret>,
     hybrid: Option<Box<Hybrid>>,
     ec: Option<agreement::EphemeralPrivateKey>,
     p256_public: Option<[u8; 65]>,
+    extra: Option<Extra>,
 }
 
 impl ClientKeys {
@@ -80,11 +113,8 @@ impl ClientKeys {
         hybrid.write_public(&mut public);
         Ok((
             Self {
-                spec: None,
-                classical: None,
                 hybrid: Some(hybrid),
-                ec: None,
-                p256_public: None,
+                ..Self::default()
             },
             public,
         ))
@@ -96,11 +126,8 @@ impl ClientKeys {
         let public = PublicKey::from(&key).to_bytes();
         Ok((
             Self {
-                spec: None,
                 classical: Some(key),
-                hybrid: None,
-                ec: None,
-                p256_public: None,
+                ..Self::default()
             },
             public,
         ))
@@ -112,22 +139,51 @@ impl ClientKeys {
 
     /// Generate just the group selected by a validated HelloRetryRequest.
     pub fn retry(group: u16) -> Result<(Self, Vec<u8>)> {
+        if group == X25519_KYBER {
+            let (keys, mut public) = Self::x25519_mlkem768()?;
+            public.rotate_right(32);
+            return Ok((keys, public));
+        }
+        if group == X25519_MLKEM768 {
+            return Self::x25519_mlkem768();
+        }
         if group == X25519 {
             let (keys, public) = Self::x25519()?;
             return Ok((keys, public.to_vec()));
         }
-        let key = generate_ec(group)?;
-        let public = key.compute_public_key().map_err(|_| Error::Crypto)?;
-        Ok((
-            Self {
-                spec: None,
-                classical: None,
-                hybrid: None,
-                ec: Some(key),
-                p256_public: None,
-            },
-            public.as_ref().to_vec(),
-        ))
+        let mut keys = Self::default();
+        if group == P521 {
+            let (key, public) = p521()?;
+            keys.extra = Some(Extra::P521(key));
+            return Ok((keys, public));
+        }
+        let mut public = Vec::new();
+        if group != MLKEM1024 {
+            let key = generate_ec(match group {
+                P256_MLKEM768 => P256,
+                P384_MLKEM1024 => P384,
+                _ => group,
+            })?;
+            public.extend_from_slice(
+                key.compute_public_key()
+                    .map_err(|_| Error::Crypto)?
+                    .as_ref(),
+            );
+            keys.ec = Some(key);
+        }
+        if matches!(group, P256_MLKEM768 | P384_MLKEM1024 | MLKEM1024) {
+            let seed = Zeroizing::new(random::<64>()?);
+            keys.extra = Some(if group == P256_MLKEM768 {
+                let key = Box::new(DecapsulationKey768::from_seed((*seed).into()));
+                public.extend_from_slice(&key.encapsulation_key().to_bytes());
+                Extra::Kem768(key)
+            } else {
+                let key = Box::new(DecapsulationKey1024::from_seed((*seed).into()));
+                public.extend_from_slice(&key.encapsulation_key().to_bytes());
+                Extra::Kem1024(key)
+            });
+        }
+        Ok((keys, public))
     }
 
     /// Deterministic X25519 and ML-KEM inputs for interop tests. Firefox
@@ -164,14 +220,17 @@ impl ClientKeys {
         Ok(Self {
             spec: Some(spec),
             classical: shares.contains(&X25519).then_some(classical),
-            hybrid: shares.contains(&X25519_MLKEM768).then(|| {
-                Box::new(Hybrid {
-                    x: hybrid,
-                    kem: DecapsulationKey768::from_seed((*kem).into()),
-                })
-            }),
+            hybrid: (shares.contains(&X25519_MLKEM768) || shares.contains(&X25519_KYBER)).then(
+                || {
+                    Box::new(Hybrid {
+                        x: hybrid,
+                        kem: DecapsulationKey768::from_seed((*kem).into()),
+                    })
+                },
+            ),
             ec: p256,
             p256_public,
+            extra: None,
         })
     }
 
@@ -193,9 +252,16 @@ impl ClientKeys {
 
     pub(crate) fn write_offers(&self, out: &mut Vec<u8>) {
         if let Some(h) = &self.hybrid {
-            out.extend(X25519_MLKEM768.to_be_bytes());
+            let draft = self
+                .spec
+                .is_some_and(|s| s.key_share_groups().contains(&X25519_KYBER));
+            out.extend(if draft { X25519_KYBER } else { X25519_MLKEM768 }.to_be_bytes());
             out.extend(((EK_LEN + 32) as u16).to_be_bytes());
+            let at = out.len();
             h.write_public(out);
+            if draft {
+                out[at..].rotate_right(32);
+            }
         }
         if let Some(key) = &self.classical {
             out.extend(X25519.to_be_bytes());
@@ -216,6 +282,25 @@ impl ClientKeys {
                 let key = self.classical.as_ref().ok_or(Error::KeyShare)?;
                 Ok(Zeroizing::new(dh(key, server_share)?.to_vec()))
             }
+            X25519_KYBER if server_share.len() == CT_LEN + 32 => {
+                // uTLS u_key_schedule.go: draft-00 puts ECDH first and
+                // retains Kyber v3's final SHAKE step.
+                use sha3::{
+                    Digest, Sha3_256, Shake256,
+                    digest::{ExtendableOutput, Update},
+                };
+                let h = self.hybrid.ok_or(Error::KeyShare)?;
+                let (x, ct) = server_share.split_at(32);
+                let x = dh(&h.x, x)?;
+                let pq = Zeroizing::new(h.kem.decapsulate_slice(ct).map_err(|_| Error::KeyShare)?);
+                let mut kdf = Shake256::default();
+                kdf.update(&pq);
+                kdf.update(&Sha3_256::digest(ct));
+                let mut secret = Zeroizing::new(vec![0; 64]);
+                secret[..32].copy_from_slice(x.as_slice());
+                kdf.finalize_xof_into(&mut secret[32..]);
+                Ok(secret)
+            }
             X25519_MLKEM768 if server_share.len() == CT_LEN + 32 => {
                 let h = self.hybrid.ok_or(Error::KeyShare)?;
                 let (ct, x) = server_share.split_at(CT_LEN);
@@ -224,9 +309,53 @@ impl ClientKeys {
                 Ok(combine(&pq, &x))
             }
             P256 | P384 => ec_dh(self.ec.ok_or(Error::KeyShare)?, group, server_share),
+            P521 => match self.extra {
+                Some(Extra::P521(key)) => p521_dh(key, server_share),
+                _ => Err(Error::KeyShare),
+            },
+            P256_MLKEM768 | P384_MLKEM1024 | MLKEM1024 => {
+                let (ec, ct) = split_nist(group, server_share)?;
+                let mut secret = Zeroizing::new(Vec::new());
+                if let Some((curve, peer)) = ec {
+                    secret = ec_dh(self.ec.ok_or(Error::KeyShare)?, curve, peer)?;
+                }
+                let pq = match (group, self.extra) {
+                    (P256_MLKEM768, Some(Extra::Kem768(k))) => k.decapsulate_slice(ct),
+                    (P384_MLKEM1024 | MLKEM1024, Some(Extra::Kem1024(k))) => {
+                        k.decapsulate_slice(ct)
+                    }
+                    _ => return Err(Error::KeyShare),
+                }
+                .map_err(|_| Error::KeyShare)?;
+                secret.extend_from_slice(&Zeroizing::new(pq));
+                Ok(secret)
+            }
             _ => Err(Error::KeyShare),
         }
     }
+
+    /// Go and Firefox can offer the hybrid's classical component separately.
+    pub fn complete_component(self, group: u16, peer: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        if group == X25519 {
+            let x = dh(&self.hybrid.ok_or(Error::KeyShare)?.x, peer)?;
+            return Ok(Zeroizing::new(x.to_vec()));
+        }
+        self.complete(group, peer)
+    }
+}
+
+// Unlike X25519MLKEM768, the NIST hybrids put the uncompressed SEC1
+// point (and ECDH secret) first. ML-KEM validates the entire remainder.
+type Component<'a> = Option<(u16, &'a [u8])>;
+fn split_nist(group: u16, bytes: &[u8]) -> Result<(Component<'_>, &[u8])> {
+    let (curve, len) = match group {
+        P256_MLKEM768 => (P256, 65),
+        P384_MLKEM1024 => (P384, 97),
+        MLKEM1024 => return Ok((None, bytes)),
+        _ => return Err(Error::KeyShare),
+    };
+    let (point, kem) = bytes.split_at_checked(len).ok_or(Error::KeyShare)?;
+    Ok((Some((curve, point)), kem))
 }
 
 fn combine(pq: &[u8], x: &[u8; 32]) -> Zeroizing<Vec<u8>> {
@@ -243,6 +372,37 @@ pub struct ServerShare {
 }
 
 pub fn server_key_share(group: u16, client_share: &[u8]) -> Result<ServerShare> {
+    if group == P521 {
+        let (key, data) = p521()?;
+        return Ok(ServerShare {
+            data,
+            secret: p521_dh(key, client_share)?,
+        });
+    }
+    if matches!(group, P256_MLKEM768 | P384_MLKEM1024 | MLKEM1024) {
+        let (ec, kem) = split_nist(group, client_share)?;
+        let mut share = match ec {
+            Some((curve, peer)) => server_key_share(curve, peer)?,
+            None => ServerShare {
+                data: Vec::new(),
+                secret: Zeroizing::new(Vec::new()),
+            },
+        };
+        let coins = Zeroizing::new(random::<32>()?);
+        let pq = if group == P256_MLKEM768 {
+            let key = EncapsulationKey768::new_from_slice(kem).map_err(|_| Error::KeyShare)?;
+            let (ct, pq) = key.encapsulate_deterministic((&*coins).into());
+            share.data.extend_from_slice(&ct);
+            pq
+        } else {
+            let key = EncapsulationKey1024::new_from_slice(kem).map_err(|_| Error::KeyShare)?;
+            let (ct, pq) = key.encapsulate_deterministic((&*coins).into());
+            share.data.extend_from_slice(&ct);
+            pq
+        };
+        share.secret.extend_from_slice(&Zeroizing::new(pq));
+        return Ok(share);
+    }
     if matches!(group, P256 | P384) {
         let key = generate_ec(group)?;
         let data = key

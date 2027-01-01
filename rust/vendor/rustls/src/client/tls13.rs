@@ -267,9 +267,23 @@ impl KeyShares {
                     .position(|group| group.name() == name)
             });
 
-        let selection = config
-            .kx_selector
-            .select_key_shares(hint, supported);
+        let selection = match &config.browser_hello {
+            None => config
+                .kx_selector
+                .select_key_shares(hint, supported),
+            Some(profile) => {
+                let mut selection = super::KeyShareSelection::new();
+                for (i, group) in supported.iter().enumerate() {
+                    if profile
+                        .shares
+                        .contains(&u16::from(group.name()))
+                    {
+                        selection.insert(i);
+                    }
+                }
+                selection
+            }
+        };
         let mut shares = Self(Vec::with_capacity(selection.len()));
         for index in selection.iter() {
             let Some(&group) = supported.get(index) else {
@@ -576,6 +590,19 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
         self.transcript.add_message(&m);
 
         validate_encrypted_extensions(cx.common, &self.hello, exts)?;
+        if self.config.browser_hello.is_some()
+            && (exts.application_settings.is_some() || exts.application_settings_old.is_some())
+        {
+            if exts
+                .selected_protocol
+                .as_ref()
+                .map(|p| &p.as_ref()[..])
+                != Some(&b"h2"[..])
+            {
+                return Err(PeerMisbehaved::UnsolicitedEncryptedExtension.into());
+            }
+            cx.data.alps = Some(exts.application_settings.is_some());
+        }
         hs::process_alpn_protocol(
             cx.common,
             &self.hello.alpn_protocols,
@@ -1280,6 +1307,17 @@ impl State<ClientConnectionData> for ExpectCertificateVerify<'_> {
             })?;
 
         // 2. Verify their signature on the handshake.
+        if self
+            .config
+            .browser_hello
+            .as_ref()
+            .is_some_and(|p| {
+                !p.signatures
+                    .contains(&u16::from(cert_verify.scheme))
+            })
+        {
+            return Err(PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme.into());
+        }
         // The Chrome offer is narrower than the provider's verifier list.
         if cx.common.is_quic()
             && self.config.chrome_quic.is_some()
@@ -1469,6 +1507,19 @@ impl State<ClientConnectionData> for ExpectFinished {
         }
 
         let mut flight = HandshakeFlightTls13::new(&mut st.transcript);
+        // A negotiated browser ALPS offer requires a client EE with empty
+        // settings before client authentication and Finished.
+        if let Some(modern) = cx.data.alps.take() {
+            let mut response = ServerExtensions::default();
+            if modern {
+                response.application_settings = Some(Payload::Owned(Vec::new()));
+            } else {
+                response.application_settings_old = Some(Payload::Owned(Vec::new()));
+            }
+            flight.add(HandshakeMessagePayload(
+                HandshakePayload::EncryptedExtensions(Box::new(response)),
+            ));
+        }
 
         /* Send our authentication/finished messages.  These are still encrypted
          * with our handshake keys. */

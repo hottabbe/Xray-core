@@ -31,7 +31,7 @@ use tokio::{
 };
 use xrustcore_utls::{Error as UtlsError, reality::RealityIdentity};
 
-pub use compression::Brotli;
+pub use compression::{Brotli, Zlib, Zstd};
 pub use crypto::CipherSuite;
 pub use fallback::Fallback;
 pub use stream::RealityStream;

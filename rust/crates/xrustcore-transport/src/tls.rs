@@ -11,6 +11,7 @@ mod ech;
 mod keylog;
 mod ocsp;
 mod preferences;
+mod profile;
 pub(crate) use preferences::chrome_quic;
 pub(crate) mod reality;
 mod verify;
@@ -204,8 +205,7 @@ fn tls_info<S>(stream: &TlsStream<S>) -> Option<TlsInfo<'_>> {
 }
 
 /// Wrap an existing [`BoxStream`] with [`SecurityLayer::connect`] or
-/// [`SecurityLayer::accept`]. RAW MITM can use a browser offer when the
-/// profile is supported. Use RAW's listener for shared state across accepts.
+/// [`SecurityLayer::accept`]. Use RAW's listener for shared state across accepts.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TlsSecurity;
 
@@ -302,7 +302,12 @@ pub(crate) fn masque_client_config(
         tls.next_protocol = vec!["h2".into()];
     }
     let policy = ctx.stream_config.tls.verification;
-    let (client, configured_name, _) = config::client_with(tls, policy, identity, warp_spki)?;
+    let browser = profile::Browser::select(&tls, !h3)?;
+    let (mut client, configured_name, _) =
+        config::client_with(tls, policy, identity, warp_spki, browser)?;
+    if let Some(browser) = browser {
+        browser.apply(&mut client, false)?;
+    }
     let name = match (&configured_name, &ctx.destination.address) {
         (Some(name), _) => name.clone(),
         (_, Address::Domain(name)) => config::server_name(name)?,
@@ -319,6 +324,8 @@ pub(crate) fn masque_client_config(
 }
 
 struct CachedClient {
+    browser: Option<profile::Browser>,
+    carrier: Option<String>,
     settings: TypedMessage,
     mitm: Option<Arc<config::Forwarded>>,
     verification: PeerVerification,
@@ -330,19 +337,27 @@ struct CachedClient {
 }
 
 impl CachedClient {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "prepared cache fields are passed once to the blocking builder"
+    )]
     async fn new(
         settings: TypedMessage,
         verification: PeerVerification,
         tls: Config,
-        mut mitm: Option<config::Forwarded>,
+        mitm: Option<config::Forwarded>,
         ech: Option<Arc<[u8]>>,
         discovered_ech: bool,
+        browser: Option<profile::Browser>,
+        carrier: Option<String>,
     ) -> Result<Self, TransportError> {
         spawn_blocking(move || {
             let ech_config = ech.as_deref().map(ech::client_config).transpose()?;
             let (client, name, require_h2) =
-                config::client(tls, verification, ech_config, mitm.as_mut())?;
+                config::client(tls, verification, ech_config, mitm.as_ref(), browser)?;
             Ok(Self {
+                browser,
+                carrier,
                 settings,
                 mitm: mitm.map(Arc::new),
                 verification,
@@ -356,10 +371,12 @@ impl CachedClient {
         .await?
     }
 
-    fn matches(&self, settings: &TypedMessage, ctx: &DialContext) -> bool {
+    fn matches(&self, settings: &TypedMessage, ctx: &DialContext, carrier: Option<&str>) -> bool {
         // Bind verifiers and sessions to the forwarded name even when SNI is
-        // static (domain fronting).
+        // static (domain fronting). Per-connection browser profiles are not reused.
         self.settings == *settings
+            && self.carrier.as_deref() == carrier
+            && !self.browser.is_some_and(|b| b.per_connection)
             && self.mitm.as_ref().map(|m| &m.session) == raw_session(ctx)
             && self.verification == ctx.stream_config.tls.verification
     }
@@ -399,7 +416,17 @@ impl Client {
     }
 
     pub(crate) async fn prepare(ctx: &DialContext) -> Result<Self, TransportError> {
-        Self::prepare_settings(ctx, settings(&ctx.stream_config)?).await
+        let protocol = crate::unified_protocol_name(&ctx.stream_config.protocol_name);
+        Self::prepare_settings(
+            ctx,
+            settings(&ctx.stream_config)?,
+            (protocol != "mkcp").then_some(protocol),
+        )
+        .await
+    }
+
+    pub(crate) async fn standard(ctx: &DialContext) -> Result<Self, TransportError> {
+        Self::prepare_settings(ctx, settings(&ctx.stream_config)?, None).await
     }
 
     pub(crate) async fn h3(
@@ -407,7 +434,7 @@ impl Client {
         tls: &Config,
     ) -> Result<(Arc<rustls::ClientConfig>, String), TransportError> {
         let settings = TypedMessage::pack(tls);
-        let client = Self::prepare_settings(ctx, &settings).await?;
+        let client = Self::prepare_settings(ctx, &settings, None).await?;
         Ok((
             client.connector.config().clone(),
             client.name.to_str().into_owned(),
@@ -417,14 +444,15 @@ impl Client {
     async fn prepare_settings(
         ctx: &DialContext,
         settings: &TypedMessage,
+        carrier: Option<&str>,
     ) -> Result<Self, TransportError> {
         let options = &ctx.stream_config.tls;
         let cache = options.client.lock().await;
         if let Some(cached) = cache.as_ref()
             && !cached.discovered_ech
-            && cached.matches(settings, ctx)
+            && cached.matches(settings, ctx, carrier)
         {
-            return Self::from_cached(cached, ctx);
+            return Self::from_cached(cached, ctx, carrier);
         }
 
         let mut tls: Config = settings.unpack()?;
@@ -441,8 +469,9 @@ impl Client {
         } else {
             (lookup.await?, cache)
         };
+        let browser = profile::Browser::select(&tls, carrier.is_some())?;
         let cached = match cache.as_ref() {
-            Some(cached) if cached.matches(settings, ctx) && cached.ech == ech => cached,
+            Some(cached) if cached.matches(settings, ctx, carrier) && cached.ech == ech => cached,
             _ => {
                 let client = CachedClient::new(
                     settings.clone(),
@@ -451,15 +480,21 @@ impl Client {
                     mitm,
                     ech,
                     discovered_ech,
+                    browser,
+                    carrier.map(str::to_owned),
                 )
                 .await?;
                 cache.insert(Box::new(client))
             }
         };
-        Self::from_cached(cached, ctx)
+        Self::from_cached(cached, ctx, carrier)
     }
 
-    fn from_cached(cached: &CachedClient, ctx: &DialContext) -> Result<Self, TransportError> {
+    fn from_cached(
+        cached: &CachedClient,
+        ctx: &DialContext,
+        carrier: Option<&str>,
+    ) -> Result<Self, TransportError> {
         let name = match (&cached.name, &ctx.destination.address) {
             (Some(name), _) => name.clone(),
             (_, Address::Domain(name)) => config::server_name(name)?,
@@ -476,8 +511,17 @@ impl Client {
                 "ECH requires a DNS serverName",
             ));
         }
+        let connector = if let Some(browser) = cached.browser {
+            let mut client = cached.connector.config().as_ref().clone();
+            let http11 = matches!(carrier, Some("websocket" | "httpupgrade"))
+                || matches!(client.alpn_protocols.as_slice(), [one] if one == b"http/1.1");
+            browser.apply(&mut client, http11)?;
+            TlsConnector::from(Arc::new(client))
+        } else {
+            cached.connector.clone()
+        };
         Ok(Self {
-            connector: cached.connector.clone(),
+            connector,
             name,
             ech: cached.ech.is_some(),
             vision_direct: ctx.stream_config.tls.vision_direct,
@@ -516,12 +560,6 @@ impl Client {
                 .await
                 .map_err(failure)?;
             Box::new(vision::Secured(tls))
-        } else if protocol.is_none()
-            && let Some(browser) = mitm.as_ref().and_then(|m| m.browser.as_ref())
-        {
-            Box::pin(browser.connect(stream, &self.name, !require_h2))
-                .await
-                .map_err(failure)?
         } else {
             Box::new(self.connect_io(stream, protocol).await.map_err(failure)?)
         };
@@ -558,26 +596,6 @@ impl Client {
     }
 }
 
-impl config::Browser {
-    async fn connect(
-        &self,
-        stream: BoxStream,
-        name: &ServerName<'_>,
-        http11: bool,
-    ) -> io::Result<BoxStream> {
-        use xrustcore_utls::{ClientHelloParams, build_client_hello};
-        let name = name.to_str();
-        let mut params = ClientHelloParams::new(self.spec, &name).map_err(io::Error::other)?;
-        params.websocket = http11;
-        let hello = build_client_hello(self.spec, &params).map_err(io::Error::other)?;
-        let (tls, _) = self
-            .client
-            .connect(stream, &hello, Some(params.keys), None)
-            .await?;
-        Ok(Box::new(tls))
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct Server {
     acceptor: TlsAcceptor,
@@ -595,10 +613,11 @@ impl Server {
         let chimera = ctx.stream_config.protocol_name == "chimera";
         let cancel = ctx.cancel.child_token();
         spawn_blocking(move || {
-            let tls = settings.unpack()?;
+            let mut tls = settings.unpack()?;
             let (server, ech) = if chimera {
                 (config::chimera_server(tls, require)?, None)
             } else {
+                preferences::resolve_ech_defaults(&mut tls);
                 ech::server(tls, require, &cancel)?
             };
             Ok(Self {

@@ -385,10 +385,10 @@ impl Settings {
         // except for QUIC. An explicit User-Agent always wins.
         if !h3 && !browser {
             match ClientHelloSpec::from_fingerprint(&fingerprint) {
-                Ok(ClientHelloSpec::Firefox148) => {
+                Ok(spec) if spec.firefox() => {
                     headers::insert(&mut c.headers, "User-Agent", "firefox")
                 }
-                Ok(ClientHelloSpec::Safari26_3) => {
+                Ok(spec) if spec.safari() => {
                     headers::insert(&mut c.headers, "User-Agent", "safari")
                 }
                 _ => {}

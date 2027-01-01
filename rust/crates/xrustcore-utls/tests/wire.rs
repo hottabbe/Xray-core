@@ -38,11 +38,20 @@ fn xray_aliases_and_process_random() {
     for name in SUPPORTED_FINGERPRINTS {
         let spec = ClientHelloSpec::from_fingerprint(&name.to_uppercase()).unwrap();
         let wire = record(&build_client_hello(spec, &params(spec)).unwrap()).unwrap();
-        assert!(
-            GOLDENS
-                .iter()
-                .any(|&(s, golden)| s == spec && golden == wire)
+        let hello = parse_client_hello(&wire).unwrap();
+        assert_eq!(
+            hello.supported_versions.contains(&0x0304),
+            spec.supports_reality(),
+            "{name}"
         );
+        assert_eq!(
+            hello.extension(16).is_some(),
+            !spec.protocols().is_empty(),
+            "{name}"
+        );
+        if let Some((_, golden)) = GOLDENS.iter().find(|(s, _)| *s == spec) {
+            assert_eq!(wire, *golden);
+        }
     }
     for (name, spec) in [
         ("", Chrome155),
@@ -63,17 +72,37 @@ fn xray_aliases_and_process_random() {
     let chosen = ClientHelloSpec::from_fingerprint("random").unwrap();
     assert!(chosen.supports_reality());
     assert_eq!(ClientHelloSpec::from_fingerprint("RANDOM").unwrap(), chosen);
-    for name in [
-        "unsafe",
-        "HelloGolang",
-        "randomized",
-        "hellochrome_120",
-        "unknown",
-    ] {
+    for name in ["unsafe", "HelloGolang", "unknown"] {
         assert_eq!(
             ClientHelloSpec::from_fingerprint(name),
             Err(Error::UnsupportedFingerprint)
         );
+    }
+}
+
+#[test]
+fn randomized_layout_is_process_scoped_and_alpn_is_explicit() {
+    for name in ["randomized", "randomizednoalpn"] {
+        let spec = ClientHelloSpec::from_fingerprint(name).unwrap();
+        assert_eq!(spec, ClientHelloSpec::from_fingerprint(name).unwrap());
+        assert!(spec.supports_reality());
+        assert_eq!(spec.protocols().is_empty(), name == "randomizednoalpn");
+    }
+    for seed in 0..16 {
+        let spec = Randomized {
+            seed,
+            alpn: seed % 2 == 0,
+            tls13: true,
+        };
+        let p = params(spec);
+        let wire = build_client_hello(spec, &p).unwrap();
+        let h = parse_client_hello(&wire).unwrap();
+        assert_eq!(
+            h.key_shares.iter().map(|k| k.group).collect::<Vec<_>>(),
+            spec.key_share_groups()
+        );
+        assert_eq!(h.extension(16).is_some(), seed % 2 == 0);
+        assert_eq!(build_client_hello(spec, &p).unwrap(), wire);
     }
 }
 

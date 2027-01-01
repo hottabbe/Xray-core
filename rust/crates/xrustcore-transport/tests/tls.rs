@@ -6,6 +6,9 @@ mod ech;
 #[path = "tls/ocsp.rs"]
 mod ocsp;
 
+#[path = "tls/profiles.rs"]
+mod profiles;
+
 use rcgen::{
     BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, generate_simple_self_signed,
 };
@@ -677,7 +680,7 @@ async fn tls12_preferences_are_per_profile_and_server_peer_checks_do_not_request
 }
 
 #[tokio::test]
-async fn tls12_client_offers_supported_groups_in_configured_order() {
+async fn tls12_client_filters_fixed_go_preference_order() {
     let key = generate_simple_self_signed(vec![NAME.into()]).unwrap();
     #[allow(deprecated, reason = "use the same provider as the transport")]
     let provider = rustls::crypto::ring::default_provider();
@@ -692,7 +695,7 @@ async fn tls12_client_offers_supported_groups_in_configured_order() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let registry = TransportRegistry::new();
     for (first, last, expected) in [
-        ("CurveP256", "X25519", rustls::NamedGroup::secp256r1),
+        ("CurveP256", "X25519", rustls::NamedGroup::X25519),
         ("X25519", "CurveP256", rustls::NamedGroup::X25519),
     ] {
         let mut config = client(vec![trust(key.cert.der())]);
@@ -712,6 +715,29 @@ async fn tls12_client_offers_supported_groups_in_configured_order() {
                 .name(),
             expected
         );
+    }
+}
+
+#[tokio::test]
+async fn additional_go_groups_negotiate_in_isolation() {
+    let (identity, root) = self_signed(NAME);
+    for (name, version) in [
+        ("CurveP521", "1.2"),
+        ("curvep521", "1.3"),
+        ("SecP256r1MLKEM768", "1.3"),
+        ("SecP384r1MLKEM1024", "1.3"),
+        ("MLKEM1024", "1.3"),
+    ] {
+        let mut inbound = server(identity.clone());
+        let mut outbound = client(vec![root.clone()]);
+        for tls in [&mut inbound, &mut outbound] {
+            tls.min_version = version.into();
+            tls.max_version = version.into();
+            tls.curve_preferences = vec![name.into()];
+        }
+        let mut listener = listen(&inbound).await;
+        let (c, s) = handshake(&mut *listener, &outbound).await;
+        exchange(c, s).await;
     }
 }
 
@@ -744,10 +770,6 @@ async fn rejects_bad_tls_settings_before_dial() {
         Config {
             cipher_suites: "TLS_RSA_WITH_AES_128_GCM_SHA256".into(),
             max_version: "1.2".into(),
-            ..Default::default()
-        },
-        Config {
-            curve_preferences: vec!["CurveP521".into()],
             ..Default::default()
         },
         Config {

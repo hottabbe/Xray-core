@@ -28,6 +28,7 @@ xrustcore-lua.workspace = true
 xrustcore-proto.workspace = true
 xrustcore-tun.workspace = true
 xrustcore-util.workspace = true
+xrustcore-utls.workspace = true
 xrustcore-wireguard.workspace = true
 
 [dev-dependencies]

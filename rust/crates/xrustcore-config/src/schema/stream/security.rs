@@ -39,60 +39,7 @@ pub(super) struct Tls {
 
 fn fingerprint(name: &str) -> Result<String> {
     let name = name.to_ascii_lowercase();
-    if matches!(
-        name.as_str(),
-        "" | "chrome"
-            | "yandex"
-            | "firefox"
-            | "safari"
-            | "ios"
-            | "android"
-            | "edge"
-            | "360"
-            | "qq"
-            | "random"
-            | "randomized"
-            | "randomizednoalpn"
-            | "unsafe"
-            | "hellogolang"
-            | "hellorandomized"
-            | "hellorandomizedalpn"
-            | "hellorandomizednoalpn"
-            | "helloandroid_11_okhttp"
-    ) || matches!(
-        name.split_once('_'),
-        Some((
-            "hellofirefox",
-            "auto" | "55" | "56" | "63" | "65" | "99" | "102" | "105" | "120" | "148"
-        )) | Some((
-            "hellochrome",
-            "auto"
-                | "58"
-                | "62"
-                | "70"
-                | "72"
-                | "83"
-                | "87"
-                | "96"
-                | "100"
-                | "102"
-                | "106_shuffle"
-                | "120"
-                | "131"
-                | "133"
-                | "155"
-                | "100_psk"
-                | "112_psk_shuf"
-                | "114_padding_psk_shuf"
-                | "115_pq"
-                | "115_pq_psk"
-                | "120_pq"
-        )) | Some(("helloios", "auto" | "11_1" | "12_1" | "13" | "14"))
-            | Some(("helloedge", "auto" | "85" | "106"))
-            | Some(("hellosafari", "auto" | "16_0" | "26_3"))
-            | Some(("hello360", "auto" | "7_5" | "11_0"))
-            | Some(("helloqq", "auto" | "11_1"))
-    ) {
+    if xrustcore_utls::known_fingerprint(&name) {
         Ok(name)
     } else {
         Err(invalid(format!("unknown \"fingerprint\": {name}")))

@@ -578,6 +578,8 @@ pub use crate::webpki::RootCertStore;
 
 /// Items for use in a client.
 pub mod client {
+    mod browser;
+    pub use browser::BrowserHello;
     pub(super) mod builder;
     mod client_conn;
     mod common;

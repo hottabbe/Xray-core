@@ -134,6 +134,47 @@ fn modern_profiles_with_and_without_separate_x25519() {
 }
 
 #[test]
+fn historical_and_randomized_reality_use_the_selected_keys() {
+    let (mut client, server) = configs();
+    for name in [
+        "hellochrome_70",
+        "hellochrome_120_pq",
+        "hellofirefox_63",
+        "helloios_13",
+        "hellosafari_16_0",
+        "hello360_11_0",
+        "randomized",
+        "randomizednoalpn",
+        "hellorandomized",
+        "hellorandomizedalpn",
+        "hellorandomizednoalpn",
+    ] {
+        client.fingerprint = name.into();
+        let spec = client.spec().unwrap();
+        let params = ClientHelloParams::new(spec, "entry.test").unwrap();
+        let sealed = client.seal(params, 42).unwrap();
+        let hello = parse_client_hello(&sealed.raw).unwrap();
+        assert_eq!(hello.extension(16).is_some(), !spec.protocols().is_empty());
+        let response = server_key_share(X25519, hello.key_share(X25519).unwrap()).unwrap();
+        assert_eq!(
+            *sealed.keys.complete(X25519, &response.data).unwrap(),
+            *response.secret
+        );
+        if hello.key_share(X25519_MLKEM768).is_some() {
+            assert_eq!(
+                server.open(&sealed.raw, NOW).unwrap().auth_key.as_bytes(),
+                sealed.auth_key.as_bytes()
+            );
+        } else {
+            assert_eq!(
+                server.open(&sealed.raw, NOW).err(),
+                Some(Error::RealityOffer)
+            );
+        }
+    }
+}
+
+#[test]
 fn version_and_time_boundaries() {
     let (_, mut server) = configs();
     let h = go_sealed();
@@ -241,7 +282,10 @@ fn config_validation_fails_closed() {
     for &fp in SUPPORTED_FINGERPRINTS {
         client.fingerprint = fp.into();
         let spec = ClientHelloSpec::from_fingerprint(fp).unwrap();
-        if matches!(spec, Android11OkHttp | Browser360_7_5) {
+        if fp.starts_with("hellorandomized") {
+            let chosen = client.spec().unwrap();
+            client.seal(params(chosen), NOW.as_secs() as u32).unwrap();
+        } else if !spec.supports_reality() {
             assert!(client.spec().is_err(), "{fp}");
             assert!(client.validate().is_err(), "{fp}");
         } else {

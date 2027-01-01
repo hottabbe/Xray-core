@@ -900,6 +900,17 @@ impl State<ClientConnectionData> for ExpectServerDone<'_> {
         let sig_verified = {
             // Check the signature is compatible with the ciphersuite.
             let sig = &st.server_kx.kx_sig;
+            if st
+                .config
+                .browser_hello
+                .as_ref()
+                .is_some_and(|p| {
+                    !p.signatures
+                        .contains(&u16::from(sig.scheme))
+                })
+            {
+                return Err(PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme.into());
+            }
             let Some(sig_alg) = sig.scheme.algorithm() else {
                 return Err(cx.common.send_fatal_alert(
                     AlertDescription::IllegalParameter,

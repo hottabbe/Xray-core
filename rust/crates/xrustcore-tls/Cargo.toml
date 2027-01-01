@@ -12,6 +12,7 @@ flate2.workspace = true
 getrandom.workspace = true
 ring.workspace = true
 rustls.workspace = true
+ruzstd = "0.9.1"
 subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }

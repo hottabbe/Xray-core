@@ -883,6 +883,8 @@ extension_struct! {
 
         ExtensionType::ApplicationSettings =>
             pub(crate) application_settings: Option<Payload<'a>>,
+        ExtensionType::ApplicationSettingsOld =>
+            pub(crate) application_settings_old: Option<Payload<'a>>,
 
         ExtensionType::TrustAnchors =>
             pub(crate) trust_anchors: Option<Payload<'a>>,
@@ -983,6 +985,8 @@ extension_struct! {
         pub(crate) order_seed: u16,
 
         pub(crate) shuffle_grease_ech: bool,
+        /// Ordered browser slots. Only supplemental extensions carry a body.
+        pub(crate) browser_order: Vec<(ExtensionType, Option<Vec<u8>>)>,
 
         /// Extensions that must appear contiguously.
         pub(crate) contiguous_extensions: Vec<ExtensionType>,
@@ -994,8 +998,10 @@ impl ClientExtensions<'_> {
         let Self {
             server_name,
             application_settings,
+            application_settings_old,
             trust_anchors,
             shuffle_grease_ech,
+            browser_order,
             certificate_status_request,
             named_groups,
             ec_point_formats,
@@ -1025,8 +1031,10 @@ impl ClientExtensions<'_> {
         ClientExtensions {
             server_name: server_name.map(|x| x.into_owned()),
             application_settings: application_settings.map(|x| x.into_owned()),
+            application_settings_old: application_settings_old.map(|x| x.into_owned()),
             trust_anchors: trust_anchors.map(|x| x.into_owned()),
             shuffle_grease_ech,
+            browser_order,
             certificate_status_request,
             named_groups,
             ec_point_formats,
@@ -1056,6 +1064,22 @@ impl ClientExtensions<'_> {
     }
 
     pub(crate) fn used_extensions_in_encoding_order(&self) -> Vec<ExtensionType> {
+        if !self.browser_order.is_empty() {
+            let mut used = self.collect_used();
+            let mut ordered = Vec::new();
+            for (typ, extra) in &self.browser_order {
+                if let Some(i) = used.iter().position(|t| t == typ) {
+                    ordered.push(used.remove(i));
+                } else if extra.is_some() {
+                    ordered.push(*typ);
+                }
+            }
+            // ECH, HRR cookie, overridden ALPN and any resumption-only
+            // extensions can be absent from the cold offer. PSK is last.
+            used.sort_by_key(|t| *t == ExtensionType::PreSharedKey);
+            ordered.extend(used);
+            return ordered;
+        }
         let mut exts = self.order_insensitive_extensions_in_random_order();
         exts.extend(&self.contiguous_extensions);
 
@@ -1122,7 +1146,18 @@ impl<'a> Codec<'a> for ClientExtensions<'a> {
 
         let body = LengthPrefixedBuffer::new(ListLength::U16, bytes);
         for item in order {
-            self.encode_one(item, body.buf);
+            if let Some((_, Some(data))) = self
+                .browser_order
+                .iter()
+                .find(|(t, _)| *t == item)
+            {
+                item.encode(body.buf);
+                LengthPrefixedBuffer::new(ListLength::U16, body.buf)
+                    .buf
+                    .extend_from_slice(data);
+            } else {
+                self.encode_one(item, body.buf);
+            }
         }
     }
 
@@ -1197,6 +1232,10 @@ pub(crate) struct ServerExtensionsInput<'a> {
 
 extension_struct! {
     pub(crate) struct ServerExtensions<'a> {
+        ExtensionType::ApplicationSettings =>
+            pub(crate) application_settings: Option<Payload<'a>>,
+        ExtensionType::ApplicationSettingsOld =>
+            pub(crate) application_settings_old: Option<Payload<'a>>,
         /// Supported EC point formats (RFC4492)
         ExtensionType::ECPointFormats =>
             pub(crate) ec_point_formats: Option<SupportedEcPointFormats>,
@@ -1271,6 +1310,8 @@ extension_struct! {
 impl ServerExtensions<'_> {
     fn into_owned(self) -> ServerExtensions<'static> {
         let Self {
+            application_settings,
+            application_settings_old,
             ec_point_formats,
             server_name_ack,
             session_ticket_ack,
@@ -1291,6 +1332,8 @@ impl ServerExtensions<'_> {
             unknown_extensions,
         } = self;
         ServerExtensions {
+            application_settings: application_settings.map(|x| x.into_owned()),
+            application_settings_old: application_settings_old.map(|x| x.into_owned()),
             ec_point_formats,
             server_name_ack,
             session_ticket_ack,

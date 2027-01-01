@@ -33,7 +33,12 @@ impl RealityClientConfig {
     }
 
     pub fn spec(&self) -> Result<ClientHelloSpec> {
-        let spec = ClientHelloSpec::from_fingerprint(&self.fingerprint)?;
+        let mut spec = ClientHelloSpec::from_fingerprint(&self.fingerprint)?;
+        // A raw HelloRandomized ID gets a fresh seed per connection. Only
+        // TLS 1.3 draws can carry REALITY authentication.
+        if let ClientHelloSpec::Randomized { tls13, .. } = &mut spec {
+            *tls13 = true;
+        }
         if !spec.supports_reality() {
             return Err(Error::Config(
                 "REALITY client requires TLS 1.3 with X25519 or X25519MLKEM768",

@@ -32,7 +32,7 @@ impl EchGrease {
     }
 
     fn write(&self, out: &mut Vec<u8>, spec: ClientHelloSpec) {
-        let (aead, len) = if spec == Firefox148 {
+        let (aead, len) = if spec.firefox() {
             (1 + 2 * (self.choice & 1), 239)
         } else {
             (1, 144 + 32 * (self.choice & 3))
@@ -65,12 +65,6 @@ pub struct ClientHelloParams<'a> {
 
 impl<'a> ClientHelloParams<'a> {
     pub fn new(spec: ClientHelloSpec, server_name: &'a str) -> Result<Self> {
-        let mut shuffle = [0; 19];
-        if spec.shuffled() {
-            for (i, slot) in shuffle.iter_mut().enumerate().skip(1) {
-                *slot = index((i + 1) as u8)?;
-            }
-        }
         Ok(Self {
             server_name,
             alpn: None,
@@ -80,7 +74,7 @@ impl<'a> ClientHelloParams<'a> {
             keys: ClientKeys::generate(spec)?,
             grease_seed: random()?,
             ech: EchGrease::generate()?,
-            shuffle,
+            shuffle: permutation(spec)?,
         })
     }
 
@@ -89,12 +83,18 @@ impl<'a> ClientHelloParams<'a> {
         if self.websocket && self.alpn != Some(DEFAULT) {
             return &["http/1.1"];
         }
-        self.alpn.unwrap_or(match spec {
-            Android11OkHttp => &[],
-            Browser360_7_5 => &["spdy/2", "spdy/3", "spdy/3.1", "http/1.1"],
-            _ => DEFAULT,
-        })
+        self.alpn.unwrap_or(spec.protocols())
     }
+}
+
+fn permutation(spec: ClientHelloSpec) -> Result<[u8; 19]> {
+    let mut shuffle = [0; 19];
+    if spec.shuffled() {
+        for (i, slot) in shuffle.iter_mut().enumerate().skip(1) {
+            *slot = index((i + 1) as u8)?;
+        }
+    }
+    Ok(shuffle)
 }
 
 fn grease(seed: &[u8; 16]) -> [u16; 8] {
@@ -127,7 +127,7 @@ pub(crate) fn sni(name: &str) -> Result<&str> {
 }
 
 fn order(spec: ClientHelloSpec, swaps: &[u8; 19]) -> Result<Vec<u16>> {
-    let mut codes = spec.extensions().to_vec();
+    let mut codes = spec.extensions();
     if spec.shuffled() {
         // uTLS shuffles *all* slots and skips the swap if either position is
         // invariant. Shuffling only the middle would change the distribution.
@@ -201,6 +201,69 @@ fn trust_anchors(out: &mut Vec<u8>) -> Result<()> {
     finish(out, start)
 }
 
+fn supplement(spec: ClientHelloSpec, code: u16, ech: &EchGrease, out: &mut Vec<u8>) -> Result<()> {
+    match code {
+        G | 18 | 23 | 13172 | 30031 | 30032 => {}
+        G2 | RENEG => out.push(0),
+        27 if spec == Firefox148 => out.extend([6, 0, 1, 0, 2, 0, 3]),
+        27 => out.extend([2, 0, if spec.safari() { 1 } else { 2 }]),
+        28 => out.extend([0x40, 1]),
+        34 => list(out, &[0x0403, 0x0503, 0x0603, 0x0203], 0),
+        ALPS | ALPS_NEW => out.extend([0, 3, 2, b'h', b'2']),
+        ANCHORS => trust_anchors(out)?,
+        ECH => ech.write(out, spec),
+        _ => return Err(Error::Config("unknown preset extension")),
+    }
+    Ok(())
+}
+
+/// Per-dial public offer for a backend that owns the actual keys, SNI,
+/// ALPN, resumption state, retry and transcript. Empty bodies for these
+/// dynamic fields are ordering slots, not pre-serialized extensions.
+pub struct ClientHelloLayout {
+    pub ciphers: Vec<u16>,
+    pub groups: Vec<u16>,
+    pub signatures: Vec<u16>,
+    pub versions: Vec<u16>,
+    pub extensions: Vec<(u16, Vec<u8>)>,
+}
+
+impl ClientHelloSpec {
+    pub fn layout(self, http11: bool) -> Result<ClientHelloLayout> {
+        let [cipher, group, first, last, version, _, _, signature] = grease(&random()?);
+        let replace = |mut items: Vec<u16>, value| {
+            for item in &mut items {
+                if *item == G {
+                    *item = value;
+                }
+            }
+            items
+        };
+        let ech = EchGrease::generate()?;
+        let mut extensions = Vec::new();
+        for code in order(self, &permutation(self)?)? {
+            let mut data = Vec::new();
+            let id = match code {
+                ALPS_NEW if http11 => continue,
+                G => first,
+                G2 => last,
+                _ => code,
+            };
+            if !matches!(code, 0 | 5 | 10 | 11 | 13 | 16 | 21 | 35 | 43 | 45 | 51) {
+                supplement(self, code, &ech, &mut data)?;
+            }
+            extensions.push((id, data));
+        }
+        Ok(ClientHelloLayout {
+            ciphers: replace(self.ciphers(), cipher),
+            groups: replace(self.groups(), group),
+            signatures: replace(self.signatures(), signature),
+            versions: replace(self.versions().to_vec(), version),
+            extensions,
+        })
+    }
+}
+
 /// Serialize the handshake, including type and uint24 length but no record
 /// header. For REALITY use [`crate::reality::RealityClientConfig::seal`].
 pub fn build_client_hello(
@@ -235,10 +298,11 @@ pub fn build_with_ticket(
     out.extend(params.random);
     out.push(32);
     out.extend(params.session_id);
-    list(&mut out, spec.ciphers(), cipher);
+    list(&mut out, &spec.ciphers(), cipher);
     out.extend([1, 0]); // compression: null
     let extensions = out.len();
     out.extend([0, 0]);
+    let mut padding = None;
     for code in codes {
         let id = match code {
             G => first,
@@ -246,16 +310,19 @@ pub fn build_with_ticket(
             0 if name.is_empty() => continue,
             16 if alpn.is_empty() => continue,
             ALPS_NEW if params.websocket && alpn == ["http/1.1"] => continue,
-            21 if !(256..512).contains(&out.len()) => continue,
+            21 => {
+                // Randomized profiles can put padding before other fields.
+                // BoringPaddingStyle measures the entire unpadded message.
+                padding = Some(out.len());
+                continue;
+            }
             _ => code,
         };
         out.extend(id.to_be_bytes());
         let len = out.len();
         out.extend([0, 0]);
         match code {
-            G | 18 | 23 | 13172 | 30031 => {}
             35 => out.extend_from_slice(ticket),
-            G2 | RENEG => out.push(0),
             0 => {
                 out.extend(((name.len() + 3) as u16).to_be_bytes());
                 out.push(0);
@@ -263,43 +330,42 @@ pub fn build_with_ticket(
                 out.extend_from_slice(name.as_bytes());
             }
             5 => out.extend([1, 0, 0, 0, 0]),
-            10 => list(&mut out, spec.groups(), group),
+            10 => list(&mut out, &spec.groups(), group),
             11 => out.extend([1, 0]),
-            13 => list(&mut out, spec.signatures(), signature),
+            13 => list(&mut out, &spec.signatures(), signature),
             16 => write_alpn(&mut out, alpn)?,
-            21 => out.resize(512.max(out.len() + 1), 0), // BoringPaddingStyle
-            27 if spec == Firefox148 => out.extend([6, 0, 1, 0, 2, 0, 3]),
-            27 => out.extend([2, 0, if spec == Safari26_3 { 1 } else { 2 }]),
-            28 => out.extend([0x40, 1]),
-            34 => list(&mut out, &[0x0403, 0x0503, 0x0603, 0x0203], 0),
             43 => {
-                let versions: &[u16] = match spec {
-                    Firefox148 => &[0x0304, 0x0303],
-                    Ios14 | Edge85 | Qq11_1 => &[version, 0x0304, 0x0303, 0x0302, 0x0301],
-                    _ => &[version, 0x0304, 0x0303],
-                };
+                let versions = spec.versions();
                 out.push((versions.len() * 2) as u8);
                 for v in versions {
-                    out.extend(v.to_be_bytes());
+                    out.extend(if *v == G { version } else { *v }.to_be_bytes());
                 }
             }
             45 => out.extend([1, 1]),
             51 => {
                 let start = out.len();
                 out.extend([0, 0]);
-                if spec != Firefox148 {
+                if spec.groups().contains(&G) {
                     out.extend(group.to_be_bytes());
                     out.extend([0, 1, 0]);
                 }
                 params.keys.write_offers(&mut out);
                 finish(&mut out, start)?;
             }
-            ALPS | ALPS_NEW => out.extend([0, 3, 2, b'h', b'2']),
-            ANCHORS => trust_anchors(&mut out)?,
-            ECH => params.ech.write(&mut out, spec),
-            _ => return Err(Error::Config("unknown preset extension")),
+            _ => supplement(spec, code, &params.ech, &mut out)?,
         }
         finish(&mut out, len)?;
+    }
+    if let Some(at) = padding
+        && (256..512).contains(&out.len())
+    {
+        let len = 508usize.saturating_sub(out.len()).max(1);
+        out.splice(
+            at..at,
+            [0, 21, 0, len as u8]
+                .into_iter()
+                .chain(std::iter::repeat_n(0, len)),
+        );
     }
     if out.len() > MAX_HELLO_LEN {
         return Err(Error::TooLarge);

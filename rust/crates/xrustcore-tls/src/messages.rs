@@ -184,10 +184,15 @@ pub(crate) fn select(
         .iter()
         .copied()
         .filter(|&group| contains(groups, group));
+    // Go TLS 1.3 prioritizes PQ, then a first-flight share, then the
+    // server's registry order. This can deliberately trigger a PQ retry.
     let group = matching
-        .clone()
-        .find(|&g| hello.key_share(g).is_some())
-        .or_else(|| matching.into_iter().next())
+        .min_by_key(|&g| {
+            (
+                !rustls::NamedGroup::from(g).post_quantum_secure(),
+                hello.key_share(g).is_none(),
+            )
+        })
         .ok_or(Error::Protocol("no shared TLS 1.3 group"))?;
     Ok((suite, group))
 }

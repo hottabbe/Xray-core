@@ -137,7 +137,7 @@ impl Client {
         );
         let mut stream = raw::dial_raw(&ctx, None).await?;
         if self.memory.security_type == SecurityType::Tls {
-            stream = tls::Client::prepare(&ctx)
+            stream = tls::Client::standard(&ctx)
                 .await?
                 .connect_alpn(stream, b"http/1.1")
                 .await?;

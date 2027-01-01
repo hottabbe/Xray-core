@@ -465,6 +465,10 @@ impl ExpectClientHello {
                     .as_deref()
                     .unwrap_or_default(),
                 &client_hello.cipher_suites,
+                client_hello
+                    .key_shares
+                    .as_deref()
+                    .unwrap_or_default(),
             )
             .map_err(|incompat| {
                 cx.common
@@ -553,6 +557,7 @@ impl ExpectClientHello {
         protocol: Protocol,
         client_groups: &[NamedGroup],
         client_suites: &[CipherSuite],
+        shares: &[crate::msgs::handshake::KeyShareEntry],
     ) -> Result<(SupportedCipherSuite, &'static dyn SupportedKxGroup), PeerIncompatible> {
         // Determine which `KeyExchangeAlgorithm`s are theoretically possible, based
         // on the offered and supported groups.
@@ -663,7 +668,31 @@ impl ExpectClientHello {
             true
         });
 
-        let skxg = preferred_group.or(supported_groups.first().copied());
+        let skxg = if self.config.go_group_order {
+            // Go TLS 1.2 chooses the first mutual client group. TLS 1.3
+            // prioritizes PQ, then a first-flight share, then server order.
+            if selected_version == ProtocolVersion::TLSv1_3 {
+                supported_groups
+                    .iter()
+                    .copied()
+                    .min_by_key(|g| {
+                        let name = g.name();
+                        (
+                            !name.post_quantum_secure(),
+                            !shares.iter().any(|s| s.group == name),
+                            self.config
+                                .provider
+                                .kx_groups
+                                .iter()
+                                .position(|k| k.name() == name),
+                        )
+                    })
+            } else {
+                supported_groups.first().copied()
+            }
+        } else {
+            preferred_group.or(supported_groups.first().copied())
+        };
         if selected_version == ProtocolVersion::TLSv1_3 {
             // This unwrap is structurally guaranteed by the early return for `!ffdhe_possible && !ecdhe_possible`
             return Ok((*suite, skxg.unwrap()));

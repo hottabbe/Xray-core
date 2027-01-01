@@ -23,9 +23,11 @@ pub(super) fn provider() -> Arc<CryptoProvider> {
     // Explicit provider: no process-global defaults or provider ambiguity.
     #[allow(
         deprecated,
-        reason = "classic ring defaults; preferences adds the opt-in hybrid group"
+        reason = "ring ciphers and signatures, Go key exchange groups"
     )]
-    Arc::new(ring::default_provider())
+    let mut crypto = ring::default_provider();
+    crypto.kx_groups = preferences::defaults();
+    Arc::new(crypto)
 }
 
 fn is_from_mitm(name: &str) -> bool {
@@ -85,13 +87,6 @@ pub(super) struct Forwarded {
     pub session: Mitm,
     pub verify: bool,
     no_sni: bool,
-    forward_alpn: bool,
-    pub browser: Option<Browser>,
-}
-
-pub(super) struct Browser {
-    pub spec: xrustcore_utls::ClientHelloSpec,
-    pub client: xrustcore_tls::browser::Client,
 }
 
 /// Resolve before ECH discovery, which may use the effective server name.
@@ -117,8 +112,6 @@ pub(super) fn forward_mitm(config: &mut Config, mitm: &Mitm) -> Result<Forwarded
             .iter()
             .any(|name| is_from_mitm(name)),
         no_sni,
-        forward_alpn,
-        browser: None,
     })
 }
 
@@ -228,9 +221,10 @@ pub(super) fn client(
     config: Config,
     policy: PeerVerification,
     ech: Option<rustls::client::EchConfig>,
-    mitm: Option<&mut Forwarded>,
+    mitm: Option<&Forwarded>,
+    browser: Option<super::profile::Browser>,
 ) -> Result<(ClientConfig, Option<ServerName<'static>>, bool), TransportError> {
-    build_client(config, policy, None, None, ech, mitm)
+    build_client(config, policy, None, None, ech, mitm, browser)
 }
 
 pub(super) fn client_with(
@@ -238,8 +232,17 @@ pub(super) fn client_with(
     policy: PeerVerification,
     override_identity: Option<ClientIdentity>,
     warp_spki: Option<Vec<u8>>,
+    browser: Option<super::profile::Browser>,
 ) -> Result<(ClientConfig, Option<ServerName<'static>>, bool), TransportError> {
-    build_client(config, policy, override_identity, warp_spki, None, None)
+    build_client(
+        config,
+        policy,
+        override_identity,
+        warp_spki,
+        None,
+        None,
+        browser,
+    )
 }
 
 fn verification_names(
@@ -281,12 +284,40 @@ fn build_client(
     override_identity: Option<ClientIdentity>,
     warp_spki: Option<Vec<u8>>,
     ech: Option<rustls::client::EchConfig>,
-    mitm: Option<&mut Forwarded>,
+    mitm: Option<&Forwarded>,
+    browser: Option<super::profile::Browser>,
 ) -> Result<(ClientConfig, Option<ServerName<'static>>, bool), TransportError> {
-    let versions = validate(&config)?;
+    let mut versions = validate(&config)?;
     let mut provider = provider();
     preferences::apply(Arc::make_mut(&mut provider), &config)?;
-    let (protocols, require_h2) = client_alpn(&config, mitm.is_some())?;
+    let (mut protocols, require_h2) = client_alpn(&config, mitm.is_some())?;
+    if let Some(browser) = browser {
+        if browser.spec.key_share_groups().is_empty() {
+            if !versions.contains(&&TLS12) || ech.is_some() {
+                return Err(TransportError::InvalidConfig(
+                    "TLS 1.2 fingerprint cannot offer TLS 1.3",
+                ));
+            }
+            const ONLY_12: &[&SupportedProtocolVersion] = &[&TLS12];
+            versions = ONLY_12;
+        }
+        if !browser.custom_groups {
+            Arc::make_mut(&mut provider).kx_groups = preferences::preset_groups(browser.spec);
+        }
+        if config.next_protocol.is_empty()
+            || matches!(
+                browser.spec,
+                xrustcore_utls::ClientHelloSpec::Randomized { alpn: false, .. }
+            )
+        {
+            protocols = browser
+                .spec
+                .protocols()
+                .iter()
+                .map(|p| p.as_bytes().to_vec())
+                .collect();
+        }
+    }
     let name = (!config.server_name.is_empty()
         && (mitm.is_some() || !is_from_mitm(&config.server_name)))
     .then(|| server_name(&config.server_name))
@@ -320,40 +351,6 @@ fn build_client(
     let mut certs = certificates::load(config.certificate, false)?;
     if !config.disable_system_root {
         add_default_roots(&mut certs.roots, config.use_system_ca)?;
-    }
-    // RAW UClient uses the browser offer and WebsocketHandshakeContext for
-    // HTTP/1.1. Only use that path when it can enforce the entire profile.
-    // Pins, mTLS, explicit crypto constraints, ECH and tickets stay on rustls.
-    if let Some(forwarded) = mitm
-        && forwarded.forward_alpn
-        && !no_sni
-        && !forwarded.session.server_name.is_empty()
-        && let Some(sni) = &name
-        && ech.is_none()
-        && policy != PeerVerification::AllowInsecure
-        && !config.enable_session_resumption
-        && config.pinned_peer_cert_sha256.is_empty()
-        && certs.identities.is_empty()
-        && !certs.roots.is_empty()
-        && key_log.is_none()
-        && versions.len() == 2
-        && config.curve_preferences.is_empty()
-        && config.cipher_suites.is_empty()
-        && let Ok(spec) = xrustcore_utls::ClientHelloSpec::from_fingerprint(&config.fingerprint)
-        && let Some((primary, alternatives)) = names
-            .as_deref()
-            .unwrap_or(std::slice::from_ref(sni))
-            .split_first()
-    {
-        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
-            Arc::new(certs.roots.clone()),
-            provider.clone(),
-        )
-        .build()
-        .map_err(invalid)?;
-        let client = xrustcore_tls::browser::Client::new(primary.clone(), verifier)
-            .with_alternative_names(alternatives.to_vec());
-        forwarded.browser = Some(Browser { spec, client });
     }
     let builder = ClientConfig::builder_with_provider(provider.clone());
     let builder = match ech {
@@ -407,6 +404,7 @@ fn build_client(
         None => builder.with_no_client_auth(),
     };
     client.alpn_protocols = protocols;
+    client.kx_selector = &preferences::GoShares;
     client.enable_sni = !no_sni;
     if let Some(log) = key_log {
         client.key_log = log;
@@ -494,6 +492,7 @@ fn server_with_provider(
     };
     let keys = Arc::new(keys);
     let mut server = builder.with_cert_resolver(keys.clone());
+    server.go_group_order = true;
     server.alpn_protocols = protocols;
     if let Some(log) = key_log {
         server.key_log = log;

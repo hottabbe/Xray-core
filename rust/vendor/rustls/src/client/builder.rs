@@ -180,6 +180,7 @@ impl ConfigBuilder<ClientConfig, WantsClientCert> {
             enable_secret_extraction: false,
             enable_early_data: false,
             chrome_quic: None,
+            browser_hello: None,
             #[cfg(feature = "tls12")]
             require_ems,
             time_provider: self.time_provider,

@@ -128,7 +128,9 @@ impl ClientHelloInput {
         let session_id = match session_id {
             Some(session_id) => session_id,
             None if cx.common.is_quic() => SessionId::empty(),
-            None if !config.supports_version(ProtocolVersion::TLSv1_3, cx.common.protocol) => {
+            None if config.browser_hello.is_none()
+                && !config.supports_version(ProtocolVersion::TLSv1_3, cx.common.protocol) =>
+            {
                 SessionId::empty()
             }
             None => SessionId::random(config.provider.secure_random)?,
@@ -402,6 +404,20 @@ fn emit_client_hello_for_retry(
             _ => None,
         });
 
+    if let (false, Some(profile)) = (cx.common.is_quic(), &config.browser_hello) {
+        profile.apply(&mut chp_payload, retryreq, config.ech_mode.is_some())?;
+        if config.ech_mode.is_none() {
+            use crate::msgs::codec::Codec;
+            if let Some((_, data)) = profile
+                .extensions
+                .iter()
+                .find(|(id, _)| *id == 0xfe0d)
+            {
+                ech_grease_ext = Some(Ok(EncryptedClientHello::read_bytes(data)?));
+            }
+        }
+    }
+
     if let (true, Some((anchors, grease))) = (cx.common.is_quic(), &config.chrome_quic) {
         use crate::msgs::codec::Codec;
 
@@ -454,6 +470,15 @@ fn emit_client_hello_for_retry(
 
     // Note what extensions we sent.
     input.hello.sent_extensions = chp_payload.collect_used();
+    if config.browser_hello.is_some() {
+        // Acknowledge only supplemental fields actually offered; GREASE
+        // values are never legitimate server responses.
+        for (typ, extra) in &chp_payload.browser_order {
+            if extra.is_some() && matches!(u16::from(*typ), 18 | 28 | 34 | 0xca34) {
+                input.hello.sent_extensions.push(*typ);
+            }
+        }
+    }
     input.hello.offered_cipher_suites = chp_payload.cipher_suites.clone();
 
     let mut chp = HandshakeMessagePayload(HandshakePayload::ClientHello(chp_payload));

@@ -23,3 +23,27 @@ Diff against the archive on upgrade:
 The hybrid implementation and strict Brotli decoder live in the workspace.
 Run `cargo test --locked -p xrustcore-transport --lib quic::` and the
 Hysteria integration and Go interop tests after rebasing.
+
+## Stream profiles and Go group order
+
+- `client/{builder,client_conn,browser,hs}.rs`, `lib.rs`: optional, per-dial
+  `BrowserHello` applies the public uTLS layout before ECH sealing, PSK binders
+  and transcript hashing. The transport clones the cached config, sharing
+  its verification policy and session store, then generates a fresh layout.
+  QUIC uses its separate path. Real ECH takes precedence over GREASE.
+- `msgs/{enums,handshake}.rs`: order typed extension slots and a limited set
+  of supplemental browser payloads; keep rustls-owned SNI, ALPN, tickets,
+  key shares, HRR cookie and trailing PSK. Both ALPS codepoints are typed.
+- `client/{tls12,tls13}.rs`: enforce the advertised signature list in
+  addition to existing checks, start the preset's shares and answer negotiated
+  h2 ALPS with empty client settings. Legacy wire IDs do not add cipher,
+  signature or protocol implementations to the provider.
+- `server/{builder,server_conn,hs}.rs`: opt-in `go_group_order` selects a
+  mutual TLS 1.3 group by PQ, share availability and provider order; TLS 1.2
+  follows client order. Defaults are unchanged for other rustls consumers.
+
+Recheck `xrustcore-utls`, `xrustcore-tls`, and `xrustcore-transport --test tls`
+including `profiles::go_crypto_tls_groups_both_directions` (`--ignored`, Go
+1.27+). The normalized first-flight tests compare stream offers to uTLS
+a13c59ffe98b. Explicit protocol/crypto limits and carrier ALPN can narrow a
+preset; randomized offers use uTLS-style weights rather than its exact PRNG.

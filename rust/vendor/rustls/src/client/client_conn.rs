@@ -161,6 +161,8 @@ pub trait ResolvesClientCert: fmt::Debug + Send + Sync {
 /// [`RootCertStore`]: crate::RootCertStore
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
+    /// Optional per-connection browser layout for stream TLS.
+    pub browser_hello: Option<super::BrowserHello>,
     pub(super) chrome_quic: Option<(Vec<u8>, crate::msgs::handshake::EncryptedClientHello)>,
     /// Which ALPN protocols we include in our client hello.
     /// If empty, no ALPN extension is sent.
@@ -1232,6 +1234,7 @@ impl std::error::Error for EarlyDataError {}
 /// State associated with a client connection.
 #[derive(Debug)]
 pub struct ClientConnectionData {
+    pub(super) alps: Option<bool>,
     pub(super) early_data: EarlyData,
     pub(super) ech_status: EchStatus,
 }
@@ -1239,6 +1242,7 @@ pub struct ClientConnectionData {
 impl ClientConnectionData {
     fn new() -> Self {
         Self {
+            alps: None,
             early_data: EarlyData::new(),
             ech_status: EchStatus::NotOffered,
         }

@@ -78,7 +78,22 @@ impl RealityClientConfig {
         mut params: ClientHelloParams<'a>,
         unix_seconds: u32,
     ) -> Result<SealedHello> {
-        let spec = self.spec()?;
+        let mut spec = self.spec()?;
+        // Reuse the per-connection draw used to generate our private keys.
+        if self
+            .fingerprint
+            .to_ascii_lowercase()
+            .starts_with("hellorandomized")
+            && let Some(
+                chosen @ crate::ClientHelloSpec::Randomized {
+                    alpn, tls13: true, ..
+                },
+            ) = params.keys.spec
+            && (self.fingerprint.eq_ignore_ascii_case("hellorandomized")
+                || alpn == self.fingerprint.eq_ignore_ascii_case("hellorandomizedalpn"))
+        {
+            spec = chosen;
+        }
         if !self.server_name.is_empty() {
             params.server_name = &self.server_name;
         }

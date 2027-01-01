@@ -12,12 +12,15 @@ mod preset;
 pub mod reality;
 
 pub use hello::{
-    ClientHelloParams, EchGrease, build_client_hello, build_with_ticket, chrome_quic_extensions,
-    record,
+    ClientHelloLayout, ClientHelloParams, EchGrease, build_client_hello, build_with_ticket,
+    chrome_quic_extensions, record,
 };
-pub use keys::{ClientKeys, P256, P384, ServerShare, X25519, X25519_MLKEM768, server_key_share};
+pub use keys::{
+    ClientKeys, MLKEM1024, P256, P256_MLKEM768, P384, P384_MLKEM1024, P521, ServerShare, X25519,
+    X25519_KYBER, X25519_MLKEM768, server_key_share,
+};
 pub use parse::{ClientHello, KeyShare, agent_len, parse_client_hello};
-pub use preset::{ALPS, ALPS_NEW, ClientHelloSpec, SUPPORTED_FINGERPRINTS};
+pub use preset::{ALPS, ALPS_NEW, ClientHelloSpec, SUPPORTED_FINGERPRINTS, known_fingerprint};
 
 /// One complete initial handshake in one TLSPlaintext record.
 pub const MAX_HELLO_LEN: usize = 1 << 14;

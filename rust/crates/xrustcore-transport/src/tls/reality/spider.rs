@@ -58,8 +58,8 @@ impl Ranges {
 
 fn navigation_headers(spec: ClientHelloSpec) -> HeaderMap {
     let browser = match spec {
-        ClientHelloSpec::Firefox148 => "firefox",
-        ClientHelloSpec::Safari26_3 => "safari",
+        spec if spec.firefox() => "firefox",
+        spec if spec.safari() => "safari",
         _ => "chrome",
     };
     // Share UA, hints and language with the other Xray HTTP carriers.
