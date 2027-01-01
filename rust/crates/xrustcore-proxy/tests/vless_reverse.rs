@@ -1053,7 +1053,14 @@ async fn intranet_control_malformed_isolated_and_drain_replaces_worker() {
     let handle =
         IntranetWorker::from_dyn(Arc::new(DirectConnector::default()), dispatcher, config).spawn();
     wait_for(|| got_end.load(Ordering::Acquire)).await;
-    wait_for(|| accepts.load(Ordering::Acquire) >= 2 && handle.connect_attempts() >= 2).await;
+    // TCP accept and the attempt counter both precede the response header.
+    // Wait for the replacement carrier to finish the handshake and be published.
+    wait_for(|| {
+        accepts.load(Ordering::Acquire) >= 2
+            && handle.connect_successes() >= 2
+            && handle.active_workers() != 0
+    })
+    .await;
     assert_eq!(handle.active_workers(), 1);
     timeout(WAIT, handle.shutdown()).await.unwrap().unwrap();
 }
