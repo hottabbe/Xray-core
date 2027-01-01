@@ -223,6 +223,55 @@ async fn exchange(mut client: BoxStream, mut server: BoxStream) {
 }
 
 #[tokio::test]
+async fn fresh_yandex_connections_resume_tls12_only_even_with_key_logging() {
+    timeout(LIMIT, async {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = TransportRegistry::new();
+        for version in ["1.2", "1.3"] {
+            let (s, mut c, _) = pair(version, false);
+            let mut listener = reg.listen(listen(s, false)).await.unwrap();
+            c.min_version = "1.2".into();
+            c.max_version = "1.3".into();
+            for logging in [false, true] {
+                if logging {
+                    c.master_key_log = tmp.path().join("client.keys").display().to_string();
+                }
+                let ctx = dial(
+                    addr(&*listener),
+                    Config {
+                        traffic_profile: "max-feed".into(),
+                        ..config()
+                    },
+                    c.clone(),
+                );
+                let client = HttpClient::prepare(&ctx).await.unwrap();
+                // Keep the first MAX lane leased so the next open must dial.
+                let (first, _lease) = client.open(&ctx.cancel, LIMIT).await.unwrap();
+                let remote = listener.accept().await.unwrap();
+                assert!(!first.tls_info().unwrap().resumed);
+                let (second, _) = client.open(&ctx.cancel, LIMIT).await.unwrap();
+                let peer = listener.accept().await.unwrap();
+                assert_ne!(
+                    ip(&first.local_addr().unwrap().unwrap()),
+                    ip(&second.local_addr().unwrap().unwrap())
+                );
+                let expected = version == "1.2";
+                assert_eq!(
+                    second.tls_info().unwrap().resumed,
+                    expected,
+                    "{version} logging={logging}"
+                );
+                assert_eq!(peer.tls_info().unwrap().resumed, expected);
+                tokio::join!(exchange(first, remote), exchange(second, peer));
+            }
+            listener.close().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn registered_tls12_tls13_pool_keys_and_post_handshake_tickets() {
     timeout(LIMIT, async {
         let reg = TransportRegistry::new();
@@ -235,6 +284,8 @@ async fn registered_tls12_tls13_pool_keys_and_post_handshake_tickets() {
             let local = ip(&first.local_addr().unwrap().unwrap());
             let tls = first.tls_info().unwrap();
             assert_eq!(tls.version, expect);
+            assert!(tls.cipher_suite.is_some());
+            assert_eq!(tls.cipher_suite, remote.tls_info().unwrap().cipher_suite);
             assert_eq!(tls.alpn, Some(&b"h2"[..]));
             assert_eq!(tls.server_name, Some("entry.test"));
             assert!(!tls.resumed);

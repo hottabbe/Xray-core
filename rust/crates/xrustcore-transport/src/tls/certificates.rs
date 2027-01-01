@@ -509,16 +509,19 @@ impl ResolvesServerCert for ServerKeys {
 
 impl ServerKeys {
     fn match_name(&self, name: Option<&str>) -> Option<Arc<CertifiedKey>> {
-        let sni = name?;
+        // Xray's getNewGetCertificateFunc lowercases the offered SNI,
+        // then compares the stored CN/SAN strings literally. A single
+        // label has "*" as its wildcard candidate.
+        let sni = name.filter(|name| !name.is_empty())?.to_ascii_lowercase();
         let suffix = sni.split_once('.').map(|(_, suffix)| suffix);
         for entry in &self.keys {
             let entry = entry.borrow();
             if entry.names.iter().any(|name| {
-                name.eq_ignore_ascii_case(sni)
-                    || name
-                        .strip_prefix("*.")
-                        .zip(suffix)
-                        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                name == &sni
+                    || match suffix {
+                        Some(suffix) => name.strip_prefix("*.") == Some(suffix),
+                        None => name == "*",
+                    }
             }) {
                 return Some(entry.key.clone());
             }

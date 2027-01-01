@@ -17,7 +17,7 @@ pub(crate) mod reality;
 mod verify;
 mod vision;
 
-use std::{fmt, io, str::FromStr, sync::Arc};
+use std::{collections::VecDeque, fmt, io, str::FromStr, sync::Arc};
 
 use rustls::{HandshakeKind, ProtocolVersion};
 use rustls_pki_types::ServerName;
@@ -120,7 +120,7 @@ pub struct TlsOptions {
     /// Allow a VLESS TCP Vision stream on RAW to hand off one direction at
     /// a time. Set before the handshake so rustls cannot consume raw tails.
     pub vision_direct: bool,
-    client: Mutex<Option<Box<CachedClient>>>,
+    client: Mutex<ClientCache>,
     ech: ech::Cache,
     lifetime: std::sync::OnceLock<tokio::sync::watch::Sender<()>>,
 }
@@ -363,6 +363,48 @@ struct CachedClient {
     require_h2: bool,
 }
 
+// Unlike Go's global ticket cache, rustls binds resumption to the exact
+// verifier and client identity. Keep a bounded LRU of those configurations
+// on this profile so alternating MITM names/ALPNs don't evict each other.
+#[derive(Default)]
+struct ClientCache(VecDeque<CachedClient>);
+
+impl ClientCache {
+    fn get(
+        &mut self,
+        settings: &TypedMessage,
+        ctx: &DialContext,
+        carrier: Option<&str>,
+        resolved: Option<&Option<Arc<[u8]>>>,
+    ) -> Option<&CachedClient> {
+        let index = self
+            .0
+            .iter()
+            .position(|c| c.matches(settings, ctx, carrier))?;
+        let cached = &self.0[index];
+        if let Some(ech) = resolved {
+            if cached.ech != *ech {
+                // A rotated ECH list supersedes the earlier session store.
+                self.0.remove(index);
+                return None;
+            }
+        } else if cached.discovered_ech {
+            return None;
+        }
+        if index != 0 {
+            let hit = self.0.remove(index)?;
+            self.0.push_front(hit);
+        }
+        self.0.front()
+    }
+
+    fn insert(&mut self, client: CachedClient) -> &CachedClient {
+        self.0.truncate(15);
+        self.0.push_front(client);
+        &self.0[0]
+    }
+}
+
 impl CachedClient {
     #[allow(
         clippy::too_many_arguments,
@@ -380,8 +422,15 @@ impl CachedClient {
     ) -> Result<Self, TransportError> {
         spawn_blocking(move || {
             let ech_config = ech.as_deref().map(ech::client_config).transpose()?;
-            let (client, name, require_h2) =
+            let chimera_sessions =
+                carrier.as_deref() == Some("chimera") && tls.enable_session_resumption;
+            let (mut client, name, require_h2) =
                 config::client(tls, verification, ech_config, mitm.as_ref(), browser)?;
+            if chimera_sessions {
+                client.resumption = rustls::client::Resumption::store(Arc::new(
+                    profile::ChimeraSessions(rustls::client::ClientSessionMemoryCache::new(8)),
+                ));
+            }
             Ok(Self {
                 browser,
                 carrier,
@@ -400,10 +449,9 @@ impl CachedClient {
 
     fn matches(&self, settings: &TypedMessage, ctx: &DialContext, carrier: Option<&str>) -> bool {
         // Bind verifiers and sessions to the forwarded name even when SNI is
-        // static (domain fronting). Per-connection browser profiles are not reused.
+        // static (domain fronting).
         self.settings == *settings
             && self.carrier.as_deref() == carrier
-            && !self.browser.is_some_and(|b| b.per_connection)
             && self.mitm.as_ref().map(|m| &m.session) == raw_session(ctx)
             && self.verification == ctx.stream_config.tls.verification
     }
@@ -474,11 +522,8 @@ impl Client {
         carrier: Option<&str>,
     ) -> Result<Self, TransportError> {
         let options = &ctx.stream_config.tls;
-        let cache = options.client.lock().await;
-        if let Some(cached) = cache.as_ref()
-            && !cached.discovered_ech
-            && cached.matches(settings, ctx, carrier)
-        {
+        let mut cache = options.client.lock().await;
+        if let Some(cached) = cache.get(settings, ctx, carrier, None) {
             return Self::from_cached(cached, ctx, carrier);
         }
 
@@ -497,9 +542,9 @@ impl Client {
             (lookup.await?, cache)
         };
         let browser = profile::Browser::select(&tls, carrier.is_some())?;
-        let cached = match cache.as_ref() {
-            Some(cached) if cached.matches(settings, ctx, carrier) && cached.ech == ech => cached,
-            _ => {
+        let cached = match cache.get(settings, ctx, carrier, Some(&ech)) {
+            Some(cached) => cached,
+            None => {
                 let client = CachedClient::new(
                     settings.clone(),
                     options.verification,
@@ -511,7 +556,10 @@ impl Client {
                     carrier.map(str::to_owned),
                 )
                 .await?;
-                cache.insert(Box::new(client))
+                if browser.is_some_and(|b| b.per_connection) {
+                    return Self::from_cached(&client, ctx, carrier);
+                }
+                cache.insert(client)
             }
         };
         Self::from_cached(cached, ctx, carrier)

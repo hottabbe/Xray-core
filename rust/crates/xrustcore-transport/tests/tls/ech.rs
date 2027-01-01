@@ -97,14 +97,22 @@ async fn tickets_are_opt_in_renewed_and_listener_scoped() {
 
 #[tokio::test]
 async fn from_mitm_forwards_inner_name_and_protocol_without_reusing_another_session() {
-    let (mut client, server) = configs(1);
+    let (mut client, mut server) = configs(1);
+    client.enable_session_resumption = true;
+    server.enable_session_resumption = true;
     let mut listener = listen(&server).await;
     client.server_name = "fromMitm".into();
     client.verify_peer_cert_by_name = vec!["fromMitm".into()];
     client.next_protocol = vec!["fromMitm".into()];
     let profile = Arc::new(memory(&client));
     let registry = TransportRegistry::new();
-    for (name, http11) in [(NAME, false), ("wrong.example", false), (NAME, true)] {
+    for (name, http11, resumed) in [
+        (NAME, false, false),
+        ("wrong.example", false, false),
+        (NAME, true, false),
+        (NAME, false, true),
+        (NAME, true, true),
+    ] {
         let mut ctx = dial_ctx(tcp(listener.local_addr()), profile.clone());
         ctx.mitm.server_name = name.into();
         ctx.mitm.http11 = http11;
@@ -120,6 +128,7 @@ async fn from_mitm_forwards_inner_name_and_protocol_without_reusing_another_sess
         let accepted = accept.unwrap();
         let info = accepted.tls_info().unwrap();
         assert_eq!(info.server_name, Some(NAME));
+        assert_eq!(info.resumed, resumed);
         assert_eq!(
             info.alpn.unwrap(),
             if http11 { &b"http/1.1"[..] } else { b"h2" }

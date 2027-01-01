@@ -56,7 +56,7 @@ impl AsyncStream for BrowserSocket {
             alpn: state.alpn.as_deref(),
             server_name: state.server_name.as_deref(),
             resumed: state.resumed,
-            cipher_suite: None,
+            cipher_suite: Some(state.cipher_suite),
         })
     }
 }

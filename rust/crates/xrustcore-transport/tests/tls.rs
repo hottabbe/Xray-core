@@ -480,6 +480,30 @@ async fn pinned_ca_must_sign_the_leaf_and_match_a_verification_name() {
 }
 
 #[tokio::test]
+async fn reject_unknown_sni_normalizes_the_offer_but_not_stored_sans() {
+    for (san, sni, accepted) in [
+        ("Test.example", "test.example", false),
+        ("test.example", "Test.example", true),
+        ("*.Example", "www.example", false),
+        ("*", "localhost", true),
+        ("*", "www.example", false),
+    ] {
+        let (identity, root) = self_signed(san);
+        let mut cfg = server(identity);
+        cfg.reject_unknown_sni = true;
+        let mut listener = listen(&cfg).await;
+        let mut outbound = client(vec![root]);
+        outbound.server_name = sni.into();
+        let mut settings = memory(&outbound);
+        // Exercise selection independently of webpki's hostname checks.
+        settings.tls.verification = PeerVerification::AllowInsecure;
+        let (c, s) = pair(&mut *listener, Arc::new(settings)).await;
+        assert_eq!(s.is_ok(), accepted, "SAN={san}, SNI={sni}");
+        assert_eq!(c.is_ok(), accepted, "SAN={san}, SNI={sni}");
+    }
+}
+
+#[tokio::test]
 async fn sni_selects_wildcard_key_and_rejects_unknown_or_absent_name() {
     let (first, _) = self_signed("default.test");
     let (second, root) = self_signed("*.transport.test");
@@ -1070,11 +1094,14 @@ async fn from_mitm_suffixes_and_negotiated_alpn_are_isolated_across_cached_dials
     config.verify_peer_cert_by_name = vec!["wrong.test".into(), "FROMMITM".into()];
     let memory = Arc::new(memory(&config));
     let registry = TransportRegistry::new();
-    for (name, http11, ok) in [
-        ("deep.sub.transport.test", true, true),
-        ("unrelated.test", true, false),
-        (NAME, true, true),
-        (NAME, false, true),
+    for (name, http11, ok, resumed) in [
+        ("deep.sub.transport.test", true, true, false),
+        ("unrelated.test", true, false, false),
+        (NAME, true, true, false),
+        (NAME, false, true, false),
+        ("deep.sub.transport.test", true, true, true),
+        (NAME, true, true, true),
+        (NAME, false, true, true),
     ] {
         let mut ctx = dial_ctx(tcp(listener.local_addr()), memory.clone());
         ctx.mitm.server_name = name.into();
@@ -1084,6 +1111,7 @@ async fn from_mitm_suffixes_and_negotiated_alpn_are_isolated_across_cached_dials
             let s = s.unwrap();
             let info = s.tls_info().unwrap();
             assert_eq!(info.server_name, Some("front.test"));
+            assert_eq!(info.resumed, resumed, "{name} http11={http11}");
             assert_eq!(
                 info.alpn.unwrap(),
                 if http11 { &b"http/1.1"[..] } else { b"h2" }

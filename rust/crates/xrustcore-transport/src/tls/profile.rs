@@ -1,11 +1,52 @@
 //! Stream TLS ClientHello policy. The cache holds only this public selection
 //! and the original verifier/session store, never per-dial GREASE or keys.
-use rustls::{ClientConfig, client::BrowserHello};
+use rustls::{
+    ClientConfig, NamedGroup,
+    client::{
+        BrowserHello, ClientSessionMemoryCache, ClientSessionStore, Tls12ClientSessionValue,
+        Tls13ClientSessionValue,
+    },
+    pki_types::ServerName,
+};
 use xrustcore_proto::xray::transport::internet::tls::Config;
 use xrustcore_utls::ClientHelloSpec;
 
 use super::preferences;
 use crate::TransportError;
+
+/// Chimera's Yandex (Chrome 155) offer has psk_key_exchange_modes but
+/// never pre_shared_key. Keep the same policy on the shared ECH/key-log
+/// connector as on the dedicated browser backend, including mixed 1.2/1.3.
+#[derive(Debug)]
+pub(super) struct ChimeraSessions(pub ClientSessionMemoryCache);
+
+impl ClientSessionStore for ChimeraSessions {
+    fn set_kx_hint(&self, name: ServerName<'static>, group: NamedGroup) {
+        self.0.set_kx_hint(name, group);
+    }
+
+    fn kx_hint(&self, name: &ServerName<'_>) -> Option<NamedGroup> {
+        self.0.kx_hint(name)
+    }
+
+    fn set_tls12_session(&self, name: ServerName<'static>, value: Tls12ClientSessionValue) {
+        self.0.set_tls12_session(name, value);
+    }
+
+    fn tls12_session(&self, name: &ServerName<'_>) -> Option<Tls12ClientSessionValue> {
+        self.0.tls12_session(name)
+    }
+
+    fn remove_tls12_session(&self, name: &ServerName<'static>) {
+        self.0.remove_tls12_session(name);
+    }
+
+    fn insert_tls13_ticket(&self, _: ServerName<'static>, _: Tls13ClientSessionValue) {}
+
+    fn take_tls13_ticket(&self, _: &ServerName<'static>) -> Option<Tls13ClientSessionValue> {
+        None
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Browser {
