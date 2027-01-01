@@ -220,6 +220,8 @@ fn gzip_reply(_: &mut (), request: Request<Bytes>) -> Reply {
     use std::io::Write as _;
 
     let expected = if request.uri().path() == "/explicit" {
+        assert_eq!(request.method(), Method::PUT);
+        assert_eq!(request.headers()[CONTENT_LENGTH], "0");
         "identity"
     } else {
         "gzip"
@@ -251,7 +253,7 @@ async fn h1_and_h3_decode_only_automatically_negotiated_gzip() {
         .await
         .unwrap();
         let get = |path| Request::get(format!("{scheme}://www.googleapis.com/{path}"));
-        let explicit = get("explicit")
+        let explicit = Request::put(format!("{scheme}://www.googleapis.com/explicit"))
             .header("accept-encoding", "identity")
             .body(Bytes::new())
             .unwrap();

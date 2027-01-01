@@ -737,7 +737,13 @@ impl Client {
         })
         .await??;
         let method = req.method().clone();
+        let empty = req.body().is_empty();
         let headers = req.headers_mut();
+        // Go HTTP sends a length even for an empty mutation. Some S3
+        // endpoints require it for PUT, including XDrive's empty END object.
+        if empty && matches!(method, Method::POST | Method::PUT | Method::PATCH) {
+            headers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+        }
         headers
             .entry(USER_AGENT)
             .or_insert(HeaderValue::from_static(self.shared.user_agent));

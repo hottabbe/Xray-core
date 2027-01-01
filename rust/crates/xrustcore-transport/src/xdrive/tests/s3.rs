@@ -75,6 +75,7 @@ fn handle(s: &mut S3, r: Request<Bytes>) -> Reply {
     };
     let (content_type, signed_type) = if r.method() == Method::PUT {
         assert_eq!(r.headers()["content-type"], "application/octet-stream");
+        assert_eq!(r.headers()["content-length"], r.body().len().to_string());
         ("content-type:application/octet-stream\n", "content-type;")
     } else {
         ("", "")
