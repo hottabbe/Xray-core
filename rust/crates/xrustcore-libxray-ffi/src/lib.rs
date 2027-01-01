@@ -1,8 +1,7 @@
 //! FFI and JNI bindings for the safe [`xrustcore_libxray`] crate.
 //!
-//! `unsafe` is denied at the crate level. Only [`ffi`] (C ABI + raw fd
-//! ownership transfer) and [`jni_bridge`] (JNI native entry points and Java
-//! callbacks) opt out with a module-local `allow(unsafe_code)`.
+//! `unsafe` is denied at the crate level. Only [`ffi`] and [`jni_bridge`]
+//! opt out with a module-local `allow(unsafe_code)` for the native boundary.
 //!
 //! The Java API keeps the gomobile-compatible `libXray.LibXray`,
 //! `libXray.DialerController` and `libXray.ProcessFinder` signatures so Hray

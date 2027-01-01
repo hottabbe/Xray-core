@@ -3709,7 +3709,6 @@ name = "xrustcore-libxray-ffi"
 version = "0.1.0"
 dependencies = [
  "jni",
- "libc",
  "xrustcore-libxray",
 ]
 

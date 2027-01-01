@@ -6,6 +6,7 @@
 #
 # Environment:
 #   LIBXRAY_ABIS="arm64-v8a armeabi-v7a x86 x86_64"  (default: all four)
+#   LIBXRAY_ANDROID_API=21                             (NDK API and AAR minSdk)
 #   ANDROID_NDK_HOME / ANDROID_NDK_ROOT                 (auto-detected if unset)
 #   CARGO_TARGET_DIR                                    (default: rust/target)
 #
@@ -24,6 +25,10 @@ case "$OUT" in
 esac
 ABIS="${LIBXRAY_ABIS:-arm64-v8a armeabi-v7a x86 x86_64}"
 API_LEVEL="${LIBXRAY_ANDROID_API:-21}"
+if [[ ! "$API_LEVEL" =~ ^[1-9][0-9]{1,2}$ ]] || (( API_LEVEL < 21 )); then
+    echo "LIBXRAY_ANDROID_API must be an Android API level of at least 21" >&2
+    exit 1
+fi
 
 if ! command -v cargo >/dev/null || ! command -v rustc >/dev/null; then
     echo "cargo/rustc are required" >&2
@@ -39,23 +44,31 @@ if ! command -v python3 >/dev/null; then
 fi
 
 find_ndk() {
-    local candidate
-    for candidate in "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_ROOT:-}" \
-        "${ANDROID_SDK_ROOT:-}/ndk/"* "${ANDROID_HOME:-}/ndk/"* \
-        "/opt/android-sdk/ndk/"*; do
+    local candidate sdk newest
+    for candidate in "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_ROOT:-}"; do
         [ -n "$candidate" ] || continue
-        if [ -x "$candidate/toolchains/llvm/prebuilt" ]; then
+        if [ -d "$candidate/toolchains/llvm/prebuilt" ]; then
             printf '%s\n' "$candidate"
             return 0
         fi
-        if [ -d "$candidate/toolchains" ]; then
-            printf '%s\n' "$candidate"
+    done
+    for sdk in "${ANDROID_SDK_ROOT:-}" "${ANDROID_HOME:-}" /opt/android-sdk; do
+        [ -n "$sdk" ] || continue
+        newest="$(
+            for candidate in "$sdk/ndk/"*; do
+                if [ -d "$candidate/toolchains/llvm/prebuilt" ]; then
+                    printf '%s\n' "$candidate"
+                fi
+            done | sort -V | tail -n 1
+        )"
+        if [ -n "$newest" ]; then
+            printf '%s\n' "$newest"
             return 0
         fi
     done
     return 1
 }
-NDK="$(find_ndk | sort -V | tail -n 1 || true)"
+NDK="$(find_ndk || true)"
 if [ -z "$NDK" ]; then
     echo "Android NDK not found; set ANDROID_NDK_HOME" >&2
     exit 1
@@ -156,7 +169,8 @@ javac --release 8 -Xlint:-options -d "$WORK/classes" \
     "$JAVA_SRC/libXray/LibXray.java"
 jar cf "$WORK/classes.jar" -C "$WORK/classes" .
 rm -rf "$WORK/classes"
-cp "$MANIFEST" "$WORK/AndroidManifest.xml"
+sed "s/android:minSdkVersion=\"21\"/android:minSdkVersion=\"$API_LEVEL\"/" \
+    "$MANIFEST" > "$WORK/AndroidManifest.xml"
 # Keep the JNI entry points and callback interfaces intact under R8/ProGuard.
 cat > "$WORK/proguard.txt" <<'EOF'
 -keep class libXray.** { *; }

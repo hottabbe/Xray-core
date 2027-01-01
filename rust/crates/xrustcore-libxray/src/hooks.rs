@@ -40,19 +40,11 @@ pub type ProtectFd = Arc<dyn Fn(i32) -> bool + Send + Sync>;
 pub type ProcessFindCallback = Arc<dyn Fn(&str, &str, u16, &str, u16) -> i64 + Send + Sync>;
 
 #[derive(Default)]
-#[allow(dead_code)]
-struct DnsRegistration {
-    controller: Option<ProtectFd>,
-    server: String,
-}
-
-#[derive(Default)]
 struct HookState {
     dialer_controller: Option<ProtectFd>,
     listener_controller: Option<ProtectFd>,
     process_finder: Option<ProcessFindCallback>,
     process_finder_sdk_version: i32,
-    dns: Option<DnsRegistration>,
     previous_resolver: Option<Option<Arc<dyn SystemResolver>>>,
     tun_fd_provider: Option<Arc<dyn TunFdProvider>>,
 }
@@ -117,32 +109,22 @@ pub fn register_process_finder(finder: Option<ProcessFindCallback>, sdk_version:
 }
 
 pub fn set_dns(controller: ProtectFd, server: &str) -> Result<(), String> {
-    validate_dns_server(server)?;
-    let resolver = build_dns_resolver(server, controller.clone())?;
+    let resolver = build_dns_resolver(server, controller)?;
     with_state(|state| {
-        if state.dns.is_none() {
+        if state.previous_resolver.is_none() {
             state.previous_resolver = Some(xrustcore_net::system_resolver());
         }
-        state.dns = Some(DnsRegistration {
-            controller: Some(controller),
-            server: server.to_owned(),
-        });
+        xrustcore_net::set_system_resolver(Some(resolver));
     });
-    xrustcore_net::set_system_resolver(Some(resolver));
     Ok(())
 }
 
 pub fn reset_dns() {
-    let previous = with_state(|state| {
-        if state.dns.take().is_some() {
-            state.previous_resolver.take()
-        } else {
-            None
+    with_state(|state| {
+        if let Some(previous) = state.previous_resolver.take() {
+            xrustcore_net::set_system_resolver(previous);
         }
     });
-    if let Some(previous) = previous {
-        xrustcore_net::set_system_resolver(previous);
-    }
 }
 
 struct ServerZone {
@@ -424,6 +406,7 @@ fn parse_dns_server(server: &str) -> Result<DnsServerSpec, String> {
     })
 }
 
+#[cfg(test)]
 fn validate_dns_server(server: &str) -> Result<(), String> {
     parse_dns_server(server).map(|_| ())
 }
@@ -784,14 +767,25 @@ mod tests {
         reset_dns();
         let controller: ProtectFd = Arc::new(|_| true);
         assert!(set_dns(controller.clone(), "not-an-ip:53").is_err());
-        assert!(with_state(|state| state.dns.is_none()));
-        set_dns(controller, "127.0.0.1:53").unwrap();
-        assert!(with_state(|state| state.dns.as_ref().is_some_and(|d| {
-            d.server == "127.0.0.1:53" && d.controller.is_some()
-        })));
-        assert!(xrustcore_net::system_resolver().is_some());
+        assert!(with_state(|state| state.previous_resolver.is_none()));
+        set_dns(controller.clone(), "127.0.0.1:53").unwrap();
+        assert!(with_state(|state| matches!(
+            state.previous_resolver,
+            Some(None)
+        )));
+        let installed = xrustcore_net::system_resolver().unwrap();
+        assert!(set_dns(controller.clone(), "bad:53").is_err());
+        assert!(Arc::ptr_eq(
+            &installed,
+            &xrustcore_net::system_resolver().unwrap()
+        ));
+        set_dns(controller, "[::1]:53").unwrap();
+        assert!(!Arc::ptr_eq(
+            &installed,
+            &xrustcore_net::system_resolver().unwrap()
+        ));
         reset_dns();
-        assert!(with_state(|state| state.dns.is_none()));
+        assert!(with_state(|state| state.previous_resolver.is_none()));
         assert!(xrustcore_net::system_resolver().is_none());
     }
 

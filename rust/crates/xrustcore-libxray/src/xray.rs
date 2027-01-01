@@ -112,11 +112,18 @@ fn attach_tun_descriptors(runtime: &CoreRuntime, raw: &str) -> Result<(), String
     if tags.is_empty() {
         return Ok(());
     }
+    let Some(provider) = crate::hooks::tun_fd_provider() else {
+        // The native runtime handles inherited Linux and Android descriptors.
+        return Ok(());
+    };
     let raw_fd: i32 = raw
         .parse()
         .map_err(|error| format!("invalid xray.tun.fd {raw:?}: {error}"))?;
-    let provider = crate::hooks::tun_fd_provider()
-        .ok_or_else(|| "xray.tun.fd requires a TUN descriptor provider".to_owned())?;
+    if raw_fd < 3 {
+        return Err(format!(
+            "invalid xray.tun.fd: file descriptor must be >= 3 (got {raw_fd})"
+        ));
+    }
     for tag in tags {
         let descriptor = provider.duplicate_tun_fd(raw_fd)?;
         runtime

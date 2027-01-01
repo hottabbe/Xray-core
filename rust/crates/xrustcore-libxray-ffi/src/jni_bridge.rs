@@ -9,9 +9,10 @@ use jni::{
     sys::{JNI_FALSE, JNI_VERSION_1_6, jboolean, jint, jlong, jstring},
 };
 
-use crate::ffi;
-
 fn java_string(env: &mut JNIEnv<'_>, value: &JString<'_>) -> Result<String, jni::errors::Error> {
+    if value.is_null() {
+        return Ok(String::new());
+    }
     Ok(env.get_string(value)?.into())
 }
 
@@ -35,9 +36,9 @@ fn protect_callback(vm: JavaVM, controller: GlobalRef) -> impl Fn(i32) -> bool +
 }
 
 fn call_protect(vm: &JavaVM, controller: &GlobalRef, fd: i32) -> bool {
-    // Permanently attach worker/runtime threads once; JNI attachments are
-    // per-thread and cheap after the first call.
-    let mut env = match vm.attach_current_thread_permanently() {
+    // Tokio workers outlive each core instance. Attach as daemon threads so
+    // an idle worker never prevents a host JVM from shutting down.
+    let mut env = match vm.attach_current_thread_as_daemon() {
         Ok(env) => env,
         Err(_) => return false,
     };
@@ -77,7 +78,7 @@ fn call_process_finder(
     dest_ip: &str,
     dest_port: u16,
 ) -> i64 {
-    let mut env = match vm.attach_current_thread_permanently() {
+    let mut env = match vm.attach_current_thread_as_daemon() {
         Ok(env) => env,
         Err(_) => return -1,
     };
@@ -111,7 +112,6 @@ fn call_process_finder(
 /// `System.loadLibrary("xrustcore_libxray")` entry point.
 #[unsafe(no_mangle)]
 pub extern "system" fn JNI_OnLoad(_vm: *mut jni::sys::JavaVM, _reserved: *mut c_void) -> jint {
-    ffi::install_tun_provider();
     JNI_VERSION_1_6
 }
 
@@ -121,7 +121,6 @@ pub extern "system" fn Java_libXray_LibXray_invoke<'local>(
     _class: JClass<'local>,
     request: JString<'local>,
 ) -> jstring {
-    ffi::install_tun_provider();
     let response = match java_string(&mut env, &request) {
         Ok(request) => xrustcore_libxray::invoke(&request),
         Err(_) => r#"{"success":false,"data":null,"error":"invalid string argument"}"#.to_owned(),
@@ -137,7 +136,6 @@ pub extern "system" fn Java_libXray_LibXray_probeHrayRoute12<'local>(
     port: jlong,
     stream_json: JString<'local>,
 ) -> jboolean {
-    ffi::install_tun_provider();
     let address = match java_string(&mut env, &address) {
         Ok(value) => value,
         Err(_) => return JNI_FALSE,
@@ -158,7 +156,6 @@ pub extern "system" fn Java_libXray_LibXray_registerDialerController<'local>(
     _class: JClass<'local>,
     controller: JObject<'local>,
 ) {
-    ffi::install_tun_provider();
     if controller.is_null() {
         xrustcore_libxray::register_dialer_controller(None);
         return;
@@ -180,7 +177,6 @@ pub extern "system" fn Java_libXray_LibXray_registerListenerController<'local>(
     _class: JClass<'local>,
     controller: JObject<'local>,
 ) {
-    ffi::install_tun_provider();
     if controller.is_null() {
         xrustcore_libxray::register_listener_controller(None);
         return;
@@ -205,7 +201,6 @@ pub extern "system" fn Java_libXray_LibXray_registerProcessFinder<'local>(
     finder: JObject<'local>,
     sdk_version: jlong,
 ) {
-    ffi::install_tun_provider();
     let sdk_version = i32::try_from(sdk_version).unwrap_or(i32::MAX);
     if finder.is_null() {
         xrustcore_libxray::register_process_finder(None, 0);
@@ -232,7 +227,6 @@ pub extern "system" fn Java_libXray_LibXray_setDNS<'local>(
     controller: JObject<'local>,
     server: JString<'local>,
 ) {
-    ffi::install_tun_provider();
     if controller.is_null() {
         throw(&mut env, "dns dialer controller is nil");
         return;
@@ -247,7 +241,7 @@ pub extern "system" fn Java_libXray_LibXray_setDNS<'local>(
     let vm = match env.get_java_vm() {
         Ok(vm) => vm,
         Err(_) => {
-            throw(&mut env, "JavaScript VM is not available");
+            throw(&mut env, "Java VM is not available");
             return;
         }
     };

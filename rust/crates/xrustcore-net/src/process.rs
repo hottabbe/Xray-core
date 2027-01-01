@@ -118,6 +118,11 @@ fn find_process_inner(
     dest_ip: &str,
     dest_port: u16,
 ) -> Result<ProcessInfo, ProcessLookupError> {
+    if finder.is_some() && (dest_ip.is_empty() || dest_port == 0) {
+        return Err(ProcessLookupError::BadInput(format!(
+            "process finder: no destination for {network} {src_ip}:{src_port}"
+        )));
+    }
     if (1..SDK_THRESHOLD_GET_CONNECTION_OWNER).contains(&sdk_version)
         && let Ok(uid) = resolve_uid_from_proc(base, network, src_ip, src_port, dest_ip, dest_port)
     {
@@ -674,6 +679,27 @@ mod tests {
             assert_eq!(info.pid, 77);
             assert_eq!(info.name, "77");
             assert_eq!(finder.calls(), 1);
+        }
+
+        for (destination, port) in [("", 80), ("127.0.0.1", 0)] {
+            let finder = RecordingFinder::new(77);
+            let error = find_process_inner(
+                dir.path(),
+                Some(&finder),
+                34,
+                "tcp",
+                "127.0.0.1",
+                8080,
+                destination,
+                port,
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("no destination for tcp 127.0.0.1:8080")
+            );
+            assert_eq!(finder.calls(), 0);
         }
 
         // Callback result of -1 is returned without an error.

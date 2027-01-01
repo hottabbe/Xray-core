@@ -1,7 +1,10 @@
+import java.io.DataInputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.util.concurrent.atomic.AtomicInteger;
 import libXray.DialerController;
 import libXray.LibXray;
-import libXray.ProcessFinder;
 
 /** Host JVM smoke test for the JNI/JNA boundary (not shipped in the AAR). */
 public final class LibXraySmoke {
@@ -16,6 +19,10 @@ public final class LibXraySmoke {
         if (!bad.contains("\"success\":false") || !bad.contains("unsupported apiVersion")) {
             throw new AssertionError("bad apiVersion: " + bad);
         }
+        String nullRequest = LibXray.invoke(null);
+        if (!nullRequest.equals("{\"success\":false,\"data\":null,\"error\":\"unexpected end of JSON input\"}")) {
+            throw new AssertionError("null invoke request: " + nullRequest);
+        }
         String ports = LibXray.invoke(
                 "{\"apiVersion\":3,\"method\":\"getFreePorts\",\"payload\":{\"count\":2,\"excludePorts\":[1]}}");
         if (!ports.contains("\"success\":true") || !ports.contains("\"ports\":")) {
@@ -29,12 +36,6 @@ public final class LibXraySmoke {
             throw new AssertionError("testXray: " + tested);
         }
 
-        final AtomicInteger protected_fds = new AtomicInteger();
-        DialerController controller = fd -> {
-            protected_fds.incrementAndGet();
-            return true;
-        };
-        LibXray.registerDialerController(controller);
         String runRequest = "{\"apiVersion\":3,\"method\":\"runXray\",\"payload\":{\"xrayJson\":"
                 + JSONObjectQuote(testConfig) + "}}";
         String running = LibXray.invoke(runRequest);
@@ -50,30 +51,100 @@ public final class LibXraySmoke {
         String stoppedState = LibXray.invoke("{\"apiVersion\":3,\"method\":\"getXrayState\"}");
         if (!stoppedState.contains("\"running\":false")) throw new AssertionError("state: " + stoppedState);
 
-        LibXray.registerProcessFinder(new ProcessFinder() {
-            @Override
-            public long findProcessByConnection(String network, String srcIP, long srcPort,
-                                                String destIP, long destPort) {
-                return 12345L;
-            }
-        }, 34L);
-        LibXray.registerProcessFinder(null, 0L);
+        checkSocketCallbacks();
 
+        DialerController controller = fd -> true;
         try {
             LibXray.setDNS(controller, "not-an-endpoint");
             throw new AssertionError("setDNS accepted invalid endpoint");
         } catch (Exception expected) {
-            // Expected for invalid DNS input.
+            if (!expected.getMessage().contains("invalid DNS server")) throw expected;
         }
-        LibXray.registerDialerController(null);
+        try {
+            LibXray.setDNS(null, "127.0.0.1:53");
+            throw new AssertionError("setDNS accepted null controller");
+        } catch (Exception expected) {
+            if (!"dns dialer controller is nil".equals(expected.getMessage())) throw expected;
+        }
+        LibXray.setDNS(controller, "[::1]:53");
         LibXray.resetDNS();
 
         String probe = LibXray.invoke("{\"apiVersion\":3,\"method\":\"xrayVersion\"}");
         if (LibXray.probeHrayRoute12("127.0.0.1", 1, "{}")) {
             throw new AssertionError("probeHrayRoute12 accepted missing route12 config");
         }
-        System.out.println("LIBXRAY_JNI_SMOKE_OK protected_fds=" + protected_fds.get()
-                + " version=" + probe);
+        System.out.println("LIBXRAY_JNI_SMOKE_OK version=" + probe);
+    }
+
+    private static void checkSocketCallbacks() throws Exception {
+        InetAddress loopback = InetAddress.getByName("127.0.0.1");
+        int proxyPort;
+        try (ServerSocket reserve = new ServerSocket(0, 1, loopback)) {
+            proxyPort = reserve.getLocalPort();
+        }
+        AtomicInteger listeners = new AtomicInteger();
+        AtomicInteger dials = new AtomicInteger();
+        AtomicInteger finds = new AtomicInteger();
+        try (ServerSocket origin = new ServerSocket(0, 1, loopback)) {
+            int originPort = origin.getLocalPort();
+            origin.setSoTimeout(3000);
+            LibXray.registerListenerController(fd -> fd >= 0 && listeners.incrementAndGet() > 0);
+            LibXray.registerDialerController(fd -> {
+                if (dials.incrementAndGet() == 1) throw new IllegalStateException("protect failed");
+                return fd >= 0;
+            });
+            LibXray.registerProcessFinder((network, source, sourcePort, target, targetPort) -> {
+                if (!"tcp".equals(network) || !loopback.getHostAddress().equals(source)
+                        || sourcePort <= 0 || !source.equals(target) || targetPort != originPort) {
+                    return -1L;
+                }
+                finds.incrementAndGet();
+                return 12345L;
+            }, 34L);
+            String config = "{\"inbounds\":[{\"listen\":\"127.0.0.1\",\"port\":" + proxyPort
+                    + ",\"protocol\":\"socks\"}],\"outbounds\":["
+                    + "{\"tag\":\"block\",\"protocol\":\"blackhole\"},"
+                    + "{\"tag\":\"direct\",\"protocol\":\"freedom\"}],\"routing\":{\"rules\":["
+                    + "{\"process\":[\"12345\"],\"outboundTag\":\"direct\"}]}}";
+            String running = LibXray.invoke("{\"apiVersion\":3,\"method\":\"runXray\",\"payload\":{\"xrayJson\":"
+                    + JSONObjectQuote(config) + "}}");
+            if (!running.contains("\"success\":true")) throw new AssertionError(running);
+            if (listeners.get() == 0) throw new AssertionError("listener callback was not called");
+
+            try (Socket client = new Socket(loopback, proxyPort)) {
+                if (socksConnect(client, originPort) == 0) {
+                    throw new AssertionError("a protectFd exception let the dial succeed");
+                }
+            }
+            try (Socket client = new Socket(loopback, proxyPort)) {
+                if (socksConnect(client, originPort) != 0) throw new AssertionError("protected dial failed");
+                try (Socket accepted = origin.accept()) {
+                    accepted.getOutputStream().write(42);
+                    if (client.getInputStream().read() != 42) throw new AssertionError("relay failed");
+                }
+            }
+            if (dials.get() != 2 || finds.get() != 2) {
+                throw new AssertionError("dials=" + dials.get() + " finds=" + finds.get());
+            }
+        } finally {
+            LibXray.invoke("{\"apiVersion\":3,\"method\":\"stopXray\"}");
+            LibXray.registerProcessFinder(null, 0L);
+            LibXray.registerDialerController(null);
+            LibXray.registerListenerController(null);
+        }
+    }
+
+    private static int socksConnect(Socket socket, int port) throws Exception {
+        socket.setSoTimeout(3000);
+        DataInputStream input = new DataInputStream(socket.getInputStream());
+        socket.getOutputStream().write(new byte[]{5, 1, 0});
+        if (input.readUnsignedShort() != 0x0500) throw new AssertionError("SOCKS negotiation");
+        socket.getOutputStream().write(new byte[]{5, 1, 0, 1, 127, 0, 0, 1,
+                (byte) (port >> 8), (byte) port});
+        byte[] response = new byte[10];
+        input.readFully(response);
+        if (response[0] != 5 || response[3] != 1) throw new AssertionError("SOCKS response");
+        return response[1];
     }
 
     private static String JSONObjectQuote(String value) {
