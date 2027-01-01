@@ -317,10 +317,22 @@ fn local(peer: Option<SocketAddr>) -> SocketAddr {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux;
-
 #[cfg(any(target_os = "linux", target_os = "android"))]
+use linux::Pair;
+
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+mod bsd;
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+use bsd::Pair;
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "freebsd",
+))]
 fn open(state: State, peer: Option<SocketAddr>, dgram: bool) -> Result<Tunnel, TransportError> {
-    let pair = linux::Pair::open(dgram, peer.is_none())?;
+    let pair = Pair::open(dgram, peer.is_none())?;
     let limit = UDP_SIZE - if peer.is_some() { 16 } else { 8 };
     Ok(Tunnel::spawn(
         local(peer),
@@ -330,10 +342,15 @@ fn open(state: State, peer: Option<SocketAddr>, dgram: bool) -> Result<Tunnel, T
     ))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "freebsd",
+)))]
 fn open(_: State, _: Option<SocketAddr>, _: bool) -> Result<Tunnel, TransportError> {
     Err(super::UnsupportedSetting(
-        "XICMP sockets require Linux or Android",
+        "XICMP sockets require Linux, Android, macOS or FreeBSD",
     ))
 }
 
