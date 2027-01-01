@@ -189,7 +189,7 @@ impl Condition {
             Self::InboundTag(tags) => context
                 .inbound
                 .is_some_and(|inbound| !inbound.tag.is_empty() && tags.contains(&inbound.tag)),
-            Self::Domain(domains) => domain.matches_any(&domains.0),
+            Self::Domain(domains) => domain.matches_any(&domains.entries),
             Self::TargetIp(ips) => context.target_ips().any(|ip| ips.matches(ip)),
             Self::TargetPort(ports) => ports.matches(endpoint_port(context.dial_target())),
             Self::Network(networks) => context.network().is_some_and(|n| networks.contains(&n)),
@@ -367,9 +367,16 @@ fn endpoint_port(destination: Option<&Destination>) -> Port {
 }
 
 #[derive(Debug)]
-pub(crate) struct Domains(Vec<(Arc<GeoSiteMatcher>, bool)>);
+pub(crate) struct Domains {
+    entries: Vec<(Arc<GeoSiteMatcher>, bool)>,
+    literals_only: bool,
+}
 
 impl Domains {
+    pub(crate) fn literals(&self) -> Option<&GeoSiteMatcher> {
+        self.literals_only.then(|| self.entries[0].0.as_ref())
+    }
+
     fn compile(values: Vec<String>, geo: Option<&GeoData>) -> Result<Self, ConditionError> {
         let mut custom = Vec::new();
         let mut sites = Vec::new();
@@ -425,6 +432,11 @@ impl Domains {
                 attribute: Vec::new(),
             });
         }
+        let literals_only = sites.is_empty()
+            && !custom.is_empty()
+            && custom.iter().all(|pattern| {
+                matches!(pattern.r#type(), domain::Type::Domain | domain::Type::Full)
+            });
         if !custom.is_empty() {
             let custom = GeoSiteMatcher::new(custom).map_err(|source| ConditionError::Matcher {
                 field: "domain",
@@ -432,7 +444,10 @@ impl Domains {
             })?;
             sites.insert(0, (Arc::new(custom), false));
         }
-        Ok(Self(sites))
+        Ok(Self {
+            entries: sites,
+            literals_only,
+        })
     }
 }
 

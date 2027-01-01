@@ -773,6 +773,34 @@ fn wrap_b0(value: &str) -> Vec<u8> {
 }
 
 #[test]
+fn large_skipped_bodies_preserve_guarded_offsets_and_underflow_checks() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut bytes = b"\x12\x01\x00".to_vec();
+    let large = |code: &str| {
+        wrap_entry(
+            &GeoSite {
+                code: code.into(),
+                domain: vec![pattern(Type::Substr, &"a".repeat(256 * 1024))],
+            }
+            .encode_to_vec(),
+        )
+    };
+    bytes.extend(large("BEFORE"));
+    bytes.extend(site_asset().encode_to_vec());
+    bytes.extend(large("AFTER"));
+    std::fs::write(file.path(), &bytes).unwrap();
+    let matcher = GeoData::default()
+        .load_geosite_code("geosite.dat", file.path(), "example")
+        .unwrap();
+    assert!(matcher.contains("www.example.com"));
+    file.as_file().set_len(bytes.len() as u64 - 1).unwrap();
+    assert!(matches!(
+        GeoData::default().load_geosite_code("geosite.dat", file.path(), "example"),
+        Err(GeoDataError::Decode { .. })
+    ));
+}
+
+#[test]
 fn selective_file_loader_accepts_lua_guard_and_enforces_limit() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("geosite.dat");

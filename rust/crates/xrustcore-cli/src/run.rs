@@ -74,9 +74,13 @@ pub(super) fn execute(mut args: &[OsString]) -> CliResult {
     } else {
         let config = load_sources(&sources, &options, &mut stdin).map_err(fail)?;
         let built = build_config_with_env(&config).map_err(fail)?;
+        // The runtime owns its parsed settings. Avoid keeping both staging
+        // representations alive for the lifetime of the listeners.
+        drop(config);
         drop(stdin);
         let init_error = |error| start_error(format!("main: failed to create server > {error}"));
         let runtime = Runtime::from_built_config(&built).map_err(init_error)?;
+        drop(built);
         if test {
             runtime.validate_for_test().map_err(init_error)?;
             return write_line("Configuration OK.");

@@ -230,6 +230,75 @@ fn geoip_inversion_is_per_family_and_xors_the_database_flag() {
 }
 
 #[test]
+fn indexed_domain_runs_choose_first_rule_and_respect_boundaries() {
+    use std::task::{Context, Poll, Waker};
+    let rules = [
+        "keyword:before",
+        "full:X.test",
+        "domain:sub.x.test",
+        "domain:x.test",
+        "full:x.test",
+        "keyword:middle",
+        "domain:other.test",
+        "full:other.test",
+        "full:last.test.",
+        "domain:end.test",
+        "keyword:after",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, pattern)| {
+        rule(
+            Conditions {
+                domain: strings(&[pattern]),
+                ..Default::default()
+            },
+            if i % 2 == 0 { "chosen" } else { "other" },
+        )
+    })
+    .collect();
+    let router = Router::new(config(rules), None).unwrap();
+    let long = format!("{}.{}.sub.x.test", "a".repeat(60), "b".repeat(60));
+    for (name, index) in [
+        ("before.x.test", Some(0)),
+        ("X.test", Some(1)),
+        ("a.SUB.x.test", Some(2)),
+        (long.as_str(), Some(2)),
+        ("www.x.test", Some(3)),
+        ("middle.other.test", Some(5)),
+        ("other.test", Some(6)),
+        ("last.test.", Some(8)),
+        ("last.test", None),
+        ("x.end.test", Some(9)),
+        ("after.test", Some(10)),
+        ("x.test.", None),
+    ] {
+        let target = format!("tcp:{name}:443").parse().unwrap();
+        let context = RouteContext::default().with_target(&target);
+        let route = router.match_route(&context);
+        assert_eq!(route.rule_index, index, "{name}");
+        assert_eq!(
+            route.outbound_tag,
+            match index {
+                Some(i) if i % 2 == 0 => "chosen",
+                Some(_) => "other",
+                None => "default",
+            }
+        );
+        let mut lookup = std::pin::pin!(
+            router.match_route_on_demand(context, || async { panic!("unexpected DNS") })
+        );
+        let Poll::Ready(result) = lookup
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("literal rule lookup cannot block");
+        };
+        assert_eq!(result.rule_index, index);
+    }
+}
+
+#[test]
 fn ordered_domain_rules_keep_route_only_name_across_ip_resolution() {
     use std::task::{Context, Poll, Waker};
 

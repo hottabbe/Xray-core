@@ -4,6 +4,7 @@ use std::{
 
 use regex::Regex;
 use regex_automata::{MatchKind, meta::Regex as RegexSet, nfa::thompson::WhichCaptures};
+use regex_syntax::hir::{Class, ClassUnicode, ClassUnicodeRange, Hir, HirKind};
 
 use crate::{Domain, MatcherError, domain::Type};
 
@@ -123,10 +124,10 @@ impl DomainIndex {
     }
 
     #[inline]
-    fn contains(&self, value: &str, required: u8) -> bool {
+    fn find(&self, value: &str) -> Option<usize> {
         let slots = &self.slots;
         if slots.is_empty() {
-            return false;
+            return None;
         }
         let mixed = mix_hash(suffix_hash(value, self.mul));
         let fingerprint = (mixed >> 56) as u8;
@@ -135,17 +136,23 @@ impl DomainIndex {
         loop {
             let entry = slots[slot];
             if entry == 0 {
-                return false;
+                return None;
             }
             let index = (entry - 1) as usize;
             if self.fingerprints[index] == fingerprint && self.pattern(index) == value {
-                return self.kinds[index] & required != 0;
+                return Some(index);
             }
             slot = (slot + 1) & mask;
         }
     }
 
-    fn insert(&mut self, value: &str, kind: u8) {
+    #[inline]
+    fn contains(&self, value: &str, required: u8) -> bool {
+        self.find(value)
+            .is_some_and(|index| self.kinds[index] & required != 0)
+    }
+
+    fn insert(&mut self, value: &str, kind: u8) -> usize {
         if self.slots.is_empty() {
             self.slots = vec![0; 8];
         }
@@ -162,7 +169,7 @@ impl DomainIndex {
             let index = (entry - 1) as usize;
             if self.fingerprints[index] == fingerprint && self.pattern(index) == value {
                 self.kinds[index] |= kind;
-                return;
+                return index;
             }
             slot = (slot + 1) & mask;
         }
@@ -182,6 +189,7 @@ impl DomainIndex {
         self.fingerprints.push(fingerprint);
         self.kinds.push(kind);
         self.slots[slot] = self.ends.len() as u32;
+        self.ends.len() - 1
     }
 
     #[inline]
@@ -384,8 +392,12 @@ impl SiteBuilder {
                 self.regex_indices.push(index);
             }
             Type::Substr => self.substrings.insert(pattern),
-            Type::Domain => self.domains.insert(pattern, DOMAIN_KIND),
-            Type::Full => self.domains.insert(pattern, FULL_KIND),
+            Type::Domain => {
+                self.domains.insert(pattern, DOMAIN_KIND);
+            }
+            Type::Full => {
+                self.domains.insert(pattern, FULL_KIND);
+            }
         }
         Ok(())
     }
@@ -441,10 +453,82 @@ fn build_regex_set(patterns: &[String]) -> Option<RegexSet> {
         .nfa_size_limit(Some(10 << 20))
         .hybrid_cache_capacity(2 << 20)
         .auto_prefilter(prefilter);
-    RegexSet::builder()
-        .configure(config)
-        .build_many(patterns)
-        .ok()
+    let mut builder = RegexSet::builder();
+    builder.configure(config);
+    if !prefilter
+        && patterns
+            .iter()
+            .all(|pattern| pattern.is_ascii() && !pattern.contains("(?"))
+    {
+        // The public matcher rejects non-ASCII names before running regexes.
+        // Parse with normal Unicode semantics (including case folding and
+        // class operations), then avoid compiling unreachable UTF-8 paths.
+        let ascii = ClassUnicode::new([ClassUnicodeRange::new('\0', '\x7f')]);
+        let hirs = patterns
+            .iter()
+            .map(|pattern| {
+                let hir = regex_syntax::parse(pattern).ok()?;
+                if hir.properties().is_utf8() && small_expression(&hir, 0).is_some() {
+                    Some(domain_hir(hir, &ascii))
+                } else {
+                    Some(hir)
+                }
+            })
+            .collect::<Option<Vec<_>>>()?;
+        return builder.build_many_from_hir(&hirs).ok();
+    }
+    builder.build_many(patterns).ok()
+}
+
+// Keep large expansions on the ordinary compiler/size-limit path. Bound
+// recursion independently of the parser and charge repeated classes for
+// their *original* ranges, not just the ASCII subset.
+fn small_expression(hir: &Hir, depth: usize) -> Option<usize> {
+    if depth > 32 {
+        return None;
+    }
+    let cost = match hir.kind() {
+        HirKind::Class(Class::Unicode(class)) => class.ranges().len() + 1,
+        HirKind::Class(Class::Bytes(class)) => class.ranges().len() + 1,
+        HirKind::Literal(literal) => literal.0.len() + 1,
+        HirKind::Repetition(rep) => {
+            let copies = rep.max.unwrap_or(rep.min.saturating_add(1)) as usize;
+            small_expression(&rep.sub, depth + 1)?.checked_mul(copies.max(1))?
+        }
+        other => other.subs().iter().try_fold(1usize, |cost, child| {
+            cost.checked_add(small_expression(child, depth + 1)?)
+        })?,
+    };
+    (cost <= 4096).then_some(cost)
+}
+
+fn domain_hir(hir: Hir, ascii: &ClassUnicode) -> Hir {
+    match hir.into_kind() {
+        HirKind::Class(Class::Unicode(mut class)) => {
+            if !class.is_ascii() {
+                class.intersect(ascii);
+            }
+            Hir::class(Class::Unicode(class))
+        }
+        HirKind::Class(class) => Hir::class(class),
+        HirKind::Repetition(mut rep) => {
+            *rep.sub = domain_hir(*rep.sub, ascii);
+            Hir::repetition(rep)
+        }
+        HirKind::Capture(mut capture) => {
+            *capture.sub = domain_hir(*capture.sub, ascii);
+            Hir::capture(capture)
+        }
+        HirKind::Concat(parts) => {
+            Hir::concat(parts.into_iter().map(|h| domain_hir(h, ascii)).collect())
+        }
+        HirKind::Alternation(parts) => {
+            Hir::alternation(parts.into_iter().map(|h| domain_hir(h, ascii)).collect())
+        }
+        HirKind::Literal(literal) => Hir::literal(literal.0),
+        HirKind::Empty => Hir::empty(),
+        HirKind::Look(look) => Hir::look(look),
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -510,6 +594,82 @@ impl<'a> DomainQuery<'a> {
                     .iter()
                     .any(|(matcher, invert)| matcher.matches_lowercase(name, *mask) != *invert)
             })
+    }
+}
+
+/// A run of static, positive Full/Domain rules, indexed by suffix rather
+/// than scanned rule-by-rule. Priority is rule order, not longest suffix.
+#[derive(Debug, Default)]
+pub struct OrderedDomains {
+    index: DomainIndex,
+    // First rule for a subdomain, first rule for an exact match.
+    winners: Vec<[usize; 2]>,
+}
+
+impl OrderedDomains {
+    /// Append a validated literal matcher. Return false without modifying the
+    /// index for live entries, regexes, substrings or an oversized combined arena.
+    pub fn push(&mut self, matcher: &GeoSiteMatcher, rule: usize) -> bool {
+        let domains = &matcher.domains;
+        if matcher.live.is_some()
+            || !matcher.substrings.patterns.is_empty()
+            || !matches!(matcher.regexes, SiteRegexes::None)
+            || self
+                .index
+                .data
+                .len()
+                .checked_add(domains.data.len())
+                .is_none_or(|n| n > u32::MAX as usize)
+        {
+            return false;
+        }
+        for (i, &kind) in domains.kinds.iter().enumerate() {
+            let slot = self.index.insert(domains.pattern(i), kind);
+            if slot == self.winners.len() {
+                self.winners.push([usize::MAX; 2]);
+            }
+            let first = &mut self.winners[slot];
+            first[1] = first[1].min(rule);
+            if kind & DOMAIN_KIND != 0 {
+                first[0] = first[0].min(rule);
+            }
+        }
+        true
+    }
+
+    pub fn first(&self, query: &DomainQuery<'_>) -> Option<usize> {
+        let (name, suffixes) = query.lowercase()?;
+        let mut winner = usize::MAX;
+        let mut probe = |suffix: &str| {
+            if let Some(slot) = self.index.find(suffix) {
+                let exact = usize::from(suffix.len() == name.len());
+                winner = winner.min(self.winners[slot][exact]);
+            }
+        };
+        if name.len() <= 64 {
+            let mut candidates = *suffixes & self.index.lengths[0];
+            while candidates != 0 {
+                let len = candidates.trailing_zeros() as usize + 1;
+                probe(&name[name.len() - len..]);
+                candidates &= candidates - 1;
+            }
+        } else {
+            for (i, &lengths) in self.index.lengths.iter().enumerate() {
+                let mut candidates = lengths;
+                while candidates != 0 {
+                    let len = 64 * i + candidates.trailing_zeros() as usize + 1;
+                    if len > name.len() {
+                        break;
+                    }
+                    let start = name.len() - len;
+                    if start == 0 || name.as_bytes()[start - 1] == b'.' {
+                        probe(&name[start..]);
+                    }
+                    candidates &= candidates - 1;
+                }
+            }
+        }
+        (winner != usize::MAX).then_some(winner)
     }
 }
 
@@ -1035,6 +1195,54 @@ mod tests {
         });
         assert!(
             matches!(GeoSiteMatcher::new(entries), Err(MatcherError::Regex { index, .. }) if index == bad_index)
+        );
+    }
+
+    #[test]
+    fn domain_regex_specialization_preserves_ascii_classes_and_limits() {
+        let mut patterns: Vec<_> = (0..32).map(|i| format!(r"^d{i}\.test$")).collect();
+        patterns.extend(
+            [
+                r"^(\w+)\.\d{1,4}$",
+                r"^\p{Greek}+$",
+                r"^[^xy]+\.z$",
+                r"^\S+a$",
+                r"^q[^a-z]*$",
+            ]
+            .map(str::to_owned),
+        );
+        let reference = regex::RegexSet::new(&patterns).unwrap();
+        let make = |patterns: &[String]| {
+            GeoSiteMatcher::new(patterns.iter().map(|value| Domain {
+                r#type: Type::Regex.into(),
+                value: value.clone(),
+                ..Default::default()
+            }))
+        };
+        let matcher = make(&patterns).unwrap();
+        assert!(matches!(matcher.regexes, SiteRegexes::Set(_)));
+        for name in [
+            "D31.test",
+            "abc.9",
+            "a_.1234",
+            "qw",
+            "q-",
+            "abc.z",
+            "ax.z",
+            "qa",
+            "d123.test",
+        ] {
+            assert_eq!(
+                matcher.contains(name),
+                reference.is_match(&name.to_ascii_lowercase()),
+                "{name}"
+            );
+        }
+        assert!(!matcher.contains("α"));
+        let index = patterns.len();
+        patterns.push(r"^\w{1000000}$".into());
+        assert!(
+            matches!(make(&patterns), Err(MatcherError::Regex { index: bad, .. }) if bad == index)
         );
     }
 

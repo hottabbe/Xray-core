@@ -12,7 +12,7 @@
 use std::{
     cell::RefCell,
     fs::Metadata,
-    io::{self, BufRead, BufReader, Cursor, Read},
+    io::{self, BufRead, BufReader, Cursor, Read, Seek},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -380,8 +380,42 @@ pub(crate) struct AssetIndex {
     schema_compatible: bool,
 }
 
+impl ByteReader<BufReader<LimitedReader>> {
+    /// For an indexed regular file we know the end offset from the bounded
+    /// descriptor. Keep the existing read-ahead for clustered small entries,
+    /// but don't copy whole multi-megabyte bodies to find the next header.
+    fn skip_body(&mut self, count: u64) -> Result<(), ScanError> {
+        let buffered = self.reader.buffer().len();
+        let unread = count.saturating_sub(buffered as u64);
+        if unread <= self.reader.capacity() as u64 {
+            return self.skip_bytes(count);
+        }
+        // A seek alone would accept a file truncated while indexing it.
+        // Read the final skipped byte even when this is the last entry.
+        let skip = unread - 1;
+        if skip
+            >= self
+                .reader
+                .get_ref()
+                .limit
+                .saturating_sub(self.reader.get_ref().read)
+        {
+            return self.skip_bytes(count);
+        }
+        self.reader.consume(buffered);
+        let input = self.reader.get_mut();
+        input
+            .file
+            .seek_relative(skip as i64)
+            .map_err(ScanError::Io)?;
+        input.read += skip;
+        self.consumed += buffered as u64 + skip;
+        self.skip_bytes(1)
+    }
+}
+
 impl AssetIndex {
-    fn build_reader<R: BufRead>(reader: R, total: u64) -> Result<Self, ScanError> {
+    fn build_reader(reader: BufReader<LimitedReader>, total: u64) -> Result<Self, ScanError> {
         let mut input = ByteReader::new(reader, total);
         let mut entries = Vec::new();
         let mut codes = Vec::new();
@@ -492,8 +526,8 @@ impl AssetIndex {
     }
 }
 
-fn index_entry<R: BufRead>(
-    input: &mut ByteReader<R>,
+fn index_entry(
+    input: &mut ByteReader<BufReader<LimitedReader>>,
     codes: &mut Vec<u8>,
     body_len: u64,
 ) -> Result<(IndexEntry, bool), ScanError> {
@@ -536,7 +570,7 @@ fn index_entry<R: BufRead>(
             ScanError::Decode(decode_error("length delimiter exceeds maximum usize value"))
         })?;
         let consumed = input.consumed - body_offset;
-        input.skip_bytes(body_len - consumed)?;
+        input.skip_body(body_len - consumed)?;
         return Ok((
             IndexEntry {
                 code_start,
@@ -572,7 +606,7 @@ fn index_entry<R: BufRead>(
             ));
         }
     } else {
-        input.skip_bytes(body_len - consumed)?;
+        input.skip_body(body_len - consumed)?;
     }
     Ok((
         IndexEntry {
@@ -754,7 +788,6 @@ impl AssetIdentity {
 }
 
 fn open_asset(path: &Path) -> Result<(BufReader<LimitedReader>, u64, AssetIdentity), io::Error> {
-    use std::io::Seek;
     use xrustcore_util::input::{GEODATA_LIMIT, open_geodata_file};
     let (mut file, meta) = open_geodata_file(path)?;
     let identity = AssetIdentity::from_metadata(&meta);

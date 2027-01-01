@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::{borrow::Borrow, future::Future, net::IpAddr, sync::Arc};
 
 use thiserror::Error;
-use xrustcore_geodata::{DomainQuery, GeoData};
+use xrustcore_geodata::{DomainQuery, GeoData, OrderedDomains};
 
 pub use balancer::{
     Balancer, BalancerConfig, HealthSnapshot, LeastLoadConfig, OutboundHealth, Strategy,
@@ -85,9 +85,88 @@ pub struct Router {
 }
 
 #[derive(Debug)]
-struct Rule {
-    conditions: Vec<Condition>,
-    target: Target,
+enum Rule {
+    Single {
+        index: usize,
+        conditions: Vec<Condition>,
+        target: Target,
+    },
+    Domains {
+        index: usize,
+        domains: Box<OrderedDomains>,
+        targets: Vec<Target>,
+    },
+}
+
+impl Rule {
+    // Index contiguous literal-only runs. A DNS, live GeoSite, inverted or
+    // mixed rule is always a boundary; its evaluation may have side effects.
+    fn plan(compiled: Vec<(Vec<Condition>, Target)>) -> Vec<Self> {
+        let mut input = compiled.into_iter();
+        let mut result = Vec::new();
+        let mut index = 0;
+        while !input.as_slice().is_empty() {
+            let literals = input.as_slice().iter().map_while(|(conditions, _)| {
+                let [Condition::Domain(domains)] = conditions.as_slice() else {
+                    return None;
+                };
+                domains.literals()
+            });
+            if literals.clone().take(4).count() == 4 {
+                let mut count = 0;
+                let mut domains = Box::<OrderedDomains>::default();
+                for matcher in literals {
+                    if !domains.push(matcher, count) {
+                        break;
+                    }
+                    count += 1;
+                }
+                if count > 0 {
+                    let targets = input
+                        .by_ref()
+                        .take(count)
+                        .map(|(_, target)| target)
+                        .collect();
+                    result.push(Self::Domains {
+                        index,
+                        domains,
+                        targets,
+                    });
+                    index += count;
+                    continue;
+                }
+            }
+            if let Some((conditions, target)) = input.next() {
+                result.push(Self::Single {
+                    index,
+                    conditions,
+                    target,
+                });
+                index += 1;
+            }
+        }
+        result
+    }
+
+    /// Return the original index, remaining conditions and target. Indexed
+    /// rules have already satisfied their sole condition at this point.
+    fn candidate(&self, domain: &DomainQuery<'_>) -> Option<(usize, &[Condition], &Target)> {
+        match self {
+            Self::Single {
+                index,
+                conditions,
+                target,
+            } => Some((*index, conditions, target)),
+            Self::Domains {
+                index,
+                domains,
+                targets,
+            } => {
+                let offset = domains.first(domain)?;
+                Some((index + offset, &[], &targets[offset]))
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -159,11 +238,11 @@ impl Router {
                 .conditions
                 .compile(geo.as_deref())
                 .map_err(|source| RouterError::RuleCondition { index, source })?;
-            rules.push(Rule { conditions, target });
+            rules.push((conditions, target));
         }
 
         Ok(Self {
-            rules: rules.into(),
+            rules: Rule::plan(rules).into(),
             balancers: Arc::new(balancers),
             default_outbound,
             overrides: HashMap::new(),
@@ -208,15 +287,17 @@ impl Router {
         health: impl FnOnce() -> Option<H>,
     ) -> RouteResult<'_> {
         let domain = DomainQuery::new(context.domain().unwrap_or_default());
-        for (index, rule) in self.rules.iter().enumerate() {
-            if !rule
-                .conditions
+        for rule in self.rules.iter() {
+            let Some((index, conditions, target)) = rule.candidate(&domain) else {
+                continue;
+            };
+            if !conditions
                 .iter()
                 .all(|condition| condition.matches(context, &domain))
             {
                 continue;
             }
-            return self.select_rule(index, rule, health);
+            return self.select_rule(index, target, health);
         }
         self.default_route()
     }
@@ -250,8 +331,11 @@ impl Router {
         let mut resolved = None;
         // Resolving target IPs does not change the (possibly route-only) name.
         let domain = DomainQuery::new(context.domain().unwrap_or_default());
-        'rules: for (index, rule) in self.rules.iter().enumerate() {
-            for condition in &rule.conditions {
+        'rules: for rule in self.rules.iter() {
+            let Some((index, conditions, target)) = rule.candidate(&domain) else {
+                continue;
+            };
+            for condition in conditions {
                 if matches!(condition, Condition::TargetIp(_))
                     && context.resolved_target_ips.is_none()
                     && let Some(resolve) = resolve.take()
@@ -268,7 +352,7 @@ impl Router {
                     continue 'rules;
                 }
             }
-            return self.select_rule(index, rule, health);
+            return self.select_rule(index, target, health);
         }
         self.default_route()
     }
@@ -276,10 +360,10 @@ impl Router {
     fn select_rule<'a, H: Borrow<HealthSnapshot>>(
         &'a self,
         index: usize,
-        rule: &'a Rule,
+        target: &'a Target,
         health: impl FnOnce() -> Option<H>,
     ) -> RouteResult<'a> {
-        let (outbound, balancer_tag) = match &rule.target {
+        let (outbound, balancer_tag) = match target {
             Target::Outbound(tag) => (Some(tag.as_str()), None),
             Target::Balancer(tag) => (
                 self.override_target(tag).or_else(|| {
