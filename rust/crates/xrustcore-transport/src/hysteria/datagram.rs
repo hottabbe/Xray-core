@@ -13,14 +13,24 @@ use std::{
 
 use bytes::{BufMut, Bytes, BytesMut};
 use quinn::Connection;
-use tokio::{io::ReadBuf, sync::mpsc, time::Instant};
+use tokio::{
+    io::ReadBuf,
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
+    time::Instant,
+};
 use xrustcore_session::CancellationToken;
 
 use super::stream::Link;
 use crate::{TransportError, http_common::Accepted};
 
 const MAX_SESSIONS: usize = 256;
-const QUEUE: usize = 32;
+// Go's udpMessageChanSize, distinct from quic-go's 32-frame *send* queue.
+// Share the original aggregate receive budget across all sessions so one
+// slow consumer can absorb a full fragmented burst without increasing the
+// connection's worst-case buffered payload.
+const QUEUE: usize = 1024;
+const CONNECTION_QUEUE: usize = MAX_SESSIONS * 32;
+type Queued = (Bytes, OwnedSemaphorePermit);
 
 /// One `read` or `write` is one datagram. Both sizes include the four-byte
 /// session ID. Query the send limit again after a path MTU change.
@@ -32,7 +42,7 @@ pub struct HysteriaDatagram {
 
 pub(super) struct Session {
     id: u32,
-    rx: mpsc::Receiver<Bytes>,
+    rx: mpsc::Receiver<Queued>,
     activity: Arc<Mutex<Instant>>,
     pending: Option<PendingDatagram>,
 }
@@ -60,7 +70,7 @@ impl Session {
         dst: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         if dst.remaining() > 0
-            && let Some(data) = ready!(self.rx.poll_recv(cx))
+            && let Some((data, _permit)) = ready!(self.rx.poll_recv(cx))
         {
             self.touch();
             dst.put_slice(&data[..dst.remaining().min(data.len())]);
@@ -120,7 +130,7 @@ impl Session {
 }
 
 struct Entry {
-    tx: mpsc::Sender<Bytes>,
+    tx: mpsc::Sender<Queued>,
     activity: Arc<Mutex<Instant>>,
 }
 
@@ -204,22 +214,27 @@ impl Sessions {
         )>,
     ) {
         let mut timer = tokio::time::interval(Duration::from_secs(1));
+        let capacity = Arc::new(Semaphore::new(CONNECTION_QUEUE));
         loop {
             tokio::select! {
                 packet = conn.read_datagram() => {
                     let Ok(packet) = packet else { break };
                     let Some(id) = session_id(&packet) else { continue };
+                    let Ok(slot) = capacity.clone().try_acquire_owned() else { continue };
                     let mut table = self.0.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(entry) = table.sessions.get(&id) && !entry.tx.is_closed() {
-                        let _ = entry.tx.try_send(packet);
+                        let _ = entry.tx.try_send((packet, slot));
                         continue;
                     }
                     let Some((link, out, cancel, _)) = server else { continue };
-                    if table.sessions.len() >= MAX_SESSIONS { continue; }
+                    if table.sessions.len() >= MAX_SESSIONS {
+                        table.sessions.retain(|_, entry| !entry.tx.is_closed());
+                        if table.sessions.len() >= MAX_SESSIONS { continue; }
+                    }
                     let Ok(permit) = out.try_reserve() else { continue };
                     let session = table.open(id);
                     if let Some(entry) = table.sessions.get(&id) {
-                        let _ = entry.tx.try_send(packet);
+                        let _ = entry.tx.try_send((packet, slot));
                     }
                     permit.send(Ok(link.datagram(session, cancel)));
                 }

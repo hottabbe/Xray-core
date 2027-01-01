@@ -173,6 +173,8 @@ fn rewrite_client_local(params_bytes: &[u8], chrome: bool) -> Option<Vec<u8>> {
         tlvs.retain(|(id, _)| {
             *id != ID_MAX_DATAGRAM_FRAME_SIZE && *id != ID_DISABLE_ACTIVE_MIGRATION
         });
+        // Quinn omits zero-valued defaults; quic-go explicitly encodes this one.
+        upsert(&mut tlvs, 0x08, varint_value(0));
         standard_order(&mut tlvs);
     }
     encode_tlvs(&tlvs)

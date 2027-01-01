@@ -28,6 +28,11 @@ use xrustcore_transport::{
     tls::{PeerVerification, TlsVersion},
 };
 
+#[path = "hysteria/ech.rs"]
+mod ech;
+#[path = "hysteria/hop.rs"]
+mod hop;
+
 const LIMIT: Duration = Duration::from_secs(10);
 
 fn settings(auth: &str) -> Config {
@@ -175,6 +180,7 @@ async fn udp_hop_rotates_the_client_port_on_an_authenticated_stream() {
             .push(TypedMessage::pack(&udphop::Config {
                 local: true,
                 remote: true,
+                remote_i_ps: vec!["127.0.0.1/32".into()],
                 remote_ports: vec![addr.port().into()],
                 interval_min: 5,
                 interval_max: 5,
@@ -182,22 +188,75 @@ async fn udp_hop_rotates_the_client_port_on_an_authenticated_stream() {
             }));
         client.validate_hysteria_settings().unwrap();
         // The configured remote overrides even the first destination.
-        let mut stream = registry
-            .dial(dial(SocketAddr::new(addr.ip(), 1), client))
-            .await
-            .unwrap();
+        let mut ctx = dial("192.0.2.1:1".parse().unwrap(), client);
+        #[cfg(target_os = "linux")]
+        {
+            ctx.source_ip = Some("127.0.0.4".parse().unwrap());
+            Arc::get_mut(&mut ctx.stream_config).unwrap().sockopt =
+                Some(xrustcore_proto::xray::transport::internet::SocketConfig {
+                    interface: "lo".into(),
+                    ..Default::default()
+                });
+        }
+        let mut stream = registry.dial(ctx).await.unwrap();
         let mut peer = listener.accept().await.unwrap();
         let original = ip(&peer.peer_addr().unwrap().unwrap());
+        #[cfg(target_os = "linux")]
+        assert_eq!(original.ip().to_string(), "127.0.0.4");
         sleep(Duration::from_millis(5100)).await;
         stream.write_all(b"hop").await.unwrap();
         let mut data = [0; 3];
         peer.read_exact(&mut data).await.unwrap();
         assert_eq!(&data, b"hop");
+        assert_eq!(original.ip(), ip(&peer.peer_addr().unwrap().unwrap()).ip());
         assert_ne!(
             original.port(),
             ip(&peer.peer_addr().unwrap().unwrap()).port()
         );
         echo(stream, peer, 8192).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn stream_limit_is_immediate_and_listener_backpressure_preserves_open_streams() {
+    timeout(LIMIT, async {
+        for limit in [8, 65_537] {
+            let (mut server, client) = pair(settings("secret"));
+            server.quic_params = Some(QuicParams {
+                max_incoming_streams: limit,
+                ..Default::default()
+            });
+            let registry = TransportRegistry::new();
+            let mut listener = registry.listen(bind(server)).await.unwrap();
+            let ctx = dial(ip(listener.local_addr()), client);
+            let mut open = Vec::new();
+            // Keep the receiver idle long enough to fill its 32-slot queue.
+            for _ in 0..64 {
+                match registry.dial(ctx.clone()).await {
+                    Ok(stream) => open.push(stream),
+                    Err(TransportError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("unexpected dial error: {e}"),
+                }
+            }
+            if limit == 8 {
+                // The H3 auth request may still be awaiting returned credit.
+                assert!((7..=8).contains(&open.len()));
+            } else {
+                assert_eq!(open.len(), 64);
+            }
+            let mut peers = Vec::new();
+            for _ in 0..open.len() {
+                let mut peer = listener.accept().await.unwrap();
+                peer.write_u8(42).await.unwrap();
+                peers.push(peer);
+            }
+            for mut stream in open {
+                assert_eq!(stream.read_u8().await.unwrap(), 42);
+            }
+            listener.close().await;
+        }
     })
     .await
     .unwrap();
@@ -386,20 +445,17 @@ async fn brutal_udp_burst_waits_for_packet_budget_without_evicting_fragments() {
         ctx.hysteria_datagram = true;
         let mut tx = registry.dial(ctx).await.unwrap();
         let start = Instant::now();
-        let send = async {
-            for index in 0..80u8 {
-                tx.write_all(&[index; 1100]).await.unwrap();
-            }
-        };
-        let receive = async {
-            let mut rx = listener.accept().await.unwrap();
-            let mut packet = [0; 1200];
-            for index in 0..80u8 {
-                assert_eq!(rx.read(&mut packet).await.unwrap(), 1100);
-                assert_eq!(packet[4..1100], [index; 1096]);
-            }
-        };
-        tokio::join!(send, receive);
+        // Delay the application reader until at least 48 fragments have left
+        // the 32-frame QUIC send queue. They must fit the InterConn queue.
+        for index in 0..80u8 {
+            tx.write_all(&[index; 1100]).await.unwrap();
+        }
+        let mut rx = listener.accept().await.unwrap();
+        let mut packet = [0; 1200];
+        for index in 0..80u8 {
+            assert_eq!(rx.read(&mut packet).await.unwrap(), 1100);
+            assert_eq!(packet[4..1100], [index; 1096]);
+        }
         assert!(start.elapsed() >= Duration::from_millis(400));
         listener.close().await;
     })
@@ -903,10 +959,6 @@ async fn invalid_settings_rejected_before_io() {
             ..Default::default()
         },
         QuicParams {
-            max_incoming_streams: i64::MAX,
-            ..Default::default()
-        },
-        QuicParams {
             init_conn_receive_window: 100,
             ..Default::default()
         },
@@ -977,10 +1029,6 @@ async fn invalid_settings_rejected_before_io() {
     for tls in [
         tls::Config {
             max_version: "1.2".into(),
-            ..Default::default()
-        },
-        tls::Config {
-            next_protocol: vec!["h2".into()],
             ..Default::default()
         },
         tls::Config {
@@ -1086,6 +1134,21 @@ async fn malformed_streams_and_short_datagrams_are_isolated_after_auth() {
         assert_eq!(resp.status(), 233);
         assert_eq!(resp.headers()["hysteria-udp"], "true");
         assert!((1100..=1197).contains(&conn.max_datagram_size().unwrap()));
+        for (request, expected) in [
+            (Request::post("https://hysteria/auth"), 233),
+            (Request::get("https://hysteria/other"), 404),
+        ] {
+            let mut request = sender
+                .send_request(request.body(()).unwrap())
+                .await
+                .unwrap();
+            request.finish().await.unwrap();
+            let response = request.recv_response().await.unwrap();
+            assert_eq!(response.status(), expected);
+            if expected == 233 {
+                assert_eq!(response.headers()["hysteria-udp"], "true");
+            }
+        }
         let (mut stalled, _rx) = conn.open_bi().await.unwrap();
         stalled.write_all(&[0xc0]).await.unwrap();
         for bytes in [&[0x44][..], &[0x00], &[0x44, 0x02], &[0x80, 0, 1]] {

@@ -48,7 +48,11 @@ fn server_config(stream: Value) -> Value {
 async fn vless_hysteria_streams_and_routed_outbound() {
     timeout(LIMIT, async {
         let key = identity();
-        let remote = runtime(server_config(server_stream(&key)));
+        let mut server = server_stream(&key);
+        server["finalmask"]["quicParams"]["maxIncomingStreams"] = json!(65_537);
+        server["finalmask"]["quicParams"]["initStreamReceiveWindow"] = json!(1u64 << 32);
+        server["finalmask"]["quicParams"]["initConnectionReceiveWindow"] = json!(1u64 << 33);
+        let remote = runtime(server_config(server));
         remote.start().await.unwrap();
         let bound = remote.local_addrs().remove(0);
         assert_eq!(bound.network, Network::Udp);
@@ -56,6 +60,8 @@ async fn vless_hysteria_streams_and_routed_outbound() {
 
         let mut tunnel = outbound(bound.addr);
         tunnel["streamSettings"] = client_stream_json(&key);
+        // http3.Transport replaces even a configured non-h3 client ALPN.
+        tunnel["streamSettings"]["tlsSettings"]["alpn"] = json!(["h2"]);
         let stream = Arc::new(MemoryStreamConfig::try_from(client_stream(&tunnel)).unwrap());
         assert_eq!(
             stream.quic_params.as_ref().unwrap().max_incoming_streams,
@@ -222,7 +228,7 @@ fn hysteria_validates_json_and_typed_settings_before_start() {
         ),
         (
             "/finalmask/quicParams",
-            json!({"maxIncomingStreams":65537}),
+            json!({"maxIncomingStreams":7}),
             "QUIC",
         ),
     ] {
@@ -236,6 +242,17 @@ fn hysteria_validates_json_and_typed_settings_before_start() {
     }
 
     let mut tunnel = outbound("127.0.0.1:12345".parse().unwrap());
+    tunnel["streamSettings"] = stream_json();
+    tunnel["streamSettings"]["tlsSettings"] = json!({
+        "serverName": NAME, "echConfigList": "lookup.test+udp://127.0.0.1:1",
+        "echSockopt": {}
+    });
+    // Outbound validation must not contact the DNS server.
+    Runtime::from_config_value(&ConfigValue::Json(json!({"outbounds": [tunnel]}))).unwrap();
+    tunnel["streamSettings"]["tlsSettings"]["echConfigList"] = json!("invalid");
+    assert!(
+        Runtime::from_config_value(&ConfigValue::Json(json!({"outbounds": [tunnel]}))).is_err()
+    );
     tunnel["streamSettings"] = stream_json();
     tunnel["streamSettings"]["hysteriaSettings"]["auth"] = json!("");
     let error = Runtime::from_config_value(&ConfigValue::Json(json!({"outbounds": [tunnel]})))

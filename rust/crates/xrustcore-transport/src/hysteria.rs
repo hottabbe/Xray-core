@@ -12,7 +12,7 @@ use std::{io, sync::Arc, time::Duration};
 
 use http::{HeaderMap, HeaderName, HeaderValue, header};
 use quinn::VarInt;
-use xrustcore_proto::xray::transport::internet::hysteria::Config;
+use xrustcore_proto::xray::transport::internet::{hysteria::Config, tls::Config as TlsConfig};
 
 use crate::{MemoryStreamConfig, TransportError, TransportSettings, http_common::Endpoints, quic};
 pub use datagram::HysteriaDatagram;
@@ -52,10 +52,27 @@ const CLOSE_ERROR: VarInt = VarInt::from_u32(0x101);
 pub(crate) struct Hysteria(Endpoints<Option<Arc<client::Client>>>);
 
 impl MemoryStreamConfig {
-    /// Validate Hysteria, QUIC parameters and TLS selection without I/O.
-    /// Server identities, users and file roots are checked before binding.
+    /// Validate Hysteria dial settings without performing DNS discovery.
     pub fn validate_hysteria_settings(&self) -> Result<(), TransportError> {
-        Settings::parse(self).map(|_| ())
+        let tls = crate::tls::hysteria_client_settings(self)?;
+        let source = &tls.ech_config_list;
+        const INVALID_ECH: TransportError =
+            TransportError::UnsupportedSecurity(crate::SecurityType::Ech);
+        if source.len() > 90_000 {
+            return Err(INVALID_ECH);
+        }
+        if !source.is_empty() && !source.contains("://") {
+            let list = data_encoding::BASE64
+                .decode(source.as_bytes())
+                .map_err(|_| INVALID_ECH)?;
+            xrustcore_tls::ech::client_config(&list).map_err(|_| INVALID_ECH)?;
+        }
+        Settings::parse(self, Some(tls)).map(|_| ())
+    }
+
+    /// Server identities, users and file roots are checked before binding.
+    pub fn validate_hysteria_server_settings(&self) -> Result<(), TransportError> {
+        Settings::parse(self, None).map(|_| ())
     }
 }
 
@@ -76,14 +93,20 @@ fn token(value: &str) -> Result<HeaderValue, TransportError> {
 }
 
 impl Settings {
-    fn parse(memory: &MemoryStreamConfig) -> Result<(Self, quic::Setup), TransportError> {
+    fn parse(
+        memory: &MemoryStreamConfig,
+        client_tls: Option<TlsConfig>,
+    ) -> Result<(Self, quic::Setup), TransportError> {
         use TransportError::InvalidConfig;
         if memory.protocol_name != "hysteria" {
             return Err(TransportError::UnsupportedTransport(
                 memory.protocol_name.clone(),
             ));
         }
-        let setup = quic::Setup::parse(memory, quic::Profile::Hysteria)?;
+        let setup = match client_tls {
+            Some(tls) => quic::Setup::parse_with_tls(memory, quic::Profile::Hysteria, tls)?,
+            None => quic::Setup::parse(memory, quic::Profile::Hysteria)?,
+        };
         let config: Config = match &memory.transport_settings {
             Some(TransportSettings::Typed(t)) => t.unpack()?,
             None => Config::default(),

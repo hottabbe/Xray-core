@@ -81,6 +81,13 @@ impl Settings {
             return Err(InvalidConfig("invalid QUIC timeout or keepalive"));
         }
         const MAX_STREAMS: i64 = 1 << 60;
+        if matches!(profile, Profile::Hysteria) {
+            // apernet/quic-go validateConfig clamps tuning ceilings and
+            // stream counts. Initial flow credits must themselves fit on wire.
+            q.max_incoming_streams = q.max_incoming_streams.min(MAX_STREAMS);
+            q.max_stream_receive_window = q.max_stream_receive_window.min(VarInt::MAX.into_inner());
+            q.max_conn_receive_window = q.max_conn_receive_window.min(VarInt::MAX.into_inner());
+        }
         let incoming = match q.max_incoming_streams {
             0 => None,
             n @ 8..=MAX_STREAMS => Some(VarInt::from_u64(n as u64).unwrap()),
@@ -258,6 +265,10 @@ impl Settings {
                 } else if self.chrome(server) {
                     t.max_concurrent_bidi_streams(100u32.into())
                         .max_concurrent_uni_streams(103u32.into());
+                } else {
+                    // http3.Transport.init sets MaxIncomingStreams = -1;
+                    // only ChromeParrot overrides it in populateConfig.
+                    t.max_concurrent_bidi_streams(0u32.into());
                 }
             }
             Profile::Xhttp { .. } => {
@@ -393,6 +404,15 @@ impl Connected {
             .and_then(|d| d.downcast::<HandshakeData>().ok())
             .filter(|data| data.protocol.as_deref() == Some(b"h3"))
             .ok_or(InvalidConfig("QUIC did not negotiate h3"))?;
+        // quic-go snapshots the initial packet destination as LocalAddr.
+        // Reply packet-info may subsequently move with a Hysteria hop.
+        let mut local = local;
+        if matches!(settings.profile, Profile::Hysteria)
+            && conn.side().is_server()
+            && let Some(ip) = conn.local_ip()
+        {
+            local.set_ip(ip);
+        }
         Ok(Self {
             conn,
             rate,

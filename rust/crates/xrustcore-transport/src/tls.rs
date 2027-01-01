@@ -251,12 +251,39 @@ fn settings(config: &MemoryStreamConfig) -> Result<&TypedMessage, TransportError
 /// QUIC uses the same identities and trust policy as RAW, but only TLS 1.3
 /// and HTTP/3. Keep the effective settings in the client cache key.
 pub(crate) fn h3_settings(memory: &MemoryStreamConfig) -> Result<Config, TransportError> {
+    quic_settings(memory, false)
+}
+
+pub(crate) fn hysteria_client_settings(
+    memory: &MemoryStreamConfig,
+) -> Result<Config, TransportError> {
+    quic_settings(memory, true)
+}
+
+fn quic_settings(
+    memory: &MemoryStreamConfig,
+    hysteria_client: bool,
+) -> Result<Config, TransportError> {
     let mut tls: Config = settings(memory)?.unpack()?;
-    config::validate(&tls)?;
+    if hysteria_client {
+        // Client::h3 resolves these through the normal TLS cache and dialer.
+        // The base validator (also used for QUIC listeners) rejects ECH.
+        let list = std::mem::take(&mut tls.ech_config_list);
+        let socket = tls.ech_socket_settings.take();
+        config::validate(&tls)?;
+        tls.ech_config_list = list;
+        tls.ech_socket_settings = socket;
+    } else {
+        config::validate(&tls)?;
+    }
     if tls.max_version == "1.2" {
         return Err(TransportError::InvalidConfig("QUIC requires TLS 1.3"));
     }
-    if !tls.next_protocol.is_empty() && !config::alpn(&tls)?.iter().any(|v| v == b"h3") {
+    // quic-go http3.Transport always overrides the client's NextProtos.
+    if !tls.next_protocol.is_empty()
+        && !config::alpn(&tls)?.iter().any(|v| v == b"h3")
+        && !hysteria_client
+    {
         return Err(TransportError::InvalidConfig("QUIC requires ALPN h3"));
     }
     tls.min_version = "1.3".into();

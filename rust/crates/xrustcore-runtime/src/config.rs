@@ -1844,7 +1844,11 @@ fn parse_stream(
         "mkcp" => stream.validate_kcp_settings()?,
         "hysteria" => {
             let tls = tls.ok_or("Hysteria transport requires security: tls")?;
-            stream.validate_hysteria_settings()?;
+            if inbound {
+                stream.validate_hysteria_server_settings()?;
+            } else {
+                stream.validate_hysteria_settings()?;
+            }
             if hysteria != HysteriaMode::ProxyWithUsers
                 && !matches!(&stream.transport_settings, Some(TransportSettings::Typed(settings))
                     if !settings.unpack::<hysteria::Config>()?.auth.is_empty())

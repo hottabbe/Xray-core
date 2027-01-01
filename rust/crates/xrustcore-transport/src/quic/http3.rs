@@ -23,7 +23,7 @@ use quinn::{RecvStream, SendStream, VarInt};
 use tokio::sync::mpsc;
 
 pub(crate) type Stopped = BoxFuture<'static, ()>;
-type Accepted = Result<(SendStream, RecvStream), quinn::ConnectionError>;
+type Accepted = Result<Bidi, quinn::ConnectionError>;
 
 pub(crate) struct Connection {
     conn: quinn::Connection,
@@ -42,7 +42,13 @@ pub(crate) fn observe(conn: quinn::Connection) -> (Connection, mpsc::Receiver<St
 impl Connection {
     fn new(conn: quinn::Connection, stops: mpsc::Sender<Stopped>) -> Self {
         let incoming = stream::unfold(conn.clone(), |conn| async {
-            Some((conn.accept_bi().await, conn))
+            let next = conn.accept_bi().await.map(|(tx, rx)| Stream {
+                tx,
+                rx,
+                prefix: None,
+                pending: None,
+            });
+            Some((next, conn))
         });
         Self {
             control: h3_quinn::Connection::new(conn.clone()),
@@ -50,6 +56,22 @@ impl Connection {
             incoming: incoming.boxed(),
             stops,
         }
+    }
+
+    /// Once the application takes over QUIC accepts, keep driving h3 control
+    /// streams and request completion on just the forwarded requests.
+    pub(crate) fn handoff(
+        &mut self,
+        ready: impl Future<Output = ()> + Send + 'static,
+    ) -> mpsc::Sender<Bidi> {
+        let (tx, rx) = mpsc::channel(16);
+        let direct = std::mem::replace(&mut self.incoming, stream::empty().boxed());
+        let forwarded = stream::unfold(
+            rx,
+            |mut rx| async move { rx.recv().await.map(|s| (Ok(s), rx)) },
+        );
+        self.incoming = direct.take_until(ready).chain(forwarded).boxed();
+        tx
     }
 }
 
@@ -77,17 +99,13 @@ impl quic::Connection<Bytes> for Connection {
                 "QUIC accept ended".into(),
             )));
         };
-        let (tx, rx) = next.map_err(|e| ConnectionError::Undefined(Arc::new(e)))?;
+        let stream = next.map_err(|e| ConnectionError::Undefined(Arc::new(e)))?;
         self.stops
-            .try_send(tx.stopped().map(drop).boxed())
+            .try_send(stream.tx.stopped().map(drop).boxed())
             .map_err(|_| {
                 ConnectionError::InternalError("missing HTTP/3 request resolver".into())
             })?;
-        Poll::Ready(Ok(Stream {
-            tx,
-            rx,
-            pending: None,
-        }))
+        Poll::Ready(Ok(stream))
     }
 }
 
@@ -114,11 +132,24 @@ impl OpenStreams<Bytes> for Connection {
 pub(crate) struct Stream<T, R> {
     tx: T,
     rx: R,
+    prefix: Option<Bytes>,
     pending: Option<WriteBuf<Bytes>>,
 }
 
 pub(crate) type Bidi = Stream<SendStream, RecvStream>;
 pub(crate) type Read = Stream<(), RecvStream>;
+
+impl Bidi {
+    /// Return a classified HTTP request to h3, including its initial frame type.
+    pub(crate) fn prefixed(tx: SendStream, rx: RecvStream, prefix: Bytes) -> Self {
+        Self {
+            tx,
+            rx,
+            prefix: Some(prefix),
+            pending: None,
+        }
+    }
+}
 
 impl quic::BidiStream<Bytes> for Stream<SendStream, RecvStream> {
     type SendStream = Stream<SendStream, ()>;
@@ -129,11 +160,13 @@ impl quic::BidiStream<Bytes> for Stream<SendStream, RecvStream> {
             Stream {
                 tx: self.tx,
                 rx: (),
+                prefix: None,
                 pending: self.pending,
             },
             Stream {
                 tx: (),
                 rx: self.rx,
+                prefix: self.prefix,
                 pending: None,
             },
         )
@@ -150,6 +183,9 @@ impl<T> quic::RecvStream for Stream<T, RecvStream> {
     type Buf = Bytes;
 
     fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Bytes>, Error>> {
+        if let Some(prefix) = self.prefix.take() {
+            return Poll::Ready(Ok(Some(prefix)));
+        }
         // read_chunk is cancellation safe and stores the waker on the stream.
         pin!(self.rx.read_chunk(usize::MAX, true))
             .poll(cx)

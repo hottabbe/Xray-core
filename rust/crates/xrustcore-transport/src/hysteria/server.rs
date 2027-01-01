@@ -60,7 +60,7 @@ impl Server {
         mut ctx: ListenContext,
         cancel: CancellationToken,
     ) -> Result<Box<dyn Listener>, TransportError> {
-        let (mut settings, setup) = Settings::parse(&ctx.stream_config)?;
+        let (mut settings, setup) = Settings::parse(&ctx.stream_config, None)?;
         let validator = ctx.hysteria_validator.take();
         let users = if validator.is_some() {
             None
@@ -113,7 +113,9 @@ impl Server {
         let cover_started = tokio::sync::Notify::new();
         let authenticate = async {
             let mut link = Link::new(quic, None);
-            let (transport, mut stops) = http3::observe(link.quic.conn.clone());
+            let (mut transport, mut stops) = http3::observe(link.quic.conn.clone());
+            let authenticated = CancellationToken::new();
+            let forward = transport.handoff(authenticated.clone().cancelled_owned());
             let mut http = h3::server::builder()
                 .max_field_section_size(MAX_HEADERS)
                 .enable_extended_connect(true)
@@ -121,27 +123,29 @@ impl Server {
                 .build(transport)
                 .await?;
             link.identity = self
-                .authenticate(&link, &mut http, &mut stops, &cover_started)
+                .requests(&link, &mut http, &mut stops, Some(&cover_started))
                 .await?;
-            Ok::<_, TransportError>((Arc::new(link), http))
+            authenticated.cancel();
+            Ok::<_, TransportError>((Arc::new(link), http, stops, forward))
         };
         tokio::pin!(authenticate);
         // Once an HTTP request is being served, the handshake budget must
         // not cut off a large download or an origin awaiting response headers.
         // QUIC idle timeout, STOP_SENDING and listener shutdown still apply.
-        let (link, h3) = tokio::select! {
+        let (link, mut h3, mut stops, forward) = tokio::select! {
             result = timeout_at(deadline, &mut authenticate) =>
                 result.map_err(|_| TransportError::TimedOut(self.budget))??,
             () = cover_started.notified() => authenticate.await?,
         };
 
-        // Keep H3 control streams alive but hand subsequent bidirectional
-        // streams to QUIC directly; 0x401 is not an HTTP/3 HEADERS frame.
+        // Go's StreamDispatcher handles only 0x401. Ordinary requests,
+        // including a second POST /auth, still go through HTTP/3.
         let sessions = Sessions::new();
         let context = (&link, &self.out, &self.cancel, self.settings.idle);
         tokio::select! {
             _ = link.quic.conn.closed() => (),
-            () = self.streams(&link) => (),
+            () = self.streams(&link, forward) => (),
+            _ = self.requests(&link, &mut h3, &mut stops, None) => (),
             () = sessions.run(&link.quic.conn, Some(context)), if self.datagrams_enabled() => (),
         }
         drop(h3);
@@ -153,12 +157,21 @@ impl Server {
     }
 
     // Shared-token authorization succeeds without a proxy identity.
-    fn authorize(&self, req: &Request<()>) -> Option<Option<HysteriaIdentity>> {
+    fn authorize(
+        &self,
+        req: &Request<()>,
+        authenticated: bool,
+    ) -> Option<Option<HysteriaIdentity>> {
         if req.method() != Method::POST
             || req.uri().path() != "/auth"
             || req.uri().authority().map(|v| v.as_str()) != Some("hysteria")
         {
             return None;
+        }
+        if authenticated {
+            // Repeat auth reports the original connection's capabilities;
+            // it cannot replace the identity or renegotiate congestion.
+            return Some(None);
         }
         let mut values = req.headers().get_all(AUTH).iter();
         let value = values.next()?;
@@ -176,12 +189,12 @@ impl Server {
         authorized.then_some(None)
     }
 
-    async fn authenticate(
+    async fn requests(
         &self,
         link: &Link,
         http: &mut Http3,
         stops: &mut mpsc::Receiver<http3::Stopped>,
-        cover_started: &tokio::sync::Notify,
+        authenticating: Option<&tokio::sync::Notify>,
     ) -> Result<Option<HysteriaIdentity>, TransportError> {
         let mut pending = FuturesUnordered::new();
         loop {
@@ -189,41 +202,7 @@ impl Server {
                 next = http.accept(), if pending.len() < 16 => {
                     let Some(resolver) = next? else { return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()) };
                     let stopped = stops.try_recv().map_err(io::Error::other)?;
-                    let request = async {
-                        let (req, mut stream) = if matches!(&self.settings.masq, Masquerade::Proxy(_)) {
-                            resolve_proxy_request(resolver).await?
-                        } else {
-                            resolver.resolve_request().await?
-                        };
-                        // quic-go rejects these fields before auth or masquerade
-                        // can interpret them as an HTTP/1.1 Upgrade.
-                        if H3_CONNECTION_FIELDS.iter().any(|name| req.headers().contains_key(name)) {
-                            stream.stop_sending(Code::H3_MESSAGE_ERROR);
-                            stream.stop_stream(Code::H3_MESSAGE_ERROR);
-                            return Ok(None);
-                        }
-                        if let Some(identity) = self.authorize(&req) {
-                            // Switch congestion control/rate before 233 goes
-                            // out, matching Go's AuthHTTP before WriteHeader.
-                            link.quic.authenticated(remote_rx(req.headers()));
-                            let response = Response::builder().status(AUTH_OK)
-                                .header(UDP, if self.datagrams_enabled() {"true"} else {"false"})
-                                .header(RX, link.quic.brutal_down())
-                                .header(PADDING, padding())
-                                .body(()).map_err(io::Error::other)?;
-                            stream.send_response(response).await?;
-                            stream.finish().await?;
-                            Ok::<_, TransportError>(Some((req, identity)))
-                        } else {
-                            if let Ok(_permit) = self.covers.try_acquire() {
-                                if matches!(self.settings.masq, Masquerade::Files { .. } | Masquerade::Proxy(_)) {
-                                    cover_started.notify_one();
-                                }
-                                self.settings.masq.serve(req, stream, link.quic.conn.remote_address().ip()).await?;
-                            }
-                            Ok(None)
-                        }
-                    };
+                    let request = self.request(link, resolver, authenticating);
                     pending.push(async {
                         tokio::select! {
                             () = stopped => Ok(None),
@@ -232,7 +211,7 @@ impl Server {
                     });
                 }
                 Some(result) = pending.next(), if !pending.is_empty() => {
-                    if let Ok(Some((_req, identity))) = result {
+                    if let Ok(Some(identity)) = result && authenticating.is_some() {
                         return Ok(identity);
                     }
                 }
@@ -240,7 +219,67 @@ impl Server {
         }
     }
 
-    async fn streams(&self, link: &Arc<Link>) {
+    async fn request(
+        &self,
+        link: &Link,
+        resolver: RequestResolver<http3::Connection, Bytes>,
+        authenticating: Option<&tokio::sync::Notify>,
+    ) -> Result<Option<Option<HysteriaIdentity>>, TransportError> {
+        let (req, mut stream) = if matches!(&self.settings.masq, Masquerade::Proxy(_)) {
+            resolve_proxy_request(resolver).await?
+        } else {
+            resolver.resolve_request().await?
+        };
+        // Reject connection-specific fields before auth or masquerade can
+        // interpret them as an HTTP/1.1 Upgrade.
+        if H3_CONNECTION_FIELDS
+            .iter()
+            .any(|name| req.headers().contains_key(name))
+        {
+            stream.stop_sending(Code::H3_MESSAGE_ERROR);
+            stream.stop_stream(Code::H3_MESSAGE_ERROR);
+            return Ok(None);
+        }
+        if let Some(identity) = self.authorize(&req, authenticating.is_none()) {
+            if authenticating.is_some() {
+                link.quic.authenticated(remote_rx(req.headers()));
+            }
+            let response = Response::builder()
+                .status(AUTH_OK)
+                .header(
+                    UDP,
+                    if self.datagrams_enabled() {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                )
+                .header(RX, link.quic.brutal_down())
+                .header(PADDING, padding())
+                .body(())
+                .map_err(io::Error::other)?;
+            stream.send_response(response).await?;
+            stream.finish().await?;
+            return Ok(Some(identity));
+        }
+        if let Ok(_permit) = self.covers.try_acquire() {
+            if let Some(notify) = authenticating
+                && matches!(
+                    self.settings.masq,
+                    Masquerade::Files { .. } | Masquerade::Proxy(_)
+                )
+            {
+                notify.notify_one();
+            }
+            self.settings
+                .masq
+                .serve(req, stream, link.quic.conn.remote_address().ip())
+                .await?;
+        }
+        Ok(None)
+    }
+
+    async fn streams(&self, link: &Arc<Link>, forward: mpsc::Sender<http3::Bidi>) {
         let mut pending = FuturesUnordered::new();
         loop {
             tokio::select! {
@@ -249,12 +288,16 @@ impl Server {
                     pending.push(timeout(self.budget, dispatch(tx,rx)));
                 }
                 Some(result) = pending.next(), if !pending.is_empty() => {
-                    if let Ok(Some((mut tx, rx))) = result {
-                        if let Ok(permit) = self.out.try_reserve() {
-                            permit.send(Ok(link.tcp(tx, rx, &self.cancel)));
-                        } else {
-                            let _ = tx.reset(0x107u32.into());
+                    match result {
+                        Ok(Some(Dispatch::Tcp(tx, rx))) => {
+                            if self.out.send(Ok(link.tcp(tx, rx, &self.cancel))).await.is_err() {
+                                break;
+                            }
                         }
+                        Ok(Some(Dispatch::Headers(tx, rx))) => {
+                            let _ = forward.try_send(http3::Bidi::prefixed(tx, rx, Bytes::from_static(&[1])));
+                        }
+                        _ => (),
                     }
                 }
             }
@@ -309,14 +352,22 @@ fn normalize_connect_protocol(mut block: Bytes) -> Option<Bytes> {
     Some(normalized.freeze())
 }
 
-async fn dispatch(mut tx: SendStream, mut rx: RecvStream) -> Option<(SendStream, RecvStream)> {
+enum Dispatch {
+    Tcp(SendStream, RecvStream),
+    Headers(SendStream, RecvStream),
+}
+
+async fn dispatch(mut tx: SendStream, mut rx: RecvStream) -> Option<Dispatch> {
     let mut buf = [0; VarInt::MAX_SIZE];
     rx.read_exact(&mut buf[..1]).await.ok()?;
     let n = 1 << (buf[0] >> 6);
     rx.read_exact(&mut buf[1..n]).await.ok()?;
-    if VarInt::decode(&mut &buf[..n]).ok()?.into_inner() != TCP_REQUEST {
-        let _ = tx.reset(0x105u32.into());
-        return None;
+    match VarInt::decode(&mut &buf[..n]).ok()?.into_inner() {
+        TCP_REQUEST => Some(Dispatch::Tcp(tx, rx)),
+        1 => Some(Dispatch::Headers(tx, rx)),
+        _ => {
+            let _ = tx.reset(0x105u32.into());
+            None
+        }
     }
-    Some((tx, rx))
 }

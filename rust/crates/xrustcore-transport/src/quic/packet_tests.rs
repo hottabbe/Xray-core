@@ -76,9 +76,19 @@ impl Peer {
     }
 
     fn receive_from(&mut self, now: Instant, from: SocketAddr, packet: &[u8]) {
+        self.receive_at(now, from, None, packet);
+    }
+
+    fn receive_at(
+        &mut self,
+        now: Instant,
+        from: SocketAddr,
+        local: Option<std::net::IpAddr>,
+        packet: &[u8],
+    ) {
         let event = self
             .endpoint
-            .handle(now, from, None, None, packet.into(), &mut Vec::new());
+            .handle(now, from, local, None, packet.into(), &mut Vec::new());
         let Some(DatagramEvent::ConnectionEvent(handle, event)) = event else {
             panic!("expected QUIC packet on existing connection");
         };
@@ -227,7 +237,7 @@ fn handshake(
 fn chrome_retry_and_direct_rebinding_only_after_authentication() {
     let (mut client, mut server, now, _) = handshake(TransportConfig::default(), true);
     let original = server.conn.remote_address();
-    let changed = "127.0.0.1:6789".parse().unwrap();
+    let changed = "127.0.0.2:6789".parse().unwrap();
     assert!(!client.conn.has_0rtt());
     client.conn.force_key_update();
     let id = client.conn.streams().open(Dir::Bi).unwrap();
@@ -235,13 +245,17 @@ fn chrome_retry_and_direct_rebinding_only_after_authentication() {
     let packet = client.transmit(now, 1).unwrap();
     let mut invalid = packet.clone();
     *invalid.last_mut().unwrap() ^= 1;
-    server.receive_from(now + HALF_RTT, changed, &invalid);
+    let local = Some("127.0.0.3".parse().unwrap());
+    server.receive_at(now + HALF_RTT, changed, local, &invalid);
     assert_eq!(server.conn.remote_address(), original);
-    server.receive_from(now + HALF_RTT, changed, &packet);
+    assert_eq!(server.conn.local_ip(), None);
+    server.receive_at(now + HALF_RTT, changed, local, &packet);
     assert_eq!(server.conn.remote_address(), changed);
+    assert_eq!(server.conn.local_ip(), local);
     // Neither a replay from the old address nor forged ciphertext can move it back.
     server.receive_from(now + HALF_RTT, original, &packet);
     assert_eq!(server.conn.remote_address(), changed);
+    assert_eq!(server.conn.local_ip(), local);
     server.deliver(now + HALF_RTT * 2, &mut client);
     assert_eq!(server.conn.stats().frame_tx.path_challenge, 0);
 }
@@ -413,7 +427,7 @@ fn full_brutal_window_allows_due_acks_but_no_more_stream_data() {
         6400, // peer caps the window at 2 * 100 ms * 6400 B/s = one MTU
     );
     for peer in [&mut client, &mut server] {
-        let id = peer.conn.streams().open(Dir::Bi).unwrap();
+        let id = peer.conn.streams().open(Dir::Uni).unwrap();
         peer.conn.send_stream(id).write(&[1; 8000]).unwrap();
     }
     // At exactly cwnd Go permits one more packet. Hold back both
@@ -530,8 +544,35 @@ fn loss_timer_contributes_one_sample_without_another_ack() {
 }
 
 #[test]
+fn hysteria_clamps_go_tuning_limits_without_truncating_initial_credit() {
+    let settings = Settings::new(
+        QuicParams {
+            max_incoming_streams: i64::MAX,
+            max_stream_receive_window: u64::MAX,
+            max_conn_receive_window: u64::MAX,
+            init_stream_receive_window: 1 << 33,
+            ..Default::default()
+        },
+        Profile::Hysteria,
+    )
+    .unwrap();
+    assert_eq!(settings.incoming.unwrap().into_inner(), 1 << 60);
+    assert_eq!(settings.max_stream_window, VarInt::MAX);
+    assert_eq!(settings.window, VarInt::MAX);
+    assert_eq!(
+        settings.stream_receive_window_for(true).into_inner(),
+        1 << 33
+    );
+    assert_eq!(
+        settings.stream_receive_window_for(false).into_inner(),
+        6 << 20
+    );
+}
+
+#[test]
 fn http3_go_receive_credit_and_large_stream_limits_on_wire() {
     let profiles = [
+        Profile::Hysteria,
         Profile::Masque {
             keep_alive: None,
             connection_id_len: None,
@@ -539,15 +580,19 @@ fn http3_go_receive_credit_and_large_stream_limits_on_wire() {
         Profile::Xhttp { keep_alive: None },
     ];
     for profile in profiles {
+        let hysteria = matches!(profile, Profile::Hysteria);
         for (initial, maximum, limit, credit) in [
             (16_384, 24_576, 65_537, 16_384),
-            (0, 16_384, 1 << 60, 2 << 20),
+            (0, 16_384, 1 << 60, if hysteria { 8 << 20 } else { 2 << 20 }),
             (32_768, 16_384, 1 << 33, 32_768),
+            (1 << 33, 1 << 34, 1 << 32, 1 << 33),
         ] {
+            let connection = if initial > 1 << 30 { 1 << 35 } else { 0 };
             let settings = Settings::new(
                 QuicParams {
                     init_stream_receive_window: initial,
                     max_stream_receive_window: maximum,
+                    init_conn_receive_window: connection,
                     max_incoming_streams: limit,
                     ..Default::default()
                 },
@@ -555,7 +600,8 @@ fn http3_go_receive_credit_and_large_stream_limits_on_wire() {
             )
             .unwrap();
             let transport = settings.transport(true, &Arc::new(Rate::default()));
-            let (mut client, mut server, now, _) = pair(Arc::try_unwrap(transport).unwrap());
+            let (mut client, mut server, now, _) =
+                handshake(Arc::try_unwrap(transport).unwrap(), hysteria);
             let mut params = Vec::new();
             client
                 .conn
@@ -566,7 +612,7 @@ fn http3_go_receive_credit_and_large_stream_limits_on_wire() {
                 .write(&mut params);
             let tlvs = super::parameters::decode_tlvs(&params).unwrap();
             for (id, expected) in [
-                (4, 3 << 20),
+                (4, connection.max(if hysteria { 20 << 20 } else { 3 << 20 })),
                 (5, credit),
                 (6, credit),
                 (7, credit),
@@ -808,6 +854,7 @@ fn initial_wire_headers_and_chrome_crypto_frames() {
             assert_eq!(&params[9].1[..4], &1u32.to_be_bytes());
             assert_eq!(params[11].1, b"ORIG");
         } else {
+            assert!(params.iter().any(|(id, value)| *id == 8 && value == &[0]));
             assert!(hello.extension(0xca34).is_none());
             assert!(hello.extension(0xfe0d).is_none());
             assert!(!params.iter().any(|(id, _)| matches!(id, 17 | 32 | 0x3128)));

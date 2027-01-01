@@ -1,6 +1,7 @@
 use std::{io, sync::Arc};
 
 use bytes::Bytes;
+use futures_util::FutureExt;
 use http::{HeaderValue, Request};
 use xrustcore_core::async_trait;
 use xrustcore_session::CancellationToken;
@@ -44,7 +45,12 @@ impl StreamDialer for Hysteria {
                     ))?;
                 return Ok(client.link.datagram(sessions.client()?, &ctx.cancel));
             }
-            let (mut send, recv) = client.link.quic.conn.open_bi().await?;
+            // Go uses OpenStream, not OpenStreamSync. Return stream-limit
+            // pressure immediately rather than exhausting the dial budget.
+            let open = client.link.quic.conn.open_bi();
+            let (mut send, recv) = open.now_or_never().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::WouldBlock, "too many open streams")
+            })??;
             // QUIC varint 0x401. Send it at dial so accept also works for
             // applications that wait for a greeting before their first write.
             send.write_all(&[0x44, 0x01])
@@ -58,11 +64,18 @@ impl StreamDialer for Hysteria {
 
 impl Client {
     async fn connect(ctx: &DialContext) -> Result<Self, TransportError> {
-        let (settings, setup) = Settings::parse(&ctx.stream_config)?;
-        let quic = setup.connect(ctx).await?;
-        let conn = quic.conn.clone();
+        let tls = crate::tls::hysteria_client_settings(&ctx.stream_config)?;
+        let (settings, setup) = Settings::parse(&ctx.stream_config, Some(tls))?;
+        // UDPHop may redial a proxy long after the initiating stream ends.
+        // The outer dial budget still cancels establishment; once pooled the
+        // carrier belongs to the link, like Go's context.WithoutCancel.
         let stop = CancellationToken::new();
-        let link = Arc::new(Link::new(quic, Some(stop.clone().drop_guard())));
+        let guard = stop.clone().drop_guard();
+        let mut carrier = ctx.clone();
+        carrier.cancel = stop.clone();
+        let quic = setup.connect(&carrier).await?;
+        let conn = quic.conn.clone();
+        let link = Arc::new(Link::new(quic, Some(guard)));
         let (mut driver, mut sender) = h3::client::builder()
             .max_field_section_size(MAX_HEADERS)
             .send_grease(false)
