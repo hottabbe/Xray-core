@@ -11,6 +11,103 @@ use xrustcore_tls::{
 const CCS: &[u8] = &[20, 3, 3, 0, 1, 1];
 const KEY: usize = 5 + 76 + 8;
 
+#[tokio::test]
+async fn target_retry_and_tls12_continue_on_the_same_verified_site_connection() {
+    use rustls::{client::WebPkiServerVerifier, crypto::ring, pki_types::PrivatePkcs8KeyDer};
+    use std::sync::Arc;
+    use xrustcore_tls::{Connected, browser::Client, client_or_redirect};
+
+    bounded(async {
+        for version in [&rustls::version::TLS13, &rustls::version::TLS12] {
+            let (cfg, mut sc) = configs(NAME, false);
+            let dest = bind(&mut sc).await;
+            let srv = RealityServer::new(sc).unwrap();
+            let pair = rcgen::generate_simple_self_signed(vec![NAME.into()]).unwrap();
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(pair.cert.der().clone()).unwrap();
+            #[allow(deprecated)]
+            let mut provider = ring::default_provider();
+            provider.kx_groups = vec![ring::kx_group::SECP256R1];
+            let provider = Arc::new(provider);
+            let roots = Arc::new(roots);
+            let verifier =
+                WebPkiServerVerifier::builder_with_provider(roots.clone(), provider.clone())
+                    .build()
+                    .unwrap();
+            let client_auth = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                roots,
+                provider.clone(),
+            )
+            .allow_unauthenticated()
+            .build()
+            .unwrap();
+            let pkix = Client::new(NAME.try_into().unwrap(), verifier);
+            let tls = rustls::ServerConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[version])
+                .unwrap()
+                .with_client_cert_verifier(client_auth)
+                .with_single_cert(
+                    vec![pair.cert.der().clone()],
+                    PrivatePkcs8KeyDer::from(pair.signing_key.serialize_der()).into(),
+                )
+                .unwrap();
+            let (a, b) = duplex(512);
+            let params = ClientHelloParams::new(cfg.spec().unwrap(), NAME).unwrap();
+            let target = async {
+                let mut stream = tokio_rustls::TlsAcceptor::from(Arc::new(tls))
+                    .accept(dest.accept().await.unwrap().0)
+                    .await
+                    .unwrap();
+                assert_eq!(stream.read_u8().await.unwrap(), b'?');
+                stream.write_u8(b'!').await.unwrap();
+                stream.shutdown().await.unwrap();
+                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            };
+            let dial = async {
+                let Connected::Redirect(mut stream) =
+                    client_or_redirect(a, &cfg, params, &pkix).await.unwrap()
+                else {
+                    panic!("Target must not be admitted as a REALITY peer")
+                };
+                assert_eq!(
+                    stream.negotiated().hello_retry,
+                    version == &rustls::version::TLS13
+                );
+                stream.write_u8(b'?').await.unwrap();
+                stream.flush().await.unwrap();
+                assert_eq!(stream.read_u8().await.unwrap(), b'!');
+                stream.shutdown().await.unwrap();
+                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            };
+            let relay = async {
+                let accepted = srv.accept_or_fallback(b, None).await.unwrap();
+                assert!(matches!(accepted.finish().await, Err(Error::Fallback(_))));
+            };
+            tokio::join!(dial, relay, target);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn target_alert_reaches_client_before_session_selection() {
+    bounded(async {
+        let (cfg, mut sc) = configs(NAME, false);
+        let dest = bind(&mut sc).await;
+        let srv = RealityServer::new(sc).unwrap();
+        let (a, b) = duplex(2048);
+        let target = async {
+            let mut stream = dest.accept().await.unwrap().0;
+            read_client_hello(&mut stream).await.unwrap();
+            stream.write_all(&record(21, &[2, 112])).await.unwrap();
+            stream.shutdown().await.unwrap();
+        };
+        let (result, _, ()) = tokio::join!(client(a, &cfg), server(b, &srv), target);
+        assert!(matches!(result, Err(Error::Alert(112))));
+    })
+    .await;
+}
+
 pub(super) async fn bind(config: &mut RealityServerConfig) -> TcpListener {
     let dest = TcpListener::bind(LOCAL).await.unwrap();
     config.dest = dest.local_addr().unwrap().to_string();

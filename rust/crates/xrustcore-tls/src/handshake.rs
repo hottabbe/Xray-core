@@ -15,7 +15,8 @@ use crate::{
     crypto::{Handshake, Traffic},
     fallback,
     messages::{
-        self, CERTIFICATE, CERTIFICATE_VERIFY, ENCRYPTED_EXTENSIONS, FINISHED, SERVER_HELLO,
+        self, CERTIFICATE, CERTIFICATE_REQUEST, CERTIFICATE_VERIFY, ENCRYPTED_EXTENSIONS, FINISHED,
+        SERVER_HELLO,
     },
     record::{self, CCS, DUMMY_CCS, HANDSHAKE, Incoming},
     target::{self, Layout},
@@ -49,6 +50,8 @@ impl Flight {
         loop {
             if self.buffered.first().is_some_and(|&kind| {
                 kind != expected
+                    && !(expected == CERTIFICATE_REQUEST
+                        && matches!(kind, CERTIFICATE | messages::COMPRESSED_CERTIFICATE))
                     && !(expected == CERTIFICATE && kind == messages::COMPRESSED_CERTIFICATE)
             }) {
                 return Err(Error::Protocol("unexpected TLS handshake message"));
@@ -89,6 +92,7 @@ pub(crate) fn client_reply(
     hs: &mut Handshake,
     retried: bool,
     alps: Option<u16>,
+    requested: bool,
 ) -> Result<Vec<u8>> {
     let mut reply = if retried {
         Vec::new()
@@ -99,6 +103,11 @@ pub(crate) fn client_reply(
         let ee = messages::encrypted_extensions(false, None, Some((id, &[])))?;
         hs.update(&ee);
         record::seal(&mut hs.client, HANDSHAKE, &ee, &mut reply)?;
+    }
+    if requested {
+        let cert = messages::message(CERTIFICATE, &[0; 4])?;
+        hs.update(&cert);
+        record::seal(&mut hs.client, HANDSHAKE, &cert, &mut reply)?;
     }
     let client_fin = finished(&hs.client, hs)?;
     record::seal(&mut hs.client, HANDSHAKE, &client_fin, &mut reply)?;
@@ -139,9 +148,17 @@ pub(crate) async fn client<S: AsyncRead + AsyncWrite + Unpin>(
     let extensions = messages::parse_encrypted_extensions(&ee[4..], &hello)?;
     hs.update(&ee);
 
-    let cert = flight
-        .read(&mut io, Some(&mut hs.server), CERTIFICATE)
+    let mut cert = flight
+        .read(&mut io, Some(&mut hs.server), CERTIFICATE_REQUEST)
         .await?;
+    let requested = cert[0] == CERTIFICATE_REQUEST;
+    if requested {
+        messages::certificate_request(&cert[4..], true)?;
+        hs.update(&cert);
+        cert = flight
+            .read(&mut io, Some(&mut hs.server), CERTIFICATE)
+            .await?;
+    }
     let body = crate::compression::body(&hello, &cert)?;
     let proof = messages::leaf(&body).and_then(|der| {
         Ok(config.verify_certificate(
@@ -186,14 +203,16 @@ pub(crate) async fn client<S: AsyncRead + AsyncWrite + Unpin>(
         Identity::Site(_, chain) => {
             let verified =
                 browser::Verified::tls13(&hs, &hello, extensions, &cert, chain, retried)?;
-            io.write_all(&client_reply(&mut hs, retried, alps)?).await?;
+            io.write_all(&client_reply(&mut hs, retried, alps, requested)?)
+                .await?;
             io.flush().await?;
             let mut stream = browser::ClientStream::new(io, verified, tx, rx);
             stream.accept_tickets = hello.extension(45).is_some();
             return Ok(Connected::Redirect(stream));
         }
     };
-    io.write_all(&client_reply(&mut hs, retried, alps)?).await?;
+    io.write_all(&client_reply(&mut hs, retried, alps, requested)?)
+        .await?;
     io.flush().await?;
     let negotiated = Negotiated {
         suite,
@@ -235,12 +254,22 @@ pub(crate) async fn server<S: AsyncRead + AsyncWrite + Unpin>(
             return Ok(Accepted::Fallback { relay, reason });
         }
     };
-    // Admission is final. The mirror can send only the original ClientHello
-    // records (including fragmentation); no error below can start a relay.
+    // A valid retry, alert or TLS 1.2 response gives the Target ownership
+    // of the handshake. Never switch to relay after selecting a mirror.
     let target = if server.local_handshake {
         None
     } else {
-        Some(target::mirror(&server.config, addresses, &wire, &auth.hello).await?)
+        match target::mirror(&server.config, addresses, &wire, &auth.hello).await? {
+            target::Response::Mirror(flight) => Some(flight),
+            target::Response::Relay(dest, saved) => {
+                let relay =
+                    fallback::connected(io, &server.config, dest, fallback::Prefix::Target(saved));
+                return Ok(Accepted::Fallback {
+                    relay,
+                    reason: xrustcore_utls::Error::Hello("Target did not select a REALITY share"),
+                });
+            }
+        }
     };
     drop(wire);
     let (suite, group, retry) = if let Some(t) = &target {

@@ -57,7 +57,7 @@ async fn reality_client_completes_classical_x25519_transcript() -> Result<()> {
         verify_finished(&client.server, &client, &fin)?;
         peer.update(&fin);
         client.update(&fin);
-        let reply = client_reply(&mut client, false, None)?;
+        let reply = client_reply(&mut client, false, None, false)?;
         let fin = Flight::default()
             .read(&mut reply.as_slice(), Some(&mut peer.client), FINISHED)
             .await?;

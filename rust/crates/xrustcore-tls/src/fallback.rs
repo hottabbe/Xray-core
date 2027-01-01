@@ -95,9 +95,14 @@ pub(crate) fn proxy_header(version: u64, peer: SocketAddr, local: SocketAddr) ->
 pub struct Fallback<S> {
     io: S,
     dest: TcpStream,
-    prefix: Vec<u8>,
+    prefix: Prefix,
     upload: Option<Box<Bucket>>,
     download: Option<Box<Bucket>>,
+}
+
+pub(crate) enum Prefix {
+    Client(Vec<u8>),
+    Target(Vec<u8>),
 }
 
 pub(crate) async fn connect<S>(
@@ -107,13 +112,22 @@ pub(crate) async fn connect<S>(
     prefix: Vec<u8>,
 ) -> Result<Fallback<S>> {
     let dest = dial(config, addresses).await?;
-    Ok(Fallback {
+    Ok(connected(io, config, dest, Prefix::Client(prefix)))
+}
+
+pub(crate) fn connected<S>(
+    io: S,
+    config: &RealityServerConfig,
+    dest: TcpStream,
+    prefix: Prefix,
+) -> Fallback<S> {
+    Fallback {
         io,
         dest,
         prefix,
         upload: Bucket::new(&config.limit_fallback_upload),
         download: Bucket::new(&config.limit_fallback_download),
-    })
+    }
 }
 
 /// Both the authenticated mirror and the transparent relay use the original
@@ -140,14 +154,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Fallback<S> {
     pub async fn relay(mut self) -> Result<()> {
         let (reader, writer) = tokio::io::split(self.io);
         let (down, mut up) = self.dest.split();
+        let (client, target) = match self.prefix {
+            Prefix::Client(bytes) => (bytes, None),
+            Prefix::Target(bytes) => (Vec::new(), Some(bytes)),
+        };
         let upload = async {
             // Go has already mirrored this prefix before wrapping the
             // remaining reader in NewRatelimitedConn.
-            up.write_all(&self.prefix).await?;
-            drop(self.prefix);
+            up.write_all(&client).await?;
+            drop(client);
             pump(reader, up, self.upload).await
         };
-        tokio::try_join!(upload, download(down, writer, self.download)).map_err(Error::Dest)?;
+        tokio::try_join!(upload, download(down, writer, self.download, target))
+            .map_err(Error::Dest)?;
         Ok(())
     }
 }
@@ -156,8 +175,12 @@ async fn download(
     mut reader: impl AsyncRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
     mut limit: Option<Box<Bucket>>,
+    target: Option<Vec<u8>>,
 ) -> io::Result<()> {
-    if let Some(bucket) = &mut limit {
+    if let Some(saved) = target {
+        writer.write_all(&saved).await?;
+        writer.flush().await?;
+    } else if limit.is_some() {
         // xtls/reality writes s2cSaved before creating its download bucket.
         // After failed admission this is one Target read of at most 17 KiB.
         let mut saved = vec![0; 17 * 1024];
@@ -167,6 +190,8 @@ async fn download(
         }
         writer.write_all(&saved[..n]).await?;
         writer.flush().await?;
+    }
+    if let Some(bucket) = &mut limit {
         bucket.start = Instant::now();
     }
     pump(reader, writer, limit).await
@@ -295,7 +320,7 @@ mod tests {
         let input = vec![1; 17 * 1024 + 32 * 1024 + 7];
         let start = Instant::now();
         let mut output = vec![];
-        download(input.as_slice(), &mut output, Bucket::new(&limits))
+        download(input.as_slice(), &mut output, Bucket::new(&limits), None)
             .await
             .unwrap();
         assert_eq!(output, input);

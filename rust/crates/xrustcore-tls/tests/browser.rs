@@ -20,13 +20,14 @@ use xrustcore_utls::{ClientHelloParams, ClientHelloSpec, build_with_ticket};
 const NAME: &str = "browser.test";
 
 fn pair(id: u16) -> (Client, TlsAcceptor) {
-    let (client, acceptor, _) = configured(id, None);
+    let (client, acceptor, _) = configured(id, None, false);
     (client, acceptor)
 }
 
 fn configured(
     id: u16,
     retry: Option<&'static dyn rustls::crypto::SupportedKxGroup>,
+    request_certificate: bool,
 ) -> (Client, TlsAcceptor, Vec<u8>) {
     let cert = rcgen::generate_simple_self_signed(vec![NAME.into()]).unwrap();
     let mut roots = RootCertStore::empty();
@@ -42,14 +43,24 @@ fn configured(
         &TLS12
     };
     let crypto = Arc::new(crypto);
-    let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), crypto.clone())
+    let roots = Arc::new(roots);
+    let verifier = WebPkiServerVerifier::builder_with_provider(roots.clone(), crypto.clone())
         .build()
         .unwrap();
     let client = Client::new(NAME.try_into().unwrap(), verifier);
-    let mut server = ServerConfig::builder_with_provider(crypto)
+    let builder = ServerConfig::builder_with_provider(crypto.clone())
         .with_protocol_versions(&[version])
-        .unwrap()
-        .with_no_client_auth()
+        .unwrap();
+    let builder = if request_certificate {
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(roots, crypto)
+            .allow_unauthenticated()
+            .build()
+            .unwrap();
+        builder.with_client_cert_verifier(verifier)
+    } else {
+        builder.with_no_client_auth()
+    };
+    let mut server = builder
         .with_single_cert(
             vec![cert.cert.der().clone()],
             PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
@@ -84,6 +95,24 @@ async fn exchange(
     let (mut client, ticket) = dial.unwrap();
     let mut server = accept.unwrap();
     let state = client.negotiated();
+    assert!(
+        server
+            .get_ref()
+            .1
+            .peer_certificates()
+            .is_none_or(|chain| chain.is_empty())
+    );
+    assert_eq!(
+        state.cipher_suite,
+        u16::from(
+            server
+                .get_ref()
+                .1
+                .negotiated_cipher_suite()
+                .unwrap()
+                .suite()
+        )
+    );
     assert_eq!(state.alpn.as_deref(), Some(&b"h2"[..]));
     assert_eq!(state.resumed, session.is_some());
     assert_eq!(
@@ -139,8 +168,22 @@ async fn exchange(
 async fn hello_retry_and_compressed_chain_bind_exporter_and_application_keys() {
     timeout(Duration::from_secs(10), async {
         for (suite, curve) in [(0x1301, kx_group::SECP256R1), (0x1302, kx_group::SECP384R1)] {
-            let (client, acceptor, _) = configured(suite, Some(curve));
+            let (client, acceptor, _) = configured(suite, Some(curve), false);
             assert!(exchange(&client, &acceptor, None).await.is_none());
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn optional_certificate_request_gets_an_empty_chain() {
+    timeout(Duration::from_secs(10), async {
+        for (suite, curve) in [(0xc02b, None), (0x1301, Some(kx_group::SECP256R1))] {
+            let (client, acceptor, _) = configured(suite, curve, true);
+            let ticket = exchange(&client, &acceptor, None).await;
+            assert_eq!(ticket.is_some(), suite == 0xc02b);
+            exchange(&client, &acceptor, ticket.as_ref()).await;
         }
     })
     .await
@@ -153,7 +196,7 @@ async fn go_utls_retries_and_reads_brotli_chain() {
     use tokio::{net::TcpListener, process::Command};
 
     timeout(Duration::from_secs(20), async {
-        let (_, acceptor, leaf) = configured(0x1301, Some(kx_group::SECP256R1));
+        let (_, acceptor, leaf) = configured(0x1301, Some(kx_group::SECP256R1), false);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut child = Command::new(std::env::var_os("XRUSTCORE_GO_HRR").unwrap())
             .args([
@@ -234,6 +277,38 @@ async fn go_crypto_tls_forced_retry() {
                 stream.read_exact(&mut read).await.unwrap();
                 assert!(read == data);
             }
+            // Same Go site behind a REALITY listener: HRR must transfer the
+            // socket to fallback, not turn the public leaf into a session.
+            let config = xrustcore_tls::RealityServerConfig::new(
+                addr,
+                vec![NAME.into()],
+                [11; 32],
+                vec![[1; 8]],
+            );
+            let reality =
+                xrustcore_tls::RealityClientConfig::new(NAME.into(), config.public_key(), [1; 8]);
+            let server = xrustcore_tls::RealityServer::new(config).unwrap();
+            let params = ClientHelloParams::new(reality.spec().unwrap(), NAME).unwrap();
+            let (a, b) = duplex(2048);
+            let visit = async {
+                let xrustcore_tls::Connected::Redirect(mut site) =
+                    xrustcore_tls::client_or_redirect(a, &reality, params, &client)
+                        .await
+                        .unwrap()
+                else {
+                    panic!("Go Target admitted as a REALITY session");
+                };
+                assert!(site.negotiated().hello_retry);
+                site.write_all(b"site").await.unwrap();
+                site.flush().await.unwrap();
+                let mut echo = [0; 4];
+                site.read_exact(&mut echo).await.unwrap();
+                assert_eq!(&echo, b"site");
+                site.shutdown().await.unwrap();
+                assert_eq!(site.read(&mut [0]).await.unwrap(), 0);
+            };
+            let ((), result) = tokio::join!(visit, xrustcore_tls::server(b, &server));
+            assert!(matches!(result, Err(xrustcore_tls::Error::Fallback(_))));
             drop(child.stdin.take());
             assert!(child.wait().await.unwrap().success());
         }

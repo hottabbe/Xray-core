@@ -3,8 +3,9 @@
 //!
 //! Prepare one [`RealityServer`] per listener. [`RealityServer::accept_tcp`]
 //! mirrors the authenticated ClientHello to the configured TCP Target and
-//! uses its TLS 1.3 ServerHello and record layout. Only failed admission
-//! starts a Dest relay; a completed relay returns [`Error::Fallback`].
+//! uses its TLS 1.3 ServerHello and record layout. Failed admission, Target
+//! retries, alerts and TLS 1.2 selections start a Dest relay; a completed
+//! relay returns [`Error::Fallback`].
 //! The caller owns handshake deadlines and concurrency limits. Target I/O
 //! also has a ten-second limit. Dropping the future drops both transports.
 //! A successful [`client`] requires a REALITY proof, never just a PKI chain.

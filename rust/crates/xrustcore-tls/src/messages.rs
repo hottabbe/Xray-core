@@ -150,6 +150,45 @@ pub(crate) fn contains(bytes: &[u8], id: u16) -> bool {
     bytes.as_chunks::<2>().0.contains(&id.to_be_bytes())
 }
 
+/// Xray doesn't configure a client identity for these handshakes. Validate
+/// the request before answering with an empty Certificate (RFC 8446 §4.4.2).
+pub(crate) fn certificate_request(body: &[u8], tls13: bool) -> Result<()> {
+    let mut r = Reader(body);
+    let (schemes, authorities) = if tls13 {
+        if !r.vec8()?.is_empty() {
+            return Err(INVALID);
+        }
+        let mut schemes = None;
+        let mut authorities = &[][..];
+        for (code, data) in r.extensions()? {
+            match code {
+                13 => schemes = Some(vector(data)?),
+                47 => authorities = vector(data)?,
+                _ => {}
+            }
+        }
+        (schemes.ok_or(INVALID)?, authorities)
+    } else {
+        if r.vec8()?.is_empty() {
+            return Err(INVALID);
+        }
+        let schemes = r.vec16()?;
+        let authorities = r.vec16()?;
+        r.end()?;
+        (schemes, authorities)
+    };
+    if schemes.is_empty() || !schemes.len().is_multiple_of(2) {
+        return Err(INVALID);
+    }
+    let mut names = Reader(authorities);
+    while !names.0.is_empty() {
+        if names.vec16()?.is_empty() {
+            return Err(INVALID);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn offered_groups<'a>(hello: &ClientHello<'a>) -> Result<&'a [u8]> {
     if hello.extension(51).is_none() {
         return Err(Error::Protocol("missing key_share"));

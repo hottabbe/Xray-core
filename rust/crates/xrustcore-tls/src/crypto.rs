@@ -133,6 +133,10 @@ pub(crate) struct Handshake {
 }
 
 impl Handshake {
+    pub(crate) fn suite(&self) -> CipherSuite {
+        self.master.suite
+    }
+
     fn ech_confirmation(
         suite: CipherSuite,
         random: &[u8],

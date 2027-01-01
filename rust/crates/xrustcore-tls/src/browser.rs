@@ -21,14 +21,18 @@ use crate::{
     crypto::{Exporter, Traffic},
     handshake::{client_reply, verify_finished},
     messages::{
-        self, CERTIFICATE, CERTIFICATE_VERIFY, ENCRYPTED_EXTENSIONS, FINISHED, INVALID, Reader,
-        SERVER_HELLO, contains,
+        self, CERTIFICATE, CERTIFICATE_REQUEST, CERTIFICATE_VERIFY, ENCRYPTED_EXTENSIONS, FINISHED,
+        INVALID, Reader, SERVER_HELLO, contains,
     },
     record::{self, CCS, HANDSHAKE, Incoming},
     stream::Stream,
 };
 
 pub use tls12::Session;
+
+pub(crate) fn is_tls12_server_hello(body: &[u8], offer: &ClientHello<'_>) -> bool {
+    offer.supported_versions.contains(&0x0303) && tls12::Server::parse(body, offer).is_ok()
+}
 
 pub type ClientStream<S> = Stream<S, Verified>;
 
@@ -41,6 +45,7 @@ pub async fn read_client_hello<S: AsyncRead + Unpin>(io: &mut S) -> Result<(Vec<
 }
 
 pub struct Verified {
+    pub cipher_suite: u16,
     pub server_name: Option<String>,
     pub alpn: Option<Vec<u8>>,
     pub resumed: bool,
@@ -65,6 +70,7 @@ impl Verified {
         retried: bool,
     ) -> Result<Self> {
         Ok(Self {
+            cipher_suite: hs.suite() as u16,
             server_name: hello.server_name.map(str::to_owned),
             alpn: extensions.alpn,
             application_settings: extensions.alps.map(|(_, data)| data.to_vec()),
@@ -252,9 +258,17 @@ impl Client {
             .await?;
         let extensions = messages::parse_encrypted_extensions(&ee[4..], &hello)?;
         hs.update(&ee);
-        let cert = flight
-            .read(&mut io, Some(&mut hs.server), CERTIFICATE)
+        let mut cert = flight
+            .read(&mut io, Some(&mut hs.server), CERTIFICATE_REQUEST)
             .await?;
+        let requested = cert[0] == CERTIFICATE_REQUEST;
+        if requested {
+            messages::certificate_request(&cert[4..], true)?;
+            hs.update(&cert);
+            cert = flight
+                .read(&mut io, Some(&mut hs.server), CERTIFICATE)
+                .await?;
+        }
         let body = crate::compression::body(&hello, &cert)?;
         let chain = self.certificates(&body, &hello, true)?;
         hs.update(&cert);
@@ -270,7 +284,7 @@ impl Client {
         let alps = extensions.alps.map(|(id, _)| id);
         let verified = Verified::tls13(&hs, &hello, extensions, &cert, chain, retried)?;
         let (tx, rx) = hs.application()?;
-        let reply = client_reply(&mut hs, retried, alps)?;
+        let reply = client_reply(&mut hs, retried, alps, requested)?;
         io.write_all(&reply).await?;
         io.flush().await?;
         let mut stream = Stream::new(io, verified, tx, rx);
@@ -343,6 +357,12 @@ impl Flight {
         loop {
             if self.buffered.first().is_some_and(|&kind| {
                 kind != expected
+                    && !(expected == CERTIFICATE_REQUEST
+                        && if rx.is_some() {
+                            matches!(kind, CERTIFICATE | messages::COMPRESSED_CERTIFICATE)
+                        } else {
+                            kind == 14 // TLS 1.2 ServerHelloDone
+                        })
                     && !(expected == CERTIFICATE
                         && rx.is_some()
                         && kind == messages::COMPRESSED_CERTIFICATE)

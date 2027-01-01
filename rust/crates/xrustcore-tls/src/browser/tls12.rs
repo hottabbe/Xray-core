@@ -55,7 +55,7 @@ impl Session {
     }
 }
 
-struct Server {
+pub(super) struct Server {
     random: [u8; 32],
     suite: Suite,
     alpn: Option<Vec<u8>>,
@@ -66,7 +66,7 @@ struct Server {
 }
 
 impl Server {
-    fn parse(body: &[u8], hello: &ClientHello<'_>) -> Result<Self> {
+    pub(super) fn parse(body: &[u8], hello: &ClientHello<'_>) -> Result<Self> {
         let mut r = Reader(body);
         if r.u16()? != 0x0303 {
             return Err(INVALID);
@@ -273,7 +273,13 @@ impl Client {
             signed.extend_from_slice(&ske[4..ske.len() - r.0.len()]);
             self.verify_signature(&hello, &chain[0], &signed, r.0, Some(suite.sign))?;
             hs.hash.update(&ske);
-            let done = flight.read(&mut io, None, 14).await?;
+            let mut done = flight.read(&mut io, None, CERTIFICATE_REQUEST).await?;
+            let requested = done[0] == CERTIFICATE_REQUEST;
+            if requested {
+                messages::certificate_request(&done[4..], false)?;
+                hs.hash.update(&done);
+                done = flight.read(&mut io, None, 14).await?;
+            }
             if done.len() != 4 {
                 return Err(INVALID);
             }
@@ -287,6 +293,13 @@ impl Client {
             let mut key = vec![u8::try_from(kx.pub_key().len()).map_err(|_| INVALID)?];
             key.extend_from_slice(kx.pub_key());
             let cke = messages::message(16, &key)?;
+            let mut reply = Vec::new();
+            if requested {
+                let cert = messages::message(CERTIFICATE, &[0; 3])?;
+                hs.hash.update(&cert);
+                reply.extend(record::plain_handshake(&cert)?);
+            }
+            reply.extend(record::plain_handshake(&cke)?);
             hs.hash.update(&cke);
             let mut master = Zeroizing::new([0; 48]);
             if server.ems {
@@ -306,7 +319,7 @@ impl Client {
                     &signed[..64],
                 )?;
             }
-            (chain, master, record::plain_handshake(&cke)?)
+            (chain, master, reply)
         };
 
         let (mut tx, mut rx) = server.keys(hello.random, &master)?;
@@ -345,6 +358,7 @@ impl Client {
             hs.send(&mut io, &mut tx, &master, Vec::new()).await?;
         }
         let verified = Verified {
+            cipher_suite: suite.common.suite.into(),
             server_name: hello.server_name.map(str::to_owned),
             alpn: server.alpn,
             resumed: server.resumed,

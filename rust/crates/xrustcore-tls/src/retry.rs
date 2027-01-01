@@ -71,11 +71,10 @@ fn second_hello(
     messages::message(1, &body)
 }
 
-fn change(
+pub(crate) fn parameters<'a>(
     first: &ClientHello<'_>,
-    hrr: &[u8],
-    keys: ClientKeys,
-) -> Result<(CipherSuite, Vec<u8>, ClientKeys)> {
+    hrr: &'a [u8],
+) -> Result<(CipherSuite, Option<u16>, Option<&'a [u8]>)> {
     let (suite, mut r) = messages::server_prefix(&hrr[4..], first, true)?;
     let mut version = false;
     let mut selected = None;
@@ -101,6 +100,15 @@ fn change(
     if !version || (selected.is_none() && cookie.is_none()) {
         return Err(INVALID);
     }
+    Ok((suite, selected, cookie))
+}
+
+fn change(
+    first: &ClientHello<'_>,
+    hrr: &[u8],
+    keys: ClientKeys,
+) -> Result<(CipherSuite, Vec<u8>, ClientKeys)> {
+    let (suite, selected, cookie) = parameters(first, hrr)?;
     let (second, keys) = if let Some(group) = selected {
         let (keys, public) = ClientKeys::retry(group)?;
         (second_hello(first, Some((group, &public)), cookie)?, keys)
