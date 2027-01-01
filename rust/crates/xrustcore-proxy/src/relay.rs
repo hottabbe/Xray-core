@@ -214,6 +214,7 @@ enum Transfer {
         pos: usize,
         cap: usize,
         copied: u64,
+        needs_flush: bool,
         #[cfg(any(target_os = "linux", target_os = "android"))]
         allow_splice: bool,
     },
@@ -235,6 +236,7 @@ impl Transfer {
             pos: 0,
             cap: 0,
             copied: 0,
+            needs_flush: false,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             allow_splice: true,
         }
@@ -251,6 +253,7 @@ impl Transfer {
             pos: 0,
             cap: pending,
             copied,
+            needs_flush: false,
             allow_splice: false,
         })
     }
@@ -289,6 +292,15 @@ where
     .await
 }
 
+fn poll_flush<W: AsyncWrite + Unpin>(cx: &mut Context<'_>, writer: &mut W) -> Poll<io::Result<()>> {
+    loop {
+        match Pin::new(&mut *writer).poll_flush(cx) {
+            Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
 fn poll_direction<R, W>(
     cx: &mut Context<'_>,
     state: &mut Transfer,
@@ -307,6 +319,7 @@ where
                 pos,
                 cap,
                 copied,
+                needs_flush,
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 allow_splice,
             } => {
@@ -344,7 +357,16 @@ where
                             }
                             Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                             Poll::Ready(Ok(())) => read_buf.filled().len(),
-                            Poll::Pending => return Poll::Pending,
+                            Poll::Pending => {
+                                // A TLS writer can accept plaintext while the
+                                // socket is blocked. The sender may now be
+                                // waiting for a reply, not sending more data.
+                                if *needs_flush {
+                                    std::task::ready!(poll_flush(cx, writer))?;
+                                    *needs_flush = false;
+                                }
+                                return Poll::Pending;
+                            }
                         }
                     };
                     *budget = budget.saturating_sub(1);
@@ -382,6 +404,7 @@ where
                         if *pos >= *cap {
                             *pos = 0;
                             *cap = 0;
+                            *needs_flush = true;
                         }
                         if *budget == 0 {
                             cx.waker().wake_by_ref();
@@ -391,15 +414,10 @@ where
                     Poll::Pending => return Poll::Pending,
                 }
             }
-            Transfer::Flush(copied) => match Pin::new(&mut *writer).poll_flush(cx) {
-                Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(())) => {
-                    *state = Transfer::Shutdown(*copied);
-                    continue;
-                }
-                Poll::Pending => return Poll::Pending,
-            },
+            Transfer::Flush(copied) => {
+                std::task::ready!(poll_flush(cx, writer))?;
+                *state = Transfer::Shutdown(*copied);
+            }
             Transfer::Shutdown(copied) => match Pin::new(&mut *writer).poll_shutdown(cx) {
                 Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
@@ -483,6 +501,40 @@ fn splice_unsupported(error: &io::Error) -> bool {
         error.kind(),
         io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied
     )
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn relay_flushes_buffered_requests_before_source_eof() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter, duplex};
+
+    let (mut client, source) = duplex(64);
+    // Like a protected record writer, accept the entire request even
+    // though its last bytes cannot reach the peer until the next flush.
+    let (sink, mut peer) = duplex(3);
+    let mut reader = PlainIo(source);
+    let mut writer = PlainIo(BufWriter::with_capacity(64, sink));
+    let mut state = Transfer::new(INITIAL_BUFFER);
+    let relay = poll_fn(|cx| {
+        let mut budget = IO_BUDGET;
+        poll_direction(cx, &mut state, &mut reader, &mut writer, &mut budget)
+    });
+    let exchange = async {
+        for request in [b"request1", b"request2"] {
+            client.write_all(request).await.unwrap();
+            let mut received = [0; 8];
+            peer.read_exact(&mut received).await.unwrap();
+            assert_eq!(&received, request);
+        }
+        client.shutdown().await.unwrap();
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::join!(relay, exchange)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap(), 16);
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
