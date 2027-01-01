@@ -28,11 +28,53 @@ fn navigation_stays_on_site_and_selects_browser_by_fingerprint() {
         (ClientHelloSpec::Firefox148, "Firefox/"),
         (ClientHelloSpec::Safari26_3, "Safari/"),
     ] {
-        let headers = navigation_headers(spec);
+        let (_, headers) = navigation_headers(spec);
         assert!(headers["user-agent"].to_str().unwrap().contains(ua));
         assert!(!headers.contains_key("sec-ch-ua"));
         assert_eq!(headers.contains_key("sec-fetch-user"), ua == "Firefox/");
     }
+}
+
+#[tokio::test]
+async fn firefox_follows_only_same_origin_redirects_within_one_visit() {
+    let mut cfg = client();
+    cfg.spider_y[2..].fill(0);
+    let site = Site::new(&cfg, ClientHelloSpec::Firefox148).unwrap();
+    let (a, b) = duplex(4096);
+    let target = async {
+        let mut h2 = h2::server::handshake(b).await.unwrap();
+        for (stream, path, location) in [
+            (3, "/start?q=1", "more#fragment"),
+            (5, "/more", "https://other.test/foreign"),
+        ] {
+            let (req, mut send) = h2.accept().await.unwrap().unwrap();
+            assert_eq!(send.stream_id().as_u32(), stream);
+            assert_eq!(req.uri().path_and_query().unwrap(), path);
+            assert_eq!(req.uri().authority().unwrap(), NAME);
+            if stream == 5 {
+                assert_eq!(
+                    req.headers()[header::REFERER],
+                    "https://site.test/start?q=1"
+                );
+            }
+            send.send_response(
+                http::Response::builder()
+                    .status(302)
+                    .header(header::LOCATION, location)
+                    .body(())
+                    .unwrap(),
+                true,
+            )
+            .unwrap();
+        }
+        assert!(h2.accept().await.is_none());
+    };
+    timeout(REQUEST, async {
+        let (response, ()) = tokio::join!(site.run(a), target);
+        assert!(response.unwrap_err().to_string().contains("off-site"));
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

@@ -2,7 +2,6 @@
 //! and all streams live in one cancellable future; no DNS or second dial.
 
 use std::{
-    collections::HashMap,
     io::{self, Read},
     sync::{LazyLock, Mutex},
     time::Duration,
@@ -10,7 +9,7 @@ use std::{
 
 use bytes::Bytes;
 use futures_util::future::join_all;
-use h2::client::SendRequest;
+use h2::client::{Browser, SendRequest};
 use http::{HeaderMap, Request, Uri, header, uri::PathAndQuery};
 use regex::bytes::Regex;
 use tokio::{
@@ -20,9 +19,11 @@ use tokio::{
 };
 use xrustcore_session::CancellationToken;
 use xrustcore_tls::RealityClientConfig;
+use xrustcore_util::{
+    browser::{HeaderVariant, try_default_headers},
+    http::{parse_url, resolve_location},
+};
 use xrustcore_utls::ClientHelloSpec;
-
-use crate::http_common::headers;
 
 #[cfg(test)]
 mod tests;
@@ -56,54 +57,27 @@ impl Ranges {
     }
 }
 
-fn navigation_headers(spec: ClientHelloSpec) -> HeaderMap {
-    let browser = match spec {
-        spec if spec.firefox() => "firefox",
-        spec if spec.safari() => "safari",
-        _ => "chrome",
+fn navigation_headers(spec: ClientHelloSpec) -> (Browser, HeaderMap) {
+    let (browser, alias) = match spec {
+        spec if spec.firefox() => (Browser::Firefox, "firefox"),
+        spec if spec.safari() => (Browser::Safari, "safari"),
+        _ => (Browser::Chromium, "chrome"),
     };
-    // Share UA, hints and language with the other Xray HTTP carriers.
-    let mut defaults = HashMap::from([("User-Agent".into(), browser.into())]);
-    headers::defaults(&mut defaults, headers::Profile::Fetch);
-    let mut builder = Request::get("/");
-    for (name, value) in defaults {
-        if matches!(name.as_str(), "User-Agent" | "Accept-Language" | "DNT")
-            || name.starts_with("Sec-CH-")
-        {
-            builder = builder.header(name, value);
-        }
-    }
-    if browser == "chrome" {
-        builder = builder.header(header::CACHE_CONTROL, "max-age=0")
-            .header(header::ACCEPT, "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7");
-    } else {
-        builder = builder.header(
-            header::ACCEPT,
-            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        );
-    }
-    if browser != "safari" {
-        builder = builder
-            .header("sec-fetch-user", "?1")
-            .header("upgrade-insecure-requests", "1");
-    }
-    builder
-        .header("sec-fetch-site", "none")
-        .header("sec-fetch-mode", "navigate")
-        .header("sec-fetch-dest", "document")
-        .header("priority", "u=0, i")
-        .header(header::ACCEPT_ENCODING, "gzip")
-        .body(())
-        .expect("static navigation headers")
-        .into_parts()
-        .0
-        .headers
+    let mut headers = HeaderMap::new();
+    headers.insert(header::USER_AGENT, http::HeaderValue::from_static(alias));
+    try_default_headers(&mut headers, HeaderVariant::Nav);
+    headers.insert(
+        header::ACCEPT_ENCODING,
+        http::HeaderValue::from_static("gzip"),
+    );
+    (browser, headers)
 }
 
 struct Site {
     origin: String,
     first: Uri,
     paths: Mutex<Vec<Uri>>,
+    browser: Browser,
     headers: HeaderMap,
     ranges: Ranges,
 }
@@ -117,11 +91,13 @@ impl Site {
             format!("https://{name}")
         };
         let first = site_uri(&origin, &config.spider_x)?;
+        let (browser, headers) = navigation_headers(spec);
         Some(Self {
             origin,
             paths: Mutex::new(vec![first.clone()]),
             first,
-            headers: navigation_headers(spec),
+            browser,
+            headers,
             ranges: Ranges(config.spider_y),
         })
     }
@@ -190,18 +166,19 @@ impl Site {
 
     async fn run(self, io: impl AsyncRead + AsyncWrite + Unpin) -> io::Result<()> {
         let (sender, connection) = h2::client::Builder::new()
-            .enable_push(false)
+            .browser(self.browser)
             .max_header_list_size(32 * 1024)
             .handshake(io)
             .await
             .map_err(io::Error::other)?;
         let visits = async {
-            self.visit(&sender, true).await?;
+            // Go starts workers even if reading the first response failed.
+            let first = self.visit(&sender, true).await;
             let workers = self.ranges.sample(2, 8);
             for result in join_all((0..workers).map(|_| self.visit(&sender, false))).await {
                 result?;
             }
-            Ok(())
+            first
         };
         tokio::select! {
             result = connection => result.map_err(io::Error::other),
@@ -222,10 +199,43 @@ fn site_uri(origin: &str, path: &str) -> Option<Uri> {
     format!("{origin}{path}").parse().ok()
 }
 
-async fn fetch(sender: SendRequest<Bytes>, req: Request<()>) -> io::Result<Vec<u8>> {
-    let mut sender = sender.ready().await.map_err(io::Error::other)?;
-    let (response, _) = sender.send_request(req, true).map_err(io::Error::other)?;
-    let response = response.await.map_err(io::Error::other)?;
+async fn fetch(sender: SendRequest<Bytes>, mut req: Request<()>) -> io::Result<Vec<u8>> {
+    // net/http follows up to ten requests. Keep the whole chain inside the
+    // original request deadline and on the authenticated site's one socket.
+    let mut redirects = 0;
+    let response = loop {
+        let mut ready = sender.clone().ready().await.map_err(io::Error::other)?;
+        let (response, _) = ready
+            .send_request(req.clone(), true)
+            .map_err(io::Error::other)?;
+        let response = response.await.map_err(io::Error::other)?;
+        let Some(location) = response.headers().get(header::LOCATION).filter(|v| {
+            !v.is_empty() && matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308)
+        }) else {
+            break response;
+        };
+        redirects += 1;
+        if redirects >= 10 {
+            return Err(io::Error::other("too many REALITY spider redirects"));
+        }
+        let current = parse_url(&req.uri().to_string())?;
+        let mut next = resolve_location(&current, location)?;
+        if next.origin() != current.origin()
+            || next.password().is_some()
+            || !next.username().is_empty()
+        {
+            return Err(io::Error::other("off-site REALITY spider redirect"));
+        }
+        next.set_fragment(None);
+        if next.path().len() + next.query().map_or(0, |q| q.len() + 1) > PATH_LEN {
+            return Err(io::Error::other("REALITY spider redirect too long"));
+        }
+        req.headers_mut().insert(
+            header::REFERER,
+            current.as_str().parse().map_err(io::Error::other)?,
+        );
+        *req.uri_mut() = next.as_str().parse().map_err(io::Error::other)?;
+    };
     let gzip = response
         .headers()
         .get(header::CONTENT_ENCODING)
