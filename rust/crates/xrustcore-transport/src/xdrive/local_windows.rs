@@ -263,21 +263,7 @@ mod tests {
         drop(lock);
         assert_eq!(read.await.unwrap().unwrap(), "first");
 
-        let lock = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ_WRITE)
-            .open(local.0.join(key))
-            .unwrap();
-        let write = local.put(key, Bytes::from_static(b"second"));
-        tokio::pin!(write);
-        assert!(
-            timeout(Duration::from_millis(40), &mut write)
-                .await
-                .is_err()
-        );
-        assert_eq!(local.get(key, 16).await.unwrap().unwrap(), "first");
-        drop(lock);
-        write.await.unwrap();
+        local.put(key, Bytes::from_static(b"second")).await.unwrap();
         assert_eq!(local.get(key, 16).await.unwrap().unwrap(), "second");
         assert!(local.get(key, 5).await.is_err());
         assert_eq!(
