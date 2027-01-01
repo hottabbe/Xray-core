@@ -1,6 +1,10 @@
 //! Drive the real adapter from a byte-level peer. Do not use the same
 //! codec to decide what the peer should see.
-use std::time::Duration;
+use std::{
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use super::*;
 use futures_util::FutureExt;
@@ -56,6 +60,59 @@ fn get() -> Request<Outgoing> {
         .version(http::Version::HTTP_2)
         .body(Outgoing::Fixed(Bytes::new()))
         .unwrap()
+}
+
+#[derive(Default)]
+struct RecordedWrites(Vec<Option<Vec<u8>>>);
+
+impl AsyncWrite for RecordedWrites {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.0.push(Some(bytes.to_vec()));
+        Poll::Ready(Ok(bytes.len()))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.0.push(None);
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn outgoing_data_keeps_write_and_flush_boundaries_at_every_header_split() {
+    let profile = Profile::Client { route: false };
+    let mut data = Vec::new();
+    frame(&mut data, DATA, END_STREAM, 1, &[42; 16375]);
+    let mut ack = Vec::new();
+    frame(&mut ack, SETTINGS, ACK, 0, &[]);
+    let mut rest = Vec::new();
+    update(&mut rest, 1, 16375); // h2's private WINDOW_UPDATE is suppressed
+    rest.extend_from_slice(&ack);
+
+    for split in (0..=10).chain([data.len() - 1, data.len()]) {
+        let mut io = RecordedWrites::default();
+        let mut wire = Wire::new(&mut io, profile, 262144, Shared::new(profile), None);
+        wire.write_all(&PREFACE[..3]).await.unwrap();
+        let first = [&PREFACE[3..], &data[..split]].concat();
+        wire.write_all(&first).await.unwrap();
+        wire.flush().await.unwrap();
+        let second = [&data[split..], &rest].concat();
+        wire.write_all(&second).await.unwrap();
+        wire.flush().await.unwrap();
+        let expected = if split == data.len() {
+            vec![Some(data.clone()), None, Some(ack.clone()), None]
+        } else {
+            vec![None, Some([data.as_slice(), &ack].concat()), None]
+        };
+        assert_eq!(io.0, expected, "split at {split}");
+    }
 }
 
 #[tokio::test]

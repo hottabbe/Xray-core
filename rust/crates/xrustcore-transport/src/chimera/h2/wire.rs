@@ -367,6 +367,50 @@ impl<S> Wire<S> {
 }
 
 impl<S: AsyncWrite + Unpin> Wire<S> {
+    fn stage_frames(&mut self, mut data: &[u8]) -> io::Result<()> {
+        // h2 passes large DATA frames as a header followed by the payload.
+        // Once the frame is complete, append both parts to the same write
+        // batch without staging the payload in `written` first.
+        if self.written.len() >= 9
+            && self.written[3] == DATA
+            && let Some(n) = length(&self.written).checked_sub(self.written.len())
+            && let Some((tail, rest)) = data.split_at_checked(n)
+        {
+            self.send.reserve(self.written.len() + n);
+            self.send.extend_from_slice(&self.written);
+            self.send.extend_from_slice(tail);
+            self.written.clear();
+            data = rest;
+        }
+
+        if self.written.is_empty() {
+            while data.len() >= 9 {
+                let Some((raw, rest)) = data.split_at_checked(length(data)) else {
+                    break;
+                };
+                if let Err(error) = self.codec.send(raw, &mut self.send) {
+                    self.written.extend_from_slice(data);
+                    return Err(error);
+                }
+                data = rest;
+            }
+            self.written.extend_from_slice(data);
+        } else {
+            // A split header or a split control frame needs contiguous bytes
+            // before the codec can handle it.
+            self.written.extend_from_slice(data);
+            while self.written.len() >= 9 {
+                let size = length(&self.written);
+                if size > self.written.len() {
+                    break;
+                }
+                self.codec.send(&self.written[..size], &mut self.send)?;
+                self.written.advance(size);
+            }
+        }
+        Ok(())
+    }
+
     fn drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while self.sent < self.send.len() {
             let n = ready!(Pin::new(&mut self.io).poll_write(cx, &self.send[self.sent..]))?;
@@ -494,15 +538,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Wire<S> {
         data = &data[..n];
         let skip = data.len().min(this.write_preface);
         this.write_preface -= skip;
-        this.written.extend_from_slice(&data[skip..]);
-        while this.written.len() >= 9 {
-            let size = length(&this.written);
-            if size > this.written.len() {
-                break;
-            }
-            this.codec.send(&this.written[..size], &mut this.send)?;
-            this.written.advance(size);
-        }
+        this.stage_frames(&data[skip..])?;
         Poll::Ready(Ok(n))
     }
 
