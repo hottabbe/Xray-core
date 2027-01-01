@@ -304,6 +304,36 @@ pub(crate) enum SessionKind {
 }
 
 #[derive(Clone, Debug)]
+/// Shared, downward-adjustable cap on concurrent logical streams in one
+/// carrier. The client starts it at its local `MuxOptions::max_streams`; a
+/// negotiated server hint may lower it while in-flight streams continue.
+#[derive(Clone, Debug)]
+pub struct StreamLimit(Arc<AtomicUsize>);
+
+impl StreamLimit {
+    /// Creates a limit clamped to the mux.cool 16-bit stream-ID range.
+    pub fn new(limit: usize) -> Self {
+        Self(Arc::new(AtomicUsize::new(
+            limit.clamp(1, usize::from(u16::MAX)),
+        )))
+    }
+
+    /// Returns the current limit.
+    pub fn get(&self) -> usize {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Lowers the limit, never raising it. Zero is ignored. Returns the new
+    /// limit.
+    pub fn lower(&self, limit: usize) -> usize {
+        if limit == 0 {
+            return self.get();
+        }
+        let limit = limit.clamp(1, usize::from(u16::MAX));
+        self.0.fetch_min(limit, Ordering::AcqRel).min(limit)
+    }
+}
+
 pub(crate) struct Limits {
     pub(crate) max_streams: usize,
     pub(crate) stream_queue_capacity: usize,
@@ -458,6 +488,7 @@ struct CarrierState {
 
 pub(crate) struct Carrier {
     pub(crate) limits: Limits,
+    stream_limit: StreamLimit,
     cancel: CancellationToken,
     state: Mutex<CarrierState>,
     write_tx: mpsc::Sender<OutboundMessage>,
@@ -470,6 +501,22 @@ pub(crate) struct Carrier {
 impl Carrier {
     pub(crate) fn new(options: &MuxOptions) -> (Arc<Self>, mpsc::Receiver<OutboundMessage>) {
         let limits = Limits::from_options(options);
+        let stream_limit = StreamLimit::new(limits.max_streams);
+        Self::new_inner(options, stream_limit)
+    }
+
+    pub(crate) fn new_with_limit(
+        options: &MuxOptions,
+        stream_limit: StreamLimit,
+    ) -> (Arc<Self>, mpsc::Receiver<OutboundMessage>) {
+        Self::new_inner(options, stream_limit)
+    }
+
+    fn new_inner(
+        options: &MuxOptions,
+        stream_limit: StreamLimit,
+    ) -> (Arc<Self>, mpsc::Receiver<OutboundMessage>) {
+        let limits = Limits::from_options(options);
         let cancel = options
             .cancel
             .as_ref()
@@ -477,6 +524,7 @@ impl Carrier {
         let (write_tx, write_rx) = mpsc::channel(limits.write_queue_capacity);
         let carrier = Arc::new(Self {
             limits: limits.clone(),
+            stream_limit,
             cancel,
             state: Mutex::new(CarrierState {
                 close_reason: None,
@@ -492,6 +540,10 @@ impl Carrier {
             unknown_notify: Notify::new(),
         });
         (carrier, write_rx)
+    }
+
+    pub(crate) fn stream_limit(&self) -> &StreamLimit {
+        &self.stream_limit
     }
 
     pub(crate) fn cancel_token(&self) -> CancellationToken {
@@ -628,8 +680,9 @@ impl Carrier {
                 "mux connection is shutting down".into(),
             ));
         }
-        if state.sessions.len() >= self.limits.max_streams {
-            return Err(MuxSessionError::StreamLimit(self.limits.max_streams));
+        let stream_limit = self.stream_limit.get();
+        if state.sessions.len() >= stream_limit {
+            return Err(MuxSessionError::StreamLimit(stream_limit));
         }
         if state.sessions.contains_key(&id) {
             return Err(MuxSessionError::Protocol(format!(
@@ -664,8 +717,9 @@ impl Carrier {
                 "mux connection is shutting down".into(),
             ));
         }
-        if state.sessions.len() >= self.limits.max_streams {
-            return Err(MuxSessionError::StreamLimit(self.limits.max_streams));
+        let stream_limit = self.stream_limit.get();
+        if state.sessions.len() >= stream_limit {
+            return Err(MuxSessionError::StreamLimit(stream_limit));
         }
         let start = if state.next_id == 0 { 1 } else { state.next_id };
         let mut chosen = None;
@@ -711,8 +765,9 @@ impl Carrier {
                 "mux connection is shutting down".into(),
             ));
         }
-        if state.sessions.len() >= self.limits.max_streams {
-            return Err(MuxSessionError::StreamLimit(self.limits.max_streams));
+        let stream_limit = self.stream_limit.get();
+        if state.sessions.len() >= stream_limit {
+            return Err(MuxSessionError::StreamLimit(stream_limit));
         }
         if state.sessions.contains_key(&id) {
             return Err(MuxSessionError::Protocol(format!(

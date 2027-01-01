@@ -1647,6 +1647,15 @@ fn parse_vless_outbound(
             }))
         })
         .transpose()?;
+    if reverse.is_none()
+        && !flow.is_vision()
+        && mux
+            .as_ref()
+            .is_some_and(|mux| mux.tcp.is_some() || mux.xudp.is_some())
+        && crate::xrc::transport_allows_v1(&stream, encryption.is_some())
+    {
+        client.xrc_v1 = true;
+    }
     let preconnect = if reverse.is_none() && account.testpre != 0 {
         Some(crate::hray::PreconnectPool::new(account.testpre))
     } else {

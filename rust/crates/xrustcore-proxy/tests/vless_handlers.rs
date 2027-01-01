@@ -764,6 +764,7 @@ async fn vless_client_rejects_udp_and_flow_before_writing() {
     let vision_config = VlessClientConfig {
         user: VlessUser::new(user_id()).with_flow(XRV_FLOW),
         handshake_timeout: Duration::from_secs(1),
+        xrc_v1: false,
     };
     let target: Destination = "tcp:127.0.0.1:80".parse().unwrap();
     let result = connect_vless(client, &vision_config, target).await;

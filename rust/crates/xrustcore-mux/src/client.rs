@@ -14,9 +14,9 @@ use tokio::{
 use xrustcore_net::{Destination, Network};
 
 use crate::session::{
-    Carrier, MuxCloseReason, MuxOptions, MuxSessionError, MuxStream, encode_end_frame,
-    encode_new_frame, idle_task, keepalive_task, lock, run_client_reader, send_end_once,
-    writer_task,
+    Carrier, MuxCloseReason, MuxOptions, MuxSessionError, MuxStream, OutboundMessage, StreamLimit,
+    encode_end_frame, encode_new_frame, idle_task, keepalive_task, lock, run_client_reader,
+    send_end_once, writer_task,
 };
 use crate::udp::{MuxUdpSocket, validate_udp_target};
 
@@ -48,6 +48,22 @@ impl<S> MuxClient<S> {
     /// Returns the number of currently registered logical streams.
     pub fn active_streams(&self) -> usize {
         self.carrier.active_streams()
+    }
+
+    /// Returns the current maximum concurrent logical streams for this carrier.
+    pub fn max_streams(&self) -> usize {
+        self.carrier.stream_limit().get()
+    }
+
+    /// Lowers this carrier's concurrent-stream cap. Existing streams continue;
+    /// future admissions fail with `StreamLimit` until streams close.
+    pub fn lower_max_streams(&self, limit: usize) -> usize {
+        self.carrier.stream_limit().lower(limit)
+    }
+
+    /// Returns a shared handle that can lower the stream cap.
+    pub fn stream_limit(&self) -> StreamLimit {
+        self.carrier.stream_limit().clone()
     }
 
     /// Opens a new logical TCP stream to `target`.
@@ -192,6 +208,22 @@ where
     /// Must be called inside a Tokio runtime.
     pub fn new(stream: S, options: MuxOptions) -> Self {
         let (carrier, write_rx) = Carrier::new(&options);
+        Self::from_carrier(stream, carrier, write_rx)
+    }
+
+    /// Wraps a stream with an externally shared stream-limit handle. Used by
+    /// capability negotiation so a response can lower the limit before the
+    /// first mux frame is consumed.
+    pub fn new_with_limit(stream: S, options: MuxOptions, limit: StreamLimit) -> Self {
+        let (carrier, write_rx) = Carrier::new_with_limit(&options, limit);
+        Self::from_carrier(stream, carrier, write_rx)
+    }
+
+    fn from_carrier(
+        stream: S,
+        carrier: Arc<Carrier>,
+        write_rx: mpsc::Receiver<OutboundMessage>,
+    ) -> Self {
         let (read_half, write_half) = tokio::io::split(stream);
         let mut tasks = Vec::new();
         tasks.push(tokio::spawn(writer_task(

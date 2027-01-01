@@ -634,6 +634,7 @@ async fn vless_udp_client_rejects_invalid_inputs_before_writing() {
     let vision = VlessClientConfig {
         user: VlessUser::new(user_id()).with_flow(XRV_FLOW),
         handshake_timeout: WAIT,
+        xrc_v1: false,
     };
     let target: Destination = "udp:127.0.0.1:53".parse().unwrap();
     let result = connect_vless_udp(client, &vision, target).await;

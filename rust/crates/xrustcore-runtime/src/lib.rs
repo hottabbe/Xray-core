@@ -32,6 +32,7 @@ mod tun_platform;
 mod users;
 mod vless_udp;
 mod wireguard;
+mod xrc;
 
 use std::{net::SocketAddr, sync::Arc};
 

@@ -202,6 +202,10 @@ pub struct VlessServerConfig {
     /// Whether this connection's outer transport permits Vision. Defaults to
     /// `true` for callers that manage transport security outside this handler.
     pub allow_vision: bool,
+    /// Advertise/accept XRustCore v1 capabilities on guarded Mux carriers.
+    /// Disabled by default; callers opt in only after proving the transport
+    /// path preserves its own framing and protection.
+    pub xrc_v1: bool,
 }
 
 impl std::fmt::Debug for VlessServerConfig {
@@ -221,6 +225,7 @@ impl std::fmt::Debug for VlessServerConfig {
             )
             .field("testseed", &self.testseed)
             .field("allow_vision", &self.allow_vision)
+            .field("xrc_v1", &self.xrc_v1)
             .finish()
     }
 }
@@ -239,6 +244,7 @@ impl Default for VlessServerConfig {
             reverse_portals: HashMap::new(),
             testseed: Vec::new(),
             allow_vision: true,
+            xrc_v1: false,
         }
     }
 }
@@ -279,6 +285,12 @@ impl VlessServerConfig {
     /// Sets the inbound-level Vision `testseed`.
     pub fn with_testseed(mut self, values: impl Into<Vec<u32>>) -> Self {
         self.testseed = values.into();
+        self
+    }
+
+    /// Enables XRustCore v1 negotiation for guarded Mux carriers.
+    pub fn with_xrc_v1(mut self, enabled: bool) -> Self {
+        self.xrc_v1 = enabled;
         self
     }
 
@@ -452,7 +464,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     C: Connector + ?Sized + 'static,
 {
-    let (request, user, mut early_data) = match fallback {
+    let (request, user, mut early_data, offer) = match fallback {
         Some(fallback) => {
             let outcome = timed(
                 config.handshake_timeout,
@@ -469,12 +481,13 @@ where
                     header,
                     user_index,
                     early_data,
+                    offer,
                 } => {
                     let user = config
                         .users
                         .get(user_index)
                         .ok_or(ProxyError::Authentication)?;
-                    (header, user, early_data)
+                    (header, user, early_data, offer)
                 }
                 HeaderOutcome::Fallback { buffered } => {
                     let request = FallbackRequest::from_http_preface(
@@ -545,7 +558,7 @@ where
                     .get(tag)
                     .cloned()
                     .ok_or_else(|| ReverseError::UnknownPortal(tag.clone()))?;
-                write_response_header(&mut stream, config).await?;
+                write_response_header(&mut stream, config, None).await?;
                 let stream = wrap_carrier(stream, early_data, &request, user, config, flow);
                 return portal.accept_rvs(stream).await;
             }
@@ -555,6 +568,23 @@ where
                 user.level,
                 Some(u16::from_be_bytes([id[6], id[7]])),
             );
+            let xrc_accept = if config.xrc_v1
+                && request.command == RequestCommand::Mux
+                && !udp_only
+                && !flow.is_vision()
+                && config.reverse_portals.is_empty()
+                && request.addons.flow.is_empty()
+                && request.addons.seed.is_empty()
+            {
+                offer.as_ref().and_then(|offer| {
+                    let server_max =
+                        u16::try_from(config.mux.max_streams.clamp(1, usize::from(u16::MAX)))
+                            .unwrap_or(u16::MAX);
+                    Accept::for_offer(offer, server_max)
+                })
+            } else {
+                None
+            };
             match request.command {
                 RequestCommand::Tcp if flow.is_vision() => {
                     let uuid = *request.uuid.as_bytes();
@@ -573,7 +603,7 @@ where
                 RequestCommand::Tcp => {
                     let early_reply = connector.inspects_payload();
                     if early_reply {
-                        write_response_header(&mut stream, config).await?;
+                        write_response_header(&mut stream, config, None).await?;
                     }
                     let mut early_data = early_data;
                     let target = timed(
@@ -588,7 +618,7 @@ where
                     .await?;
 
                     if !early_reply {
-                        write_response_header(&mut stream, config).await?;
+                        write_response_header(&mut stream, config, None).await?;
                     }
 
                     let stream = PrefixedStream::new(early_data, stream);
@@ -618,7 +648,7 @@ where
                         };
 
                     if session.rejection().is_none() {
-                        write_response_header(&mut stream, config).await?;
+                        write_response_header(&mut stream, config, None).await?;
                     }
 
                     relay_udp(
@@ -630,7 +660,12 @@ where
                     .await
                 }
                 RequestCommand::Mux => {
-                    write_response_header(&mut stream, config).await?;
+                    write_response_header(
+                        &mut stream,
+                        config,
+                        xrc_accept.as_ref().map(Accept::as_envelope),
+                    )
+                    .await?;
                     let stream = wrap_carrier(stream, early_data, &request, user, config, flow);
                     let mut options = config.mux.clone();
                     let mut mux_connector = ProxyMuxConnector::new(connector);
@@ -738,7 +773,7 @@ where
 {
     let early_reply = connector.inspects_payload();
     if early_reply {
-        write_response_header(&mut stream, config).await?;
+        write_response_header(&mut stream, config, None).await?;
     }
     // The initial read-ahead contains encoded Vision bytes. Both sniffing and
     // the outbound's lazy peek must operate on the decoded stream.
@@ -752,7 +787,7 @@ where
     )
     .await?;
     if !early_reply {
-        write_response_header(vision.get_mut(), config).await?;
+        write_response_header(vision.get_mut(), config, None).await?;
     }
     let stream = PrefixedStream::new(prefix, vision);
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -782,18 +817,22 @@ impl UdpSession for DirectUdp {
 async fn write_response_header<S>(
     stream: &mut S,
     config: &VlessServerConfig,
+    extension: Option<&Envelope>,
 ) -> Result<(), ProxyError>
 where
     S: AsyncWrite + Unpin,
 {
+    let header = ResponseHeader {
+        version: VLESS_VERSION,
+        addons: Addons::default(),
+    };
     let mut response_wire = Vec::with_capacity(2);
-    encode_response_header(
-        &ResponseHeader {
-            version: VLESS_VERSION,
-            addons: Addons::default(),
-        },
-        &mut response_wire,
-    )?;
+    match extension {
+        Some(extension) => {
+            encode_response_header_with_extension(&header, extension, &mut response_wire)?
+        }
+        None => encode_response_header(&header, &mut response_wire)?,
+    }
     timed(config.handshake_timeout, "VLESS response", async {
         stream.write_all(&response_wire).await?;
         stream.flush().await?;
@@ -961,6 +1000,7 @@ enum HeaderOutcome {
         header: RequestHeader,
         user_index: usize,
         early_data: Vec<u8>,
+        offer: Option<Offer>,
     },
     Fallback {
         buffered: Vec<u8>,
@@ -1013,8 +1053,8 @@ where
                     {
                         return Ok(HeaderOutcome::Fallback { buffered: buffer });
                     }
-                    match decode_request_header(&buffer) {
-                        Ok((header, consumed)) => {
+                    match decode_request_header_with_extension(&buffer) {
+                        Ok((header, consumed, offer)) => {
                             let user_index = users
                                 .iter()
                                 .enumerate()
@@ -1026,10 +1066,15 @@ where
                                 .map(|(index, _)| index)
                                 .ok_or(ProxyError::Authentication)?;
                             let early_data = buffer.get(consumed..).unwrap_or_default().to_vec();
+                            let offer = match offer {
+                                OfferScan::Present(offer) => Some(offer),
+                                OfferScan::Absent | OfferScan::Invalid => None,
+                            };
                             return Ok(HeaderOutcome::Vless {
                                 header,
                                 user_index,
                                 early_data,
+                                offer,
                             });
                         }
                         Err(error) if is_incomplete(&error) => {
@@ -1071,7 +1116,7 @@ where
 async fn read_request_header<'a, S>(
     stream: &mut S,
     users: &'a [VlessUser],
-) -> Result<(RequestHeader, &'a VlessUser, Vec<u8>), ProxyError>
+) -> Result<(RequestHeader, &'a VlessUser, Vec<u8>, Option<Offer>), ProxyError>
 where
     S: AsyncRead + Unpin,
 {
@@ -1092,8 +1137,8 @@ where
                 return Err(ProxyError::Authentication);
             }
         }
-        match decode_request_header(&buffer) {
-            Ok((header, consumed)) => {
+        match decode_request_header_with_extension(&buffer) {
+            Ok((header, consumed, offer)) => {
                 let user = users
                     .iter()
                     .rev()
@@ -1102,7 +1147,11 @@ where
                     })
                     .ok_or(ProxyError::Authentication)?;
                 let early_data = buffer.get(consumed..).unwrap_or_default().to_vec();
-                return Ok((header, user, early_data));
+                let offer = match offer {
+                    OfferScan::Present(offer) => Some(offer),
+                    OfferScan::Absent | OfferScan::Invalid => None,
+                };
+                return Ok((header, user, early_data, offer));
             }
             Err(error) if is_incomplete(&error) => {
                 if buffer.len() >= MAX_REQUEST_HEADER_LEN {

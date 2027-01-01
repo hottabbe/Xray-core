@@ -1060,6 +1060,9 @@ async fn serve(
                     let mut server = server.as_ref().clone();
                     server.allow_vision = decryption.is_some()
                         || stream.tls_info().is_some_and(|tls| tls.version == TlsVersion::Tls13);
+                    server.xrc_v1 = fallbacks.is_empty()
+                        && server.reverse_portals.is_empty()
+                        && crate::xrc::transport_allows_v1(&inbound.stream, decryption.is_some());
                     server.mux.cancel = Some(cancel.clone());
                     server.xudp = Some(connector.dispatcher.xudp.clone());
                     server.udp_connector = Some(Arc::new(RoutedMuxUdp::new(

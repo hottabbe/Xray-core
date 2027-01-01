@@ -15,16 +15,19 @@ use tokio::{
 };
 use xrustcore_mux::{
     BoxStream as MuxBoxStream, BoxUdpSession, MuxClient, MuxConnector, MuxOptions, MuxSessionError,
-    UdpConnector, UdpSession,
+    StreamLimit, UdpConnector, UdpSession,
 };
 use xrustcore_net::{Address, Destination, Network, Port};
 
 use super::{
-    RequestCommand, VlessStream,
+    Addons, RequestCommand, RequestHeader, VLESS_VERSION, VlessStream,
+    capabilities::Offer,
     client::{
-        VlessClientConfig, read_response_addons, read_response_header, read_response_version,
-        request_wire, wrap_carrier_flow, write_request,
+        VlessClientConfig, read_response_addons, read_response_addons_negotiated,
+        read_response_header, read_response_header_negotiated, read_response_version,
+        wrap_carrier_flow, write_request,
     },
+    encoding::{encode_request_header, encode_request_header_with_extension},
     vision::Flow,
 };
 use crate::{Connector, ProxyError, connector::ResponseReader, timed};
@@ -299,16 +302,31 @@ pub async fn connect_vless_mux_with_options<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let flow = write_mux_request(&mut stream, config).await?;
-    timed(
-        config.handshake_timeout,
-        "VLESS response",
-        read_response_header(&mut stream),
-    )
-    .await?;
-    Ok(MuxClient::new(
+    let offer = mux_offer(config, &options);
+    let limit = StreamLimit::new(options.max_streams);
+    let flow = write_mux_request(&mut stream, config, offer.as_ref()).await?;
+    match &offer {
+        Some(offer) => {
+            timed(
+                config.handshake_timeout,
+                "VLESS response",
+                read_response_header_negotiated(&mut stream, offer, Some(&limit)),
+            )
+            .await?;
+        }
+        None => {
+            timed(
+                config.handshake_timeout,
+                "VLESS response",
+                read_response_header(&mut stream),
+            )
+            .await?;
+        }
+    }
+    Ok(MuxClient::new_with_limit(
         wrap_carrier_flow(stream, config, flow),
         options,
+        limit,
     ))
 }
 
@@ -331,11 +349,23 @@ pub async fn connect_vless_mux_optimistic<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let flow = write_mux_request(&mut stream, config).await?;
-    let stream = with_pending_response(stream, config.handshake_timeout, None);
-    Ok(MuxClient::new(
+    let offer = mux_offer(config, &options);
+    let limit = StreamLimit::new(options.max_streams);
+    let flow = write_mux_request(&mut stream, config, offer.as_ref()).await?;
+    let stream = match offer {
+        Some(offer) => with_pending_response_negotiated(
+            stream,
+            config.handshake_timeout,
+            None,
+            offer,
+            limit.clone(),
+        ),
+        None => with_pending_response(stream, config.handshake_timeout, None),
+    };
+    Ok(MuxClient::new_with_limit(
         Box::new(wrap_carrier_flow(stream, config, flow)),
         options,
+        limit,
     ))
 }
 
@@ -371,16 +401,87 @@ where
     join(response, writer)
 }
 
+pub(super) fn with_pending_response_negotiated<S>(
+    stream: S,
+    budget: Duration,
+    start_budget: Option<Duration>,
+    offer: Offer,
+    limit: StreamLimit,
+) -> ResponseIo<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut reader, writer) = split(stream);
+    let response = ResponseReader::Pending(Box::pin(async move {
+        let response = async {
+            if let Some(start_budget) = start_budget {
+                timed(
+                    start_budget,
+                    "VLESS response start",
+                    read_response_version(&mut reader),
+                )
+                .await?;
+                timed(
+                    budget,
+                    "VLESS response",
+                    read_response_addons_negotiated(&mut reader, &offer, Some(&limit)),
+                )
+                .await
+            } else {
+                timed(
+                    budget,
+                    "VLESS response",
+                    read_response_header_negotiated(&mut reader, &offer, Some(&limit)),
+                )
+                .await
+            }
+        };
+        response.await.map_err(io::Error::other)?;
+        Ok(reader)
+    }));
+    join(response, writer)
+}
+
+fn mux_offer(config: &VlessClientConfig, options: &MuxOptions) -> Option<Offer> {
+    if !config.xrc_v1 || options.max_streams == 0 {
+        return None;
+    }
+    let limit = u16::try_from(options.max_streams.min(usize::from(u16::MAX))).ok()?;
+    Offer::new_mux_limit(limit).ok()
+}
+
 async fn write_mux_request<S>(
     stream: &mut S,
     config: &VlessClientConfig,
+    offer: Option<&Offer>,
 ) -> Result<Flow, ProxyError>
 where
     S: AsyncWrite + Unpin,
 {
     let flow = Flow::parse_outbound(config.user.flow.as_deref().unwrap_or(""))
         .map_err(|_| ProxyError::Unsupported("VLESS flow"))?;
-    let wire = request_wire(config, flow, RequestCommand::Mux, mux_destination())?;
+    let addons = if flow.is_vision() {
+        Addons {
+            flow: flow.wire().as_str().to_owned(),
+            seed: Vec::new(),
+        }
+    } else {
+        Addons::default()
+    };
+    let header = RequestHeader {
+        version: VLESS_VERSION,
+        uuid: config.user.id,
+        addons,
+        command: RequestCommand::Mux,
+        destination: mux_destination(),
+    };
+    let mut wire = Vec::new();
+    match offer {
+        Some(offer) => {
+            encode_request_header_with_extension(&header, offer.as_envelope(), &mut wire)?;
+        }
+        None => encode_request_header(&header, &mut wire)?,
+    }
     write_request(stream, config.handshake_timeout, &wire).await?;
     Ok(flow)
 }

@@ -21,8 +21,10 @@ use xrustcore_transport::{
 };
 
 use super::{
-    Addons, RequestCommand, RequestHeader, VLESS_VERSION, VlessError, decode_response_header,
-    encode_request_header, encode_udp_packet,
+    Addons, RequestCommand, RequestHeader, VLESS_VERSION, VlessError,
+    capabilities::{Offer, ResponseScan},
+    decode_response_header, decode_response_header_negotiated, encode_request_header,
+    encode_udp_packet,
     server::VlessUser,
     uuid::Uuid,
     vision::{Flow, TestSeed, TrafficState, VisionStream, wrap_client},
@@ -42,6 +44,10 @@ pub struct VlessClientConfig {
     /// Budget for writing the request header and for reading the response
     /// header; each stage receives this budget separately.
     pub handshake_timeout: Duration,
+    /// Advertise XRustCore v1 capabilities on guarded Mux carriers. Disabled
+    /// by default so library callers keep the legacy wire format unless they
+    /// explicitly opt in.
+    pub xrc_v1: bool,
 }
 
 impl Default for VlessClientConfig {
@@ -49,6 +55,7 @@ impl Default for VlessClientConfig {
         Self {
             user: VlessUser::new(Uuid::from_bytes([0; 16])),
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            xrc_v1: false,
         }
     }
 }
@@ -78,6 +85,12 @@ impl VlessClientConfig {
     /// Sets the account (`user`) Vision `testseed`.
     pub fn with_testseed(mut self, values: impl Into<Vec<u32>>) -> Self {
         self.user.testseed = values.into();
+        self
+    }
+
+    /// Enables XRustCore v1 capability offers on guarded Mux carriers.
+    pub fn with_xrc_v1(mut self, enabled: bool) -> Self {
+        self.xrc_v1 = enabled;
         self
     }
 }
@@ -670,6 +683,53 @@ pub(super) async fn read_response_addons<S: AsyncRead + Unpin>(
         return Err(ProxyError::Unsupported("VLESS response addons"));
     }
     Ok(())
+}
+
+pub(super) async fn read_response_addons_negotiated<S>(
+    stream: &mut S,
+    offer: &Offer,
+    limit: Option<&xrustcore_mux::StreamLimit>,
+) -> Result<(), ProxyError>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut addons_len = [0u8; 1];
+    read_exact_vless(stream, &mut addons_len).await?;
+    let length = usize::from(addons_len[0]);
+    if length == 0 {
+        return Ok(());
+    }
+    let mut wire = Vec::with_capacity(2 + length);
+    wire.push(VLESS_VERSION);
+    wire.push(addons_len[0]);
+    let start = wire.len();
+    wire.resize(start + length, 0);
+    read_exact_vless(stream, &mut wire[start..]).await?;
+    let (_, _, scan) = decode_response_header_negotiated(&wire, VLESS_VERSION, Some(offer))?;
+    match scan {
+        ResponseScan::Accepted(accepted) => {
+            if let (Some(limit), Some(mux_limit)) = (limit, accepted.params.mux_limit) {
+                limit.lower(usize::from(mux_limit));
+            }
+            Ok(())
+        }
+        ResponseScan::Baseline => Ok(()),
+        ResponseScan::UnsupportedKnownFields => {
+            Err(ProxyError::Unsupported("VLESS response addons"))
+        }
+    }
+}
+
+pub(super) async fn read_response_header_negotiated<S>(
+    stream: &mut S,
+    offer: &Offer,
+    limit: Option<&xrustcore_mux::StreamLimit>,
+) -> Result<(), ProxyError>
+where
+    S: AsyncRead + Unpin,
+{
+    read_response_version(stream).await?;
+    read_response_addons_negotiated(stream, offer, limit).await
 }
 
 async fn read_exact_vless<S>(stream: &mut S, buffer: &mut [u8]) -> Result<(), ProxyError>

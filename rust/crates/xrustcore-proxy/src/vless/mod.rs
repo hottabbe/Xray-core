@@ -48,6 +48,6 @@ pub use server::{
     handle_vless_with_fallback_connector,
 };
 pub use uuid::{Uuid, UuidError};
-pub use xrustcore_mux::{MuxClient, MuxOptions, MuxSessionError, MuxStream};
+pub use xrustcore_mux::{MuxClient, MuxOptions, MuxSessionError, MuxStream, StreamLimit};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod splice;

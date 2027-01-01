@@ -1010,6 +1010,7 @@ async fn vless_mux_client_rejects_unknown_flow_and_tcp_api_rejects_udp() {
     let config = VlessClientConfig {
         user: VlessUser::new(user_id()).with_flow("unknown-flow"),
         handshake_timeout: WAIT,
+        xrc_v1: false,
     };
     let result = connect_vless_mux(client_stream, &config).await;
     assert!(matches!(result, Err(ProxyError::Unsupported("VLESS flow"))));
@@ -1642,4 +1643,125 @@ async fn vless_mux_go_client_interop_smoke() {
     let _ = proxy_task.await;
     stop_task(echo).await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn xrc_mux_limit_is_negotiated_and_lowers_carrier_limit() {
+    timeout(WAIT, async {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server = server_config()
+            .with_mux_options(MuxOptions {
+                max_streams: 4,
+                ..MuxOptions::server_default()
+            })
+            .with_xrc_v1(true);
+        let task = tokio::spawn(async move {
+            let _ = handle_vless(server_io, Arc::new(MockConnector::new()), &server).await;
+        });
+        let options = MuxOptions {
+            max_streams: 64,
+            ..MuxOptions::client_default()
+        };
+        let client =
+            connect_vless_mux_with_options(client_io, &client_config().with_xrc_v1(true), options)
+                .await
+                .unwrap();
+        assert_eq!(client.max_streams(), 4);
+        client.shutdown().await;
+        task.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn xrc_optimistic_mux_applies_negotiated_limit_before_first_frame() {
+    use xrustcore_proxy::vless::mux::connect_vless_mux_optimistic;
+
+    timeout(WAIT, async {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server = server_config()
+            .with_mux_options(MuxOptions {
+                max_streams: 3,
+                ..MuxOptions::server_default()
+            })
+            .with_xrc_v1(true);
+        let task = tokio::spawn(async move {
+            let _ = handle_vless(server_io, Arc::new(MockConnector::new()), &server).await;
+        });
+        let options = MuxOptions {
+            max_streams: 64,
+            ..MuxOptions::client_default()
+        };
+        let client =
+            connect_vless_mux_optimistic(client_io, &client_config().with_xrc_v1(true), options)
+                .await
+                .unwrap();
+        timeout(WAIT, async {
+            while client.max_streams() != 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        client.shutdown().await;
+        task.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn xrc_absent_on_legacy_server_keeps_local_mux_limit() {
+    timeout(WAIT, async {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server = server_config().with_mux_options(MuxOptions {
+            max_streams: 4,
+            ..MuxOptions::server_default()
+        });
+        let task = tokio::spawn(async move {
+            let _ = handle_vless(server_io, Arc::new(MockConnector::new()), &server).await;
+        });
+        let options = MuxOptions {
+            max_streams: 64,
+            ..MuxOptions::client_default()
+        };
+        let client =
+            connect_vless_mux_with_options(client_io, &client_config().with_xrc_v1(true), options)
+                .await
+                .unwrap();
+        assert_eq!(client.max_streams(), 64);
+        client.shutdown().await;
+        task.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn xrc_disabled_client_sends_legacy_header_to_capable_server() {
+    timeout(WAIT, async {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server = server_config()
+            .with_mux_options(MuxOptions {
+                max_streams: 4,
+                ..MuxOptions::server_default()
+            })
+            .with_xrc_v1(true);
+        let task = tokio::spawn(async move {
+            let _ = handle_vless(server_io, Arc::new(MockConnector::new()), &server).await;
+        });
+        let options = MuxOptions {
+            max_streams: 64,
+            ..MuxOptions::client_default()
+        };
+        let client = connect_vless_mux_with_options(client_io, &client_config(), options)
+            .await
+            .unwrap();
+        assert_eq!(client.max_streams(), 64);
+        client.shutdown().await;
+        task.abort();
+    })
+    .await
+    .unwrap();
 }
