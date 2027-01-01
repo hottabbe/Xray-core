@@ -1,22 +1,36 @@
-//! Go mime.TypeByExtension (Unix) and net/http's 512-byte MIME sniff.
+//! Go mime.TypeByExtension and net/http's 512-byte MIME sniff.
 
-#[cfg(unix)]
-pub(super) fn file_type(name: &str, file: &std::fs::File) -> String {
-    use std::{collections::HashMap, fs::read_to_string, io::Read, sync::LazyLock};
-    static TYPES: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
-        let mut types = HashMap::new();
+use std::{collections::HashMap, sync::LazyLock};
+
+pub(crate) fn extension_type(name: &str) -> Option<&'static str> {
+    #[derive(Default)]
+    struct Types {
+        exact: HashMap<String, String>,
+        lower: HashMap<String, String>,
+    }
+
+    static TYPES: LazyLock<Types> = LazyLock::new(|| {
+        let mut types = Types::default();
         let mut add = |ext: &str, kind: &str, overwrite: bool| {
-            if kind.is_empty() || !kind.bytes().all(|b| b.is_ascii_graphic()) {
+            let media = kind.split(';').next().unwrap_or_default().trim();
+            if !media.contains('/')
+                || !media.bytes().all(|b| b.is_ascii_graphic())
+                || !kind.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
+            {
                 return;
             }
-            let value = if kind.starts_with("text/") {
+            let value = if kind.starts_with("text/")
+                && !kind.split(';').skip(1).any(|p| {
+                    p.split_once('=')
+                        .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("charset"))
+                }) {
                 format!("{kind}; charset=utf-8")
             } else {
                 kind.to_owned()
             };
-            if overwrite || !types.contains_key(ext) {
-                types.insert(ext.to_owned(), value.clone());
-                types.insert(ext.to_lowercase(), value);
+            if overwrite || !types.exact.contains_key(ext) {
+                types.exact.insert(ext.to_owned(), value.clone());
+                types.lower.insert(ext.to_lowercase(), value);
             }
         };
         for (kind, extensions) in [
@@ -80,56 +94,92 @@ pub(super) fn file_type(name: &str, file: &std::fs::File) -> String {
                 add(ext, kind, false);
             }
         }
-        for path in ["/usr/local/share/mime/globs2", "/usr/share/mime/globs2"] {
-            let Ok(db) = read_to_string(path) else {
-                continue;
-            };
-            for line in db.lines().filter(|l| !l.starts_with('#')) {
-                let mut fields = line.split(':').skip(1);
-                if let (Some(kind), Some(pattern)) = (fields.next(), fields.next())
-                    && let Some(ext) = pattern.strip_prefix("*.")
-                    && !ext.contains(['?', '*', '['])
-                {
-                    add(ext, kind, false);
-                }
-            }
-            return types;
-        }
-        for path in [
-            "/etc/mime.types",
-            "/etc/apache2/mime.types",
-            "/etc/apache/mime.types",
-            "/etc/httpd/conf/mime.types",
-        ] {
-            let Ok(db) = read_to_string(path) else {
-                continue;
-            };
-            for line in db.lines() {
-                let mut fields = line
-                    .split('#')
-                    .next()
-                    .unwrap_or_default()
-                    .split_whitespace();
-                if let Some(kind) = fields.next() {
-                    for ext in fields {
-                        add(ext, kind, true);
-                    }
-                }
-            }
-        }
+        #[cfg(any(unix, windows))]
+        load_system_types(add);
         types
     });
-    if let Some((_, ext)) = name.rsplit_once('.')
-        && let Some(value) = TYPES.get(ext).or_else(|| TYPES.get(&ext.to_lowercase()))
-    {
-        return value.clone();
+
+    let (_, ext) = name.rsplit_once('.')?;
+    TYPES
+        .exact
+        .get(ext)
+        .or_else(|| TYPES.lower.get(&ext.to_lowercase()))
+        .map(String::as_str)
+}
+
+#[cfg(windows)]
+fn load_system_types(mut add: impl FnMut(&str, &str, bool)) {
+    use windows_registry::CLASSES_ROOT;
+
+    let Ok(keys) = CLASSES_ROOT.keys() else {
+        return;
+    };
+    for name in keys {
+        if let Some(ext) = name.strip_prefix('.').filter(|ext| !ext.is_empty())
+            && let Ok(key) = CLASSES_ROOT.open(&name)
+            && let Ok(kind) = key.get_string("Content Type")
+            && !(ext == "js" && matches!(kind.as_str(), "text/plain" | "text/plain; charset=utf-8"))
+        {
+            add(ext, &kind, true);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn load_system_types(mut add: impl FnMut(&str, &str, bool)) {
+    use std::fs::read_to_string;
+
+    for path in ["/usr/local/share/mime/globs2", "/usr/share/mime/globs2"] {
+        let Ok(db) = read_to_string(path) else {
+            continue;
+        };
+        for line in db.lines().filter(|l| !l.starts_with('#')) {
+            let mut fields = line.split(':');
+            if let (Some(weight), Some(kind), Some(pattern)) =
+                (fields.next(), fields.next(), fields.next())
+                && !weight.is_empty()
+                && let Some(ext) = pattern.strip_prefix("*.")
+                && !ext.is_empty()
+                && !ext.contains(['?', '*', '['])
+            {
+                add(ext, kind, false);
+            }
+        }
+        return;
+    }
+    for path in [
+        "/etc/mime.types",
+        "/etc/apache2/mime.types",
+        "/etc/apache/mime.types",
+        "/etc/httpd/conf/mime.types",
+    ] {
+        let Ok(db) = read_to_string(path) else {
+            continue;
+        };
+        for line in db.lines() {
+            let mut fields = line.split_whitespace().take_while(|s| !s.starts_with('#'));
+            if let Some(kind) = fields.next() {
+                for ext in fields {
+                    add(ext, kind, true);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn file_type(name: &str, file: &std::fs::File) -> String {
+    use std::io::Read;
+
+    if let Some(value) = extension_type(name) {
+        return value.to_owned();
     }
     let mut sample = Vec::with_capacity(512);
     let _ = file.take(512).read_to_end(&mut sample);
     sniff(&sample).into()
 }
 
-pub(super) fn sniff(data: &[u8]) -> &'static str {
+pub(crate) fn sniff(data: &[u8]) -> &'static str {
     let data = &data[..data.len().min(512)];
     let text = data.trim_ascii_start();
     for tag in [

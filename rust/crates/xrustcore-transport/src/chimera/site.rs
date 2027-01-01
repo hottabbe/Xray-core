@@ -1,13 +1,7 @@
-//! Cover responses. Keep an open directory capability, not a string prefix
-//! checked before a second, potentially racy filesystem lookup.
+//! Cover responses. Resolve files beneath an open directory capability on Unix
+//! and under the canonical root on other platforms.
 
-use std::{
-    fs::File,
-    io::{self, Seek, SeekFrom},
-    path::Path,
-    sync::Arc,
-    time::UNIX_EPOCH,
-};
+use std::{fs::File, io, sync::Arc};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, Response, StatusCode as Status, header};
@@ -18,6 +12,8 @@ use super::{ChimeraConfig, connection::Outgoing, headers::valid_escapes};
 use crate::TransportError;
 
 pub(super) type Reply = Response<Outgoing>;
+
+mod content;
 
 pub(crate) fn path(raw: &str) -> Option<String> {
     if !valid_escapes(raw) {
@@ -56,7 +52,12 @@ pub(crate) fn relative(path: &str, index: &str) -> String {
 }
 
 #[cfg(unix)]
-pub(crate) fn directory(path: String) -> Option<Arc<File>> {
+type Root = File;
+#[cfg(not(unix))]
+type Root = std::path::PathBuf;
+
+#[cfg(unix)]
+pub(crate) fn directory(path: String) -> Option<Arc<Root>> {
     use rustix::fs::{Mode, OFlags, open};
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
     open(path, flags, Mode::empty())
@@ -65,7 +66,28 @@ pub(crate) fn directory(path: String) -> Option<Arc<File>> {
 }
 
 #[cfg(unix)]
-pub(crate) fn open(root: &File, relative: &str) -> io::Result<File> {
+fn open_named(root: &Root, relative: &str) -> io::Result<(File, String)> {
+    let file = open(root, relative)?;
+    // Go resolves the symlink before choosing the extension. Read the
+    // name from the open descriptor, never perform another file lookup.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        if let Ok(path) = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            && let Some(name) = path.file_name().and_then(|name| name.to_str())
+        {
+            return Ok((file, name.to_owned()));
+        }
+    }
+    Ok((file, basename(relative)))
+}
+
+fn basename(relative: &str) -> String {
+    relative.rsplit('/').next().unwrap_or_default().to_owned()
+}
+
+#[cfg(unix)]
+pub(crate) fn open(root: &Root, relative: &str) -> io::Result<File> {
     use rustix::fs::{Mode, OFlags, openat};
     let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -101,39 +123,49 @@ pub(crate) fn open(root: &File, relative: &str) -> io::Result<File> {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn open(_: &File, _: &str) -> io::Result<File> {
-    Err(io::ErrorKind::Unsupported.into())
+fn directory(path: String) -> Option<Arc<Root>> {
+    let root = std::fs::canonicalize(path).ok()?;
+    root.is_dir().then(|| Arc::new(root))
 }
 
-pub(crate) fn mime(path: &str) -> &'static str {
-    let ext = Path::new(path)
-        .extension()
-        .and_then(|v| v.to_str())
-        .unwrap_or_default();
-    match ext.to_ascii_lowercase().as_str() {
-        "html" | "htm" => "text/html",
-        "css" => "text/css",
-        "js" | "mjs" => "text/javascript",
-        "txt" => "text/plain",
-        "xml" => "application/xml",
-        "json" | "map" => "application/json",
-        "pdf" => "application/pdf",
-        "wasm" => "application/wasm",
-        "jpg" | "jpeg" => "image/jpeg",
-        "png" => "image/png",
-        "gif" => "image/gif",
-        "svg" => "image/svg+xml",
-        "webp" => "image/webp",
-        "avif" => "image/avif",
-        "ico" => "image/vnd.microsoft.icon",
-        "woff" => "font/woff",
-        "woff2" => "font/woff2",
-        "mp4" => "video/mp4",
-        "mp3" => "audio/mpeg",
-        "zip" => "application/zip",
-        "gz" => "application/gzip",
-        _ => "application/octet-stream",
+#[cfg(not(unix))]
+fn open_named(root: &Root, relative: &str) -> io::Result<(File, String)> {
+    use std::path::{Component, Path};
+
+    let mut path = root.clone();
+    for part in relative.split('/') {
+        // Check each component in isolation so that a drive-relative path
+        // cannot reset the prefix. Also reject alternate data streams.
+        if part.contains([':', '\\', '\0'])
+            || part.ends_with(['.', ' '])
+            || !matches!(
+                Path::new(part).components().next(),
+                Some(Component::Normal(_))
+            )
+        {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        path.push(part);
     }
+    let path = path.canonicalize()?;
+    if !path.starts_with(root) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map_or_else(|| basename(relative), str::to_owned);
+    // Windows needs FILE_FLAG_BACKUP_SEMANTICS to open directories for
+    // the same metadata lookup that is used for regular files.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    Ok((options.open(path)?, name))
 }
 
 fn fixed(status: Status, head: bool, content: &'static str, data: impl Into<Bytes>) -> Reply {
@@ -151,12 +183,11 @@ fn fixed(status: Status, head: bool, content: &'static str, data: impl Into<Byte
 }
 
 pub(super) fn not_found(head: bool) -> Reply {
-    let mut r = fixed(
-        Status::NOT_FOUND,
-        head,
-        "text/plain; charset=utf-8",
-        "404 page not found\n",
-    );
+    error(Status::NOT_FOUND, head, "404 page not found\n")
+}
+
+fn error(status: Status, head: bool, message: &'static str) -> Reply {
+    let mut r = fixed(status, head, "text/plain; charset=utf-8", message);
     r.headers_mut().insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -180,104 +211,9 @@ pub(super) fn nginx(status: Status, head: bool) -> Reply {
     )
 }
 
-fn range(value: &str, size: u64) -> Option<(u64, u64)> {
-    let (a, b) = value.strip_prefix("bytes=")?.split_once('-')?;
-    let (start, end) = if a.is_empty() {
-        (size.saturating_sub(b.parse().ok()?), size)
-    } else {
-        let end = if b.is_empty() {
-            size
-        } else {
-            size.min(b.parse::<u64>().ok()?.saturating_add(1))
-        };
-        (a.parse().ok()?, end)
-    };
-    (start < end).then_some((start, end))
-}
-
-fn file_reply(
-    mut file: File,
-    name: &str,
-    head: bool,
-    missing: bool,
-    headers: &HeaderMap,
-) -> Option<Reply> {
-    let info = file.metadata().ok()?;
-    if !info.is_file() {
-        return None;
-    }
-    let size = info.len();
-    let mut length = size;
-    let mut r = Response::new(Outgoing::Fixed(Bytes::new()));
-    if missing {
-        *r.status_mut() = Status::NOT_FOUND;
-    } else {
-        let modified = info.modified().ok()?;
-        let secs = modified.duration_since(UNIX_EPOCH).ok()?.as_secs();
-        if secs >= 253_402_300_800 {
-            return None;
-        }
-        let tag = format!("\"{secs:x}-{size:x}\"");
-        let date = httpdate::fmt_http_date(modified);
-        r.headers_mut()
-            .insert(header::ETAG, HeaderValue::from_str(&tag).ok()?);
-        let get = |key| headers.get(key)?.to_str().ok();
-        let unmodified = if let Some(tags) = get(header::IF_NONE_MATCH) {
-            tags.split(',')
-                .map(str::trim)
-                .any(|s| s == "*" || s.strip_prefix("W/").unwrap_or(s) == tag)
-        } else {
-            get(header::IF_MODIFIED_SINCE)
-                .and_then(|s| httpdate::parse_http_date(s).ok())
-                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                .is_some_and(|age| age.as_secs() >= secs)
-        };
-        if unmodified {
-            *r.status_mut() = Status::NOT_MODIFIED;
-            return Some(r);
-        }
-        r.headers_mut()
-            .insert(header::LAST_MODIFIED, HeaderValue::from_str(&date).ok()?);
-        r.headers_mut()
-            .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-        if let Some(value) = get(header::RANGE)
-            && get(header::IF_RANGE).is_none_or(|s| s == tag || s == date)
-            && !value.contains(',')
-        {
-            let Some((start, end)) = range(value, size) else {
-                let mut err = fixed(
-                    Status::RANGE_NOT_SATISFIABLE,
-                    head,
-                    "text/plain; charset=utf-8",
-                    "invalid range\n",
-                );
-                err.headers_mut().insert(
-                    header::CONTENT_RANGE,
-                    HeaderValue::from_str(&format!("bytes */{size}")).ok()?,
-                );
-                return Some(err);
-            };
-            *r.status_mut() = Status::PARTIAL_CONTENT;
-            length = end - start;
-            file.seek(SeekFrom::Start(start)).ok()?;
-            let value = format!("bytes {start}-{}/{size}", end - 1);
-            r.headers_mut()
-                .insert(header::CONTENT_RANGE, HeaderValue::from_str(&value).ok()?);
-        }
-    }
-    r.headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime(name)));
-    r.headers_mut()
-        .insert(header::CONTENT_LENGTH, length.into());
-    if !head {
-        *r.body_mut() = Outgoing::file(file, length);
-    }
-    Some(r)
-}
-
 pub(super) struct Site {
     cfg: Arc<ChimeraConfig>,
-    root: Option<Arc<File>>,
+    root: Option<Arc<Root>>,
     lookups: Arc<Semaphore>,
 }
 
@@ -286,15 +222,8 @@ impl Site {
         let root = if cfg.web_root.is_empty() || cfg.redirect.is_some() {
             None
         } else {
-            #[cfg(not(unix))]
-            return Err(TransportError::UnsupportedSetting(
-                "chimera webRoot requires a directory capability",
-            ));
-            #[cfg(unix)]
-            {
-                let path = cfg.web_root.clone();
-                tokio::task::spawn_blocking(move || directory(path)).await?
-            }
+            let path = cfg.web_root.clone();
+            tokio::task::spawn_blocking(move || directory(path)).await?
         };
         Ok(Self {
             cfg,
@@ -330,27 +259,27 @@ impl Site {
             let _permit = permit;
             if let Some(path) = path {
                 let mut name = relative(&path, &cfg.index);
-                if let Ok(file) = open(&root, &name) {
+                if let Ok((file, actual_name)) = open_named(&root, &name) {
                     if !head && method != Method::GET {
                         return nginx(Status::METHOD_NOT_ALLOWED, head);
                     }
                     let file = if file.metadata().is_ok_and(|m| m.is_dir()) {
                         name.push('/');
                         name.push_str(&cfg.index);
-                        open(&root, &name).ok()
+                        open_named(&root, &name).ok()
                     } else {
-                        Some(file)
+                        Some((file, actual_name))
                     };
-                    if let Some(reply) =
-                        file.and_then(|f| file_reply(f, &name, head, false, &headers))
-                    {
+                    if let Some(reply) = file.and_then(|(file, actual)| {
+                        content::file_reply(file, &actual, head, false, &headers)
+                    }) {
                         return reply;
                     }
                 }
             }
-            open(&root, &cfg.not_found)
+            open_named(&root, &cfg.not_found)
                 .ok()
-                .and_then(|file| file_reply(file, &cfg.not_found, head, true, &headers))
+                .and_then(|(file, actual)| content::file_reply(file, &actual, head, true, &headers))
                 .unwrap_or_else(|| not_found(head))
         })
         .await

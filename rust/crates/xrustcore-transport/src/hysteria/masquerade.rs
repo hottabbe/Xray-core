@@ -31,7 +31,7 @@ use xrustcore_session::CancellationToken;
 use super::{AUTH, AUTH_OK, H3_CONNECTION_FIELDS, server::RequestStream};
 use crate::{
     BoxStream, DialContext, HysteriaMasqueradeErrorHandler, MemoryStreamConfig, SecurityType,
-    TransportError,
+    TransportError, http_mime as mime,
     quic::http3,
     tls::{Client, PeerVerification},
 };
@@ -42,7 +42,6 @@ mod client;
 mod environment;
 #[cfg(unix)]
 mod files;
-mod mime;
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 

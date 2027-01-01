@@ -295,15 +295,18 @@ impl Server {
             let req = request.map(|body| Some(Incoming::request(body, shared.clone())));
             streams.spawn(async move {
                 let id = respond.stream_id().as_u32();
+                let head = req.method() == Method::HEAD;
                 let res = tokio::select! {
                     _ = std::future::poll_fn(|cx| respond.poll_reset(cx)) => return,
                     res = server.respond(req, meta) => res,
                 };
                 let end = res.body().is_end_stream();
-                if shared
-                    .response(id, &res, res.body().size_hint().exact())
-                    .is_err()
-                {
+                let length = if head {
+                    None
+                } else {
+                    res.body().size_hint().exact()
+                };
+                if shared.response(id, &res, length).is_err() {
                     respond.send_reset(h2::Reason::INTERNAL_ERROR);
                     return;
                 }

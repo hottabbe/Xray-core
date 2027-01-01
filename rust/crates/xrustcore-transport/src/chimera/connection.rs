@@ -7,6 +7,7 @@ use std::{
 };
 
 use bytes::{Bytes, BytesMut};
+use futures_util::stream::BoxStream as ByteStream;
 use hyper::body::{Body, Frame, SizeHint};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf, Take},
@@ -279,6 +280,7 @@ pub(super) enum Outgoing {
     Fixed(Bytes),
     Stream(Frames),
     File(Take<tokio::fs::File>),
+    Multipart(ByteStream<'static, io::Result<Bytes>>, u64),
 }
 
 impl Outgoing {
@@ -311,6 +313,14 @@ impl Body for Outgoing {
                 buf.truncate(n);
                 Some(Bytes::from(buf))
             }
+            Self::Multipart(stream, remaining) => {
+                let Some(bytes) = ready!(stream.as_mut().poll_next(cx)) else {
+                    return Poll::Ready(None);
+                };
+                let bytes = bytes?;
+                *remaining -= bytes.len() as u64;
+                Some(bytes)
+            }
         };
         Poll::Ready(bytes.map(|b| Ok(Frame::data(b))))
     }
@@ -323,6 +333,7 @@ impl Body for Outgoing {
             Self::Fixed(b) => SizeHint::with_exact(b.len() as u64),
             Self::Stream(_) => SizeHint::default(),
             Self::File(f) => SizeHint::with_exact(f.limit()),
+            Self::Multipart(_, remaining) => SizeHint::with_exact(*remaining),
         }
     }
 }

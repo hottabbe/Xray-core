@@ -20,6 +20,7 @@ mod backend;
 mod flow;
 #[cfg(unix)]
 mod relay;
+mod site;
 mod wire;
 
 fn config() -> Config {

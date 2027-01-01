@@ -114,6 +114,12 @@ async fn static_site_cache_range_head_and_containment() {
     assert!(tag.ends_with("-7\""));
     let (h, data) = get(dir, "GET", "/", &format!("If-None-Match: {tag}\r\n")).await;
     assert!(h.starts_with("http/1.1 304") && data.is_empty());
+    for (method, length) in [("HEAD", false), ("GET", true)] {
+        let (h, data) = get(dir, method, "/", "If-Match: \"wrong\"\r\n").await;
+        assert!(h.starts_with("http/1.1 412") && data.is_empty(), "{h}");
+        assert_eq!(h.contains("content-length: 0\r\n"), length, "{h}");
+        assert!(h.contains("last-modified: ") && h.contains("etag: "), "{h}");
+    }
     let (h, data) = get(dir, "GET", "/", "Range: bytes=1-3\r\n").await;
     assert!(h.starts_with("http/1.1 206") && h.contains("content-range: bytes 1-3/7"));
     assert_eq!(data, b"elc");

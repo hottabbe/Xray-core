@@ -68,6 +68,9 @@ zeroize.workspace = true
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs", "pipe"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.101"
+
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 nix = { workspace = true, features = ["net", "uio"] }
 socket2 = { workspace = true, features = ["all"] }

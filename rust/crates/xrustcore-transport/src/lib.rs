@@ -8,6 +8,7 @@ pub mod connectip;
 pub mod finalmask;
 mod grpc;
 mod http_common;
+mod http_mime;
 mod hysteria;
 pub mod masque;
 mod mkcp;
