@@ -1,6 +1,6 @@
 use std::{net::IpAddr, sync::Arc};
 
-use xrustcore_geodata::{GeoIpMatcher, GeoSiteMatcher};
+use xrustcore_geodata::{DomainQuery, GeoIpMatcher, GeoSiteMatcher};
 use xrustcore_net::{Address, Destination};
 use xrustcore_proto::xray::{
     app::proxyman::SniffingConfig,
@@ -94,10 +94,7 @@ impl Sniffing {
                     && (sniffed.protocol.starts_with(name) || name.starts_with(sniffed.protocol))
                     || (fake_target && matches!(name.as_str(), "fakedns" | "fakedns+others"))
             })
-            || self
-                .domains
-                .iter()
-                .any(|(matcher, invert)| matcher.contains_with_inversion(domain, *invert))
+            || DomainQuery::new(domain).matches_any(&self.domains)
         {
             return None;
         }

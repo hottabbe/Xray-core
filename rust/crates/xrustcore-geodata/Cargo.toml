@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 prost.workspace = true
 regex.workspace = true
+regex-automata = { version = "0.4", default-features = false, features = ["meta"] }
 regex-syntax = "0.8"
 thiserror.workspace = true
 xrustcore-proto.workspace = true

@@ -812,6 +812,35 @@ fn selective_file_loader_accepts_lua_guard_and_enforces_limit() {
 }
 
 #[test]
+fn shared_query_observes_live_site_replacement() {
+    use xrustcore_geodata::{DomainQuery, GeoRegistry};
+    use xrustcore_util::PlatformEnv;
+
+    let dir = tempfile::tempdir().unwrap();
+    let registry = GeoRegistry::new(PlatformEnv::from_iter([(
+        "XRAY_LOCATION_ASSET",
+        dir.path(),
+    )]));
+    let write = |kind| {
+        let data = GeoSiteList {
+            entry: vec![GeoSite {
+                code: "LIVE".into(),
+                domain: vec![pattern(kind, "site.test")],
+            }],
+        };
+        std::fs::write(dir.path().join("geosite.dat"), data.encode_to_vec()).unwrap();
+    };
+    write(Type::Full);
+    let site = registry.site("geosite.dat", "LIVE").unwrap();
+    let query = DomainQuery::new("Sub.SITE.test");
+    assert!(!query.matches(&site, false));
+    write(Type::Domain);
+    registry.reload().unwrap();
+    assert!(query.matches(&site, false));
+    assert!(!query.matches(&site, true));
+}
+
+#[test]
 fn geo_data_code_cache_reuses_asset_index_within_one_generation() {
     let dir = tempfile::tempdir().unwrap();
     let site_path = dir.path().join("geosite.dat");

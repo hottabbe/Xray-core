@@ -13,7 +13,7 @@ use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{self, Instant};
 use tokio_rustls::TlsConnector;
-use xrustcore_geodata::{GeoIpMatcher, GeoSiteMatcher};
+use xrustcore_geodata::{DomainQuery, GeoIpMatcher, GeoSiteMatcher};
 use xrustcore_net::{Address, Destination, Network, Port, dial_udp};
 use xrustcore_util::fill_random;
 
@@ -257,12 +257,6 @@ impl NameServer {
             fake_dns: Some(holder),
             ..Self::new(destination)
         }
-    }
-
-    fn matches_domain(&self, name: &Name) -> bool {
-        self.domains
-            .iter()
-            .any(|(matcher, invert)| matcher.contains_with_inversion(domain_text(name), *invert))
     }
 
     fn filter_ips(&self, mut ips: Vec<IpAddr>) -> Result<Vec<IpAddr>, DnsError> {
@@ -1421,9 +1415,10 @@ impl DnsCore {
             let mut ips = Vec::new();
             let mut alias = None;
             let mut found = false;
+            let domain = DomainQuery::new(domain_text(&name));
             for mapping in &self.host_mappings {
                 let (matcher, invert) = &mapping.domain;
-                if matcher.contains_with_inversion(domain_text(&name), *invert) {
+                if domain.matches(matcher, *invert) {
                     found = true;
                     match &mapping.value {
                         HostValue::Addresses(addrs) => ips.extend(addrs.iter().copied()),
@@ -1470,6 +1465,7 @@ impl DnsCore {
                             wire: &name,
                             spelling: spelling.unwrap_or(name.as_str()),
                         },
+                        self.candidates(&domain),
                         allows,
                         fake_enabled,
                     )
@@ -1479,14 +1475,14 @@ impl DnsCore {
         Err(DnsError::InvalidCnameChain)
     }
 
-    fn candidates(&self, name: &Name) -> Vec<usize> {
+    fn candidates(&self, domain: &DomainQuery<'_>) -> Vec<usize> {
         if !self.apply_server_selection {
             return (0..self.name_servers.len()).collect();
         }
         let mut selected = Vec::new();
         let mut matched = vec![false; self.name_servers.len()];
         for (index, server) in self.name_servers.iter().enumerate() {
-            if server.matches_domain(name) {
+            if domain.matches_any(&server.domains) {
                 selected.push(index);
                 matched[index] = true;
                 if server.final_query {
@@ -1513,10 +1509,10 @@ impl DnsCore {
     async fn lookup(
         &self,
         name: LookupName<'_>,
+        mut candidates: Vec<usize>,
         allows: impl Fn(IpAddr) -> bool + Copy,
         fake_enabled: bool,
     ) -> Result<CachedAddresses, DnsError> {
-        let mut candidates = self.candidates(name.wire);
         let eligible = |index: &usize| fake_enabled || self.name_servers[*index].fake_dns.is_none();
         if !candidates.is_empty() && !candidates.iter().any(eligible) {
             return Err(DnsError::NoRecords);

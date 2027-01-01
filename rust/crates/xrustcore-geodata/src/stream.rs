@@ -905,6 +905,18 @@ fn parse_attribute(mut buf: &[u8]) -> Result<&str, BodyError> {
 }
 
 fn parse_domain(buf: &[u8], builder: &mut SiteBuilder) -> Result<(), BodyError> {
+    // The usual record is exactly two fields: a one-byte Domain/Full enum
+    // and a short string. Leave all other encodings (including repeated
+    // fields, attributes and multi-byte varints) to the generic decoder.
+    if let [0x08, kind @ (2 | 3), 0x12, len @ 0..=127, bytes @ ..] = buf
+        && usize::from(*len) == bytes.len()
+    {
+        let value = std::str::from_utf8(bytes).map_err(|_| BodyError::Fallback)?;
+        let kind = if *kind == 2 { Type::Domain } else { Type::Full };
+        return builder
+            .push(kind, value, Vec::new())
+            .map_err(BodyError::Matcher);
+    }
     let mut buf = buf;
     let mut kind = 0i32;
     let mut value = None;

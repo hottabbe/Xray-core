@@ -3660,6 +3660,7 @@ version = "0.1.0"
 dependencies = [
  "prost",
  "regex",
+ "regex-automata",
  "regex-syntax",
  "tempfile",
  "thiserror 2.0.27",

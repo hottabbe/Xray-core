@@ -571,7 +571,7 @@ async fn tcp_nameserver_domain_selection_and_cache_disable() {
     let tcp_port = tcp.local_addr().unwrap().port();
     let names = tokio::spawn(async move {
         let mut names = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..3 {
             let (mut stream, _) = tcp.accept().await.unwrap();
             let size = stream.read_u16().await.unwrap();
             let mut bytes = vec![0; usize::from(size)];
@@ -592,6 +592,7 @@ async fn tcp_nameserver_domain_selection_and_cache_disable() {
     value["dns"] = json!({
         "queryStrategy":"UseIPv4",
         "disableCache":true,
+        "hosts":{"full:alias.test":"a.selected.test"},
         "servers":[
             {"address":"127.0.0.1","port":fallback.port},
             {"address":format!("tcp+local://127.0.0.1:{tcp_port}"),"domains":["domain:selected.test"],
@@ -601,12 +602,18 @@ async fn tcp_nameserver_domain_selection_and_cache_disable() {
     let runtime = runtime(value);
     runtime.start().await.unwrap();
     let proxy = runtime.local_addrs()[0].addr;
-    for name in ["a.selected.test", "a.selected.test", "other.test"] {
+    // The alias needs a fresh domain query for nameserver selection.
+    for name in [
+        "a.selected.test",
+        "a.selected.test",
+        "Alias.TEST",
+        "other.test",
+    ] {
         assert!(request(proxy, name, port).await, "{name}");
     }
     assert_eq!(
         timeout(LIMIT, names).await.unwrap().unwrap(),
-        ["a.selected.test.", "a.selected.test."]
+        ["a.selected.test."; 3]
     );
     assert_eq!(fallback.queries(), ["other.test."]);
     runtime.shutdown().await.unwrap();

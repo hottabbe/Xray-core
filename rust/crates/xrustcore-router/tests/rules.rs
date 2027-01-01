@@ -230,6 +230,61 @@ fn geoip_inversion_is_per_family_and_xors_the_database_flag() {
 }
 
 #[test]
+fn ordered_domain_rules_keep_route_only_name_across_ip_resolution() {
+    use std::task::{Context, Poll, Waker};
+
+    let router = Router::new(
+        config(vec![
+            rule(
+                Conditions {
+                    domain: strings(&["geosite:!example"]),
+                    ..Default::default()
+                },
+                "other",
+            ),
+            rule(
+                Conditions {
+                    ip: strings(&["geoip:example"]),
+                    domain: strings(&["full:sub.site.test"]),
+                    ..Default::default()
+                },
+                "chosen",
+            ),
+            rule(
+                Conditions {
+                    domain: strings(&["geosite:example"]),
+                    ..Default::default()
+                },
+                "other",
+            ),
+        ]),
+        Some(geodata()),
+    )
+    .unwrap();
+    let outbound = Outbound {
+        target: Some("tcp:dial.test:443".parse().unwrap()),
+        route_target: Some("tcp:Sub.Site.TEST:443".parse().unwrap()),
+        ..Default::default()
+    };
+    let context = RouteContext {
+        outbound: Some(&outbound),
+        ..Default::default()
+    };
+    assert_eq!(router.match_route(&context).rule_index, Some(2));
+    let mut lookup = std::pin::pin!(router.match_route_on_demand(context, || async {
+        Some(vec!["192.0.2.1".parse().unwrap()])
+    }));
+    let Poll::Ready(route) = lookup
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    else {
+        panic!("resolver is immediately ready");
+    };
+    assert_eq!(route.rule_index, Some(1));
+    assert_eq!(route.outbound_tag, "chosen");
+}
+
+#[test]
 fn geosite_and_custom_domains_share_a_condition() {
     for (value, member) in [
         ("geosite:Example", true),

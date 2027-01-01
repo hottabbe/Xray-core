@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::{borrow::Borrow, future::Future, net::IpAddr, sync::Arc};
 
 use thiserror::Error;
-use xrustcore_geodata::GeoData;
+use xrustcore_geodata::{DomainQuery, GeoData};
 
 pub use balancer::{
     Balancer, BalancerConfig, HealthSnapshot, LeastLoadConfig, OutboundHealth, Strategy,
@@ -207,11 +207,12 @@ impl Router {
         context: &RouteContext<'_>,
         health: impl FnOnce() -> Option<H>,
     ) -> RouteResult<'_> {
+        let domain = DomainQuery::new(context.domain().unwrap_or_default());
         for (index, rule) in self.rules.iter().enumerate() {
             if !rule
                 .conditions
                 .iter()
-                .all(|condition| condition.matches(context))
+                .all(|condition| condition.matches(context, &domain))
             {
                 continue;
             }
@@ -247,6 +248,8 @@ impl Router {
     {
         let mut resolve = Some(resolve);
         let mut resolved = None;
+        // Resolving target IPs does not change the (possibly route-only) name.
+        let domain = DomainQuery::new(context.domain().unwrap_or_default());
         'rules: for (index, rule) in self.rules.iter().enumerate() {
             for condition in &rule.conditions {
                 if matches!(condition, Condition::TargetIp(_))
@@ -255,10 +258,13 @@ impl Router {
                 {
                     resolved = resolve().await;
                 }
-                if !condition.matches(&RouteContext {
-                    resolved_target_ips: resolved.as_deref().or(context.resolved_target_ips),
-                    ..context
-                }) {
+                if !condition.matches(
+                    &RouteContext {
+                        resolved_target_ips: resolved.as_deref().or(context.resolved_target_ips),
+                        ..context
+                    },
+                    &domain,
+                ) {
                     continue 'rules;
                 }
             }

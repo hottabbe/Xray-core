@@ -19,7 +19,7 @@ use thiserror::Error;
 
 pub use ip::GeoIpMatcher;
 pub use registry::{GeoRegistry, Reload};
-pub use site::GeoSiteMatcher;
+pub use site::{DomainQuery, GeoSiteMatcher};
 pub use stream::schema_header_contains;
 pub use xrustcore_proto::xray::common::geodata::{
     Cidr, Domain, GeoIp, GeoIpList, GeoSite, GeoSiteList, domain,

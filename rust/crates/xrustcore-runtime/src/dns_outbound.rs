@@ -21,7 +21,7 @@ use xrustcore_dns::{
     DnsError, fakedns,
     wire::{Header, Message, RCode, Record, RecordClass, RecordData, RecordType},
 };
-use xrustcore_geodata::GeoSiteMatcher;
+use xrustcore_geodata::{DomainQuery, GeoSiteMatcher};
 use xrustcore_net::{Address, Destination, Network, Port};
 use xrustcore_proto::xray::{
     common::net::Network as ProtoNetwork,
@@ -75,13 +75,9 @@ impl Rule {
         })
     }
 
-    fn matches(&self, qtype: RecordType, name: &str) -> bool {
+    fn matches(&self, qtype: RecordType, name: &DomainQuery<'_>) -> bool {
         (self.qtypes.is_empty() || self.qtypes.binary_search(&qtype.0).is_ok())
-            && (self.domains.is_empty()
-                || self
-                    .domains
-                    .iter()
-                    .any(|(matcher, invert)| matcher.contains_with_inversion(name, *invert)))
+            && (self.domains.is_empty() || name.matches_any(&self.domains))
     }
 }
 
@@ -129,8 +125,8 @@ impl DnsOutbound {
     }
 
     fn action(&self, qtype: RecordType, name: &str) -> (RuleAction, RCode) {
-        let name = name.trim_end_matches('.');
-        if let Some(rule) = self.rules.iter().find(|rule| rule.matches(qtype, name)) {
+        let name = DomainQuery::new(name.trim_end_matches('.'));
+        if let Some(rule) = self.rules.iter().find(|rule| rule.matches(qtype, &name)) {
             return (rule.action, rule.rcode);
         }
         let action = match qtype {
@@ -563,10 +559,11 @@ mod tests {
         assert_eq!(rule.qtypes, [1, 28]);
         assert_eq!(rule.action, RuleAction::Return);
         assert_eq!(rule.rcode, RCode::REFUSED);
-        assert!(rule.matches(RecordType::A, "sub.EXAMPLE.test"));
-        assert!(rule.matches(RecordType::AAAA, "example.test"));
-        assert!(!rule.matches(RecordType::AAAA, "otherexample.test"));
-        assert!(!rule.matches(RecordType::TXT, "example.test"));
+        assert!(rule.matches(RecordType::A, &DomainQuery::new("sub.EXAMPLE.test")));
+        let name = DomainQuery::new("example.test");
+        assert!(rule.matches(RecordType::AAAA, &name));
+        assert!(!rule.matches(RecordType::AAAA, &DomainQuery::new("otherexample.test")));
+        assert!(!rule.matches(RecordType::TXT, &name));
     }
 
     #[test]

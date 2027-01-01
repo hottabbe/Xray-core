@@ -1,6 +1,9 @@
-use std::{borrow::Cow, collections::hash_map::RandomState, hash::BuildHasher};
+use std::{
+    borrow::Cow, cell::OnceCell, collections::hash_map::RandomState, hash::BuildHasher, sync::Arc,
+};
 
-use regex::{Regex, RegexSet};
+use regex::Regex;
+use regex_automata::{MatchKind, meta::Regex as RegexSet, nfa::thompson::WhichCaptures};
 
 use crate::{Domain, MatcherError, domain::Type};
 
@@ -27,21 +30,44 @@ fn mix_hash(hash: u64) -> u64 {
 
 #[inline]
 fn suffix_hash(value: &str, mul: u64) -> u64 {
-    let mut hash = 0u64;
-    for &byte in value.as_bytes().iter().rev() {
-        hash = hash.wrapping_mul(mul).wrapping_add(u64::from(byte));
+    let bytes = value.as_bytes();
+    let mut hash = bytes.len() as u64;
+    // Overlapping head/tail loads cover short names without a byte loop.
+    // Include the length and all intervening words for longer names.
+    if let (Some(head), Some(last)) = (bytes.first_chunk::<8>(), bytes.last_chunk::<8>()) {
+        hash = hash
+            .wrapping_mul(mul)
+            .wrapping_add(u64::from_le_bytes(*head));
+        if bytes.len() > 16 {
+            // The final word covers any remainder and the last byte.
+            for word in bytes[8..bytes.len() - 1].as_chunks::<8>().0 {
+                hash = hash
+                    .wrapping_mul(mul)
+                    .wrapping_add(u64::from_le_bytes(*word));
+            }
+        }
+        hash = hash
+            .wrapping_mul(mul)
+            .wrapping_add(u64::from_le_bytes(*last));
+    } else if let (Some(head), Some(last)) = (bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
+        let pair =
+            u64::from(u32::from_le_bytes(*head)) << 32 | u64::from(u32::from_le_bytes(*last));
+        hash = hash.wrapping_mul(mul).wrapping_add(pair);
+    } else {
+        for &byte in bytes {
+            hash = (hash << 8) | u64::from(byte);
+        }
     }
-    hash
+    hash.wrapping_mul(mul)
 }
 
 const DOMAIN_KIND: u8 = 1;
 const FULL_KIND: u8 = 2;
 
-/// Compact index of Domain (label suffix) and Full (exact) patterns keyed by a
-/// right-to-left polynomial suffix hash. One contiguous byte arena plus a
-/// small open-addressed index table avoids one heap allocation and String
-/// header per pattern; matching walks a query right-to-left while carrying the
-/// hash of each parent suffix and checks the stored kind flags.
+/// Compact index of Domain (label suffix) and Full (exact) patterns using a
+/// keyed word hash. One contiguous byte arena plus a small open-addressed
+/// index avoids a heap allocation and String header per pattern. A length
+/// bitmap rejects impossible suffixes before hashing or probing the table.
 #[derive(Clone, Debug)]
 pub(crate) struct DomainIndex {
     data: String,
@@ -50,7 +76,7 @@ pub(crate) struct DomainIndex {
     kinds: Vec<u8>,
     slots: Vec<u32>,
     mul: u64,
-    mul2: u64,
+    lengths: [u64; 4],
 }
 
 impl Default for DomainIndex {
@@ -81,12 +107,8 @@ impl DomainIndex {
             kinds,
             slots,
             mul,
-            mul2: mul.wrapping_mul(mul),
+            lengths: [0; 4],
         }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.ends.is_empty()
     }
 
     #[inline]
@@ -101,12 +123,12 @@ impl DomainIndex {
     }
 
     #[inline]
-    fn contains_hash(&self, hash: u64, value: &str, required: u8) -> bool {
+    fn contains(&self, value: &str, required: u8) -> bool {
         let slots = &self.slots;
         if slots.is_empty() {
             return false;
         }
-        let mixed = mix_hash(hash);
+        let mixed = mix_hash(suffix_hash(value, self.mul));
         let fingerprint = (mixed >> 56) as u8;
         let mask = slots.len() - 1;
         let mut slot = (mixed as usize) & mask;
@@ -153,11 +175,63 @@ impl DomainIndex {
             }
         }
         self.data.push_str(value);
+        let bit = value.len() - 1;
+        self.lengths[bit / 64] |= 1 << (bit % 64);
         debug_assert!(self.data.len() <= u32::MAX as usize);
         self.ends.push(self.data.len() as u32);
         self.fingerprints.push(fingerprint);
         self.kinds.push(kind);
         self.slots[slot] = self.ends.len() as u32;
+    }
+
+    #[inline]
+    fn matches(&self, domain: &str, suffixes: u64) -> bool {
+        if self.ends.len() == 1 {
+            return domain
+                .strip_suffix(self.data.as_str())
+                .is_some_and(|prefix| {
+                    prefix.is_empty() || (self.kinds[0] & DOMAIN_KIND != 0 && prefix.ends_with('.'))
+                });
+        }
+        if domain.len() > 64 {
+            return !self.ends.is_empty() && self.matches_long(domain);
+        }
+        let mut candidates = suffixes & self.lengths[0];
+        while candidates != 0 {
+            let len = candidates.trailing_zeros() as usize + 1;
+            let required = if len == domain.len() {
+                DOMAIN_KIND | FULL_KIND
+            } else {
+                DOMAIN_KIND
+            };
+            if self.contains(&domain[domain.len() - len..], required) {
+                return true;
+            }
+            candidates &= candidates - 1;
+        }
+        false
+    }
+
+    fn matches_long(&self, domain: &str) -> bool {
+        // A long name can have 127 labels. Probe only lengths present in this
+        // index rather than hashing every suffix (or storing a bigger query).
+        for (i, &lengths) in self.lengths.iter().enumerate() {
+            let mut candidates = lengths;
+            while candidates != 0 {
+                let len = 64 * i + candidates.trailing_zeros() as usize + 1;
+                if len >= domain.len() {
+                    return len == domain.len() && self.contains(domain, DOMAIN_KIND | FULL_KIND);
+                }
+                let start = domain.len() - len;
+                if domain.as_bytes()[start - 1] == b'.'
+                    && self.contains(&domain[start..], DOMAIN_KIND)
+                {
+                    return true;
+                }
+                candidates &= candidates - 1;
+            }
+        }
+        false
     }
 
     fn rehash(&mut self, capacity: usize) {
@@ -288,7 +362,7 @@ impl SiteBuilder {
         }
         let lowered = if let Some(lowered) = lowered_domain {
             Cow::Owned(lowered)
-        } else if kind != Type::Regex && pattern.bytes().any(|b| b.is_ascii_uppercase()) {
+        } else if kind == Type::Substr && pattern.bytes().any(|b| b.is_ascii_uppercase()) {
             Cow::Owned(pattern.to_ascii_lowercase())
         } else {
             Cow::Borrowed(pattern)
@@ -325,7 +399,7 @@ impl SiteBuilder {
                     source,
                 },
             )?])),
-            _ => match RegexSet::new(&self.regexes) {
+            _ => match build_regex_set(&self.regexes) {
                 Ok(set) => SiteRegexes::Set(set),
                 Err(_) => {
                     // Validate syntax per pattern first to preserve the
@@ -354,6 +428,22 @@ impl SiteBuilder {
     }
 }
 
+fn build_regex_set(patterns: &[String]) -> Result<RegexSet, regex_automata::meta::BuildError> {
+    // Mirror regex::RegexSet's UTF-8 syntax, engine limits and match semantics.
+    // For large collections of end-anchored expressions, literal prefix
+    // extraction is expensive and unnecessary for reverse-anchored searches.
+    // This is only an optimization hint: an escaped '$' is harmless here.
+    let prefilter = patterns.len() < 32 || !patterns.iter().all(|pattern| pattern.ends_with('$'));
+    let config = RegexSet::config()
+        .match_kind(MatchKind::All)
+        .utf8_empty(true)
+        .which_captures(WhichCaptures::None)
+        .nfa_size_limit(Some(10 << 20))
+        .hybrid_cache_capacity(2 << 20)
+        .auto_prefilter(prefilter);
+    RegexSet::builder().configure(config).build_many(patterns)
+}
+
 #[derive(Clone, Debug, Default)]
 enum SiteRegexes {
     #[default]
@@ -369,6 +459,54 @@ impl SiteRegexes {
             Self::Set(set) => set.is_match(value),
             Self::List(regexes) => regexes.iter().any(|regex| regex.is_match(value)),
         }
+    }
+}
+
+/// A single name shared by an ordered series of domain rules. Validation and
+/// case folding happen at most once, and only if a rule actually needs them.
+/// Matcher results are never cached: live entries still follow registry swaps.
+pub struct DomainQuery<'a> {
+    name: &'a str,
+    normalized: OnceCell<Option<(Cow<'a, str>, u64)>>,
+}
+
+impl<'a> DomainQuery<'a> {
+    #[inline]
+    pub fn new(name: &'a str) -> Self {
+        Self {
+            name,
+            normalized: OnceCell::new(),
+        }
+    }
+
+    #[inline]
+    fn lowercase(&self) -> Option<&(Cow<'a, str>, u64)> {
+        self.normalized
+            .get_or_init(|| match classify(self.name) {
+                (DomainClass::Invalid, _) => None,
+                (DomainClass::Lowercase, mask) => Some((Cow::Borrowed(self.name), mask)),
+                (DomainClass::Uppercase, mask) => {
+                    Some((Cow::Owned(self.name.to_ascii_lowercase()), mask))
+                }
+            })
+            .as_ref()
+    }
+
+    /// Invalid names never match, even for an inverted rule.
+    #[inline]
+    pub fn matches(&self, matcher: &GeoSiteMatcher, invert: bool) -> bool {
+        self.lowercase()
+            .is_some_and(|(name, mask)| matcher.matches_lowercase(name, *mask) != invert)
+    }
+
+    #[inline]
+    pub fn matches_any(&self, entries: &[(Arc<GeoSiteMatcher>, bool)]) -> bool {
+        !entries.is_empty()
+            && self.lowercase().is_some_and(|(name, mask)| {
+                entries
+                    .iter()
+                    .any(|(matcher, invert)| matcher.matches_lowercase(name, *mask) != *invert)
+            })
     }
 }
 
@@ -442,63 +580,25 @@ impl GeoSiteMatcher {
     /// Optionally invert membership, without matching invalid or empty names.
     #[inline]
     pub fn contains_with_inversion(&self, domain: &str, invert: bool) -> bool {
-        if let Some(live) = &self.live {
-            return live.current().contains_with_inversion(domain, invert);
-        }
-        match validate_domain(domain) {
+        let (class, suffixes) = classify(domain);
+        match class {
             DomainClass::Invalid => false,
-            DomainClass::Lowercase => self.matches_lowercase(domain) != invert,
+            DomainClass::Lowercase => self.matches_lowercase(domain, suffixes) != invert,
             DomainClass::Uppercase => {
                 let lowered = domain.to_ascii_lowercase();
-                self.matches_lowercase(&lowered) != invert
+                self.matches_lowercase(&lowered, suffixes) != invert
             }
         }
     }
 
     #[inline]
-    fn matches_lowercase(&self, domain: &str) -> bool {
-        if !self.domains.is_empty() {
-            let domains = &self.domains;
-            let bytes = domain.as_bytes();
-            let mul = domains.mul;
-            let mul2 = domains.mul2;
-            let mut hash = 0u64;
-            let mut index = bytes.len();
-            while index >= 2 {
-                let i = index - 1;
-                let (right, left) = (bytes[i], bytes[i - 1]);
-                if right != b'.' && left != b'.' {
-                    hash = hash
-                        .wrapping_mul(mul2)
-                        .wrapping_add(u64::from(right).wrapping_mul(mul))
-                        .wrapping_add(u64::from(left));
-                    index -= 2;
-                    continue;
-                }
-                if right == b'.'
-                    && i + 1 < bytes.len()
-                    && domains.contains_hash(hash, &domain[i + 1..], DOMAIN_KIND)
-                {
-                    return true;
-                }
-                hash = hash.wrapping_mul(mul).wrapping_add(u64::from(right));
-                index -= 1;
-            }
-            if index == 1 {
-                let byte = bytes[0];
-                if byte == b'.'
-                    && bytes.len() > 1
-                    && domains.contains_hash(hash, &domain[1..], DOMAIN_KIND)
-                {
-                    return true;
-                }
-                hash = hash.wrapping_mul(mul).wrapping_add(u64::from(byte));
-            }
-            if domains.contains_hash(hash, domain, DOMAIN_KIND | FULL_KIND) {
-                return true;
-            }
+    fn matches_lowercase(&self, domain: &str, suffixes: u64) -> bool {
+        if let Some(live) = &self.live {
+            return live.current().matches_lowercase(domain, suffixes);
         }
-        self.substrings.is_match(domain) || self.regexes.is_match(domain)
+        self.domains.matches(domain, suffixes)
+            || self.substrings.is_match(domain)
+            || self.regexes.is_match(domain)
     }
 }
 
@@ -534,58 +634,66 @@ static DOMAIN_FLAGS: [u8; 256] = {
 
 #[inline]
 fn validate_domain(domain: &str) -> DomainClass {
+    classify(domain).0
+}
+
+/// For names up to 64 bytes, bit n-1 means a suffix of length n starts
+/// at a label boundary (including the entire name). Keep a final root dot
+/// in the length but exclude it from the label validity checks.
+#[inline]
+fn classify(domain: &str) -> (DomainClass, u64) {
     let trimmed = domain.strip_suffix('.').unwrap_or(domain);
     let bytes = trimmed.as_bytes();
     if bytes.is_empty() || bytes.len() > 253 {
-        return DomainClass::Invalid;
+        return (DomainClass::Invalid, 0);
+    }
+    if domain.len() > 64 {
+        return (classify_long(bytes), 0);
     }
     let mut flags = 0u8;
+    let mut dots = 0u64;
     for &byte in bytes {
         flags |= DOMAIN_FLAGS[byte as usize];
+        dots = (dots << 1) | u64::from(byte == b'.');
     }
     if flags & 1 != 0 {
-        return DomainClass::Invalid;
+        return (DomainClass::Invalid, 0);
     }
-    const HIGH: u64 = 0x8080_8080_8080_8080;
-    const ONES: u64 = 0x0101_0101_0101_0101;
-    #[inline]
-    fn dot_mask(word: u64) -> u64 {
-        !((word ^ ONES.wrapping_mul(u64::from(b'.'))).wrapping_add(ONES.wrapping_mul(0x7f))) & HIGH
+    let class = if flags & 2 != 0 {
+        DomainClass::Uppercase
+    } else {
+        DomainClass::Lowercase
+    };
+    // Reject a leading, trailing or adjacent dot. A label can only exceed
+    // 63 bytes here if the entire 64-byte name is a single label.
+    if dots & (1 | (1 << (bytes.len() - 1)) | (dots << 1)) != 0 || bytes.len() == 64 && dots == 0 {
+        return (DomainClass::Invalid, 0);
     }
-    let mut label_len = 0usize;
-    let mut bad = 0u8;
-    let (chunks, tail) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-        let word = u64::from_le_bytes(*chunk);
-        let mut dots = dot_mask(word);
-        if dots == 0 {
-            label_len += 8;
-            continue;
-        }
-        let mut start = 0usize;
-        while dots != 0 {
-            let j = (dots.trailing_zeros() / 8) as usize;
-            let len = label_len + (j - start);
-            bad |= u8::from(len == 0 || len > 63);
-            label_len = 0;
-            start = j + 1;
-            dots &= dots - 1;
-        }
-        label_len = 8 - start;
-    }
-    for &byte in tail {
+    let parents = if domain.len() == bytes.len() {
+        dots >> 1
+    } else {
+        dots
+    };
+    (class, parents | (1 << (domain.len() - 1)))
+}
+
+fn classify_long(bytes: &[u8]) -> DomainClass {
+    let mut flags = 0u8;
+    let mut len = 0;
+    for &byte in bytes {
+        flags |= DOMAIN_FLAGS[byte as usize];
         if byte == b'.' {
-            bad |= u8::from(label_len == 0 || label_len > 63);
-            label_len = 0;
+            if !(1..=63).contains(&len) {
+                return DomainClass::Invalid;
+            }
+            len = 0;
         } else {
-            label_len += 1;
+            len += 1;
         }
     }
-    bad |= u8::from(label_len == 0 || label_len > 63);
-    if bad != 0 {
-        return DomainClass::Invalid;
-    }
-    if flags & 2 != 0 {
+    if flags & 1 != 0 || !(1..=63).contains(&len) {
+        DomainClass::Invalid
+    } else if flags & 2 != 0 {
         DomainClass::Uppercase
     } else {
         DomainClass::Lowercase
@@ -834,6 +942,97 @@ mod tests {
         assert_eq!(validate_domain(&"A".repeat(63)), DomainClass::Uppercase);
         assert_eq!(validate_domain(&"a.".repeat(5)), DomainClass::Lowercase);
         assert_eq!(validate_domain("a.."), DomainClass::Invalid);
+    }
+
+    #[test]
+    fn suffix_lengths_and_inversion_match_reference_across_word_boundaries() {
+        let longest = "a.".repeat(126) + "z";
+        for len in 1..=longest.len() {
+            let mut suffix = longest[longest.len() - len..].to_owned();
+            if suffix.starts_with('.') {
+                suffix.replace_range(..1, "B");
+            }
+            for name in [&suffix, &format!("{suffix}.")] {
+                for kind in [Type::Domain, Type::Full] {
+                    let mut reference = RefMatcher::default();
+                    reference.push(kind, name);
+                    reference.push(Type::Domain, "elsewhere");
+                    let matcher = GeoSiteMatcher::new([
+                        Domain {
+                            r#type: kind.into(),
+                            ..domain(name, &[])
+                        },
+                        domain("elsewhere", &[]),
+                    ])
+                    .unwrap();
+                    for input in [
+                        name.to_ascii_uppercase(),
+                        format!("x.{name}"),
+                        format!("x{name}"),
+                        format!(".{name}"),
+                    ] {
+                        let query = DomainQuery::new(&input);
+                        let hit = reference.contains(&input);
+                        assert_eq!(matcher.contains(&input), hit, "{kind:?}: {input}");
+                        assert_eq!(query.matches(&matcher, false), hit);
+                        assert_eq!(
+                            query.matches(&matcher, true),
+                            !hit && ref_validate(&input) != DomainClass::Invalid
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_kinds_survive_growth_and_singleton_matching() {
+        for extra in [0, 512] {
+            let mut entries = vec![
+                Domain {
+                    r#type: Type::Full.into(),
+                    ..domain("exact.test", &[])
+                },
+                domain("EXACT.TEST", &[]),
+            ];
+            entries.extend((0..extra).map(|i| domain(&format!("d{i}.test"), &[])));
+            let matcher = GeoSiteMatcher::new(entries).unwrap();
+            assert!(matcher.contains("Exact.Test"));
+            assert!(matcher.contains("sub.exact.test"));
+            assert!(!matcher.contains("notexact.test"));
+        }
+    }
+
+    #[test]
+    fn anchored_regex_set_preserves_utf8_syntax_and_match_semantics() {
+        let mut patterns: Vec<_> = (0..32).map(|i| format!(r"^d{i}\.test$")).collect();
+        patterns.extend(
+            [r"(?i)^K\d+$", r"^\p{Greek}+$", r"cost\$", r"(?:^|\.)tail$"].map(str::to_owned),
+        );
+        let reference = regex::RegexSet::new(&patterns).unwrap();
+        let set = build_regex_set(&patterns).unwrap();
+        for text in [
+            "d31.test",
+            "foo.d31.test",
+            "d32.test",
+            "K42",
+            "α",
+            "cost$more",
+            "a.tail",
+            "tail.",
+        ] {
+            assert_eq!(set.is_match(text), reference.is_match(text), "{text}");
+        }
+        let bad_index = patterns.len();
+        patterns.push(r"(?-u:\xFF)$".into());
+        let entries = patterns.into_iter().map(|value| Domain {
+            r#type: Type::Regex.into(),
+            value,
+            ..Default::default()
+        });
+        assert!(
+            matches!(GeoSiteMatcher::new(entries), Err(MatcherError::Regex { index, .. }) if index == bad_index)
+        );
     }
 
     #[test]

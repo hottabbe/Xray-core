@@ -6,7 +6,7 @@ use std::sync::Arc;
 use regex::Regex;
 use thiserror::Error;
 use xrustcore_geodata::{
-    Cidr, Domain, GeoData, GeoIpMatcher, GeoSiteMatcher, MatcherError, domain,
+    Cidr, Domain, DomainQuery, GeoData, GeoIpMatcher, GeoSiteMatcher, MatcherError, domain,
 };
 use xrustcore_net::{Destination, Network, Port, ProcessInfo};
 
@@ -182,14 +182,14 @@ impl Conditions {
 }
 
 impl Condition {
-    pub(crate) fn matches(&self, context: &RouteContext<'_>) -> bool {
+    pub(crate) fn matches(&self, context: &RouteContext<'_>, domain: &DomainQuery<'_>) -> bool {
         let source = context.inbound.and_then(|inbound| inbound.source.as_ref());
         let local = context.inbound.and_then(|inbound| inbound.local.as_ref());
         match self {
             Self::InboundTag(tags) => context
                 .inbound
                 .is_some_and(|inbound| !inbound.tag.is_empty() && tags.contains(&inbound.tag)),
-            Self::Domain(domains) => context.domain().is_some_and(|name| domains.matches(name)),
+            Self::Domain(domains) => domain.matches_any(&domains.0),
             Self::TargetIp(ips) => context.target_ips().any(|ip| ips.matches(ip)),
             Self::TargetPort(ports) => ports.matches(endpoint_port(context.dial_target())),
             Self::Network(networks) => context.network().is_some_and(|n| networks.contains(&n)),
@@ -367,10 +367,7 @@ fn endpoint_port(destination: Option<&Destination>) -> Port {
 }
 
 #[derive(Debug)]
-pub(crate) struct Domains {
-    custom: GeoSiteMatcher,
-    sites: Vec<(Arc<GeoSiteMatcher>, bool)>,
-}
+pub(crate) struct Domains(Vec<(Arc<GeoSiteMatcher>, bool)>);
 
 impl Domains {
     fn compile(values: Vec<String>, geo: Option<&GeoData>) -> Result<Self, ConditionError> {
@@ -428,19 +425,14 @@ impl Domains {
                 attribute: Vec::new(),
             });
         }
-        let custom = GeoSiteMatcher::new(custom).map_err(|source| ConditionError::Matcher {
-            field: "domain",
-            source,
-        })?;
-        Ok(Self { custom, sites })
-    }
-
-    fn matches(&self, name: &str) -> bool {
-        self.custom.contains(name)
-            || self
-                .sites
-                .iter()
-                .any(|(matcher, invert)| matcher.contains_with_inversion(name, *invert))
+        if !custom.is_empty() {
+            let custom = GeoSiteMatcher::new(custom).map_err(|source| ConditionError::Matcher {
+                field: "domain",
+                source,
+            })?;
+            sites.insert(0, (Arc::new(custom), false));
+        }
+        Ok(Self(sites))
     }
 }
 
