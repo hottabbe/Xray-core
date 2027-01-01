@@ -1,3 +1,4 @@
+mod tickets;
 use rustls::{
     AlertDescription as Alert, DigitallySignedStruct, SignatureScheme,
     crypto::hpke::{EncapsulatedSecret, HpkeOpener},
@@ -6,6 +7,8 @@ use rustls::{
     server::danger::ClientCertVerifier,
     sign::CertifiedKey,
 };
+use std::sync::Arc;
+pub(super) use tickets::Tickets;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use xrustcore_utls::{ClientHello, parse_client_hello, server_key_share};
 
@@ -28,6 +31,7 @@ const OUTER_EXTENSIONS: u16 = 0xfd00;
 pub struct Inner {
     hello: Vec<u8>,
     ech: Opened,
+    tickets: Option<Arc<Tickets>>,
 }
 
 struct Opened {
@@ -42,10 +46,12 @@ struct Opened {
 pub struct SharedHandshake<'a> {
     hello: Vec<u8>,
     mode: Mode<'a>,
+    tickets: Option<Arc<Tickets>>,
 }
 
 enum Mode<'a> {
     Accepted(Opened),
+    Split,
     Rejected(&'a [u8]),
 }
 
@@ -54,6 +60,7 @@ impl From<Inner> for SharedHandshake<'_> {
         Self {
             hello: inner.hello,
             mode: Mode::Accepted(inner.ech),
+            tickets: inner.tickets,
         }
     }
 }
@@ -78,7 +85,12 @@ impl Failure {
     }
 
     fn unexpected(error: Error) -> Self {
-        Self(Alert::UnexpectedMessage, error)
+        let alert = match error {
+            Error::Protocol(record::BAD_MAC) => Alert::BadRecordMac,
+            Error::Protocol(record::INVALID_ALERT) => Alert::DecodeError,
+            _ => Alert::UnexpectedMessage,
+        };
+        Self(alert, error)
     }
 }
 
@@ -110,6 +122,8 @@ async fn report<T>(
 }
 
 pub struct Negotiated {
+    pub suite: CipherSuite,
+    pub resumed: bool,
     pub server_name: Option<String>,
     pub alpn: Option<Vec<u8>>,
     /// DER leaf certificate presented by an authenticated client, if any.
@@ -129,7 +143,11 @@ struct ParsedEch<'a> {
 fn parse_ech(data: &[u8]) -> Checked<ParsedEch<'_>> {
     let mut r = Reader(data);
     // RFC 9849 §7: a shared listener must never accept a plaintext inner.
-    if r.take(1)? != [0] {
+    let kind = r.u8()?;
+    if kind == 1 && !r.0.is_empty() {
+        return Err(INVALID.into());
+    }
+    if kind != 0 {
         return Err(Failure::protocol(
             Alert::IllegalParameter,
             "expected outer ECH extension",
@@ -193,6 +211,37 @@ impl ServerKeys {
         report(io, None, result).await
     }
 
+    /// Only for a trusted split-mode backend receiving ClientHelloInner
+    /// from its ECH frontend. `None` delegates TLS 1.2 to the ordinary
+    /// acceptor. Never enable this entry point on a shared/public socket.
+    pub async fn prepare_split<'a>(
+        &'a self,
+        io: &mut (impl AsyncWrite + Unpin),
+        raw: &[u8],
+        tls13: bool,
+    ) -> Result<Option<SharedHandshake<'a>>> {
+        let result = (|| {
+            let hello = parse_client_hello(raw).map_err(Error::from)?;
+            if hello.extension(ENCRYPTED_CLIENT_HELLO) != Some(&[1]) {
+                return Err(Failure::protocol(
+                    Alert::IllegalParameter,
+                    "expected split ECH inner",
+                ));
+            }
+            if !tls13 || !hello.supported_versions.contains(&0x0304) {
+                return Ok(None);
+            }
+            check_extensions(&hello)?;
+            check_early_data(&hello)?;
+            Ok(Some(SharedHandshake {
+                hello: hello.raw.to_vec(),
+                mode: Mode::Split,
+                tickets: self.tickets.clone(),
+            }))
+        })();
+        report(io, None, result).await
+    }
+
     fn classify(&self, raw: &[u8], tls13: bool) -> Checked<Option<SharedHandshake<'_>>> {
         let outer = parse_client_hello(raw).map_err(Error::from)?;
         let Some(data) = outer.extension(ENCRYPTED_CLIENT_HELLO) else {
@@ -207,21 +256,22 @@ impl ServerKeys {
             }
             return Ok(Some(inner.into()));
         }
-        // Only the standard acceptor supports discarding 0-RTT records.
-        if !tls13
-            || !outer.supported_versions.contains(&0x0304)
-            || self.keys.is_empty()
-            || outer.extension(42).is_some()
-        {
+        if !tls13 || !outer.supported_versions.contains(&0x0304) {
+            return Ok(None);
+        }
+        check_early_data(&outer)?;
+        if self.keys.is_empty() {
             return Ok(None);
         }
         Ok(Some(SharedHandshake {
             hello: outer.raw.to_vec(),
             mode: Mode::Rejected(&self.retry_configs),
+            tickets: self.tickets.clone(),
         }))
     }
 
     fn open_outer(&self, outer: &ClientHello<'_>, data: &[u8]) -> Checked<Option<Inner>> {
+        check_extensions(outer)?;
         let parsed = parse_ech(data)?;
         let Some(suite) = hpke::SUITES.iter().find(|suite| {
             let sym = suite.suite().sym;
@@ -241,8 +291,13 @@ impl ServerKeys {
             let Ok(encoded) = opener.open(&aad, parsed.payload) else {
                 continue;
             };
+            let hello = reconstruct(outer, &encoded).map_err(Failure::illegal)?;
+            let inner = parse_client_hello(&hello).map_err(Error::from)?;
+            check_extensions(&inner).map_err(Failure::illegal)?;
+            check_early_data(&inner)?;
             return Ok(Some(Inner {
-                hello: reconstruct(outer, &encoded).map_err(Failure::illegal)?,
+                hello,
+                tickets: self.tickets.clone(),
                 ech: Opened {
                     opener,
                     kdf: parsed.kdf,
@@ -255,11 +310,68 @@ impl ServerKeys {
     }
 }
 
+// crypto/tls supports 0-RTT only for QUIC. Check the effective hello
+// before certificate selection, even on a rejected ECH offer.
+fn check_early_data(hello: &ClientHello<'_>) -> Checked<()> {
+    match hello.extension(42) {
+        Some([]) => Err(Failure::protocol(
+            Alert::UnsupportedExtension,
+            "client sent unexpected early data",
+        )),
+        Some(_) => Err(INVALID.into()),
+        None => Ok(()),
+    }
+}
+
+fn psk_dhe(hello: &ClientHello<'_>) -> Result<bool> {
+    let Some(data) = hello.extension(45) else {
+        return Ok(false);
+    };
+    let mut modes = Reader(data);
+    let list = modes.vec8()?;
+    modes.end()?;
+    Ok(list.contains(&1))
+}
+
+fn requests_ocsp(hello: &ClientHello<'_>) -> Result<bool> {
+    let Some(request) = hello.extension(5) else {
+        return Ok(false);
+    };
+    let mut status = Reader(request);
+    let kind = status.u8()?;
+    status.vec16()?;
+    status.vec16()?;
+    status.end()?;
+    Ok(kind == 1)
+}
+
+// Malformed TLS extensions fail ClientHello decoding. For a decrypted
+// payload, a malformed reconstructed ClientHello is illegal_parameter.
+fn check_extensions(hello: &ClientHello<'_>) -> Result<()> {
+    requests_ocsp(hello)?;
+    psk_dhe(hello)?;
+    if let Some(alpn) = hello.extension(16) {
+        messages::protocols(alpn)?;
+    }
+    for id in [10, 13] {
+        if let Some(data) = hello.extension(id)
+            && !vector(data)?.len().is_multiple_of(2)
+        {
+            return Err(INVALID);
+        }
+    }
+    if hello.extension(42).is_some_and(|v| !v.is_empty()) {
+        return Err(INVALID);
+    }
+    parse_psks(hello)?;
+    Ok(())
+}
+
 fn validate_inner(hello: &ClientHello<'_>) -> Result<()> {
     if hello.extension(ENCRYPTED_CLIENT_HELLO) != Some(&[1])
         || !hello.supported_versions.contains(&0x0304)
         || hello.supported_versions.iter().any(|&v| v < 0x0304)
-        || hello.extension(42).is_some()
+        || hello.extension(42).is_some_and(|v| !v.is_empty())
     {
         return Err(INVALID);
     }
@@ -321,31 +433,62 @@ fn reconstruct(outer: &ClientHello<'_>, encoded: &[u8]) -> Result<Vec<u8>> {
     Ok(raw)
 }
 
-// We do not resume PSKs. Still bind the offered identities and hash lengths
-// across HRR, ignoring only the recomputed ages and binder bytes.
-fn psks<'a>(hello: &ClientHello<'a>) -> Result<Vec<(&'a [u8], usize)>> {
+#[derive(Default)]
+struct Psks<'a> {
+    identities: Vec<&'a [u8]>,
+    binders: Vec<&'a [u8]>,
+    truncated: &'a [u8],
+}
+
+fn parse_psks<'a>(hello: &ClientHello<'a>) -> Result<Psks<'a>> {
     let Some(data) = hello.extension(41) else {
-        return Ok(Vec::new());
+        return Ok(Psks::default());
     };
     let mut offer = Reader(data);
     let mut ids = Reader(offer.vec16()?);
+    // parse_client_hello requires pre_shared_key to be last.
+    let truncated = &hello.raw[..hello.raw.len() - offer.0.len()];
     let mut binders = Reader(offer.vec16()?);
     offer.end()?;
-    let mut result = Vec::new();
+    if ids.0.is_empty() || binders.0.is_empty() {
+        return Err(INVALID);
+    }
+    let mut result = Psks {
+        truncated,
+        ..Default::default()
+    };
     while !ids.0.is_empty() {
         let id = ids.vec16()?;
         ids.take(4)?;
-        let binder = binders.vec8()?;
-        if id.is_empty() || binder.len() < 32 {
+        if id.is_empty() {
             return Err(INVALID);
         }
-        result.push((id, binder.len()));
+        result.identities.push(id);
     }
-    binders.end()?;
-    if result.is_empty() {
-        return Err(INVALID);
+    while !binders.0.is_empty() {
+        let binder = binders.vec8()?;
+        if binder.is_empty() {
+            return Err(INVALID);
+        }
+        result.binders.push(binder);
     }
     Ok(result)
+}
+
+impl<'a> Psks<'a> {
+    fn pairs(&self) -> Checked<impl Iterator<Item = (&'a [u8], &'a [u8])> + '_> {
+        if self.identities.len() != self.binders.len() {
+            return Err(Failure::protocol(
+                Alert::IllegalParameter,
+                "invalid or missing PSK binders",
+            ));
+        }
+        Ok(self
+            .identities
+            .iter()
+            .copied()
+            .zip(self.binders.iter().copied()))
+    }
 }
 
 fn check_retry(
@@ -382,19 +525,20 @@ fn check_retry(
     {
         return Err(changed);
     }
-    let offers = psks(second)?;
-    let mut remaining = offers.as_slice();
-    for offer in psks(first)? {
-        if let Some((next, rest)) = remaining.split_first()
-            && *next == offer
+    let offers = parse_psks(second)?;
+    let mut remaining = offers.pairs()?.peekable();
+    for offer in parse_psks(first)?.pairs()? {
+        if let Some(next) = remaining.peek()
+            && next.0 == offer.0
+            && next.1.len() == offer.1.len()
         {
-            remaining = rest;
-        } else if offer.1 == suite.hash().output_len() {
+            remaining.next();
+        } else if offer.1.len() == suite.hash().output_len() {
             // Only identities incompatible with the selected hash can go.
             return Err(changed);
         }
     }
-    if !remaining.is_empty() {
+    if remaining.next().is_some() {
         return Err(changed);
     }
     Ok(())
@@ -484,8 +628,7 @@ impl Inner {
 
     /// Full TLS 1.3 on the reconstructed inner transcript, including
     /// HelloRetryRequest and optional client certificate authentication.
-    /// Early data and PSK resumption are not supported; a PSK offer is
-    /// ignored and a full handshake is performed.
+    /// Resumption is opt-in via `ServerKeys::with_resumption`.
     pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
         self,
         io: S,
@@ -515,9 +658,14 @@ impl SharedHandshake<'_> {
             return Ok(Vec::new());
         }
         let hrr = match self.mode {
-            Mode::Accepted(_) => {
-                let mut hrr =
-                    messages::server_hello_with_ech(&first, suite, group, &[], Some(&[0; 8]))?;
+            Mode::Accepted(_) | Mode::Split => {
+                let mut hrr = messages::server_hello_with_extension(
+                    &first,
+                    suite,
+                    group,
+                    &[],
+                    Some((ENCRYPTED_CLIENT_HELLO, &[0; 8])),
+                )?;
                 Handshake::confirm_ech_hrr(suite, &first, &mut hrr)?;
                 hrr
             }
@@ -534,9 +682,23 @@ impl SharedHandshake<'_> {
             .map_err(Failure::unexpected)?;
         let effective = match &mut self.mode {
             Mode::Accepted(ech) => ech.second(&raw)?,
+            Mode::Split => {
+                if parse_client_hello(&raw)
+                    .map_err(Error::from)?
+                    .extension(ENCRYPTED_CLIENT_HELLO)
+                    .is_none()
+                {
+                    return Err(Failure::protocol(
+                        Alert::MissingExtension,
+                        "missing split ECH marker",
+                    ));
+                }
+                raw
+            }
             Mode::Rejected(_) => raw, // Never attempt another open after rejection.
         };
         let second = parse_client_hello(&effective).map_err(Error::from)?;
+        check_extensions(&second).map_err(Failure::illegal)?;
         check_retry(&first, &second, suite, group)?;
         self.hello = effective;
         Ok(prefix)
@@ -562,25 +724,31 @@ impl SharedHandshake<'_> {
             .await;
         };
         let first = parse_client_hello(&self.hello)?;
-        let selection = messages::select(&first, options).map_err(|err| {
-            let missing = [10, 13, 51].iter().any(|&id| first.extension(id).is_none())
-                || (first.extension(41).is_some() && first.extension(45).is_none());
-            Failure(
-                if missing {
-                    Alert::MissingExtension
-                } else {
-                    Alert::HandshakeFailure
-                },
-                err,
-            )
-        });
+        // Go ignores PSKs without psk_dhe_ke and requires signature_algorithms
+        // only if resumption failed. A missing first key share can trigger HRR.
+        let groups = first
+            .extension(10)
+            .map(vector)
+            .transpose()?
+            .unwrap_or_default();
+        let selection = messages::select_group(&first, options, groups)
+            .map_err(|err| Failure(Alert::HandshakeFailure, err));
         let (suite, group) = report(&mut io, None, selection).await?;
-        let alpn = messages::select_alpn(&first, options)
-            .map_err(|e| Failure(Alert::NoApplicationProtocol, e));
-        let alpn = report(&mut io, None, alpn).await?;
         let prefix = self.retry(&mut io, suite, group).await;
         let prefix = report(&mut io, None, prefix).await?;
         let hello = parse_client_hello(&self.hello)?;
+        let alpn = report(&mut io, None, negotiate_alpn(&hello, options)).await?;
+        if hello.extension(57).is_some() {
+            return report(
+                &mut io,
+                None,
+                Err(Failure::protocol(
+                    Alert::UnsupportedExtension,
+                    "QUIC transport parameters on TCP",
+                )),
+            )
+            .await;
+        }
         let offered = hello.key_share(group).ok_or(INVALID)?;
         let share = report(
             &mut io,
@@ -588,9 +756,35 @@ impl SharedHandshake<'_> {
             server_key_share(group, offered).map_err(Failure::illegal),
         )
         .await?;
-        let mut sh = messages::server_hello(&hello, suite, group, &share.data)?;
+        let verifier = options
+            .client_cert_verifier
+            .as_deref()
+            .filter(|v| v.offer_client_auth());
+        let dhe = psk_dhe(&hello)?;
+        let policy = self
+            .tickets
+            .as_deref()
+            .filter(|_| dhe)
+            .map(|tickets| tickets::Policy {
+                tickets,
+                suite,
+                name: hello.server_name,
+                public: matches!(self.mode, Mode::Rejected(_)),
+            });
+        let resumed = match &policy {
+            Some(policy) => report(&mut io, None, policy.resume(&hello, &prefix, verifier)).await?,
+            None => None,
+        };
+        let selected = resumed.as_ref().map(|session| session.index.to_be_bytes());
+        let mut sh = messages::server_hello_with_extension(
+            &hello,
+            suite,
+            group,
+            &share.data,
+            selected.as_ref().map(|id| (41, id.as_slice())),
+        )?;
         let extra = match self.mode {
-            Mode::Accepted(_) => {
+            Mode::Accepted(_) | Mode::Split => {
                 if prefix.is_empty() {
                     Handshake::confirm_ech(suite, &hello, &mut sh)?;
                 } else {
@@ -598,72 +792,90 @@ impl SharedHandshake<'_> {
                 }
                 None
             }
-            Mode::Rejected(configs) => Some((ENCRYPTED_CLIENT_HELLO, configs)),
+            Mode::Rejected(configs) => {
+                (!configs.is_empty()).then_some((ENCRYPTED_CLIENT_HELLO, configs))
+            }
         };
-        let mut hs = Handshake::new_with_prefix(suite, &share.secret, &prefix, hello.raw, &sh)?;
+        let mut hs = Handshake::with_psk(
+            suite,
+            &share.secret,
+            &prefix,
+            hello.raw,
+            &sh,
+            resumed.as_ref().map(|s| s.psk.as_slice()),
+        )?;
         let mut out = record::plain_handshake(&sh)?;
         if prefix.is_empty() && !hello.session_id.is_empty() {
             out.extend_from_slice(record::DUMMY_CCS);
         }
-        let ee =
-            messages::encrypted_extensions(hello.server_name.is_some(), alpn.as_deref(), extra)?;
+        let ee = messages::encrypted_extensions(
+            resumed.is_none() && hello.server_name.is_some(),
+            alpn.as_deref(),
+            extra,
+        )?;
         send(&mut hs, &mut out, &ee)?;
-        let verifier = options
-            .client_cert_verifier
-            .as_deref()
-            .filter(|v| v.offer_client_auth());
+        let verifier = verifier.filter(|_| resumed.is_none());
         let mut requested = Vec::new();
         if let Some(verifier) = verifier {
             requested = verifier.supported_verify_schemes();
             let request = certificate_request(verifier, &requested)?;
             send(&mut hs, &mut out, &request)?;
         }
-        let staple = match hello.extension(5) {
-            Some(request) => {
-                let mut status = Reader(request);
-                let kind = status.take(1)?;
-                status.vec16()?;
-                status.vec16()?;
-                status.end()?;
-                key.ocsp.as_deref().filter(|_| kind == [1])
-            }
-            None => None,
-        };
-        let cert = messages::server_certificate(key.cert.iter().map(AsRef::as_ref), staple)?;
-        send(&mut hs, &mut out, &cert)?;
-        let schemes: Vec<_> = vector(hello.extension(13).ok_or(INVALID)?)?
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(u16::from_be_bytes)
-            .map(rustls::SignatureScheme::from)
-            .filter(tls13_scheme)
-            .collect();
-        let signer = key
-            .key
-            .choose_scheme(&schemes)
-            .ok_or_else(|| Failure::protocol(Alert::HandshakeFailure, "no ECH signing algorithm"));
-        let signer = report(&mut io, None, signer).await?;
-        let mut signed = vec![0x20; 64];
-        signed.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
-        signed.extend_from_slice(hs.hash().as_ref());
-        let mut cv = u16::from(signer.scheme()).to_be_bytes().to_vec();
-        put16(&mut cv, &signer.sign(&signed)?)?;
-        send(&mut hs, &mut out, &message(CERTIFICATE_VERIFY, &cv)?)?;
+        if resumed.is_none() {
+            report(
+                &mut io,
+                None,
+                server_certificate(&mut hs, &mut out, &hello, key),
+            )
+            .await?;
+        }
         let fin = finished(&hs.server, &hs)?;
         send(&mut hs, &mut out, &fin)?;
+        // Go sends one ticket with the server flight, except when the
+        // transcript still depends on a client Certificate/CertificateVerify.
+        let (rx, mut tx) = hs.application()?;
+        let mut certificate = resumed.map(|s| s.certificate).unwrap_or_default();
+        if let Some(policy) = &policy
+            && verifier.is_none()
+        {
+            policy.issue(&hs, &certificate, &mut tx, &mut out)?;
+        }
         io.write_all(&out).await?;
         io.flush().await?;
 
         // After our Finished, alerts use server application traffic keys,
         // while the peer's flight is still under client handshake keys.
-        let (rx, mut tx) = hs.application()?;
-        let result = client_flight(&mut io, &mut hs, verifier, &requested).await;
-        let peer_certificate = report(&mut io, Some(&mut tx), result).await?;
+        let mut flight = Flight::default();
+        if let Some(verifier) = verifier {
+            let result = client_auth(&mut io, &mut flight, &mut hs, verifier, &requested).await;
+            certificate = report(&mut io, Some(&mut tx), result).await?;
+            if let Some(policy) = &policy {
+                out.clear();
+                policy.issue(&hs, &certificate, &mut tx, &mut out)?;
+                io.write_all(&out).await?;
+                io.flush().await?;
+            }
+        }
+        let fin = flight
+            .read(&mut io, Some(&mut hs.client), FINISHED)
+            .await
+            .map_err(Failure::unexpected);
+        let fin = report(&mut io, Some(&mut tx), fin).await?;
+        let verified =
+            verify_finished(&hs.client, &hs, &fin).map_err(|e| Failure(Alert::DecryptError, e));
+        report(&mut io, Some(&mut tx), verified).await?;
+        let peer_certificate = if certificate.is_empty() {
+            None
+        } else {
+            messages::client_certificate(&certificate)?
+                .first()
+                .map(|leaf| leaf.to_vec())
+        };
         Ok(Stream::new(
             io,
             Negotiated {
+                suite,
+                resumed: selected.is_some(),
                 server_name: hello.server_name.map(str::to_owned),
                 alpn,
                 peer_certificate,
@@ -672,6 +884,60 @@ impl SharedHandshake<'_> {
             rx,
         ))
     }
+}
+
+fn negotiate_alpn(hello: &ClientHello<'_>, options: &ServerOptions) -> Checked<Option<Vec<u8>>> {
+    match messages::select_alpn(hello, options) {
+        Ok(alpn) => Ok(alpn),
+        // Go crypto/tls issue 46310: let HTTP/1.1 reach an h2 server
+        // without ALPN when there is no mutually supported protocol.
+        Err(_)
+            if options.alpn.iter().any(|p| p == b"h2")
+                && messages::protocols(hello.extension(16).ok_or(INVALID)?)?
+                    .contains(&b"http/1.1".as_slice()) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(Failure(Alert::NoApplicationProtocol, e)),
+    }
+}
+
+fn server_certificate(
+    hs: &mut Handshake,
+    out: &mut Vec<u8>,
+    hello: &ClientHello<'_>,
+    key: &CertifiedKey,
+) -> Checked<()> {
+    let ocsp = requests_ocsp(hello)?;
+    let staple = key.ocsp.as_deref().filter(|_| ocsp);
+    let cert = messages::server_certificate(key.cert.iter().map(AsRef::as_ref), staple)?;
+    send(hs, out, &cert)?;
+    let algorithms = hello.extension(13).ok_or_else(|| {
+        Failure::protocol(Alert::MissingExtension, "missing signature_algorithms")
+    })?;
+    let schemes: Vec<_> = vector(algorithms)?
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_be_bytes)
+        .map(SignatureScheme::from)
+        .filter(tls13_scheme)
+        .collect();
+    let signer = key
+        .key
+        .choose_scheme(&schemes)
+        .ok_or_else(|| Failure::protocol(Alert::HandshakeFailure, "no ECH signing algorithm"))?;
+    let mut signed = vec![0x20; 64];
+    signed.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
+    signed.extend_from_slice(hs.hash().as_ref());
+    let mut cv = u16::from(signer.scheme()).to_be_bytes().to_vec();
+    let signature = signer
+        .sign(&signed)
+        .map_err(|e| Failure(Alert::InternalError, e.into()))?;
+    put16(&mut cv, &signature)?;
+    send(hs, out, &message(CERTIFICATE_VERIFY, &cv)?)?;
+    Ok(())
 }
 
 fn client_signature(body: &[u8], requested: &[SignatureScheme]) -> Checked<DigitallySignedStruct> {
@@ -686,65 +952,57 @@ fn client_signature(body: &[u8], requested: &[SignatureScheme]) -> Checked<Digit
     Ok(dss)
 }
 
-async fn client_flight(
+async fn client_auth(
     io: &mut (impl AsyncRead + Unpin),
+    flight: &mut Flight,
     hs: &mut Handshake,
-    verifier: Option<&dyn ClientCertVerifier>,
+    verifier: &dyn ClientCertVerifier,
     requested: &[SignatureScheme],
-) -> Checked<Option<Vec<u8>>> {
-    let mut flight = Flight::default();
-    let mut peer_certificate = None;
-    if let Some(verifier) = verifier {
-        let cert = flight
-            .read(io, Some(&mut hs.client), CERTIFICATE)
-            .await
-            .map_err(Failure::unexpected)?;
-        let [CERTIFICATE, _, _, _, body @ ..] = cert.as_slice() else {
-            return Err(Failure::protocol(
-                Alert::UnexpectedMessage,
-                "compressed client certificate is unsupported",
-            ));
-        };
-        let chain = messages::client_certificate(body)?;
-        hs.update(&cert);
-        if let Some((&leaf, rest)) = chain.split_first() {
-            let der = CertificateDer::from(leaf);
-            let intermediates: Vec<_> = rest.iter().copied().map(CertificateDer::from).collect();
-            verifier
-                .verify_client_cert(&der, &intermediates, UnixTime::now())
-                .map_err(|err| {
-                    let alert = match &err {
-                        rustls::Error::InvalidCertificate(reason) => reason.clone().into(),
-                        _ => Alert::BadCertificate,
-                    };
-                    Failure(alert, err.into())
-                })?;
-            let cv = flight
-                .read(io, Some(&mut hs.client), CERTIFICATE_VERIFY)
-                .await
-                .map_err(Failure::unexpected)?;
-            let dss = client_signature(cv.get(4..).ok_or(INVALID)?, requested)?;
-            let mut signed = vec![0x20; 64];
-            signed.extend_from_slice(b"TLS 1.3, client CertificateVerify\0");
-            signed.extend_from_slice(hs.hash().as_ref());
-            verifier
-                .verify_tls13_signature(&signed, &der, &dss)
-                .map_err(|err| Failure(Alert::DecryptError, err.into()))?;
-            hs.update(&cv);
-            peer_certificate = Some(leaf.to_vec());
-        } else if verifier.client_auth_mandatory() {
-            return Err(Failure::protocol(
-                Alert::CertificateRequired,
-                "client certificate required",
-            ));
-        }
-    }
-    let fin = flight
-        .read(io, Some(&mut hs.client), FINISHED)
+) -> Checked<Vec<u8>> {
+    let cert = flight
+        .read(io, Some(&mut hs.client), CERTIFICATE)
         .await
         .map_err(Failure::unexpected)?;
-    verify_finished(&hs.client, hs, &fin).map_err(|e| Failure(Alert::DecryptError, e))?;
-    Ok(peer_certificate)
+    let [CERTIFICATE, _, _, _, body @ ..] = cert.as_slice() else {
+        return Err(Failure::protocol(
+            Alert::UnexpectedMessage,
+            "compressed client certificate is unsupported",
+        ));
+    };
+    let chain = messages::client_certificate(body)?;
+    hs.update(&cert);
+    if let Some((&leaf, rest)) = chain.split_first() {
+        let der = CertificateDer::from(leaf);
+        let intermediates: Vec<_> = rest.iter().copied().map(CertificateDer::from).collect();
+        verifier
+            .verify_client_cert(&der, &intermediates, UnixTime::now())
+            .map_err(|err| {
+                let alert = match &err {
+                    rustls::Error::InvalidCertificate(reason) => reason.clone().into(),
+                    _ => Alert::BadCertificate,
+                };
+                Failure(alert, err.into())
+            })?;
+        let cv = flight
+            .read(io, Some(&mut hs.client), CERTIFICATE_VERIFY)
+            .await
+            .map_err(Failure::unexpected)?;
+        let dss = client_signature(cv.get(4..).ok_or(INVALID)?, requested)?;
+        let mut signed = vec![0x20; 64];
+        signed.extend_from_slice(b"TLS 1.3, client CertificateVerify\0");
+        signed.extend_from_slice(hs.hash().as_ref());
+        verifier
+            .verify_tls13_signature(&signed, &der, &dss)
+            .map_err(|err| Failure(Alert::DecryptError, err.into()))?;
+        hs.update(&cv);
+        return Ok(body.to_vec());
+    } else if verifier.client_auth_mandatory() {
+        return Err(Failure::protocol(
+            Alert::CertificateRequired,
+            "client certificate required",
+        ));
+    }
+    Ok(Vec::new())
 }
 
 #[cfg(test)]
@@ -765,7 +1023,7 @@ mod tests {
         out
     }
 
-    fn outer(exts: &[(u16, &[u8])]) -> Vec<u8> {
+    pub(super) fn outer(exts: &[(u16, &[u8])]) -> Vec<u8> {
         let mut body = vec![3, 3];
         body.extend([0x11; 32]);
         body.push(0);
@@ -807,6 +1065,7 @@ mod tests {
         let keys = ServerKeys {
             keys: vec![],
             retry_configs: vec![],
+            tickets: None,
         };
         let raw = outer(&[(43, &[2, 3, 4]), (ENCRYPTED_CLIENT_HELLO, &[1])]);
         assert!(matches!(
@@ -824,6 +1083,228 @@ mod tests {
                 Err(Failure(Alert::DecodeError, _))
             ));
         }
+    }
+
+    fn early_probes() -> (Vec<u8>, Vec<(Vec<u8>, u8)>) {
+        let suite = hpke::SUITES[0];
+        let (pk, sk) = suite.generate_key_pair().unwrap();
+        let mut body = vec![42, 0, 32];
+        body.extend(vector(&pk.0));
+        body.extend(vector(&[0, 1, 0, 1]));
+        body.extend([32, 11]);
+        body.extend(b"public.test");
+        body.extend([0, 0]);
+        let config = [vec![0xfe, 0x0d], vector(&body)].concat();
+        let keys = [vector(sk.secret_bytes()), vector(&config)].concat();
+        let info = [b"tls ech\0".as_slice(), &config].concat();
+        let encrypted = |versions: &[u8], early: bool| {
+            let (enc, mut sealer) = suite.setup_sealer(&info, &pk).unwrap();
+            let mut fields = vec![(43, versions), (ENCRYPTED_CLIENT_HELLO, &[1])];
+            if early {
+                fields.push((42, &[]));
+            }
+            let encoded = inner(&fields, &[]);
+            let mut ext = vec![0, 0, 1, 0, 1, 42];
+            ext.extend(vector(&enc.0));
+            ext.extend(vector(&vec![0; encoded.len() + 16]));
+            let mut raw = outer(&[(43, &[2, 3, 4]), (ENCRYPTED_CLIENT_HELLO, &ext)]);
+            let ciphertext = sealer.seal(&raw[4..], &encoded).unwrap();
+            let start = raw.len() - ciphertext.len();
+            raw[start..].copy_from_slice(&ciphertext);
+            raw
+        };
+        let rejected = outer(&[
+            (43, &[2, 3, 4]),
+            (42, &[]),
+            (ENCRYPTED_CLIENT_HELLO, &[0, 0, 1, 0, 1, 13, 0, 0, 0, 1, 1]),
+        ]);
+        (
+            keys,
+            vec![
+                (encrypted(&[2, 3, 4], true), 110),
+                (rejected, 110),
+                (encrypted(&[2, 3, 3], false), 47),
+                (encrypted(&[4, 3, 4, 3, 3], false), 47),
+                (outer(&[(ENCRYPTED_CLIENT_HELLO, &[1, 0])]), 50),
+                (outer(&[(ENCRYPTED_CLIENT_HELLO, &[2])]), 47),
+            ],
+        )
+    }
+
+    #[tokio::test]
+    async fn grease_resumes_on_public_transcript_with_http11_fallback() {
+        use rustls::{
+            ClientConfig, HandshakeKind, RootCertStore, client::EchGreaseConfig,
+            pki_types::PrivatePkcs8KeyDer,
+        };
+        use tokio::io::{AsyncReadExt, duplex};
+        use tokio_rustls::TlsConnector;
+
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let pair = rcgen::generate_simple_self_signed(vec!["public.test".into()]).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(pair.cert.der().clone()).unwrap();
+        let key = CertifiedKey::from_der(
+            vec![pair.cert.der().clone()],
+            PrivatePkcs8KeyDer::from(pair.signing_key.serialize_der()).into(),
+            &provider,
+        )
+        .unwrap();
+        let suite = hpke::SUITES[0];
+        let grease = EchGreaseConfig::new(suite, suite.generate_key_pair().unwrap().0);
+        let mut client = ClientConfig::builder_with_provider(provider)
+            .with_ech(grease.into())
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let connector = TlsConnector::from(Arc::new(client));
+        let (material, _) = early_probes();
+        let keys = ServerKeys::parse(&material)
+            .unwrap()
+            .with_resumption()
+            .without_retry_configs();
+        let options = ServerOptions {
+            alpn: vec![b"h2".to_vec()],
+            ..Default::default()
+        };
+        for resumed in [false, true] {
+            let (c, mut s) = duplex(1 << 16);
+            let dial = connector.connect("public.test".try_into().unwrap(), c);
+            let accept = async {
+                let (raw, _) = crate::browser::read_client_hello(&mut s).await.unwrap();
+                let hs = keys.prepare(&mut s, &raw, true).await.unwrap().unwrap();
+                assert!(matches!(hs.mode, Mode::Rejected([])));
+                hs.accept(s, &options, Some(&key)).await.unwrap()
+            };
+            let (client, mut server) = tokio::join!(dial, accept);
+            let mut client = client.unwrap();
+            assert!(server.negotiated().alpn.is_none());
+            assert_eq!(server.negotiated().resumed, resumed);
+            assert_eq!(
+                client.get_ref().1.handshake_kind() == Some(HandshakeKind::Resumed),
+                resumed
+            );
+            server.write_all(b"x").await.unwrap();
+            server.flush().await.unwrap();
+            assert_eq!(client.read_u8().await.unwrap(), b'x');
+            assert_eq!(client.get_ref().1.tls13_tickets_received(), 1);
+        }
+    }
+
+    #[test]
+    fn psk_modes_and_status_request_require_valid_encoding() {
+        for (modes, expected) in [
+            (&[0][..], false),
+            (&[1, 0], false),
+            (&[1, 1], true),
+            (&[3, 0, 1, 2], true),
+        ] {
+            let raw = outer(&[(45, modes)]);
+            assert_eq!(
+                psk_dhe(&parse_client_hello(&raw).unwrap()).unwrap(),
+                expected
+            );
+        }
+        for (id, value) in [(45, &[2, 1][..]), (45, &[1, 1, 0]), (5, &[1, 0, 0])] {
+            let raw = outer(&[(id, value)]);
+            assert!(check_extensions(&parse_client_hello(&raw).unwrap()).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn early_data_is_fatal_on_both_transcripts_and_split_is_explicit() {
+        let (keys, probes) = early_probes();
+        let keys = ServerKeys::parse(&keys).unwrap().with_resumption();
+        for (raw, expected) in probes {
+            let mut wire = Vec::new();
+            assert!(keys.prepare(&mut wire, &raw, true).await.is_err());
+            assert_eq!(wire, [21, 3, 3, 0, 2, 2, expected]);
+        }
+        let mut wire = Vec::new();
+        let raw = outer(&[(43, &[2, 3, 3]), (ENCRYPTED_CLIENT_HELLO, &[1])]);
+        assert!(
+            keys.prepare_split(&mut wire, &raw, true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let raw = outer(&[(43, &[2, 3, 4]), (ENCRYPTED_CLIENT_HELLO, &[1])]);
+        assert!(
+            keys.prepare_split(&mut wire, &raw, true)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(wire.is_empty());
+        assert!(keys.prepare(&mut wire, &raw, true).await.is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Go with crypto/tls ECH support"]
+    async fn go_ech_alerts() {
+        use std::process::Stdio;
+        use tokio::process::Command;
+        let (keys, mut probes) = early_probes();
+        // The Go probe has no server identity: an ignored PSK proceeds to
+        // certificate selection (112); mismatched counts in DHE mode fail
+        // first (47). The ECH extension here is a public GREASE offer.
+        let ids = vector(&[0, 1, 1, 0, 0, 0, 0]);
+        let binders = vector(&[1, 0, 1, 0]);
+        let psk = [ids, binders].concat();
+        let share = vector(&[&[0, 29, 0, 32][..], &[5; 32]].concat());
+        for (modes, expected) in [(None, 112), (Some(0), 112), (Some(1), 47)] {
+            let mode = [1, modes.unwrap_or_default()];
+            let mut fields = vec![
+                (43, &[2, 3, 4][..]),
+                (10, &[0, 2, 0, 29]),
+                (13, &[0, 2, 4, 3]),
+                (51, &share),
+                (ENCRYPTED_CLIENT_HELLO, &[0, 0, 1, 0, 1, 13, 0, 0, 0, 1, 1]),
+            ];
+            if modes.is_some() {
+                fields.push((45, &mode));
+            }
+            fields.push((41, &psk));
+            let raw = outer(&fields);
+            assert_eq!(
+                psk_dhe(&parse_client_hello(&raw).unwrap()).unwrap(),
+                modes == Some(1)
+            );
+            probes.push((raw, expected));
+        }
+        let mut go = Command::new("go")
+            .env("GO111MODULE", "off")
+            .args(["run", "tests/ech/go_client.go", "alerts"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut input = go.stdin.take().unwrap();
+        let mut keys = Reader(&keys);
+        for data in [keys.vec16().unwrap(), keys.vec16().unwrap()]
+            .into_iter()
+            .chain(probes.iter().map(|(raw, _)| raw.as_slice()))
+        {
+            input
+                .write_all(base16ct::lower::encode_string(data).as_bytes())
+                .await
+                .unwrap();
+            input.write_all(b"\n").await.unwrap();
+        }
+        drop(input);
+        let output =
+            tokio::time::timeout(std::time::Duration::from_secs(120), go.wait_with_output())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            output.stdout,
+            probes.iter().map(|(_, code)| *code).collect::<Vec<_>>()
+        );
     }
 
     #[test]

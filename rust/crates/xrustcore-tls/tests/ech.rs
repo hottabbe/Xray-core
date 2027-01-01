@@ -91,6 +91,176 @@ fn ech_client(provider: Arc<CryptoProvider>, list: &[u8], roots: RootCertStore) 
     config
 }
 
+// A trusted frontend can forward an unencrypted inner marker to the
+// backend. Exercise the exact same TLS 1.2 transcript with Go and rustls.
+async fn split_tls12<S: AsyncRead + AsyncWrite + Unpin>(
+    io: S,
+    roots: RootCertStore,
+    keys: &ech::ServerKeys,
+) -> xrustcore_tls::browser::ClientStream<S> {
+    use xrustcore_utls::{
+        ClientHelloParams, ClientHelloSpec, build_client_hello, parse_client_hello,
+    };
+    let spec = ClientHelloSpec::Chrome155;
+    let params = ClientHelloParams::new(spec, NAME).unwrap();
+    let raw = build_client_hello(spec, &params).unwrap();
+    let hello = parse_client_hello(&raw).unwrap();
+    let mut body = raw[4..38].to_vec();
+    body.push(hello.session_id.len() as u8);
+    body.extend(hello.session_id);
+    vector(&mut body, hello.cipher_suites);
+    body.extend([1, 0]);
+    let mut exts = Vec::new();
+    for (id, value) in hello.extensions {
+        exts.extend(id.to_be_bytes());
+        vector(
+            &mut exts,
+            match id {
+                43 => &[2, 3, 3],
+                0xfe0d => &[1],
+                _ => value,
+            },
+        );
+    }
+    vector(&mut body, &exts);
+    let mut raw = vec![1, 0];
+    vector(&mut raw, &body);
+    assert!(
+        keys.prepare_split(&mut Vec::new(), &raw, true)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        Arc::new(roots),
+        ring_provider(),
+    )
+    .build()
+    .unwrap();
+    let client = xrustcore_tls::browser::Client::new(NAME.try_into().unwrap(), verifier);
+    let (stream, _) = client.connect(io, &raw, None, None).await.unwrap();
+    assert!(!stream.negotiated().is_tls13());
+    stream
+}
+
+#[tokio::test]
+async fn trusted_split_backend_delegates_tls12() {
+    let pair = rcgen::generate_simple_self_signed(vec![NAME.into()]).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(pair.cert.der().clone()).unwrap();
+    let mut server = rustls::ServerConfig::builder_with_provider(ring_provider())
+        .with_protocol_versions(&[&rustls::version::TLS12])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![pair.cert.der().clone()],
+            PrivatePkcs8KeyDer::from(pair.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+    server.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+    let keys = ech::ServerKeys::parse(&material(1).keys).unwrap();
+    let (c, s) = duplex(1 << 16);
+    let (mut client, server) = tokio::join!(split_tls12(c, roots, &keys), acceptor.accept(s));
+    exchange(&mut client, &mut server.unwrap()).await;
+}
+
+// Drive one record at a time and withhold client Finished until the first
+// ticket arrives. A server which waits for Finished will time out here.
+async fn first_flight_ticket<S: AsyncRead + AsyncWrite + Unpin>(
+    mut io: S,
+    config: Arc<ClientConfig>,
+    resumed: bool,
+) {
+    use std::io::{Read, Write};
+    let mut client = rustls::ClientConnection::new(config, NAME.try_into().unwrap()).unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if client.is_handshaking() || client.tls13_tickets_received() != 0 {
+                let mut wire = Vec::new();
+                while client.wants_write() {
+                    client.write_tls(&mut wire).unwrap();
+                }
+                io.write_all(&wire).await.unwrap();
+                io.flush().await.unwrap();
+            }
+            let mut record = vec![0; 5];
+            io.read_exact(&mut record).await.unwrap();
+            record.resize(
+                5 + usize::from(u16::from_be_bytes([record[3], record[4]])),
+                0,
+            );
+            io.read_exact(&mut record[5..]).await.unwrap();
+            client.read_tls(&mut record.as_slice()).unwrap();
+            let state = client.process_new_packets().unwrap();
+            if state.plaintext_bytes_to_read() > 0 {
+                let mut pong = [0; 4];
+                client.reader().read_exact(&mut pong).unwrap();
+                assert_eq!(&pong, b"pong");
+                break;
+            }
+            if client.tls13_tickets_received() == 1 {
+                client.writer().write_all(b"ping").unwrap();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(client.ech_status(), rustls::client::EchStatus::Accepted);
+    assert_eq!(
+        client.handshake_kind() == Some(HandshakeKind::Resumed),
+        resumed
+    );
+    assert_eq!(client.tls13_tickets_received(), 1);
+}
+
+#[tokio::test]
+async fn resumption_uses_effective_transcript_and_compatible_hash() {
+    let provider = ring_provider();
+    let (key, leaf) = self_signed(NAME, &provider);
+    let mut roots = RootCertStore::empty();
+    roots.add(leaf).unwrap();
+    let material = material(1);
+    let keys = ech::ServerKeys::parse(&material.keys)
+        .unwrap()
+        .with_resumption();
+    let client = Arc::new(ech_client(provider, &material.list, roots));
+    use CipherSuite::*;
+    for (suite, resumed) in [
+        (Aes256GcmSha384, false),
+        (Aes256GcmSha384, true),
+        (Aes128GcmSha256, false),
+        (ChaCha20Poly1305Sha256, true),
+    ] {
+        let options = ServerOptions {
+            suites: vec![suite],
+            ..Default::default()
+        };
+        let (c, mut s) = duplex(1 << 16);
+        let dial = first_flight_ticket(c, client.clone(), resumed);
+        let accept = async {
+            let (raw, _) = xrustcore_tls::browser::read_client_hello(&mut s)
+                .await
+                .unwrap();
+            let mut server = keys
+                .open(&raw)
+                .unwrap()
+                .unwrap()
+                .accept(s, &options, &key)
+                .await
+                .unwrap();
+            assert_eq!(server.negotiated().resumed, resumed);
+            assert_eq!(server.negotiated().suite, suite);
+            let mut ping = [0; 4];
+            server.read_exact(&mut ping).await.unwrap();
+            assert_eq!(&ping, b"ping");
+            server.write_all(b"pong").await.unwrap();
+            server.flush().await.unwrap();
+        };
+        tokio::join!(dial, accept);
+    }
+}
+
 #[tokio::test]
 async fn ech_hello_retry_request_accepts_and_preserves_inner_transcript() {
     timeout(Duration::from_secs(10), async {
@@ -193,7 +363,9 @@ async fn ech_hrr_fragmented_certificates_and_large_ca_hints() {
         let provider = ring_provider();
         let certs = mtls_material(&provider);
         let material = material(1);
-        let keys = ech::ServerKeys::parse(&material.keys).unwrap();
+        let keys = ech::ServerKeys::parse(&material.keys)
+            .unwrap()
+            .with_resumption();
         let client_roots = {
             let mut roots = RootCertStore::empty();
             roots.add(certs.root.clone()).unwrap();
@@ -230,32 +402,40 @@ async fn ech_hrr_fragmented_certificates_and_large_ca_hints() {
             client_cert_verifier: Some(verifier),
         };
 
-        let (client_io, mut server_io) = duplex(1 << 16);
         let connector = TlsConnector::from(Arc::new(client_config));
-        let dial = connector.connect(ServerName::try_from(NAME).unwrap(), client_io);
-        let accept = async move {
-            let (raw, _) = xrustcore_tls::browser::read_client_hello(&mut server_io)
-                .await
-                .unwrap();
-            let inner = keys.open(&raw).unwrap().unwrap();
-            inner
-                .accept(server_io, &options, &certs.server)
-                .await
-                .unwrap()
-        };
-        let (client, mut server) = tokio::join!(dial, accept);
-        let mut client = client.unwrap();
-        let state = client.get_ref().1;
-        assert_eq!(state.ech_status(), rustls::client::EchStatus::Accepted);
-        assert_eq!(
-            state.handshake_kind(),
-            Some(HandshakeKind::FullWithHelloRetryRequest)
-        );
-        assert_eq!(
-            server.negotiated().peer_certificate.as_deref(),
-            Some(certs.client_cert.as_ref())
-        );
-        exchange(&mut client, &mut server).await;
+        for resumed in [false, true] {
+            let (client_io, mut server_io) = duplex(1 << 16);
+            let dial = connector.connect(ServerName::try_from(NAME).unwrap(), client_io);
+            let accept = async {
+                let (raw, _) = xrustcore_tls::browser::read_client_hello(&mut server_io)
+                    .await
+                    .unwrap();
+                let inner = keys.open(&raw).unwrap().unwrap();
+                inner
+                    .accept(server_io, &options, &certs.server)
+                    .await
+                    .unwrap()
+            };
+            let (client, mut server) = tokio::join!(dial, accept);
+            let mut client = client.unwrap();
+            let state = client.get_ref().1;
+            assert_eq!(state.ech_status(), rustls::client::EchStatus::Accepted);
+            assert_eq!(
+                state.handshake_kind(),
+                Some(if resumed {
+                    HandshakeKind::Resumed
+                } else {
+                    HandshakeKind::FullWithHelloRetryRequest
+                })
+            );
+            assert_eq!(server.negotiated().resumed, resumed);
+            assert_eq!(
+                server.negotiated().peer_certificate.as_deref(),
+                Some(certs.client_cert.as_ref())
+            );
+            exchange(&mut client, &mut server).await;
+            assert_eq!(client.get_ref().1.tls13_tickets_received(), 1);
+        }
     })
     .await
     .unwrap();
@@ -283,7 +463,7 @@ async fn go_client_hrr_mtls() {
         let mut certs = mtls_material(&provider);
         certs.server.ocsp = Some(vec![0x30, 3, 10, 1, 3]);
         let material = material(1);
-        let keys = with_unknown_version(&material);
+        let keys = with_unknown_version(&material).with_resumption();
         let mut roots = RootCertStore::empty();
         roots.add(certs.root.clone()).unwrap();
         let verifier =
@@ -292,6 +472,7 @@ async fn go_client_hrr_mtls() {
                 .unwrap();
         let options = ServerOptions {
             groups: vec![P256],
+            alpn: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
             client_cert_verifier: Some(verifier),
             ..Default::default()
         };
@@ -318,26 +499,108 @@ async fn go_client_hrr_mtls() {
             input.write_all(b"\n").await.unwrap();
         }
         drop(input);
+        for (i, protocol) in [b"h2".as_slice(), b"http/1.1", b"h2"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut io = tokio::select! {
+                result = listener.accept() => result.unwrap().0,
+                status = go.wait() => panic!("Go exited before connecting: {status:?}"),
+            };
+            let (raw, _) = xrustcore_tls::browser::read_client_hello(&mut io)
+                .await
+                .unwrap();
+            let first = xrustcore_utls::parse_client_hello(&raw).unwrap();
+            assert!(first.key_share(P256).is_none());
+            let inner = keys.open(&raw).unwrap().unwrap();
+            let mut stream = inner.accept(io, &options, &certs.server).await.unwrap();
+            assert_eq!(stream.negotiated().resumed, i != 0);
+            assert_eq!(stream.negotiated().alpn.as_deref(), Some(protocol));
+            assert_eq!(
+                stream.negotiated().peer_certificate.as_deref(),
+                Some(certs.client_cert.as_ref())
+            );
+            let mut ping = [0; 4];
+            stream.read_exact(&mut ping).await.unwrap();
+            assert_eq!(&ping, b"ping");
+            stream.write_all(b"pong").await.unwrap();
+            stream.flush().await.unwrap();
+        }
+        // The helper now pairs a genuine ticket with a different session's
+        // PSK. A recognized ticket with an incorrect binder is fatal.
         let mut io = tokio::select! {
             result = listener.accept() => result.unwrap().0,
-            status = go.wait() => panic!("Go exited before connecting: {status:?}"),
+            status = go.wait() => panic!("Go exited before binder probe: {status:?}"),
         };
         let (raw, _) = xrustcore_tls::browser::read_client_hello(&mut io)
             .await
             .unwrap();
-        let first = xrustcore_utls::parse_client_hello(&raw).unwrap();
-        assert!(first.key_share(P256).is_none());
         let inner = keys.open(&raw).unwrap().unwrap();
-        let mut stream = inner.accept(io, &options, &certs.server).await.unwrap();
-        assert_eq!(
-            stream.negotiated().peer_certificate.as_deref(),
-            Some(certs.client_cert.as_ref())
-        );
-        let mut ping = [0; 4];
-        stream.read_exact(&mut ping).await.unwrap();
-        assert_eq!(&ping, b"ping");
-        stream.write_all(b"pong").await.unwrap();
+        assert!(matches!(
+            inner.accept(io, &options, &certs.server).await,
+            Err(xrustcore_tls::Error::Protocol("invalid PSK binder"))
+        ));
+        assert!(go.wait().await.unwrap().success());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires Go with crypto/tls ECH support"]
+async fn go_server_ech_tickets() {
+    use std::process::Stdio;
+    use tokio::{
+        io::{AsyncBufReadExt, BufReader},
+        net::TcpStream,
+        process::Command,
+    };
+
+    timeout(Duration::from_secs(120), async {
+        let material = material(1);
+        let pair = rcgen::generate_simple_self_signed(vec![NAME.into()]).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(pair.cert.der().clone()).unwrap();
+        let client = Arc::new(ech_client(ring_provider(), &material.list, roots.clone()));
+        let mut go = Command::new("go")
+            .env("GO111MODULE", "off")
+            .args(["run", "tests/ech/go_client.go", "server"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut input = go.stdin.take().unwrap();
+        for data in [
+            &material.keys[2..34],
+            &material.list[2..],
+            pair.cert.der().as_ref(),
+            &pair.signing_key.serialize_der(),
+        ] {
+            input
+                .write_all(base16ct::lower::encode_string(data).as_bytes())
+                .await
+                .unwrap();
+            input.write_all(b"\n").await.unwrap();
+        }
+        drop(input);
+        let addr = BufReader::new(go.stdout.take().unwrap())
+            .lines()
+            .next_line()
+            .await
+            .unwrap()
+            .unwrap();
+        for i in 0..3 {
+            let io = TcpStream::connect(&addr).await.unwrap();
+            first_flight_ticket(io, client.clone(), i != 0).await;
+        }
+        let keys = ech::ServerKeys::parse(&material.keys).unwrap();
+        let mut stream = split_tls12(TcpStream::connect(&addr).await.unwrap(), roots, &keys).await;
+        stream.write_all(b"ping").await.unwrap();
         stream.flush().await.unwrap();
+        let mut pong = [0; 4];
+        stream.read_exact(&mut pong).await.unwrap();
+        assert_eq!(&pong, b"pong");
         assert!(go.wait().await.unwrap().success());
     })
     .await

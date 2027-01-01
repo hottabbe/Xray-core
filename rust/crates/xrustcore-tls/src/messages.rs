@@ -173,6 +173,14 @@ pub(crate) fn select(
     options: &ServerOptions,
 ) -> Result<(CipherSuite, u16)> {
     let groups = offered_groups(hello)?;
+    select_group(hello, options, groups)
+}
+
+pub(crate) fn select_group(
+    hello: &ClientHello<'_>,
+    options: &ServerOptions,
+    groups: &[u8],
+) -> Result<(CipherSuite, u16)> {
     let suite = options
         .suites
         .iter()
@@ -203,15 +211,15 @@ pub(crate) fn server_hello(
     group: u16,
     share: &[u8],
 ) -> Result<Vec<u8>> {
-    server_hello_with_ech(hello, suite, group, share, None)
+    server_hello_with_extension(hello, suite, group, share, None)
 }
 
-pub(crate) fn server_hello_with_ech(
+pub(crate) fn server_hello_with_extension(
     hello: &ClientHello<'_>,
     suite: CipherSuite,
     group: u16,
     share: &[u8],
-    ech: Option<&[u8]>,
+    extra: Option<(u16, &[u8])>,
 ) -> Result<Vec<u8>> {
     let mut random = HRR;
     if !share.is_empty() {
@@ -230,8 +238,8 @@ pub(crate) fn server_hello_with_ech(
         put16(&mut key, share)?;
     }
     extension(&mut exts, 51, &key)?;
-    if let Some(ech) = ech {
-        extension(&mut exts, ENCRYPTED_CLIENT_HELLO, ech)?;
+    if let Some((id, data)) = extra {
+        extension(&mut exts, id, data)?;
     }
     put16(&mut body, &exts)?;
     message(SERVER_HELLO, &body)

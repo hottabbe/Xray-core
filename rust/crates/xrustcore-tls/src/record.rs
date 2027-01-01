@@ -17,6 +17,8 @@ pub(crate) const HANDSHAKE: u8 = 22;
 pub(crate) const APP: u8 = 23;
 pub(crate) const DUMMY_CCS: &[u8] = &[CCS, 3, 3, 0, 1, 1];
 pub(crate) const MAX_PLAIN: usize = 1 << 14;
+pub(crate) const BAD_MAC: &str = "bad TLS record MAC";
+pub(crate) const INVALID_ALERT: &str = "invalid TLS alert";
 const HEADER: usize = 5;
 const TAG: usize = 16;
 const MAX_CIPHER: usize = MAX_PLAIN + 1 + TAG;
@@ -191,7 +193,7 @@ impl Incoming {
                 );
                 let (key, nonce) = keys.next_with_explicit(&self.payload[..n])?;
                 key.open_within(nonce, aead::Aad::from(aad), &mut self.payload, n..)
-                    .map_err(|_| Error::Protocol("bad TLS record MAC"))?;
+                    .map_err(|_| Error::Protocol(BAD_MAC))?;
                 self.payload.truncate(size);
                 self.header[0]
             }
@@ -199,7 +201,7 @@ impl Incoming {
                 let (key, nonce) = keys.next()?;
                 let inner = key
                     .open_in_place(nonce, aead::Aad::from(self.header), &mut self.payload)
-                    .map_err(|_| Error::Protocol("bad TLS record MAC"))?;
+                    .map_err(|_| Error::Protocol(BAD_MAC))?;
                 // REALITY also uses padded, empty application records.
                 let end = inner
                     .iter()
@@ -214,7 +216,7 @@ impl Incoming {
         match kind {
             ALERT => match self.payload.as_slice() {
                 [1 | 2, code] => Err(Error::Alert(*code)),
-                _ => Err(Error::Protocol("invalid TLS alert")),
+                _ => Err(Error::Protocol(INVALID_ALERT)),
             },
             APP => Ok(APP),
             HANDSHAKE if !self.payload.is_empty() => Ok(HANDSHAKE),

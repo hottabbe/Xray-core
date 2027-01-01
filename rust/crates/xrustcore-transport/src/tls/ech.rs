@@ -84,7 +84,12 @@ pub(super) fn server(
         None
     } else {
         let bytes = Zeroizing::new(std::mem::take(&mut tls.ech_server_keys));
-        Some(ech::ServerKeys::parse(&bytes).map_err(|_| UNSUPPORTED)?)
+        let keys = ech::ServerKeys::parse(&bytes).map_err(|_| UNSUPPORTED)?;
+        Some(if tls.enable_session_resumption {
+            keys.with_resumption()
+        } else {
+            keys
+        })
     };
     let groups = if keys.is_some() {
         super::preferences::groups(&tls.curve_preferences)?
@@ -170,8 +175,8 @@ impl AsyncStream for ech::ServerStream<BoxStream> {
             version: TlsVersion::Tls13,
             alpn: self.negotiated().alpn.as_deref(),
             server_name: self.negotiated().server_name.as_deref(),
-            resumed: false,
-            cipher_suite: None,
+            resumed: self.negotiated().resumed,
+            cipher_suite: Some(self.negotiated().suite as u16),
         })
     }
 }

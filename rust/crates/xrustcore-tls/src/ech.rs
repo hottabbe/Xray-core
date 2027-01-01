@@ -48,9 +48,23 @@ struct Key {
 pub struct ServerKeys {
     keys: Vec<Key>,
     retry_configs: Vec<u8>,
+    tickets: Option<std::sync::Arc<server::Tickets>>,
 }
 
 impl ServerKeys {
+    /// Enable TLS 1.3 PSK-DHE for connections accepted with this key set.
+    /// Each listener gets fresh ticket keys even when ECH keys are reused.
+    pub fn with_resumption(mut self) -> Self {
+        self.tickets = Some(std::sync::Arc::new(server::Tickets::new()));
+        self
+    }
+
+    /// Suppress authenticated retry configs (Go's SendAsRetry=false).
+    pub fn without_retry_configs(mut self) -> Self {
+        self.retry_configs.clear();
+        self
+    }
+
     /// Xray `tls ech`: repeated (uint16 private key, uint16 ECHConfig)
     /// vectors, without an additional list prefix.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
@@ -108,6 +122,7 @@ impl ServerKeys {
         Ok(Self {
             keys,
             retry_configs,
+            tickets: None,
         })
     }
 }

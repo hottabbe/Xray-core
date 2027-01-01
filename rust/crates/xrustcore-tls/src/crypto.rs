@@ -1,4 +1,4 @@
-//! RFC 8446 §7.1–7.3. Only the full handshake, without PSK or early data.
+//! RFC 8446 §7.1–7.3. Full and PSK-DHE handshakes, without early data.
 
 use ring::{aead, digest, hkdf, hmac};
 use zeroize::Zeroizing;
@@ -56,6 +56,20 @@ struct Secret {
 }
 
 impl Secret {
+    fn early(suite: CipherSuite, psk: &[u8]) -> Self {
+        Self {
+            suite,
+            prk: hkdf::Salt::new(suite.kdf(), &[]).extract(psk),
+        }
+    }
+
+    fn finished_key(&self) -> Result<hmac::Key> {
+        let mut bytes = Zeroizing::new([0; 48]);
+        let key = &mut bytes[..self.suite.hash().output_len()];
+        self.expand(b"finished", &[], key)?;
+        Ok(hmac::Key::new(self.suite.kdf().hmac_algorithm(), key))
+    }
+
     fn expand(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<()> {
         if label.len() > 249 || context.len() > 255 || out.len() > u16::MAX as usize {
             return Err(CRYPTO);
@@ -207,16 +221,24 @@ impl Handshake {
         client_hello: &[u8],
         server_hello: &[u8],
     ) -> Result<Self> {
+        Self::with_psk(suite, shared, prefix, client_hello, server_hello, None)
+    }
+
+    pub(crate) fn with_psk(
+        suite: CipherSuite,
+        shared: &[u8],
+        prefix: &[u8],
+        client_hello: &[u8],
+        server_hello: &[u8],
+        psk: Option<&[u8]>,
+    ) -> Result<Self> {
         let mut transcript = digest::Context::new(suite.hash());
         transcript.update(prefix);
         transcript.update(client_hello);
         transcript.update(server_hello);
         let hash = transcript.clone().finish();
         let zeros = &[0; 48][..suite.hash().output_len()];
-        let early = Secret {
-            suite,
-            prk: hkdf::Salt::new(suite.kdf(), &[]).extract(zeros),
-        };
+        let early = Secret::early(suite, psk.unwrap_or(zeros));
         let hs = early.extract(shared)?;
         Ok(Self {
             transcript,
@@ -224,6 +246,38 @@ impl Handshake {
             client: Traffic::new(hs.derive(b"c hs traffic", hash.as_ref())?)?,
             server: Traffic::new(hs.derive(b"s hs traffic", hash.as_ref())?)?,
         })
+    }
+
+    /// RFC 8446 §4.2.11.2. The truncated ClientHello retains its original
+    /// length fields. After HRR the prefix includes message_hash and HRR.
+    pub(crate) fn verify_binder(
+        suite: CipherSuite,
+        psk: &[u8],
+        prefix: &[u8],
+        truncated: &[u8],
+        binder: &[u8],
+    ) -> Result<()> {
+        let key = Secret::early(suite, psk)
+            .derive(b"res binder", digest::digest(suite.hash(), &[]).as_ref())?
+            .finished_key()?;
+        let mut transcript = digest::Context::new(suite.hash());
+        transcript.update(prefix);
+        transcript.update(truncated);
+        hmac::verify(&key, transcript.finish().as_ref(), binder)
+            .map_err(|_| Error::Protocol("invalid PSK binder"))
+    }
+
+    /// Exactly one ticket per handshake, so its unique nonce can be empty.
+    /// Predict client Finished without advancing the verification transcript.
+    pub(crate) fn ticket_psk(&self) -> Result<Zeroizing<Vec<u8>>> {
+        let mut transcript = self.transcript.clone();
+        transcript.update(&crate::handshake::finished(&self.client, self)?);
+        let master = self
+            .master
+            .derive(b"res master", transcript.finish().as_ref())?;
+        let mut psk = Zeroizing::new(vec![0; self.master.suite.hash().output_len()]);
+        master.expand(b"resumption", &[], &mut psk)?;
+        Ok(psk)
     }
 
     pub(crate) fn update(&mut self, message: &[u8]) {
@@ -312,12 +366,7 @@ impl Traffic {
     }
 
     pub(crate) fn finished_key(&self) -> Result<hmac::Key> {
-        let secret = self.secret.as_ref().ok_or(CRYPTO)?;
-        let suite = secret.suite;
-        let mut bytes = Zeroizing::new([0; 48]);
-        let key = &mut bytes[..suite.hash().output_len()];
-        secret.expand(b"finished", &[], key)?;
-        Ok(hmac::Key::new(suite.kdf().hmac_algorithm(), key))
+        self.secret.as_ref().ok_or(CRYPTO)?.finished_key()
     }
 
     pub(crate) fn update(&mut self) -> Result<()> {

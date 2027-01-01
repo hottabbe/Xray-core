@@ -71,6 +71,31 @@ async fn encrypted_inner_name_and_ordinary_tls_share_the_listener() {
 }
 
 #[tokio::test]
+async fn tickets_are_opt_in_renewed_and_listener_scoped() {
+    for (incoming, outgoing) in [(true, true), (true, false), (false, true)] {
+        let (mut client, mut server) = configs(1);
+        client.enable_session_resumption = outgoing;
+        server.enable_session_resumption = incoming;
+        let settings = Arc::new(memory(&client));
+        for _ in 0..2 {
+            let mut listener = listen(&server).await;
+            for attempt in 0..3 {
+                let (c, s) = pair(&mut *listener, settings.clone()).await;
+                let (c, s) = (c.unwrap(), s.unwrap());
+                let resumed = incoming && outgoing && attempt != 0;
+                let info = s.tls_info().unwrap();
+                assert_eq!(info.server_name, Some(NAME));
+                assert_eq!(info.resumed, resumed);
+                assert_eq!(c.tls_info().unwrap().resumed, resumed);
+                assert!(matches!(info.cipher_suite, Some(0x1301..=0x1303)));
+                assert_eq!(info.cipher_suite, c.tls_info().unwrap().cipher_suite);
+                exchange(c, s).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn from_mitm_forwards_inner_name_and_protocol_without_reusing_another_session() {
     let (mut client, server) = configs(1);
     let mut listener = listen(&server).await;
