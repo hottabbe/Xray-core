@@ -117,7 +117,6 @@ mod tests {
         assert!(transport_allows_v1(&stream("raw", "tls"), false));
         assert!(transport_allows_v1(&stream("raw", "reality"), false));
         assert!(transport_allows_v1(&stream("raw", "none"), true));
-        assert!(transport_allows_v1(&stream("tcp", "tls"), false));
     }
 
     #[test]

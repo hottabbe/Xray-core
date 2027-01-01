@@ -25,7 +25,10 @@ use xrustcore_transport::PrefixedStream;
 
 use super::{
     Addons, MAX_ADDONS_LEN, MAX_UDP_PAYLOAD, RequestCommand, RequestHeader, ResponseHeader,
-    VLESS_VERSION, VlessError, VlessStream, decode_request_header, encode_response_header,
+    VLESS_VERSION, VlessError, VlessStream,
+    capabilities::{Accept, Envelope, Offer, OfferScan},
+    decode_request_header_with_extension, encode_response_header,
+    encode_response_header_with_extension,
     fallback::{
         DirectFallbackConnector, FallbackConnector, FallbackMetadata, FallbackRequest,
         FallbackTable, http_request_path_incomplete, relay_fallback_policy,
