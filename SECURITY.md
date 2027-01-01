@@ -1,11 +1,22 @@
-# Security Policy
+# Политика безопасности
 
-If you found an issue related to security vulnerability or protocol-identification problem, please report it to us via "[Report a vulnerability](https://github.com/XTLS/Xray-core/security/advisories/new)" privately, instead of publish it publicly before we release the fixed version.
+Если вы обнаружили уязвимость или проблему, связанную с безопасностью либо
+идентификацией протокола, сообщите о ней приватно через
+[GitHub Security Advisories](https://github.com/hottabbe/Xray-core/security/advisories/new)
+для этого репозитория. Не публикуйте детали до выпуска исправления.
 
-Exceptions:
+Если проблема воспроизводится и в оригинальном Xray-core/Hray, отправьте
+отдельный приватный отчёт их сопровождающим в дополнение к этому
+репозиторию.
 
-- ANY crash/panic bugs, memory/goroutine leaks, they should be reported via public [Issues](https://github.com/XTLS/Xray-core/issues) regardless of the cause
-- existing publicly discussed issues (known issues), or upstream problems such as uTLS browser fingerprints
-- undocumented/unexpected configs, low-impact vulnerabilities in the real world, they can be discussed publicly
+## Что можно обсуждать публично
 
-Thanks for your contribution to the FREE Internet!
+- падения, panic и утечки памяти, не раскрывающие чувствительных данных;
+- уже публично обсуждавшиеся проблемы и известные ограничения, перечисленные в
+  [`rust/COMPATIBILITY.md`](rust/COMPATIBILITY.md);
+- недокументированные или заведомо некорректные конфигурации, если они не
+  приводят к низкоуровневой уязвимости.
+
+Приватный отчёт желательно содержит версию `xrustcore version`, версию ОС,
+минимальный конфиг без реальных ключей/UUID, шаги воспроизведения и оценку
+влияния.

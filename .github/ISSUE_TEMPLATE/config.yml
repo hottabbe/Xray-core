@@ -1,4 +1,10 @@
 contact_links:
-  - name: Community Support and Questions
+  - name: XRustCore Documentation / Документация
+    url: https://github.com/hottabbe/Xray-core/blob/rust/README.md
+    about: Overview, build instructions and compatibility matrix for XRustCore.
+  - name: XRustCore Compatibility / Совместимость
+    url: https://github.com/hottabbe/Xray-core/blob/rust/rust/COMPATIBILITY.md
+    about: Supported features, verified combinations and known limitations.
+  - name: Upstream Xray Community / Сообщество Xray
     url: https://github.com/XTLS/Xray-core/discussions
-    about: Please ask and answer questions there. The issue tracker is for issues with core.
+    about: Questions about upstream Xray-core and general Xray configuration.

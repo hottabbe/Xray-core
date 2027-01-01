@@ -1,5 +1,5 @@
 name: Bug report
-description: "Submit Xray-core bug"
+description: "Submit an XRustCore bug"
 body:
   - type: checkboxes
     attributes:
@@ -45,9 +45,9 @@ body:
 
         ### For logs
         Please set the log level to debug and dnsLog to true first.
-        Restart Xray-core, then operate according to the reproduction method, try to reduce the irrelevant part in the log.
+        Restart xrustcore, then operate according to the reproduction method, try to reduce the irrelevant part in the log.
         Remember to delete parts with personal information (such as UUID and IP).
-        Provide the log of Xray-core, not the log output by the panel or other things.
+        Provide the log of xrustcore, not the log output by the panel or other things.
 
         ### Finally
         The specific content to be filled in each of the following text boxes needs to be placed between ```<details><pre><code>``` and ```</code></pre></details>```, like this

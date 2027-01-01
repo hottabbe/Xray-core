@@ -5,6 +5,10 @@ XRustCore — реализация ядра Xray с расширениями Hra
 см. [репозиторий Xray-core](https://github.com/hottabbe/Xray-core) и файл
 `LICENSE`. У собранного архива точная ревизия указана в `BUILD-INFO.txt`.
 
+Обзор проекта и структура репозитория — в [корневом README](../README.md),
+архитектура и карта крейтов — в [ARCHITECTURE.md](ARCHITECTURE.md), матрица
+совместимости — в [COMPATIBILITY.md](COMPATIBILITY.md).
+
 ## Установка и миграция
 
 Выберите архив для своей архитектуры: `linux-gnu` требует совместимой
@@ -126,6 +130,25 @@ ARM64 musl-компилятор для обеих переменных (`aarch64
 и проверьте требования нативных компонентов. Go-бинарник и `xnet/` в архив
 не входят; для таблиц из Go `math/rand` в VMess и Sudoku приложена лицензия
 BSD-3-Clause (`licenses/LICENSE-Go`).
+
+## Android libXray (AAR)
+
+Android-библиотека libXray API v3 собирается отдельно от Linux-архива.
+Нужны Android NDK, JDK (`javac`/`jar`), Python 3 и Rust-таргеты для выбранных
+ABI (`arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64`). По умолчанию собираются все
+четыре ABI с `minSdk 21` и выравниванием ELF-сегментов под 16 KiB страницы:
+
+```sh
+export ANDROID_NDK_HOME=/path/to/android-ndk
+LIBXRAY_ANDROID_API=21 scripts/build-libxray-android.sh /tmp/libXray.aar
+
+# Host JNI smoke-тест (Java API v3, callbacks, SOCKS)
+scripts/test-libxray-jni.sh
+```
+
+AAR не содержит Go runtime: только Java-классы API и
+`jni/<abi>/libxrustcore_libxray.so`. Проверка на реальных Android-устройствах
+и `VpnService` требует отдельного тестирования на целевом окружении.
 
 ## Проверки
 
