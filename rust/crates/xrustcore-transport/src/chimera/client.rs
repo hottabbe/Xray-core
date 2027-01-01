@@ -161,39 +161,27 @@ impl<D: VerifiedDial> HttpClient<D> {
         }))
     }
 
-    async fn pooled(&self, index: usize) -> io::Result<(Arc<Channel>, bool, Slot)> {
-        let lane = &self.lanes[index];
-        loop {
-            let mut channels = lane.lock().await;
-            channels.retain(|c| !c.sender.shared.draining());
-            for channel in channels.iter() {
-                if let Some(slot) = channel.sender.shared.reserve() {
-                    return Ok((channel.clone(), true, slot));
-                }
+    async fn pooled(&self, index: usize) -> io::Result<(Arc<Channel>, bool, Option<Slot>)> {
+        let mut channels = self.lanes[index].lock().await;
+        channels.retain(|c| !c.sender.shared.draining());
+        for channel in channels.iter() {
+            if let Some(slot) = channel.sender.shared.reserve() {
+                return Ok((channel.clone(), true, Some(slot)));
             }
-            // MAX lanes wait for an actual stream slot. Standard continues
-            // looking through the lane and grows it only when saturated.
-            // A peer can advertise zero slots or withhold reset ACKs
-            // after an open is cancelled. Also bound idle sockets.
-            if (self.plan.config.traffic.strict_max_concurrent_streams()
-                || channels.len() >= LANE_LIMIT)
-                && let Some(channel) = channels.first().cloned()
-            {
-                drop(channels);
-                if let Some(slot) = channel.sender.shared.wait().await {
-                    return Ok((channel, true, slot));
-                }
-                continue;
-            }
-            let channel = self.channel(self.socket(Purpose::Data).await?).await?;
-            channels.push(channel.clone());
-            self.expire(index, &channel);
-            drop(channels);
-            if let Some(slot) = channel.sender.shared.wait().await {
-                return Ok((channel, false, slot));
-            }
-            return Err(io::ErrorKind::ConnectionAborted.into());
         }
+        // MAX queues on the existing socket. Return it before waiting so
+        // the same reuse timer covers both slot contention and the POST.
+        if (self.plan.config.traffic.strict_max_concurrent_streams()
+            || channels.len() >= LANE_LIMIT)
+            && let Some(channel) = channels.first()
+        {
+            return Ok((channel.clone(), true, None));
+        }
+        let channel = self.channel(self.socket(Purpose::Data).await?).await?;
+        let slot = channel.sender.shared.reserve();
+        channels.push(channel.clone());
+        self.expire(index, &channel);
+        Ok((channel, false, slot))
     }
 
     fn expire(&self, index: usize, channel: &Arc<Channel>) {
@@ -218,6 +206,8 @@ impl<D: VerifiedDial> HttpClient<D> {
                     .idle_since()
                     .map_or(idle, |t| idle.saturating_sub(t.elapsed()));
                 if delay.is_zero() || channel.sender.shared.draining() {
+                    // A queued opener can still hold an Arc after eviction.
+                    channel.sender.shared.drain();
                     channels.retain(|c| !Arc::ptr_eq(c, &channel));
                     break;
                 }
@@ -245,15 +235,28 @@ impl<D: VerifiedDial> HttpClient<D> {
             let mut reservation = pool.reserve()?;
             let index = reservation.lane();
             let request = self.plan.stream_request()?;
+            let mut reuse_timeout = self.plan.config.reuse_timeout;
             loop {
                 let (channel, reused, slot) = self.pooled(index).await?;
+                let shared = &channel.sender.shared;
                 let end = CancellationToken::new();
                 let abort = end.clone().drop_guard();
                 let (writer, frames) = connection::pipe(true, end.clone());
                 let post = request.clone().map(|_| Outgoing::Stream(frames));
-                let send = channel.sender.send(post, Some(slot));
-                let reply = if let Some(delay) = self.plan.config.reuse_timeout.filter(|_| reused) {
-                    channel.sender.shared.progress.wait(delay, send).await
+                let send = async {
+                    let slot = match slot {
+                        Some(slot) => slot,
+                        None => {
+                            tracing::debug!(lane = index, profile = ?self.plan.config.traffic,
+                                "Chimera waiting for HTTP/2 stream slot");
+                            shared.wait().await.ok_or(io::ErrorKind::NotConnected)?
+                        }
+                    };
+                    channel.sender.send(post, Some(slot)).await
+                };
+                // Like Go's RoundTripOpt, only time reuse on the first attempt.
+                let reply = if let Some(delay) = reuse_timeout.take().filter(|_| reused) {
+                    shared.progress.wait(delay, send).await
                 } else {
                     Some(send.await)
                 };
@@ -261,7 +264,13 @@ impl<D: VerifiedDial> HttpClient<D> {
                     Some(Ok(response)) => response,
                     result => {
                         let retry = match result.and_then(Result::err) {
-                            None => Retry::Fresh, // no inbound progress on a reused socket
+                            None => {
+                                tracing::debug!(
+                                    lane = index,
+                                    "Chimera retiring silent reused HTTP/2 socket"
+                                );
+                                Retry::Fresh
+                            }
                             Some(error) => match retry(&error) {
                                 Some(retry) => retry,
                                 None if reused && error.kind() == io::ErrorKind::NotConnected => {
@@ -271,7 +280,7 @@ impl<D: VerifiedDial> HttpClient<D> {
                             },
                         };
                         if matches!(retry, Retry::Fresh) {
-                            channel.sender.shared.drain();
+                            shared.drain();
                             self.lanes[index]
                                 .lock()
                                 .await

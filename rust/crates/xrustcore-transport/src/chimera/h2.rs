@@ -140,6 +140,22 @@ impl Drop for Slot {
     }
 }
 
+// An outer deadline can cancel the wait before the reuse timer (or with
+// that timer disabled). Don't leave an idle lane pinned to a zero limit
+// or unacknowledged resets. A successful wait already owns an active slot.
+struct SlotWait<'a>(&'a Shared);
+
+impl Drop for SlotWait<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
+        if !state.draining && state.active == 0 && state.pending_resets >= state.max {
+            state.draining = true;
+            drop(state);
+            self.0.changed.notify_waiters();
+        }
+    }
+}
+
 impl Shared {
     pub(super) fn new(profile: Profile) -> Arc<Self> {
         Arc::new(Self {
@@ -187,6 +203,7 @@ impl Shared {
     }
 
     pub(super) async fn wait(self: &Arc<Self>) -> Option<Slot> {
+        let _wait = SlotWait(self);
         loop {
             let change = self.changed.notified();
             if let Some(slot) = self.reserve() {

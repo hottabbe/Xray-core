@@ -397,15 +397,88 @@ impl VerifiedDial for Dial {
 }
 
 #[tokio::test]
-async fn saturation_opens_a_standard_socket_but_queues_on_max_chat() {
-    for strict in [false, true] {
+async fn max_lanes_replace_a_silent_socket_while_waiting_for_reset_ack() {
+    for (profile, reuse_timeout_ms) in [("max-chat", 500), ("max-feed", 500), ("max-chat", 0)] {
         let tmp = tempdir().unwrap();
         let (peer, dial) = Peer::new(tmp.path());
-        let mut cfg = config();
+        let cfg = Config {
+            traffic_profile: profile.into(),
+            reuse_timeout_ms,
+            open_timeout_ms: 3000,
+            ..config()
+        };
+        let c = HttpClient::new(client(cfg, super::tls()).unwrap(), dial.clone());
+        let cancel = CancellationToken::new();
+        let silent = async {
+            let (socket, _) = peer.listener.accept().await.unwrap();
+            let mut io = peer.acceptor.accept(socket).await.unwrap();
+            let mut preface = [0; 24];
+            io.read_exact(&mut preface).await.unwrap();
+            assert_eq!(preface, PREFACE);
+            assert_eq!(packet(&mut io).await.0, 4);
+            assert_eq!(packet(&mut io).await.0, 8);
+            // SETTINGS_MAX_CONCURRENT_STREAMS = 1, then ACK the client settings.
+            io.write_all(&[
+                0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 4, 1, 0, 0, 0, 0,
+            ])
+            .await
+            .unwrap();
+            let mut frames = [packet(&mut io).await, packet(&mut io).await];
+            frames.sort_by_key(|frame| frame.0);
+            assert_eq!((frames[0].0, frames[0].2), (1, 1));
+            assert_eq!(frames[1], (4, 1, 0, vec![]));
+            cancel.cancel();
+            assert_eq!(packet(&mut io).await, (3, 0, 1, vec![0, 0, 0, 8]));
+            let (kind, flags, id, _) = packet(&mut io).await;
+            assert_eq!((kind, flags, id), (6, 0, 0));
+            io // Keep the connection open, but never ACK this reset PING.
+        };
+        let (result, _old) = timeout(LIMIT, async {
+            tokio::join!(c.open(&cancel, LIMIT), silent)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(TransportError::Cancelled)));
+
+        // Even max-feed prefers the primary again after a cancelled open.
+        let next = CancellationToken::new();
+        if reuse_timeout_ms == 0 {
+            // Zero disables the speculative retry. An expired wait on an
+            // idle, unusable socket must not poison the next caller too.
+            assert!(matches!(
+                c.open(&next, Duration::from_millis(50)).await,
+                Err(TransportError::TimedOut(_))
+            ));
+            assert_eq!(dial.calls.load(SeqCst), 1);
+        }
+        let serve = async {
+            let mut fresh = peer.accept().await;
+            let (_req, mut respond) = fresh.accept().await.unwrap().unwrap();
+            let _reply = respond.send_response(Response::new(()), false).unwrap();
+            let _ = fresh.accept().await;
+        };
+        tokio::select! {
+            result = c.open(&next, LIMIT) => { result.unwrap(); }
+            () = serve => panic!("early close or extra POST"),
+        }
+        assert_eq!(dial.calls.load(SeqCst), 2);
+    }
+}
+
+#[tokio::test]
+async fn saturation_opens_a_standard_socket_but_queues_on_max_chat() {
+    for (strict, reuse_timeout_ms) in [(false, 0), (true, 0), (true, 500)] {
+        let tmp = tempdir().unwrap();
+        let (peer, dial) = Peer::new(tmp.path());
+        let mut cfg = Config {
+            reuse_timeout_ms,
+            ..config()
+        };
         if strict {
             cfg.traffic_profile = "max-chat".into();
         }
         let client = HttpClient::new(client(cfg, super::tls()).unwrap(), dial.clone());
+        let release_slot = strict && reuse_timeout_ms == 0;
         let run = async {
             let cancel = CancellationToken::new();
             let (mut first, _lease) = client.open(&cancel, LIMIT).await.unwrap();
@@ -418,12 +491,19 @@ async fn saturation_opens_a_standard_socket_but_queues_on_max_chat() {
                         .is_err()
                 );
                 assert_eq!(dial.calls.load(SeqCst), 1);
+            }
+            if release_slot {
+                // Expiry of another waiter cannot evict a busy socket.
+                assert!(matches!(
+                    client.open(&cancel, Duration::from_millis(50)).await,
+                    Err(TransportError::TimedOut(_))
+                ));
                 first.shutdown().await.unwrap();
                 drop(first);
             }
             let (mut second, _) = second.await.unwrap();
             assert_eq!(second.read_u8().await.unwrap(), 42);
-            assert_eq!(dial.calls.load(SeqCst), if strict { 1 } else { 2 });
+            assert_eq!(dial.calls.load(SeqCst), if release_slot { 1 } else { 2 });
         };
         let serve = async {
             let (socket, _) = peer.listener.accept().await.unwrap();
@@ -436,7 +516,7 @@ async fn saturation_opens_a_standard_socket_but_queues_on_max_chat() {
             let (_req, mut respond) = first.accept().await.unwrap().unwrap();
             let _reply = respond.send_response(Response::new(()), false).unwrap();
             let mut next;
-            let server = if strict {
+            let server = if release_slot {
                 &mut first
             } else {
                 next = tokio::select! {
