@@ -340,7 +340,7 @@ async fn h2_params_reach_both_settings_frames() {
                 assert_eq!(kind, 4);
                 let (pairs, rest) = bytes.as_chunks::<6>();
                 assert!(rest.is_empty());
-                let settings: std::collections::HashMap<_, _> = pairs
+                let settings: Vec<_> = pairs
                     .iter()
                     .map(|p| {
                         (
@@ -349,12 +349,15 @@ async fn h2_params_reach_both_settings_frames() {
                         )
                     })
                     .collect();
-                assert_eq!(settings[&4], 123456);
-                assert_eq!(settings[&5], 32768);
                 if inbound {
-                    assert_eq!(settings[&3], 7);
+                    assert!(settings.contains(&(3, 7)));
+                    assert!(settings.contains(&(4, 123456)));
+                    assert!(settings.contains(&(5, 32768)));
                 } else {
-                    assert_eq!(settings[&1], 2048);
+                    assert_eq!(
+                        settings,
+                        [(1, 2048), (2, 0), (4, 123456), (5, 32768), (6, 262144)]
+                    );
                 }
             }
         };

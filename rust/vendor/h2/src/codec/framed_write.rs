@@ -343,6 +343,21 @@ impl<T, B> FramedWrite<T, B> {
         self.encoder.hpack.update_max_size(val);
     }
 
+    pub(crate) fn set_encoder_header_table_size_limit(&mut self, val: usize) {
+        self.encoder.hpack.set_max_allowed_size(val);
+    }
+
+    pub(crate) fn use_browser_hpack(&mut self) {
+        self.encoder.hpack.use_browser_hpack();
+    }
+
+    pub(crate) fn buffer_client_preface(&mut self) {
+        self.encoder
+            .buf
+            .get_mut()
+            .extend_from_slice(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    }
+
     /// Retrieve the last data frame that has been sent
     pub fn take_last_data_frame(&mut self) -> Option<frame::Data<B>> {
         self.encoder.last_data_frame.take()

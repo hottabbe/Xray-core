@@ -16,6 +16,9 @@ use std::task::{Context, Poll, Waker};
 /// Manages state transitions related to outbound frames.
 #[derive(Debug)]
 pub(super) struct Send {
+    pub(super) browser: Option<crate::client::Browser>,
+    pub(super) stream_window_increase: u32,
+
     /// Stream identifier to use for next initialized stream.
     next_stream_id: Result<StreamId, StreamIdOverflow>,
 
@@ -51,6 +54,8 @@ impl Send {
     /// Create a new `Send`
     pub fn new(config: &Config) -> Self {
         Send {
+            browser: None,
+            stream_window_increase: 0,
             init_window_sz: config.remote_init_window_sz,
             max_stream_id: StreamId::MAX,
             next_stream_id: Ok(config.local_next_stream_id),

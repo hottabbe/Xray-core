@@ -8,14 +8,13 @@ use std::{
 };
 
 use flate2::read::MultiGzDecoder;
-use futures_util::future::Either;
 use http::{Request, Response, header};
 use http_body_util::{BodyExt, Empty};
 use hyper::{
-    body::{Bytes, Incoming},
-    client::conn::{http1, http2},
+    body::{Body, Bytes},
+    client::conn::http1,
 };
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::TokioIo;
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
@@ -28,6 +27,7 @@ use xrustcore_net::{Address, Destination, Network, Port};
 use xrustcore_proxy::{BoxStream, Connector};
 use xrustcore_util::{
     browser::{HeaderTarget, HeaderVariant, try_default_headers},
+    http::h2,
     input::{GEODATA_LIMIT, GEODATA_LUA_GUARD},
 };
 
@@ -146,12 +146,16 @@ fn redirect(url: &Url, location: &str, count: usize) -> SettingsResult<Url> {
     Ok(next)
 }
 
-async fn consume(
-    mut response: Response<Incoming>,
+async fn consume<B>(
+    mut response: Response<B>,
     url: &Url,
     count: usize,
     output: &mut tokio::io::DuplexStream,
-) -> SettingsResult<Option<Url>> {
+) -> SettingsResult<Option<Url>>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
     let status = response.status().as_u16();
     if matches!(status, 301 | 302 | 303 | 307 | 308)
         && let Some(location) = response
@@ -222,13 +226,12 @@ async fn fetch(
                 },
             )
             .await?;
-        let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
-        let io = TokioIo::new(stream);
+        let is_h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
         let authority = &url[Position::BeforeHost..Position::AfterPort];
         let path = &url[Position::BeforePath..Position::AfterQuery];
         let mut headers = Headers(http::HeaderMap::new());
         try_default_headers(&mut headers, HeaderVariant::Nav);
-        let mut req = Request::get(if h2 {
+        let mut req = Request::get(if is_h2 {
             format!("https://{authority}{path}")
         } else {
             path.to_owned()
@@ -236,21 +239,14 @@ async fn fetch(
         .body(Empty::<Bytes>::new())?;
         *req.headers_mut() = headers.0;
         req.headers_mut().insert(header::HOST, authority.parse()?);
-        let (response, connection) = if h2 {
-            let (mut client, conn) = http2::Builder::new(TokioExecutor::new())
-                // Go common/http2 Chromium defaults.
-                .header_table_size(65536)
-                .initial_stream_window_size(6291456)
-                .initial_connection_window_size(15728640)
-                .max_header_list_size(262144)
-                .handshake(io)
+        let next = if is_h2 {
+            let client = h2::Config::new(h2::Browser::Chromium)
+                .handshake(stream)
                 .await?;
-            (Either::Left(client.send_request(req)), Either::Left(conn))
+            consume(client.exchange(req).await?, &url, count, &mut output).await?
         } else {
-            let (mut client, conn) = http1::handshake(io).await?;
-            (Either::Right(client.send_request(req)), Either::Right(conn))
-        };
-        let next = {
+            let (mut client, connection) = http1::handshake(TokioIo::new(stream)).await?;
+            let response = client.send_request(req);
             let exchange = async { consume(response.await?, &url, count, &mut output).await };
             tokio::pin!(exchange);
             tokio::select! {

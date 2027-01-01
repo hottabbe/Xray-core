@@ -5,6 +5,13 @@ mod table;
 pub use self::decode::decode;
 pub use self::encode::encode;
 
+pub(crate) fn encoded_len(src: &[u8]) -> usize {
+    src.iter()
+        .map(|&byte| usize::from(table::ENCODE_CODE_LENGTHS[byte as usize]))
+        .sum::<usize>()
+        .div_ceil(8)
+}
+
 #[cfg(test)]
 mod test {
     use super::*;

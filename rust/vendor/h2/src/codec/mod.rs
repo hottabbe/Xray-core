@@ -23,6 +23,7 @@ use std::io;
 #[derive(Debug)]
 pub struct Codec<T, B> {
     inner: FramedRead<FramedWrite<T, B>>,
+    browser_data_frame_size: Option<usize>,
 }
 
 impl<T, B> Codec<T, B>
@@ -54,7 +55,10 @@ where
         // Use FramedRead's method since it checks the value is within range.
         inner.set_max_frame_size(max_frame_size);
 
-        Codec { inner }
+        Codec {
+            inner,
+            browser_data_frame_size: None,
+        }
     }
 }
 
@@ -81,8 +85,10 @@ impl<T, B> Codec<T, B> {
     }
 
     /// Returns the max frame size that can be sent to the peer.
-    pub fn max_send_frame_size(&self) -> usize {
-        self.inner.get_ref().max_frame_size()
+    pub(crate) fn max_send_data_frame_size(&self) -> usize {
+        let peer = self.inner.get_ref().max_frame_size();
+        self.browser_data_frame_size
+            .map_or(peer, |client| peer.min(client))
     }
 
     /// Set the peer's max frame size.
@@ -93,6 +99,21 @@ impl<T, B> Codec<T, B> {
     /// Set the peer's header table size size.
     pub fn set_send_header_table_size(&mut self, val: usize) {
         self.framed_write().set_header_table_size(val)
+    }
+
+    pub(crate) fn set_encoder_header_table_size_limit(&mut self, val: usize) {
+        self.framed_write().set_encoder_header_table_size_limit(val);
+    }
+
+    pub(crate) fn init_browser(&mut self, browser: crate::client::Browser) {
+        use crate::client::Browser;
+        self.browser_data_frame_size = match browser {
+            Browser::Chromium => None,
+            Browser::Firefox => Some(16000),
+            Browser::Safari => Some(16374),
+        };
+        self.framed_write().buffer_client_preface();
+        self.framed_write().use_browser_hpack();
     }
 
     /// Set the decoder header table size size.

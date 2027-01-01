@@ -108,6 +108,7 @@ macro_rules! ready {
 }
 
 #[cfg_attr(feature = "unstable", allow(missing_docs))]
+mod browser;
 mod codec;
 mod error;
 mod hpack;

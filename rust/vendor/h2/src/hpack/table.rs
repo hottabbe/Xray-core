@@ -157,6 +157,33 @@ impl Table {
         self.index_dynamic(header, statik)
     }
 
+    pub(crate) fn index_browser(&mut self, header: Header) -> Index {
+        let statik = index_static(&header).map(|(index, exact)| match header {
+            Header::Method(_) if !exact => (3, false),
+            Header::Scheme(_) if !exact => (7, false),
+            Header::Status(_) if !exact => (14, false),
+            Header::Field { .. } if index != 16 && header.value_slice().is_empty() => (index, true),
+            Header::Authority(_) if header.value_slice().is_empty() => (index, true),
+            _ => (index, exact),
+        });
+        if let Some((index, true)) = statik {
+            if !header.is_sensitive() {
+                return Index::Indexed(index, header);
+            }
+        }
+
+        if header.is_sensitive() || header.len() > self.max_size {
+            let name = statik.or_else(|| {
+                self.slots
+                    .iter()
+                    .position(|slot| slot.header.name() == header.name())
+                    .map(|index| (index + DYN_OFFSET, false))
+            });
+            return Index::new(name, header);
+        }
+        self.index_dynamic(header, statik)
+    }
+
     fn index_dynamic(&mut self, header: Header, statik: Option<(usize, bool)>) -> Index {
         debug_assert!(self.assert_valid_state("one"));
 

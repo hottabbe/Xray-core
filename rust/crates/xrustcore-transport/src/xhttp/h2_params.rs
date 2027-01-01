@@ -25,12 +25,6 @@ const MIN_CONNECTION_WINDOW: i64 = 65_535;
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Params {
     pub streams: Option<u32>,
-    /// Go sets the HPACK encoder table limit to this value, but h2 0.4.x
-    /// hardcodes its encoder limit at 4096 and exposes no builder hook.
-    #[allow(
-        dead_code,
-        reason = "parsed and normalized for Go config parity; h2 0.4 has no encoder table-size API"
-    )]
     pub encoder_table: Option<u32>,
     pub decoder_table: Option<u32>,
     pub frame: Option<u32>,

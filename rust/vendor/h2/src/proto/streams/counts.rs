@@ -264,10 +264,15 @@ impl Counts {
         self.num_remote_reset_streams -= 1;
     }
 
-    pub fn apply_remote_settings(&mut self, settings: &frame::Settings, is_initial: bool) {
+    pub fn apply_remote_settings(
+        &mut self,
+        settings: &frame::Settings,
+        is_initial: bool,
+        default_max: usize,
+    ) {
         match settings.max_concurrent_streams() {
             Some(val) => self.max_send_streams = val as usize,
-            None if is_initial => self.max_send_streams = usize::MAX,
+            None if is_initial => self.max_send_streams = default_max,
             None => {}
         }
     }

@@ -1,4 +1,5 @@
-use super::{util, StreamDependency, StreamId};
+use super::{util, StreamDependency, StreamId, WindowUpdate};
+use crate::client::Browser;
 use crate::ext::Protocol;
 use crate::frame::{Error, Frame, Head, Kind};
 use crate::hpack::{self, BytesStr};
@@ -32,6 +33,9 @@ pub struct Headers {
 
     /// The associated flags
     flags: HeadersFlag,
+
+    browser: Option<Browser>,
+    stream_window_increase: u32,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -105,6 +109,7 @@ struct HeaderBlock {
 #[derive(Debug)]
 struct EncodingHeaderBlock {
     hpack: BytesMut,
+    stream_window_update: Option<WindowUpdate>,
 }
 
 const END_STREAM: u8 = 0x1;
@@ -119,6 +124,8 @@ impl Headers {
     /// Create a new HEADERS frame
     pub fn new(stream_id: StreamId, pseudo: Pseudo, fields: HeaderMap) -> Self {
         Headers {
+            browser: None,
+            stream_window_increase: 0,
             stream_id,
             stream_dep: None,
             header_block: HeaderBlock {
@@ -136,6 +143,8 @@ impl Headers {
         flags.set_end_stream();
 
         Headers {
+            browser: None,
+            stream_window_increase: 0,
             stream_id,
             stream_dep: None,
             header_block: HeaderBlock {
@@ -201,6 +210,8 @@ impl Headers {
         }
 
         let headers = Headers {
+            browser: None,
+            stream_window_increase: 0,
             stream_id: head.stream_id(),
             stream_dep,
             header_block: HeaderBlock {
@@ -266,6 +277,30 @@ impl Headers {
         self.header_block.pseudo.is_informational()
     }
 
+    pub(crate) fn set_browser(
+        &mut self,
+        browser: Browser,
+        alone: bool,
+        stream_window_increase: u32,
+    ) {
+        if let Some(weight) = crate::browser::weight(browser, self.fields()) {
+            self.stream_dep = Some(StreamDependency::new(
+                StreamId::zero(),
+                weight,
+                alone && browser == Browser::Chromium,
+            ));
+            self.flags.0 |= PRIORITY;
+        }
+        if !self.fields().contains_key(header::USER_AGENT) {
+            self.header_block.field_size += decoded_header_size(
+                header::USER_AGENT.as_str().len(),
+                crate::browser::DEFAULT_USER_AGENT.len(),
+            );
+        }
+        self.browser = Some(browser);
+        self.stream_window_increase = stream_window_increase;
+    }
+
     pub fn fields(&self) -> &HeaderMap {
         &self.header_block.fields
     }
@@ -284,10 +319,22 @@ impl Headers {
 
         // Get the HEADERS frame head
         let head = self.head();
+        let has_body = !self.flags.is_end_stream();
+        let mut block =
+            self.header_block
+                .into_encoding_with_profile(encoder, self.browser, has_body);
+        if self.stream_window_increase != 0 {
+            block.stream_window_update = Some(WindowUpdate::new(
+                self.stream_id,
+                self.stream_window_increase,
+            ));
+        }
 
-        self.header_block
-            .into_encoding(encoder)
-            .encode(&head, dst, Some(encoder), |_| {})
+        block.encode(&head, dst, Some(encoder), |dst| {
+            if let Some(dep) = self.stream_dep {
+                dep.encode(dst);
+            }
+        })
     }
 
     fn head(&self) -> Head {
@@ -669,6 +716,7 @@ impl EncodingHeaderBlock {
         f(dst);
 
         // Now, encode the header payload
+        let mut window_update = None;
         let continuation = if self.hpack.len() > dst.remaining_mut() {
             let head_part = self.hpack.split_to(dst.remaining_mut());
             dst.put_slice(&head_part);
@@ -679,6 +727,7 @@ impl EncodingHeaderBlock {
             })
         } else {
             dst.put_slice(&self.hpack);
+            window_update = self.stream_window_update.take();
             // The block is fully written, so the buffer can be reused by the
             // next frame on this connection.
             if let Some(encoder) = encoder {
@@ -703,7 +752,9 @@ impl EncodingHeaderBlock {
 
             dst.get_mut()[head_pos + 4] -= END_HEADERS;
         }
-
+        if let Some(update) = window_update {
+            update.encode(dst.get_mut());
+        }
         continuation
     }
 }
@@ -990,16 +1041,33 @@ impl HeaderBlock {
     }
 
     fn into_encoding(self, encoder: &mut hpack::Encoder) -> EncodingHeaderBlock {
+        self.into_encoding_with_profile(encoder, None, false)
+    }
+
+    fn into_encoding_with_profile(
+        self,
+        encoder: &mut hpack::Encoder,
+        browser: Option<Browser>,
+        has_body: bool,
+    ) -> EncodingHeaderBlock {
         let mut hpack = encoder.take_scratch();
         hpack.clear();
-        let headers = Iter {
-            pseudo: Some(self.pseudo),
-            fields: self.fields.into_iter(),
-        };
-
-        encoder.encode(headers, &mut hpack);
-
-        EncodingHeaderBlock { hpack }
+        if let Some(browser) = browser {
+            let headers = crate::browser::header_order(browser, self.pseudo, self.fields, has_body);
+            encoder.encode_browser(browser, headers, &mut hpack);
+        } else {
+            encoder.encode(
+                Iter {
+                    pseudo: Some(self.pseudo),
+                    fields: self.fields.into_iter(),
+                },
+                &mut hpack,
+            );
+        }
+        EncodingHeaderBlock {
+            hpack,
+            stream_window_update: None,
+        }
     }
 
     /// Calculates the size of the currently decoded header list.

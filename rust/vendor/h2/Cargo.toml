@@ -11,7 +11,7 @@
 
 [package]
 edition = "2021"
-rust-version = "1.63"
+rust-version = "1.73"
 name = "h2"
 version = "0.4.21"
 authors = [
@@ -101,7 +101,7 @@ version = "0.4.2"
 
 [dependencies.tokio]
 version = "1"
-features = ["io-util"]
+features = ["io-util", "time"]
 
 [dependencies.tokio-util]
 version = "0.7.1"

@@ -21,7 +21,6 @@ use xrustcore_proto::xray::transport::internet::{
     splithttp::{Config, RangeConfig, XmuxConfig},
     tls,
 };
-use xrustcore_utls::ClientHelloSpec;
 
 use crate::{
     MemoryStreamConfig, SecurityType, TransportError, TransportSettings,
@@ -200,6 +199,7 @@ impl Xmux {
 struct Settings {
     download: Option<Box<StreamConfig>>,
     h2: h2_params::Params,
+    h2_browser: xrustcore_util::http::h2::Browser,
     h3: bool,
     tcp_tls: Option<TypedMessage>,
     mode: Mode,
@@ -383,16 +383,9 @@ impl Settings {
         }
         // createHTTPClient/withUserAgent selects the fetch profile per leg,
         // except for QUIC. An explicit User-Agent always wins.
-        if !h3 && !browser {
-            match ClientHelloSpec::from_fingerprint(&fingerprint) {
-                Ok(spec) if spec.firefox() => {
-                    headers::insert(&mut c.headers, "User-Agent", "firefox")
-                }
-                Ok(spec) if spec.safari() => {
-                    headers::insert(&mut c.headers, "User-Agent", "safari")
-                }
-                _ => {}
-            }
+        let (h2_browser, user_agent) = headers::browser(&fingerprint);
+        if !h3 && !browser && user_agent != "chrome" {
+            headers::insert(&mut c.headers, "User-Agent", user_agent);
         }
         headers::defaults(
             &mut c.headers,
@@ -497,6 +490,7 @@ impl Settings {
         Ok(Self {
             download: c.download_settings.map(Box::new),
             h2,
+            h2_browser,
             h3,
             tcp_tls,
             mode,

@@ -6,7 +6,7 @@ use atomic_waker::AtomicWaker;
 use bytes::Buf;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use tokio::io::AsyncWrite;
 
@@ -27,6 +27,7 @@ struct UserPingsRx(Arc<UserPingsInner>);
 #[derive(Debug)]
 struct UserPingsInner {
     state: AtomicUsize,
+    payload: Mutex<PingPayload>,
     /// Task to wake up the main `Connection`.
     ping_task: AtomicWaker,
     /// Task to wake up `share::PingPong::poll_pong`.
@@ -77,6 +78,7 @@ impl PingPong {
 
         let user_pings = Arc::new(UserPingsInner {
             state: AtomicUsize::new(USER_STATE_EMPTY),
+            payload: Mutex::new(Ping::USER),
             ping_task: AtomicWaker::new(),
             pong_task: AtomicWaker::new(),
         });
@@ -116,7 +118,7 @@ impl PingPong {
             }
 
             if let Some(ref users) = self.user_pings {
-                if ping.payload() == &Ping::USER && users.receive_pong() {
+                if users.receive_pong(ping.payload()) {
                     tracing::trace!("recv PING USER ack");
                     return ReceivedPing::Unknown;
                 }
@@ -183,7 +185,8 @@ impl PingPong {
                     return Poll::Pending;
                 }
 
-                dst.buffer(Ping::new(Ping::USER).into())
+                let payload = *users.0.payload.lock().unwrap();
+                dst.buffer(Ping::new(payload).into())
                     .expect("invalid ping frame");
                 users
                     .0
@@ -207,7 +210,8 @@ impl ReceivedPing {
 // ===== impl UserPings =====
 
 impl UserPings {
-    pub(crate) fn send_ping(&self) -> Result<(), Option<proto::Error>> {
+    pub(crate) fn send_ping(&self, payload: PingPayload) -> Result<(), Option<proto::Error>> {
+        let mut current = self.0.payload.lock().unwrap();
         let prev = self
             .0
             .state
@@ -221,6 +225,8 @@ impl UserPings {
 
         match prev {
             USER_STATE_EMPTY => {
+                *current = payload;
+                drop(current);
                 self.0.ping_task.wake();
                 Ok(())
             }
@@ -258,7 +264,11 @@ impl UserPings {
 // ===== impl UserPingsRx =====
 
 impl UserPingsRx {
-    fn receive_pong(&self) -> bool {
+    fn receive_pong(&self, payload: &PingPayload) -> bool {
+        let current = self.0.payload.lock().unwrap();
+        if payload != &*current {
+            return false;
+        }
         let prev = self
             .0
             .state
@@ -270,6 +280,7 @@ impl UserPingsRx {
             )
             .unwrap_or_else(|v| v);
 
+        drop(current);
         if prev == USER_STATE_PENDING_PONG {
             self.0.pong_task.wake();
             true

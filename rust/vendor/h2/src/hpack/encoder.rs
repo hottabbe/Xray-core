@@ -1,5 +1,6 @@
 use super::table::{Index, Table};
 use super::{huffman, Header};
+use crate::client::Browser;
 
 use bytes::{BufMut, BytesMut};
 use http::header::{HeaderName, HeaderValue};
@@ -11,6 +12,7 @@ pub struct Encoder {
     table: Table,
     max_allowed_size: usize,
     size_update: Option<SizeUpdate>,
+    browser: bool,
     /// Reusable buffer for the encoded header block of a single frame.
     ///
     /// A header block only has to live until it is copied into the
@@ -34,17 +36,21 @@ impl Encoder {
             table: Table::new(max_size, capacity),
             max_allowed_size: DEFAULT_MAX_ALLOWED_SIZE,
             size_update: None,
+            browser: false,
             scratch: BytesMut::new(),
         }
     }
 
-    #[cfg(test)]
-    fn set_max_allowed_size(&mut self, max: usize) {
+    pub(crate) fn set_max_allowed_size(&mut self, max: usize) {
         self.max_allowed_size = max;
 
         if self.table.max_size() > max {
             self.update_max_size(max);
         }
+    }
+
+    pub(crate) fn use_browser_hpack(&mut self) {
+        self.browser = true;
     }
 
     /// Takes the reusable buffer for one header-block encode.
@@ -71,7 +77,7 @@ impl Encoder {
         match self.size_update {
             Some(SizeUpdate::One(old)) => {
                 if val > old {
-                    if old > self.table.max_size() {
+                    if !self.browser && old > self.table.max_size() {
                         self.size_update = Some(SizeUpdate::One(val));
                     } else {
                         self.size_update = Some(SizeUpdate::Two(old, val));
@@ -88,12 +94,61 @@ impl Encoder {
                 }
             }
             None => {
-                if val != self.table.max_size() {
+                if self.browser || val != self.table.max_size() {
                     // Don't bother writing a frame if the value already matches
                     // the table's max size.
                     self.size_update = Some(SizeUpdate::One(val));
                 }
             }
+        }
+    }
+
+    pub(crate) fn encode_browser(
+        &mut self,
+        browser: Browser,
+        headers: Vec<Header<Option<HeaderName>>>,
+        dst: &mut BytesMut,
+    ) {
+        self.encode_size_updates(dst);
+        for header in headers {
+            let mut header = header.reify().expect("browser headers have names");
+            let value = header.value_slice();
+            if matches!(header, Header::Path(_)) && value != b"/" {
+                match browser {
+                    Browser::Firefox => {
+                        dst.put_u8(5);
+                        encode_int(huffman::encoded_len(value), 7, 0x80, dst);
+                        huffman::encode(value, dst);
+                        continue;
+                    }
+                    Browser::Chromium if value == b"/index.html" => {}
+                    Browser::Chromium | Browser::Safari => {
+                        dst.put_u8(4);
+                        encode_browser_str(value, dst);
+                        continue;
+                    }
+                }
+            }
+            if let Header::Field {
+                name,
+                ref mut value,
+            } = &mut header
+            {
+                use http::header;
+                if browser == Browser::Safari && *name == header::CONTENT_LENGTH {
+                    encode_int(28, 4, 0, dst);
+                    encode_browser_str(value.as_bytes(), dst);
+                    continue;
+                }
+                if browser != Browser::Chromium
+                    && (*name == header::AUTHORIZATION
+                        || (*name == header::COOKIE && value.len() < 20))
+                {
+                    value.set_sensitive(true);
+                }
+            }
+            let index = self.table.index_browser(header);
+            self.encode_header(&index, dst);
         }
     }
 
@@ -160,7 +215,8 @@ impl Encoder {
             Index::Name(idx, _) => {
                 let header = self.table.resolve(index);
 
-                encode_not_indexed(idx, header.value_slice(), header.is_sensitive(), dst);
+                encode_int(idx, 4, if header.is_sensitive() { 0x10 } else { 0 }, dst);
+                self.encode_str(header.value_slice(), dst);
             }
             Index::Inserted(_) => {
                 let header = self.table.resolve(index);
@@ -169,8 +225,8 @@ impl Encoder {
 
                 dst.put_u8(0b0100_0000);
 
-                encode_str(header.name().as_slice(), dst);
-                encode_str(header.value_slice(), dst);
+                self.encode_str(header.name().as_slice(), dst);
+                self.encode_str(header.value_slice(), dst);
             }
             Index::InsertedValue(idx, _) => {
                 let header = self.table.resolve(index);
@@ -178,18 +234,23 @@ impl Encoder {
                 assert!(!header.is_sensitive());
 
                 encode_int(idx, 6, 0b0100_0000, dst);
-                encode_str(header.value_slice(), dst);
+                self.encode_str(header.value_slice(), dst);
             }
             Index::NotIndexed(_) => {
                 let header = self.table.resolve(index);
 
-                encode_not_indexed2(
-                    header.name().as_slice(),
-                    header.value_slice(),
-                    header.is_sensitive(),
-                    dst,
-                );
+                dst.put_u8(if header.is_sensitive() { 0x10 } else { 0 });
+                self.encode_str(header.name().as_slice(), dst);
+                self.encode_str(header.value_slice(), dst);
             }
+        }
+    }
+
+    fn encode_str(&self, value: &[u8], dst: &mut BytesMut) {
+        if self.browser {
+            encode_browser_str(value, dst);
+        } else {
+            encode_str(value, dst);
         }
     }
 
@@ -297,6 +358,17 @@ fn encode_str(val: &[u8], dst: &mut BytesMut) {
     } else {
         // Write an empty string
         dst.put_u8(0);
+    }
+}
+
+fn encode_browser_str(val: &[u8], dst: &mut BytesMut) {
+    let len = huffman::encoded_len(val);
+    if len < val.len() {
+        encode_int(len, 7, 0x80, dst);
+        huffman::encode(val, dst);
+    } else {
+        encode_int(val.len(), 7, 0, dst);
+        dst.put_slice(val);
     }
 }
 

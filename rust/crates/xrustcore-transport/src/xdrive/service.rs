@@ -19,15 +19,12 @@ use std::{
 
 use bytes::Bytes;
 use http::{
-    HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri, Version,
+    HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri,
     header::{CONTENT_LENGTH, DATE, HOST, LOCATION, RETRY_AFTER, USER_AGENT},
 };
 use http_body_util::{BodyExt, Full};
-use hyper::{
-    body::Body as _,
-    client::conn::{http1, http2},
-};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper::{body::Body as _, client::conn::http1};
+use hyper_util::rt::TokioIo;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use tokio::{
     sync::{Mutex, Notify, Semaphore},
@@ -39,12 +36,13 @@ use xrustcore_proto::{TypedMessage, xray::transport::internet::tls::Config};
 use xrustcore_session::CancellationToken;
 use xrustcore_util::{
     browser::{HeaderVariant, try_default_headers},
-    http::{parse_url, redirect_headers, resolve_location},
+    http::{h2, parse_url, redirect_headers, resolve_location},
 };
-use xrustcore_utls::ClientHelloSpec;
 
 use super::{InvalidConfig, Result, invalid_data};
-use crate::{DialContext, MemoryStreamConfig, SecurityType, TransportError, raw, tls};
+use crate::{
+    DialContext, MemoryStreamConfig, SecurityType, TransportError, http_common::headers, raw, tls,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const RESCUE: Duration = Duration::from_secs(5);
@@ -186,7 +184,7 @@ pub(super) fn endpoint(uri: &Uri) -> Result<Destination> {
 
 enum Sender {
     H1(http1::SendRequest<Full<Bytes>>),
-    H2(http2::SendRequest<Full<Bytes>>),
+    H2(h2::Sender),
     H3(h3::Channel),
 }
 
@@ -268,24 +266,8 @@ struct Shared {
     manager: SyncMutex<xmux::Manager>,
     keep_alive: i64,
     h3: bool,
+    h2_browser: h2::Browser,
     user_agent: &'static str,
-}
-
-fn browser_user_agent(fingerprint: &str) -> &'static str {
-    match ClientHelloSpec::from_fingerprint(fingerprint) {
-        Ok(ClientHelloSpec::Firefox148) => "firefox",
-        Ok(ClientHelloSpec::Safari26_3) => "safari",
-        // Go maps the legacy Firefox and Safari ClientHello IDs to the
-        // same HTTP identity, whether or not TLS supports the old profile.
-        _ => match fingerprint {
-            "hellofirefox_55" | "hellofirefox_56" | "hellofirefox_63" | "hellofirefox_65"
-            | "hellofirefox_99" | "hellofirefox_102" | "hellofirefox_105" | "hellofirefox_120" => {
-                "firefox"
-            }
-            "hellosafari_16_0" => "safari",
-            _ => "chrome",
-        },
-    }
 }
 
 impl Client {
@@ -322,6 +304,7 @@ impl Client {
             .map(|message| message.unpack::<Config>())
             .transpose()?
             .unwrap_or_default();
+        let (h2_browser, user_agent) = headers::browser(&settings.fingerprint);
         let shared = Shared {
             identity,
             config,
@@ -331,7 +314,8 @@ impl Client {
             manager: SyncMutex::new(pool.manager(role == Role::DriveMedia)),
             keep_alive: pool.keep_alive(),
             h3: use_h3,
-            user_agent: browser_user_agent(&settings.fingerprint),
+            h2_browser,
+            user_agent,
         };
         for uri in urls {
             if uri.scheme_str() == Some("https") {
@@ -429,32 +413,25 @@ impl Shared {
         if let Some(tls) = tls {
             socket = tls.connect(socket).await?;
         }
-        let (sender, task) = match socket.tls_info().and_then(|i| i.alpn) {
+        let (sender, driver) = match socket.tls_info().and_then(|i| i.alpn) {
             Some(b"h2") => {
-                let mut builder = http2::Builder::new(TokioExecutor::new());
+                let mut settings = h2::Config::new(self.h2_browser);
                 if self.keep_alive >= 0 {
-                    let (interval, stall) = match (self.keep_alive, self.role) {
-                        (0, Role::Wal) => {
+                    let (interval, timeout) = match (self.keep_alive, self.role, self.h2_browser) {
+                        (0, Role::Wal, h2::Browser::Safari) => {
+                            (Duration::from_millis(1500), Duration::from_secs(10))
+                        }
+                        (0, Role::Wal, _) => {
                             (Duration::from_millis(1500), Duration::from_millis(2500))
                         }
-                        (0, _) => (Duration::from_secs(10), Duration::from_secs(10)),
-                        (n, _) => (Duration::from_secs(n as u64), TIMEOUT),
+                        (0, _, _) => (Duration::from_secs(10), Duration::from_secs(10)),
+                        (n, Role::Wal, _) => (Duration::from_secs(n as u64), settings.ping_timeout),
+                        (n, _, _) => (Duration::from_secs(n as u64), Duration::from_secs(10)),
                     };
-                    builder
-                        .timer(hyper_util::rt::TokioTimer::new())
-                        .keep_alive_interval(interval)
-                        .keep_alive_timeout(stall);
+                    settings.read_idle_timeout = Some(interval);
+                    settings.ping_timeout = timeout;
                 }
-                let (sender, driver) = builder
-                    .handshake(TokioIo::new(socket))
-                    .await
-                    .map_err(io::Error::other)?;
-                (
-                    Sender::H2(sender),
-                    tokio::spawn(async move {
-                        let _ = driver.await;
-                    }),
-                )
+                (Sender::H2(settings.handshake(socket).await?), None)
             }
             Some(b"http/1.1") | None => {
                 let (sender, driver) = http1::handshake(TokioIo::new(socket))
@@ -462,16 +439,16 @@ impl Shared {
                     .map_err(io::Error::other)?;
                 (
                     Sender::H1(sender),
-                    tokio::spawn(async move {
+                    Some(Arc::new(Driver(tokio::spawn(async move {
                         let _ = driver.await;
-                    }),
+                    })))),
                 )
             }
             _ => return Err(InvalidConfig("invalid XDrive HTTP ALPN")),
         };
         Ok(Connection {
             sender,
-            driver: Some(Arc::new(Driver(task))),
+            driver,
             last_used: Instant::now(),
         })
     }
@@ -494,6 +471,7 @@ impl Connection {
 
 enum Incoming {
     Hyper(hyper::body::Incoming),
+    H2(h2::Incoming),
     H3(h3::Body),
 }
 
@@ -537,6 +515,10 @@ impl Incoming {
             let data = match self {
                 Self::Hyper(body) => match body.frame().await {
                     Some(frame) => frame.map_err(io::Error::other)?.into_data().ok(),
+                    None => return Ok(None),
+                },
+                Self::H2(body) => match body.frame().await {
+                    Some(frame) => frame?.into_data().ok(),
                     None => return Ok(None),
                 },
                 Self::H3(body) => match body.chunk().await? {
@@ -720,28 +702,28 @@ impl Client {
             .entry(USER_AGENT)
             .or_insert(HeaderValue::from_static(self.shared.user_agent));
         try_default_headers(headers, HeaderVariant::Fetch);
-        match headers.get(USER_AGENT) {
-            Some(value) if value.is_empty() => {
-                headers.remove(USER_AGENT);
+        if !matches!(conn.sender, Sender::H2(_)) {
+            match headers.get(USER_AGENT) {
+                Some(value) if value.is_empty() => {
+                    headers.remove(USER_AGENT);
+                }
+                None => {
+                    // The "golang" alias delegates User-Agent to Go's HTTP codec.
+                    let default = if matches!(conn.sender, Sender::H1(_)) {
+                        "Go-http-client/1.1"
+                    } else {
+                        "quic-go HTTP/3"
+                    };
+                    headers.insert(USER_AGENT, HeaderValue::from_static(default));
+                }
+                _ => {}
             }
-            None => {
-                // The "golang" alias delegates User-Agent to Go's HTTP codec.
-                let default = match &conn.sender {
-                    Sender::H1(_) => "Go-http-client/1.1",
-                    Sender::H2(_) => "Go-http-client/2.0",
-                    Sender::H3(_) => "quic-go HTTP/3",
-                };
-                headers.insert(USER_AGENT, HeaderValue::from_static(default));
-            }
-            _ => {}
         }
         let measure = media && req.method() == http::Method::GET;
         let response = if let Sender::H3(channel) = &mut conn.sender {
             channel.exchange(req, rescue).await?.map(Incoming::H3)
         } else {
-            wait(rescue, Self::exchange(&mut conn.sender, req))
-                .await??
-                .map(Incoming::Hyper)
+            wait(rescue, Self::exchange(&mut conn.sender, req)).await??
         };
         let success = response.status().is_success();
         Ok(response.map(|incoming| {
@@ -772,10 +754,7 @@ impl Client {
         }))
     }
 
-    async fn exchange(
-        sender: &mut Sender,
-        req: Request<Bytes>,
-    ) -> Result<Response<hyper::body::Incoming>> {
+    async fn exchange(sender: &mut Sender, req: Request<Bytes>) -> Result<Response<Incoming>> {
         let mut req = req.map(Full::new);
         let response = match sender {
             Sender::H1(sender) => {
@@ -795,12 +774,13 @@ impl Client {
                     .parse()
                     .map_err(|_| InvalidConfig("invalid XDrive path"))?;
                 sender.ready().await.map_err(io::Error::other)?;
-                sender.send_request(req).await
+                sender
+                    .send_request(req)
+                    .await
+                    .map(|response| response.map(Incoming::Hyper))
             }
             Sender::H2(sender) => {
-                *req.version_mut() = Version::HTTP_2;
-                sender.ready().await.map_err(io::Error::other)?;
-                sender.send_request(req).await
+                return Ok(sender.exchange(req).await?.map(Incoming::H2));
             }
             Sender::H3(_) => unreachable!("HTTP/3 handled before hyper"),
         };

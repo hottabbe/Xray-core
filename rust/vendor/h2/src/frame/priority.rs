@@ -69,4 +69,9 @@ impl StreamDependency {
     pub fn dependency_id(&self) -> StreamId {
         self.dependency_id
     }
+
+    pub(crate) fn encode(&self, dst: &mut impl bytes::BufMut) {
+        dst.put_u32(u32::from(self.dependency_id) | (u32::from(self.is_exclusive) << 31));
+        dst.put_u8(self.weight);
+    }
 }

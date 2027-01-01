@@ -35,6 +35,7 @@ pub(super) struct Write {
 /// receive credit to the peer. Neither backend needs a body relay queue.
 pub(super) enum Incoming {
     Hyper(hyper::body::Incoming),
+    H2(xrustcore_util::http::h2::Incoming),
     H3(Box<http3::Body>),
 }
 
@@ -42,6 +43,7 @@ impl Incoming {
     pub(super) fn length(&self) -> Option<u64> {
         match self {
             Self::Hyper(body) => body.size_hint().exact(),
+            Self::H2(body) => body.size_hint().exact(),
             Self::H3(body) => body.remaining,
         }
     }
@@ -49,6 +51,7 @@ impl Incoming {
     pub(super) fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<Bytes>>> {
         match self {
             Self::H3(body) => body.poll_data(cx),
+            Self::H2(body) => body.poll_data(cx).map(Option::transpose),
             Self::Hyper(body) => match ready!(Pin::new(body).poll_frame(cx)) {
                 Some(Ok(frame)) => Poll::Ready(Ok(Some(frame.into_data().unwrap_or_default()))),
                 Some(Err(e)) => Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, e))),

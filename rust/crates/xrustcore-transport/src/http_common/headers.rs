@@ -1,7 +1,27 @@
 use std::collections::HashMap;
 
 use percent_encoding::{AsciiSet, CONTROLS};
-use xrustcore_util::browser::{HeaderTarget, HeaderVariant, try_default_headers};
+use xrustcore_util::{
+    browser::{HeaderTarget, HeaderVariant, try_default_headers},
+    http::h2::Browser,
+};
+use xrustcore_utls::ClientHelloSpec;
+
+pub(crate) fn browser(fingerprint: &str) -> (Browser, &'static str) {
+    match ClientHelloSpec::from_fingerprint(fingerprint) {
+        Ok(spec) if spec.firefox() => (Browser::Firefox, "firefox"),
+        Ok(spec) if spec.safari() => (Browser::Safari, "safari"),
+        // Go maps the legacy ClientHello IDs to the same HTTP identity.
+        _ => match fingerprint {
+            "hellofirefox_55" | "hellofirefox_56" | "hellofirefox_63" | "hellofirefox_65"
+            | "hellofirefox_99" | "hellofirefox_102" | "hellofirefox_105" | "hellofirefox_120" => {
+                (Browser::Firefox, "firefox")
+            }
+            "hellosafari_16_0" => (Browser::Safari, "safari"),
+            _ => (Browser::Chromium, "chrome"),
+        },
+    }
+}
 
 pub(crate) const ESCAPE: &AsciiSet = &CONTROLS
     .add(b' ')

@@ -14,11 +14,8 @@ use http::{
     header::{ACCEPT, CONTENT_TYPE, HOST, LOCATION, REFERER},
 };
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::{
-    body::Incoming,
-    client::conn::{http1, http2},
-};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper::{body::Body as HttpBody, client::conn::http1};
+use hyper_util::rt::TokioIo;
 use rustls::ClientConfig;
 use rustls_pki_types::ServerName;
 use tokio::{sync::Mutex, task::JoinHandle};
@@ -27,7 +24,10 @@ use url::Url;
 use xrustcore_net::Destination;
 use xrustcore_util::{
     browser::{HeaderTarget, HeaderVariant, try_default_headers},
-    http::resolver::{self, BodyError},
+    http::{
+        h2,
+        resolver::{self, BodyError},
+    },
     padding::h2_base62_pad,
     random_between,
 };
@@ -81,12 +81,11 @@ impl Drop for Driver {
 
 struct H2Conn {
     id: u64,
-    sender: http2::SendRequest<Body>,
-    driver: Driver,
+    sender: h2::Sender,
 }
 
 enum Connection {
-    H2(http2::SendRequest<Body>, u64),
+    H2(h2::Sender, u64),
     H1(http1::SendRequest<Body>, Driver),
 }
 
@@ -233,10 +232,10 @@ impl DohClient {
         let mut last = None;
         for _ in 0..2 {
             match self.acquire(timeout).await? {
-                Connection::H2(mut sender, id) => {
+                Connection::H2(sender, id) => {
                     match self
                         .h2_exchange(
-                            &mut sender,
+                            &sender,
                             self.request(uri, method, body, headers, referer, true)?,
                         )
                         .await
@@ -293,13 +292,11 @@ impl DohClient {
         }
         let (stream, h2) = self.connect(timeout).await?;
         if h2 {
-            let (sender, connection) = http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+            let sender = h2::Config::chromium_doh()
+                .handshake(stream)
                 .await
                 .map_err(io::Error::other)?;
-            let driver = Driver(tokio::spawn(async move {
-                let _ = connection.await;
-            }));
-            let id = self.store_h2(sender.clone(), driver).await;
+            let id = self.store_h2(sender.clone()).await;
             Ok(Connection::H2(sender, id))
         } else {
             let (sender, connection) = http1::handshake(TokioIo::new(stream))
@@ -354,11 +351,11 @@ impl DohClient {
         Ok((Box::new(tls_stream), h2))
     }
 
-    async fn cached_h2(&self) -> Option<(http2::SendRequest<Body>, u64)> {
+    async fn cached_h2(&self) -> Option<(h2::Sender, u64)> {
         let mut state = self.state.lock().await;
-        let valid = state.as_ref().is_some_and(|connection| {
-            !connection.driver.0.is_finished() && !connection.sender.is_closed()
-        });
+        let valid = state
+            .as_ref()
+            .is_some_and(|connection| !connection.sender.is_closed());
         if !valid {
             state.take();
             return None;
@@ -368,10 +365,10 @@ impl DohClient {
             .map(|connection| (connection.sender.clone(), connection.id))
     }
 
-    async fn store_h2(&self, sender: http2::SendRequest<Body>, driver: Driver) -> u64 {
+    async fn store_h2(&self, sender: h2::Sender) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         let mut state = self.state.lock().await;
-        *state = Some(H2Conn { id, sender, driver });
+        *state = Some(H2Conn { id, sender });
         id
     }
 
@@ -384,18 +381,14 @@ impl DohClient {
 
     async fn h2_exchange(
         &self,
-        sender: &mut http2::SendRequest<Body>,
+        sender: &h2::Sender,
         request: Request<Body>,
     ) -> Result<Reply, Failure> {
         let mut request = request;
         let method = request.method().clone();
         let gzip = resolver::request_gzip(&method, request.headers_mut());
-        sender
-            .ready()
-            .await
-            .map_err(|error| Failure::Connection(error.to_string()))?;
         let response = sender
-            .send_request(request)
+            .exchange(request)
             .await
             .map_err(|error| Failure::Connection(error.to_string()))?;
         self.read_response(response, gzip).await
@@ -458,11 +451,11 @@ impl DohClient {
         Ok(request)
     }
 
-    async fn read_response(
-        &self,
-        response: Response<Incoming>,
-        gzip: bool,
-    ) -> Result<Reply, Failure> {
+    async fn read_response<B>(&self, response: Response<B>, gzip: bool) -> Result<Reply, Failure>
+    where
+        B: HttpBody<Data = Bytes> + Unpin,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         let status = response.status();
         if matches!(status.as_u16(), 301..=303 | 307 | 308)
             && let Some(location) = response.headers().get(LOCATION).cloned()

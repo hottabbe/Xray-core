@@ -12,6 +12,9 @@ use std::time::Instant;
 
 #[derive(Debug)]
 pub(super) struct Recv {
+    browser: Option<crate::client::Browser>,
+    connection_hold: u32,
+    refund_on_arrival: bool,
     /// Initial window size of remote initiated streams
     init_window_sz: WindowSize,
 
@@ -102,6 +105,9 @@ impl Recv {
         flow.assign_capacity(DEFAULT_INITIAL_WINDOW_SIZE).unwrap();
 
         Recv {
+            browser: None,
+            connection_hold: 0,
+            refund_on_arrival: false,
             init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
             flow,
             in_flight_data: 0 as WindowSize,
@@ -121,6 +127,32 @@ impl Recv {
     /// Returns the initial receive window size
     pub fn init_window_sz(&self) -> WindowSize {
         self.init_window_sz
+    }
+
+    pub(super) fn set_browser(
+        &mut self,
+        browser: crate::client::Browser,
+        window: WindowSize,
+        refund_on_arrival: bool,
+    ) {
+        self.browser = Some(browser);
+        self.refund_on_arrival = refund_on_arrival;
+        if refund_on_arrival {
+            self.connection_hold = crate::browser::window_hold(browser, window, true);
+        }
+        let increase = window - DEFAULT_INITIAL_WINDOW_SIZE;
+        self.flow.assign_capacity(increase).unwrap();
+        self.flow.inc_window(increase).unwrap();
+    }
+
+    pub(super) fn pending_connection_capacity(&self) -> Option<WindowSize> {
+        self.flow
+            .unclaimed_capacity_with_hold(self.browser.map(|_| self.connection_hold))
+    }
+
+    fn stream_hold(&self) -> Option<u32> {
+        self.browser
+            .map(|browser| crate::browser::window_hold(browser, self.init_window_sz, false))
     }
 
     /// Returns the ID of the last processed stream
@@ -445,6 +477,9 @@ impl Recv {
 
     /// Releases capacity of the connection
     pub fn release_connection_capacity(&mut self, capacity: WindowSize, task: &mut Option<Waker>) {
+        if self.refund_on_arrival {
+            return;
+        }
         tracing::trace!(
             "release_connection_capacity; size={}, connection in_flight_data={}",
             capacity,
@@ -459,7 +494,7 @@ impl Recv {
         let _res = self.flow.assign_capacity(capacity);
         debug_assert!(_res.is_ok());
 
-        if self.flow.unclaimed_capacity().is_some() {
+        if self.pending_connection_capacity().is_some() {
             if let Some(task) = task.take() {
                 task.wake();
             }
@@ -489,7 +524,11 @@ impl Recv {
         let _res = stream.recv_flow.assign_capacity(capacity);
         debug_assert!(_res.is_ok());
 
-        if stream.recv_flow.unclaimed_capacity().is_some() {
+        if stream
+            .recv_flow
+            .unclaimed_capacity_with_hold(self.stream_hold())
+            .is_some()
+        {
             // Queue the stream for sending the WINDOW_UPDATE frame.
             self.pending_window_updates.push(stream);
 
@@ -567,7 +606,7 @@ impl Recv {
         // If changing the target capacity means we gained a bunch of capacity,
         // enough that we went over the update threshold, then schedule sending
         // a connection WINDOW_UPDATE.
-        if self.flow.unclaimed_capacity().is_some() {
+        if self.pending_connection_capacity().is_some() {
             if let Some(task) = task.take() {
                 task.wake();
             }
@@ -612,6 +651,7 @@ impl Recv {
                     let dec = old_sz - target;
                     tracing::trace!("decrementing all windows; dec={}", dec);
 
+                    let hold = self.stream_hold();
                     let pending_window_updates = &mut self.pending_window_updates;
                     store.try_for_each(|mut stream| {
                         stream
@@ -624,7 +664,11 @@ impl Recv {
                         // without another DATA frame arriving (#976). The
                         // connection task flushes `pending_window_updates`
                         // in `poll_complete` after this returns.
-                        if stream.recv_flow.unclaimed_capacity().is_some() {
+                        if stream
+                            .recv_flow
+                            .unclaimed_capacity_with_hold(hold)
+                            .is_some()
+                        {
                             pending_window_updates.push(&mut stream);
                         }
 
@@ -837,8 +881,15 @@ impl Recv {
         // Update connection level flow control
         self.flow.send_data(sz).map_err(Error::library_go_away)?;
 
-        // Track the data as in-flight
-        self.in_flight_data += sz;
+        if self.refund_on_arrival {
+            // Browser defaults refund connection credit on arrival, while each
+            // stream still waits for the application to consume its own data.
+            self.flow
+                .assign_capacity(sz)
+                .map_err(Error::library_go_away)?;
+        } else {
+            self.in_flight_data += sz;
+        }
         Ok(())
     }
 
@@ -1162,7 +1213,7 @@ impl Recv {
         T: AsyncWrite + Unpin,
         B: Buf,
     {
-        if let Some(incr) = self.flow.unclaimed_capacity() {
+        if let Some(incr) = self.pending_connection_capacity() {
             let frame = frame::WindowUpdate::new(StreamId::zero(), incr);
 
             // Ensure the codec has capacity
@@ -1221,7 +1272,10 @@ impl Recv {
                 }
 
                 // TODO: de-dup
-                if let Some(incr) = stream.recv_flow.unclaimed_capacity() {
+                if let Some(incr) = stream
+                    .recv_flow
+                    .unclaimed_capacity_with_hold(self.stream_hold())
+                {
                     // Create the WINDOW_UPDATE frame
                     let frame = frame::WindowUpdate::new(stream.id, incr);
 

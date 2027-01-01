@@ -14,6 +14,7 @@ pub(crate) struct Settings {
     /// Whether the connection has received the initial SETTINGS frame from the
     /// remote peer.
     has_received_remote_initial_settings: bool,
+    close_on_duplicate_ack: bool,
 }
 
 #[derive(Debug)]
@@ -35,7 +36,12 @@ impl Settings {
             local: Local::WaitingAck(local),
             remote: None,
             has_received_remote_initial_settings: false,
+            close_on_duplicate_ack: false,
         }
+    }
+
+    pub(crate) fn close_on_duplicate_ack(&mut self) {
+        self.close_on_duplicate_ack = true;
     }
 
     pub(crate) fn recv_settings<T, B, C, P>(
@@ -75,6 +81,13 @@ impl Settings {
                     // We haven't sent any SETTINGS frames to be ACKed, so
                     // this is very bizarre! Remote is either buggy or malicious.
                     proto_err!(conn: "received unexpected settings ack");
+                    if self.close_on_duplicate_ack {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "unexpected SETTINGS ACK",
+                        )
+                        .into());
+                    }
                     Err(Error::library_go_away(Reason::PROTOCOL_ERROR))
                 }
             }

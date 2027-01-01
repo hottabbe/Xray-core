@@ -307,6 +307,10 @@ pub struct PushPromises {
 /// ```
 #[derive(Clone, Debug)]
 pub struct Builder {
+    browser: Option<Browser>,
+    encoder_header_table_size: Option<u32>,
+    browser_refund_on_arrival: bool,
+
     /// Time to keep locally reset streams around before reaping.
     reset_stream_duration: Duration,
 
@@ -348,6 +352,17 @@ pub struct Builder {
     ///
     /// When this gets exhausted, we issue a GOAWAY with `ENHANCE_YOUR_CALM`.
     data_frame_budget: proto::DataFrameBudget,
+}
+
+/// Opt-in request wire format for the Xray browser-style HTTP/2 clients.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Browser {
+    /// Chromium's HTTP/2 format.
+    Chromium,
+    /// Firefox's HTTP/2 format.
+    Firefox,
+    /// Safari's HTTP/2 format.
+    Safari,
 }
 
 #[derive(Debug)]
@@ -558,6 +573,11 @@ where
         self.inner.current_max_send_streams()
     }
 
+    /// Returns true if this connection no longer accepts new requests.
+    pub fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+
     /// Returns the current max recv streams
     pub fn current_max_recv_streams(&self) -> usize {
         self.inner.current_max_recv_streams()
@@ -659,6 +679,9 @@ impl Builder {
     /// ```
     pub fn new() -> Builder {
         Builder {
+            browser: None,
+            encoder_header_table_size: None,
+            browser_refund_on_arrival: false,
             max_send_buffer_size: proto::DEFAULT_MAX_SEND_BUFFER_SIZE,
             reset_stream_duration: Duration::from_secs(proto::DEFAULT_RESET_STREAM_SECS),
             reset_stream_max: None,
@@ -670,6 +693,43 @@ impl Builder {
             local_max_error_reset_streams: Some(proto::DEFAULT_LOCAL_RESET_COUNT_MAX),
             data_frame_budget: proto::DataFrameBudget::Auto,
         }
+    }
+
+    /// Selects browser defaults. Call this before overriding individual settings.
+    pub fn browser(&mut self, browser: Browser) -> &mut Self {
+        self.browser = Some(browser);
+        self.enable_push(false);
+        self.initial_max_send_streams(100);
+        let (connection, stream, decoder, frame, headers, concurrent, id) = match browser {
+            Browser::Chromium => (
+                15 << 20,
+                6 << 20,
+                Some(65536),
+                None,
+                Some(256 << 10),
+                None,
+                1,
+            ),
+            Browser::Firefox => (12 << 20, 12 << 20, Some(65536), Some(16384), None, None, 3),
+            Browser::Safari => (10 << 20, 2 << 20, None, None, None, Some(100), 1),
+        };
+        self.initial_connection_window_size(connection);
+        self.browser_refund_on_arrival = true;
+        self.initial_window_size(stream);
+        self.settings.set_header_table_size(decoder);
+        self.settings.set_max_frame_size(frame);
+        self.settings.set_max_header_list_size(headers);
+        self.settings.set_max_concurrent_streams(concurrent);
+        self.settings
+            .set_no_rfc7540_priorities(browser == Browser::Safari);
+        self.stream_id = id.into();
+        self
+    }
+
+    /// Caps the HPACK encoder's dynamic table independently of the decoder.
+    pub fn encoder_header_table_size(&mut self, max: u32) -> &mut Self {
+        self.encoder_header_table_size = Some(max);
+        self
     }
 
     /// Indicates the initial window size (in octets) for stream-level
@@ -738,6 +798,7 @@ impl Builder {
     /// # pub fn main() {}
     /// ```
     pub fn initial_connection_window_size(&mut self, size: u32) -> &mut Self {
+        self.browser_refund_on_arrival = false;
         self.initial_target_connection_window_size = Some(size);
         self
     }
@@ -1342,10 +1403,18 @@ where
         mut io: T,
         builder: Builder,
     ) -> Result<(SendRequest<B>, Connection<T, B>), crate::Error> {
-        bind_connection(&mut io).await?;
+        if builder.browser.is_none() {
+            bind_connection(&mut io).await?;
+        }
 
         // Create the codec
         let mut codec = Codec::new(io);
+        if let Some(max) = builder.encoder_header_table_size {
+            codec.set_encoder_header_table_size_limit(max as usize);
+        }
+        if let Some(browser) = builder.browser {
+            codec.init_browser(browser);
+        }
 
         if let Some(max) = builder.settings.max_frame_size() {
             codec.set_max_recv_frame_size(max as usize);
@@ -1353,14 +1422,39 @@ where
 
         if let Some(max) = builder.settings.max_header_list_size() {
             codec.set_max_recv_header_list_size(max as usize);
+        } else if builder.browser.is_some() {
+            // Firefox and Safari omit the setting. Keep a local memory limit
+            // without advertising a value that the reference omits.
+            codec.set_max_recv_header_list_size(10 << 20);
         }
 
+        let mut wire_settings = builder.settings.clone();
+        if builder
+            .browser
+            .is_some_and(|browser| browser != Browser::Firefox)
+            && wire_settings.max_frame_size() == Some(16_384)
+        {
+            wire_settings.set_max_frame_size(None);
+        }
+        if builder.browser == Some(Browser::Safari)
+            && wire_settings.header_table_size() == Some(4096)
+        {
+            wire_settings.set_header_table_size(None);
+        }
+        let stream_window_increase = if builder.browser == Some(Browser::Firefox) {
+            let window = wire_settings.initial_window_size().unwrap();
+            let advertised = window.min(128 << 10);
+            wire_settings.set_initial_window_size(Some(advertised));
+            window - advertised
+        } else {
+            0
+        };
         // Send initial settings frame
         codec
-            .buffer(builder.settings.clone().into())
+            .buffer(wire_settings.into())
             .expect("invalid SETTINGS frame");
 
-        let inner = proto::Connection::new(
+        let mut inner = proto::Connection::new(
             codec,
             proto::Config {
                 next_stream_id: builder.stream_id,
@@ -1374,14 +1468,26 @@ where
                 data_frame_budget: builder.data_frame_budget,
             },
         );
+        if let Some(browser) = builder.browser {
+            inner
+                .init_browser(
+                    browser,
+                    builder.initial_target_connection_window_size.unwrap(),
+                    stream_window_increase,
+                    builder.browser_refund_on_arrival,
+                )
+                .await?;
+        }
         let send_request = SendRequest {
             inner: inner.streams().clone(),
             pending: None,
         };
 
         let mut connection = Connection { inner };
-        if let Some(sz) = builder.initial_target_connection_window_size {
-            connection.set_target_window_size(sz);
+        if builder.browser.is_none() {
+            if let Some(sz) = builder.initial_target_connection_window_size {
+                connection.set_target_window_size(sz);
+            }
         }
 
         Ok((send_request, connection))
@@ -1408,6 +1514,16 @@ where
     pub fn set_target_window_size(&mut self, size: u32) {
         assert!(size <= proto::MAX_WINDOW_SIZE);
         self.inner.set_target_window_size(size);
+    }
+
+    /// The time at which the last frame was received in browser mode.
+    pub fn last_received_frame(&self) -> Option<tokio::time::Instant> {
+        self.inner.last_received_frame()
+    }
+
+    /// Returns whether any streams are open.
+    pub fn has_streams(&self) -> bool {
+        self.inner.has_streams()
     }
 
     /// Set a new `INITIAL_WINDOW_SIZE` setting (in octets) for stream-level
@@ -1648,6 +1764,9 @@ impl Peer {
         request: Request<()>,
         protocol: Option<Protocol>,
         end_of_stream: bool,
+        browser: Option<Browser>,
+        alone: bool,
+        stream_window_increase: u32,
     ) -> Result<Headers, SendError> {
         use http::request::Parts;
 
@@ -1655,7 +1774,7 @@ impl Peer {
             Parts {
                 method,
                 uri,
-                headers,
+                mut headers,
                 version,
                 ..
             },
@@ -1663,6 +1782,9 @@ impl Peer {
         ) = request.into_parts();
 
         let is_connect = method == Method::CONNECT;
+        if let Some(browser) = browser {
+            super::browser::prepare_headers(&mut headers, browser, !is_connect);
+        }
 
         // Build the set pseudo header set. All requests will include `method`
         // and `path`.
@@ -1698,6 +1820,9 @@ impl Peer {
 
         // Create the HEADERS frame
         let mut frame = Headers::new(id, pseudo, headers);
+        if let Some(browser) = browser {
+            frame.set_browser(browser, alone, stream_window_increase);
+        }
 
         if end_of_stream {
             frame.set_end_stream()

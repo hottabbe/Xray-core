@@ -24,6 +24,7 @@ where
     codec: Codec<T, Prioritized<B>>,
 
     inner: ConnectionInner<P, B>,
+    last_received_frame: Option<tokio::time::Instant>,
 }
 
 // Extracted part of `Connection` which does not depend on `T`. Reduces the amount of duplicated
@@ -167,6 +168,7 @@ where
         span.follows_from(tracing::Span::current());
         Connection {
             codec,
+            last_received_frame: None,
             inner: ConnectionInner {
                 state: State::Open,
                 error: None,
@@ -179,6 +181,35 @@ where
                 _phantom: PhantomData,
             },
         }
+    }
+
+    pub(crate) async fn init_browser(
+        &mut self,
+        browser: crate::client::Browser,
+        connection_window: u32,
+        stream_window_increase: u32,
+        refund_on_arrival: bool,
+    ) -> Result<(), crate::Error> {
+        let window = connection_window.max(DEFAULT_INITIAL_WINDOW_SIZE);
+        let increment = window - DEFAULT_INITIAL_WINDOW_SIZE;
+        self.inner
+            .streams
+            .init_browser(browser, window, stream_window_increase, refund_on_arrival);
+        self.inner.settings.close_on_duplicate_ack();
+        if increment != 0 {
+            self.codec
+                .buffer(frame::WindowUpdate::new(StreamId::zero(), increment).into())
+                .expect("invalid initial WINDOW_UPDATE");
+        }
+        std::future::poll_fn(|cx| self.codec.flush(cx))
+            .await
+            .map_err(crate::Error::from_io)?;
+        self.last_received_frame = Some(tokio::time::Instant::now());
+        Ok(())
+    }
+
+    pub(crate) fn last_received_frame(&self) -> Option<tokio::time::Instant> {
+        self.last_received_frame
     }
 
     /// connection flow control
@@ -416,11 +447,11 @@ where
             }
             ready!(self.poll_ready(cx))?;
 
-            match self
-                .inner
-                .as_dyn()
-                .recv_frame(ready!(Pin::new(&mut self.codec).poll_next(cx)?))?
-            {
+            let frame = ready!(Pin::new(&mut self.codec).poll_next(cx)?);
+            if frame.is_some() && self.last_received_frame.is_some() {
+                self.last_received_frame = Some(tokio::time::Instant::now());
+            }
+            match self.inner.as_dyn().recv_frame(frame)? {
                 ReceivedFrame::Settings(frame) => {
                     self.inner.settings.recv_settings(
                         frame,
@@ -432,7 +463,14 @@ where
                     debug_assert!(self.inner.pending_refusal.is_none());
                     self.inner.pending_refusal = Some(id);
                 }
-                ReceivedFrame::Continue => (),
+                ReceivedFrame::Continue => {
+                    if self.last_received_frame.is_some()
+                        && self.inner.streams.browser_window_update_pending()
+                    {
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                }
                 ReceivedFrame::Done => {
                     return Poll::Ready(Ok(()));
                 }

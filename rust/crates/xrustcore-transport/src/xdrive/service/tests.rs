@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use futures_util::stream;
+use http::Version;
 use http_body_util::StreamBody;
 use hyper::body::Frame;
 use tokio::time::sleep;
@@ -158,6 +159,62 @@ async fn browser_fingerprint_and_explicit_headers_on_wire() {
         seen.iter()
             .all(|request| request.headers()["accept"] == "text/plain")
     );
+}
+
+#[tokio::test]
+async fn firefox_h2_profile_is_used_for_storage_requests() {
+    let (mut memory, requests) = mock(
+        xrustcore_proto::xray::transport::internet::xdrive::Config {
+            service: "google-drive".into(),
+            remote_folder: "folder".into(),
+            secrets: vec!["client".into(), "secret".into(), "refresh".into()],
+            ..Default::default()
+        },
+        true,
+        |requests: &mut Vec<_>, request| {
+            requests.push(request);
+            use std::io::Write as _;
+            let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gzip.write_all(b"ok").unwrap();
+            let mut response = reply(200, gzip.finish().unwrap());
+            response.headers_mut().insert(
+                http::header::CONTENT_ENCODING,
+                HeaderValue::from_static("gzip"),
+            );
+            response
+        },
+    )
+    .await;
+    let memory_config = Arc::make_mut(&mut memory);
+    let mut tls: Config = memory_config
+        .security_settings
+        .as_ref()
+        .unwrap()
+        .unpack()
+        .unwrap();
+    tls.fingerprint = "firefox".into();
+    memory_config.security_settings = Some(TypedMessage::pack(&tls));
+    let client = Client::new(
+        memory,
+        Default::default(),
+        1,
+        &Pool::parse(None).unwrap(),
+        Role::Wal,
+        &[],
+    )
+    .await
+    .unwrap();
+    let request = Request::get("https://www.googleapis.com/item")
+        .body(Bytes::new())
+        .unwrap();
+    let response = client.request(request, 2).await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.body(), "ok");
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].version(), Version::HTTP_2);
+    assert_eq!(requests[0].headers()["te"], "trailers");
+    assert_eq!(requests[0].headers()["accept-encoding"], "gzip");
 }
 
 const CHUNK: usize = 16 << 10;

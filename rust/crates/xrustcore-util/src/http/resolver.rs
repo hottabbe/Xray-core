@@ -4,7 +4,7 @@ use super::{BodyBuffer, BodyLimit, BodySink, oversized};
 use flate2::write::MultiGzDecoder;
 use http::{HeaderMap, HeaderValue, Method, Response, header};
 use http_body_util::BodyExt;
-use hyper::body::Incoming;
+use hyper::body::{Body as HttpBody, Bytes};
 use std::io::{self, Write};
 
 /// Match Go's automatic gzip negotiation on HTTP/2. Decode a response only
@@ -73,28 +73,35 @@ impl Body {
 
 #[derive(Debug)]
 pub enum BodyError {
-    Read(hyper::Error),
+    Read(io::Error),
     Decode(io::Error),
 }
 
 impl From<BodyError> for io::Error {
     fn from(error: BodyError) -> Self {
         match error {
-            BodyError::Read(error) => Self::other(error),
+            BodyError::Read(error) => error,
             BodyError::Decode(error) => error,
         }
     }
 }
 
-pub async fn read(
-    mut response: Response<Incoming>,
+pub async fn read<B>(
+    mut response: Response<B>,
     requested_gzip: bool,
     limit: usize,
-) -> Result<Vec<u8>, BodyError> {
+) -> Result<Vec<u8>, BodyError>
+where
+    B: HttpBody<Data = Bytes> + Unpin,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let mut decoded = Body::new(response.headers_mut(), requested_gzip, limit);
     let mut incoming = response.into_body();
     while let Some(frame) = incoming.frame().await {
-        if let Ok(data) = frame.map_err(BodyError::Read)?.into_data() {
+        if let Ok(data) = frame
+            .map_err(|error| BodyError::Read(io::Error::other(error)))?
+            .into_data()
+        {
             decoded.push(&data).map_err(BodyError::Decode)?;
         }
     }

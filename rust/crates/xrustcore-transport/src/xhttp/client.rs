@@ -3,22 +3,23 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
 use bytes::Bytes;
-use http::{HeaderValue, Request, Response, StatusCode, Version, header};
-use hyper::client::conn::{http1, http2};
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use http::{HeaderValue, Request, Response, StatusCode, header};
+use hyper::client::conn::http1;
+use hyper_util::rt::TokioIo;
 use tokio::{
-    sync::{Mutex, Notify, mpsc, watch},
+    sync::{Mutex, mpsc},
     task::JoinHandle,
     time::{Instant, sleep, sleep_until},
 };
 use xrustcore_core::async_trait;
 use xrustcore_session::CancellationToken;
+use xrustcore_util::http::h2;
 
 use super::{
     Data, InvalidConfig, Mode, Settings, TransportError, Xhttp, Xmux, download, http3,
@@ -77,9 +78,8 @@ impl Budget {
 #[derive(Clone)]
 enum Multiplexed {
     H2 {
-        sender: http2::SendRequest<Outgoing>,
-        first_response: Arc<Notify>,
-        streams: watch::Receiver<Option<usize>>,
+        sender: h2::Sender,
+        seen_response: Arc<AtomicBool>,
     },
     H3(http3::Channel),
 }
@@ -94,7 +94,13 @@ impl Multiplexed {
 
     fn streams(&self) -> usize {
         match self {
-            Self::H2 { streams, .. } => streams.borrow().unwrap_or(1),
+            Self::H2 {
+                sender,
+                seen_response,
+            } if seen_response.load(Ordering::Acquire) => sender.max_send_streams(),
+            // Until response headers arrive, the peer's stream limit may
+            // still be unknown. Don't assign a second session to that socket.
+            Self::H2 { .. } => 1,
             Self::H3(_) => usize::MAX,
         }
     }
@@ -324,40 +330,32 @@ impl Client {
         let alpn = metadata.tls_info().and_then(|tls| tls.alpn);
         let sender = match (alpn, ctx.stream_config.security_type) {
             (Some(b"h2"), _) | (None, SecurityType::Reality) => {
-                let mut builder = http2::Builder::new(TokioExecutor::new());
                 let params = &cfg.h2;
-                let ping = params.send_ping.or(cfg.xmux.keep_alive);
-                builder
-                    .timer(TokioTimer::new())
-                    .initial_stream_window_size(params.stream_window.unwrap_or(256 * 1024))
-                    .initial_connection_window_size(
-                        params.connection_window.unwrap_or(2 * 1024 * 1024),
-                    )
-                    .max_frame_size(params.frame)
-                    .header_table_size(params.decoder_table)
-                    .max_header_list_size(128 * 1024)
-                    .keep_alive_interval(ping)
-                    .keep_alive_timeout(params.ping_timeout.unwrap_or(Duration::from_secs(15)))
-                    .keep_alive_while_idle(ping.is_some());
+                let mut h2 = h2::Config::new(cfg.h2_browser);
+                h2.read_idle_timeout = params.send_ping.or(cfg.xmux.keep_alive);
+                if let Some(timeout) = params.ping_timeout {
+                    h2.ping_timeout = timeout;
+                }
+                let builder = h2.builder();
+                if let Some(window) = params.stream_window {
+                    builder.initial_window_size(window);
+                }
+                if let Some(window) = params.connection_window {
+                    builder.initial_connection_window_size(window);
+                }
+                if let Some(frame) = params.frame {
+                    builder.max_frame_size(frame);
+                }
+                if let Some(table) = params.decoder_table {
+                    builder.header_table_size(table);
+                }
+                if let Some(table) = params.encoder_table {
+                    builder.encoder_header_table_size(table);
+                }
                 let socket = write_timeout::wrap(socket, params.write_byte_timeout);
-                let (sender, mut driver) = builder.handshake(TokioIo::new(socket)).await?;
-                // Only the driver exposes the peer's SETTINGS. Sample them
-                // after the first response headers, before assigning the POST.
-                let first_response = Arc::new(Notify::new());
-                let signal = first_response.clone();
-                let (publish, streams) = watch::channel(None);
-                tokio::spawn(async move {
-                    tokio::select! {
-                        _ = &mut driver => return,
-                        () = signal.notified() => {}
-                    }
-                    publish.send_replace(Some(driver.current_max_send_streams()));
-                    let _ = driver.await;
-                });
                 Sender::Shared(Multiplexed::H2 {
-                    sender,
-                    first_response,
-                    streams,
+                    sender: h2.handshake(socket).await?,
+                    seen_response: Arc::new(AtomicBool::new(false)),
                 })
             }
             (Some(b"http/1.1") | None, _) => {
@@ -425,22 +423,14 @@ impl Client {
             }
             Sender::Shared(Multiplexed::H2 {
                 sender,
-                first_response,
-                streams,
+                seen_response,
             }) => {
-                *req.version_mut() = Version::HTTP_2;
-                sender.ready().await?;
-                let reply = hyper_reply(sender.send_request(req));
-                if streams.borrow().is_some() {
-                    return Ok(reply);
-                }
-                let signal = first_response.clone();
-                let mut limit = streams.clone();
+                let reply = sender.start(req).await?;
+                let seen_response = seen_response.clone();
                 Ok(Box::pin(async move {
                     let response = reply.await?;
-                    signal.notify_one();
-                    let _ = limit.wait_for(Option::is_some).await;
-                    Ok(response)
+                    seen_response.store(true, Ordering::Release);
+                    Ok(response.map(Incoming::H2))
                 }))
             }
             Sender::Shared(Multiplexed::H3(channel)) => channel.start(req).await,

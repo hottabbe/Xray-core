@@ -1,6 +1,7 @@
 //! HTTP client for the control-plane paths that use Go's net/http defaults.
 
 mod connector;
+pub mod h2;
 mod proxy;
 pub mod resolver;
 #[cfg(test)]

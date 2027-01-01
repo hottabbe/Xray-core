@@ -520,7 +520,7 @@ impl Prioritize {
         self.reclaim_frame(buffer, store, dst);
 
         // The max frame length
-        let max_frame_len = dst.max_send_frame_size();
+        let max_frame_len = dst.max_send_data_frame_size();
 
         tracing::trace!("buffer_pending");
 

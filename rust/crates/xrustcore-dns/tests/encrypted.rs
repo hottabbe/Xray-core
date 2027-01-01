@@ -987,6 +987,80 @@ async fn doh_redirect_validates_new_authority_and_bounds_the_chain() {
 }
 
 #[tokio::test]
+async fn doh_h2c_chromium_frames_and_dns_response() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = client_for(
+        parsed_server(&format!("h2c://{addr}/dns-query"), Duration::from_secs(2)),
+        Vec::new(),
+    );
+    let peer = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut preface = [0; 24];
+        socket.read_exact(&mut preface).await.unwrap();
+        assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        let mut settings = [0; 33];
+        socket.read_exact(&mut settings).await.unwrap();
+        assert_eq!(
+            &settings,
+            &[
+                0, 0, 24, 4, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 4, 0, 96, 0, 0,
+                0, 6, 0, 4, 0, 0,
+            ]
+        );
+        let mut window = [0; 13];
+        socket.read_exact(&mut window).await.unwrap();
+        assert_eq!(&window, &[0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 239, 0, 1]);
+        socket
+            .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let mut query_bytes = Vec::new();
+        loop {
+            let mut frame = [0; 9];
+            socket.read_exact(&mut frame).await.unwrap();
+            let len = u32::from_be_bytes([0, frame[0], frame[1], frame[2]]) as usize;
+            let mut bytes = vec![0; len];
+            socket.read_exact(&mut bytes).await.unwrap();
+            match frame[3] {
+                1 => {
+                    assert_eq!(frame[4] & 0x20, 0x20);
+                    assert_eq!(&bytes[..4], &[0x80, 0, 0, 0]);
+                }
+                0 => {
+                    query_bytes.extend_from_slice(&bytes);
+                    if frame[4] & 1 != 0 {
+                        break;
+                    }
+                }
+                4 => assert_eq!(frame[4], 1),
+                kind => panic!("unexpected HTTP/2 frame: {kind}"),
+            }
+        }
+        let query = Message::parse(&query_bytes).unwrap();
+        assert_eq!(query.questions[0].name.as_str(), "wire.test.");
+        let answer = reply_for(&query);
+        socket
+            .write_all(&[0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88])
+            .await
+            .unwrap();
+        socket
+            .write_all(&[0, 0, answer.len() as u8, 0, 1, 0, 0, 0, 1])
+            .await
+            .unwrap();
+        socket.write_all(&answer).await.unwrap();
+    });
+    assert_eq!(
+        client
+            .resolve_ip_with_strategy("wire.test", DomainStrategy::UseIPv4)
+            .await
+            .unwrap(),
+        [IpAddr::V4(IPV4)],
+    );
+    peer.await.unwrap();
+}
+
+#[tokio::test]
 async fn doh_h2c_cleartext_reuses_connection() {
     let log = Arc::new(DohLog::default());
     let server = spawn_h2c_doh_server(standard_doh_handler(log.clone())).await;

@@ -107,6 +107,22 @@ impl FlowControl {
         }
     }
 
+    pub(crate) fn unclaimed_capacity_with_hold(&self, hold: Option<u32>) -> Option<WindowSize> {
+        let Some(hold) = hold else {
+            return self.unclaimed_capacity();
+        };
+        let unsent = i64::from(self.available.0) - i64::from(self.window_size.0);
+        if unsent <= 0 {
+            return None;
+        }
+        let send = if hold == 0 {
+            unsent >= 4096 || unsent >= i64::from(self.window_size.0)
+        } else {
+            unsent > i64::from(hold)
+        };
+        send.then_some(unsent as WindowSize)
+    }
+
     /// Increase the window size.
     ///
     /// This is called after receiving a WINDOW_UPDATE frame

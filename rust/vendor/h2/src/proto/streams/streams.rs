@@ -139,6 +139,27 @@ where
         Ok(())
     }
 
+    pub(crate) fn init_browser(
+        &mut self,
+        browser: client::Browser,
+        window: WindowSize,
+        stream_window_increase: u32,
+        refund_on_arrival: bool,
+    ) {
+        let mut me = self.inner.lock().unwrap();
+        me.actions.send.browser = Some(browser);
+        me.actions.send.stream_window_increase = stream_window_increase;
+        me.actions
+            .recv
+            .set_browser(browser, window, refund_on_arrival);
+        me.counts.set_target_connection_window_size(window);
+    }
+
+    pub(crate) fn browser_window_update_pending(&self) -> bool {
+        let me = self.inner.lock().unwrap();
+        me.actions.send.browser.is_some() && me.actions.recv.pending_connection_capacity().is_some()
+    }
+
     pub fn next_incoming(&mut self) -> Option<StreamRef<B>> {
         let mut me = self.inner.lock().unwrap();
         let me = &mut *me;
@@ -244,7 +265,12 @@ where
         let mut send_buffer = self.send_buffer.inner.lock().unwrap();
         let send_buffer = &mut *send_buffer;
 
-        me.counts.apply_remote_settings(frame, is_initial);
+        let default = if me.actions.send.browser.is_some() {
+            1000
+        } else {
+            usize::MAX
+        };
+        me.counts.apply_remote_settings(frame, is_initial, default);
 
         me.actions.send.apply_remote_settings(
             frame,
@@ -320,8 +346,15 @@ where
         }
 
         // Convert the message
-        let headers =
-            client::Peer::convert_send_message(stream_id, request, protocol, end_of_stream)?;
+        let headers = client::Peer::convert_send_message(
+            stream_id,
+            request,
+            protocol,
+            end_of_stream,
+            me.actions.send.browser,
+            !me.counts.has_streams(),
+            me.actions.send.stream_window_increase,
+        )?;
 
         let mut stream = me.store.insert(stream.id, stream);
 
@@ -371,6 +404,12 @@ where
     pub fn current_max_send_streams(&self) -> usize {
         let me = self.inner.lock().unwrap();
         me.counts.max_send_streams()
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        let me = self.inner.lock().unwrap();
+        me.actions.ensure_no_conn_error().is_err()
+            || me.actions.send.ensure_next_stream_id().is_err()
     }
 
     pub fn current_max_recv_streams(&self) -> usize {

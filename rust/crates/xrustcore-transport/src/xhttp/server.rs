@@ -16,7 +16,7 @@ use hyper::{
 };
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     sync::{Notify, Semaphore, mpsc},
 };
 use xrustcore_core::async_trait;
@@ -145,13 +145,17 @@ impl raw::Acceptor for Server {
         let params = &self.settings.h2;
         if h2
             && !params.permit_prohibited_cipher_suites
-            && metadata
-                .tls_info()
-                .and_then(|tls| tls.cipher_suite)
-                .is_some_and(ciphers::is_bad_cipher)
+            && let Some(suite) = metadata.tls_info().and_then(|tls| tls.cipher_suite)
+            && ciphers::is_bad_cipher(suite)
         {
-            // Go sends GOAWAY(INADEQUATE_SECURITY) and closes the connection;
-            // we terminate it before serving requests.
+            let debug = format!("Prohibited TLS 1.2 Cipher Suite: {suite:x}");
+            let mut frame = vec![0, 0, (8 + debug.len()) as u8, 7, 0, 0, 0, 0, 0];
+            frame.extend_from_slice(&0u32.to_be_bytes()); // Last-Stream-ID
+            frame.extend_from_slice(&u32::from(h2::Reason::INADEQUATE_SECURITY).to_be_bytes());
+            frame.extend_from_slice(debug.as_bytes());
+            // Go best-effort writes this frame before closing the rejected connection.
+            let _ = socket.write_all(&frame).await;
+            let _ = socket.flush().await;
             return Ok(None);
         }
         let socket: BoxStream = match prefix {
