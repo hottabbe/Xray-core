@@ -411,3 +411,30 @@ async fn go_to_rust_vless() {
         }
     }
 }
+
+#[tokio::test]
+async fn xrc_v1_over_chimera_tls_route12_mux_relays() {
+    for (mode, breaker) in [
+        ("https12", false),
+        ("https13", false),
+        ("full-or-resume", false),
+        ("no-1.3-offer", true),
+    ] {
+        timeout(WAIT, async {
+            let (s, c) = pair(mode, breaker);
+            let (remote, addr) = start(incoming(s, 0)).await;
+            let mut cfg = outgoing(c, 0, addr);
+            cfg["outbounds"][0]["settings"]["multiplex"] = json!({
+                "maxInnerConns": 8,
+                "xudpMaxInnerConns": 8,
+                "xudpProxyUDP443": "allow"
+            });
+            let (local, proxy) = start(cfg).await;
+            tokio::join!(relay(proxy), relay(proxy));
+            local.shutdown().await.unwrap();
+            remote.shutdown().await.unwrap();
+        })
+        .await
+        .unwrap_or_else(|_| panic!("XRC Chimera {mode} breaker={breaker} timed out"));
+    }
+}

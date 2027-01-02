@@ -6,15 +6,17 @@
 //! module deliberately recognizes only a narrow set of paths where the VLESS
 //! header is ordinary application bytes and FinalMask cannot rewrite it:
 //!
-//! * canonical `raw` TCP;
-//! * outer TLS or REALITY, or configured VLESS Encryption;
-//! * no custom RAW header/proxy-protocol framing;
+//! * canonical `raw` TCP with outer TLS/REALITY or VLESS Encryption, without
+//!   custom RAW header/proxy-protocol framing;
+//! * `chimera` with outer TLS (including TLS 1.2 stream-one/Route12 paths);
 //! * FinalMask TCP is either empty, IP filters only, or a single
 //!   `fragment` plan restricted to the first TLS hello (`packets 0..=1`).
 //!
-//! Everything else (XHTTP, Chimera, Vision, reverse, fallback, arbitrary
-//! FinalMask transforms, browser dialer, unknown wrappers) stays on the
-//! legacy wire path.
+//! Everything else (XHTTP, plaintext/unprotected Chimera, Vision, reverse,
+//! fallback, arbitrary FinalMask transforms, browser dialer, unknown
+//! wrappers) stays on the legacy wire path. The Chimera marker is carried
+//! inside the VLESS header within the existing HTTP/2 POST body; it never
+//! edits HTTP headers, HPACK, SETTINGS, or a ClientHello.
 
 use xrustcore_proto::{Name, xray::transport::internet::finalmask as proto};
 use xrustcore_transport::{FinalMask, MemoryStreamConfig, SecurityType, TransportSettings};
@@ -27,6 +29,14 @@ use xrustcore_transport::{FinalMask, MemoryStreamConfig, SecurityType, Transport
 /// transport's ability to carry the extra VLESS Addons bytes without touching
 /// its own protocol.
 pub(crate) fn transport_allows_v1(stream: &MemoryStreamConfig, has_vless_encryption: bool) -> bool {
+    if stream.protocol_name == "chimera" {
+        return stream.security_type == SecurityType::Tls
+            && !stream
+                .sockopt
+                .as_ref()
+                .is_some_and(|socket| socket.accept_proxy_protocol)
+            && finalmask_allows_v1(&stream.finalmask);
+    }
     if stream.protocol_name != "raw" {
         return false;
     }
@@ -118,15 +128,16 @@ mod tests {
         assert!(transport_allows_v1(&stream("raw", "tls"), false));
         assert!(transport_allows_v1(&stream("raw", "reality"), false));
         assert!(transport_allows_v1(&stream("raw", "none"), true));
+        assert!(transport_allows_v1(&stream("chimera", "tls"), false));
     }
 
     #[test]
     fn plaintext_or_unrelated_protocols_stay_legacy() {
         assert!(!transport_allows_v1(&stream("raw", "none"), false));
         assert!(!transport_allows_v1(&stream("raw", "ech"), true));
-        for protocol in [
-            "xhttp", "chimera", "ws", "grpc", "mkcp", "hysteria", "xdrive",
-        ] {
+        assert!(!transport_allows_v1(&stream("chimera", "none"), true));
+        assert!(!transport_allows_v1(&stream("chimera", "reality"), false));
+        for protocol in ["xhttp", "ws", "grpc", "mkcp", "hysteria", "xdrive"] {
             assert!(!transport_allows_v1(&stream(protocol, "tls"), true));
         }
     }
@@ -191,6 +202,31 @@ mod tests {
                 ..Default::default()
             }),
         ];
+        assert!(!transport_allows_v1(&config, false));
+    }
+
+    #[test]
+    fn chimera_requires_tls_safe_masks_and_no_proxy_protocol() {
+        let mut config = stream("chimera", "tls");
+        config.finalmask.tcp = vec![TypedMessage::pack(&FragmentConfig {
+            packets_from: 0,
+            packets_to: 1,
+            ..Default::default()
+        })];
+        assert!(transport_allows_v1(&config, false));
+
+        config.finalmask.tcp = vec![TypedMessage::pack(&FragmentConfig {
+            packets_from: 1,
+            packets_to: 2,
+            ..Default::default()
+        })];
+        assert!(!transport_allows_v1(&config, false));
+
+        let mut config = stream("chimera", "tls");
+        config.sockopt = Some(xrustcore_proto::xray::transport::internet::SocketConfig {
+            accept_proxy_protocol: true,
+            ..Default::default()
+        });
         assert!(!transport_allows_v1(&config, false));
     }
 
