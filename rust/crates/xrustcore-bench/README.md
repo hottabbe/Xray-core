@@ -49,6 +49,30 @@ Because Chimera's H2/HPACK parser is private, an independent deterministic
 fuzz test lives in `xrustcore-transport/src/chimera/h2/fuzz_tests.rs` and runs
 with `cargo test -p xrustcore-transport --lib fuzz_tests`.
 
+## Chimera benchmarks
+
+Два dev-only ignored-бенчмарка для Chimera (в обычный CI не входят):
+
+```sh
+cd rust
+# Транспортный парный стенд: TLS 1.2, Unix socket,
+# burst/standard/max-chat/max-feed, upload/download/upload-8k, lane contention.
+cargo test --release --locked -p xrustcore-transport --lib chimera_bench \
+  -- --ignored --nocapture --test-threads=1
+# Опционально: CHIMERA_BENCH_ONLY=bulk|burst.
+
+# Runtime-harness: SOCKS → VLESS/Chimera TLS 1.3 stream-one → freedom → echo;
+# TTFB 1/8/64/256, bulk throughput, RSS/CPU. Параметры — CHIMERA_BENCH_*.
+cargo test --release --locked -p xrustcore-runtime --test vless chimera_bench \
+  -- --ignored --nocapture
+```
+
+Baseline runtime-harness сохранён в
+`xrustcore-runtime/tests/testdata/chimera_bench_baseline.txt`. В runtime-harness
+наблюдаются редкие обрывы на повторных 32 MiB bulk-потоках
+(`Broken pipe`/reset), в том числе без Chimera zero-copy изменений; для
+измерений следует использовать успешный полный прогон и парные серии.
+
 ## Scripts
 
 - `scripts/bench-rust.sh` builds/release-runs `xrustcore-bench`, optionally

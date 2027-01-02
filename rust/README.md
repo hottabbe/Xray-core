@@ -6,7 +6,8 @@ XRustCore — реализация ядра Xray с расширениями Hra
 `LICENSE`. У собранного архива точная ревизия указана в `BUILD-INFO.txt`.
 
 Обзор проекта и структура репозитория — в [корневом README](../README.md),
-архитектура и карта крейтов — в [ARCHITECTURE.md](ARCHITECTURE.md), матрица
+архитектура и карта крейтов — в [ARCHITECTURE.md](ARCHITECTURE.md),
+спецификация расширений — в [XRUSTCORE_V1.md](XRUSTCORE_V1.md), матрица
 совместимости — в [COMPATIBILITY.md](COMPATIBILITY.md).
 
 ## Установка и миграция
@@ -20,8 +21,8 @@ glibc; `linux-musl` — статически слинкованный ELF. На 
 
 ```sh
 sha256sum --check SHA256SUMS
-tar -xzf xrustcore-0.1.0-x86_64-unknown-linux-musl.tar.gz
-cd xrustcore-0.1.0-x86_64-unknown-linux-musl
+tar -xzf xrustcore-0.2.0-x86_64-unknown-linux-musl.tar.gz
+cd xrustcore-0.2.0-x86_64-unknown-linux-musl
 ./xrustcore version
 ./xrustcore --help
 ./xrustcore run -test -config /etc/xray/config.json
@@ -59,7 +60,7 @@ GeoIP/GeoSite, передайте свой каталог с `geoip.dat` и `geo
 распаковывают gzip в пределах лимитов ответов и применяют браузерный
 HTTP/2 профиль, включая SETTINGS и порядок заголовков. Для проверенных
 комбинаций, оставшихся отличий от Go и платформенных ограничений см.
-[матрицу совместимости M13](COMPATIBILITY.md).
+[матрицу совместимости](COMPATIBILITY.md).
 
 `streamSettings.finalmask.quicParams.debug: true` включает для экземпляра
 `HYSTERIA_BBR_DEBUG` и `HYSTERIA_BRUTAL_DEBUG`. В Go при сборке выставляются
@@ -83,6 +84,46 @@ ACK Brutal (не чаще раза в две секунды). Формат ди�
 пока открыта динамическая сессия WFP. При повторном использовании Wintun
 с тем же именем ядро управляет его адресами, маршрутами и DNS и очищает их
 при остановке; используйте выделенный адаптер.
+
+## Расширения XRustCore v1 и Chimera
+
+Полная спецификация wire-формата, guards и правил совместимости —
+[`XRUSTCORE_V1.md`](XRUSTCORE_V1.md).
+
+XRustCore v1 — версионируемый набор расширений, кодируемый в неизвестном
+protobuf-поле `50001` сообщения VLESS `Addons` (конверт `XRC!`, major 1,
+OFFER/ACCEPT, случайный `offer_id`, TLV). Go Xray/Hray игнорирует поле в
+запросе и ответе; Rust принимает только валидный ACCEPT, совпадающий с
+исходным OFFER, и отклоняет явные `Flow`/`Seed` в response. Legacy-заголовки
+и поведение при отсутствии маркера не изменены. В v1 реализован бит
+`MUX_LIMIT`: сервер возвращает допустимый предел потоков для носителя, клиент
+применяет его к `MuxClient` и `MuxPool`. Остальные биты (`XUDP_LIMIT`,
+`IDLE_HINT_S`, `TX_DEBT_KIB`) определены в codec и не рекламируются.
+
+Маркер передаётся только при наличии настроенного forward Mux pool и только
+на разрешённом защищённом пути:
+
+- `raw` TCP с outer TLS/REALITY или VLESS Encryption, без custom RAW
+  header/proxy-protocol;
+- `chimera` с outer TLS (`stream-one`, включая TLS 1.2/1.3 и
+  Route12/route12d), без Vision/reverse/fallback;
+- FinalMask только `filter` или `fragment` строго `tlshello` (`packets 0..=1`);
+- XHTTP, plaintext Chimera, Vision, reverse/fallback и преобразующие маски
+  используют legacy wire.
+
+В Chimera TLS маркер размещается в VLESS-заголовке внутри существующего HTTP/2
+POST body; HTTP-заголовки, HPACK, SETTINGS, ClientHello и маршрутизация
+Route12/route12d не изменяются. Маркер увеличивает длину первого DATA/TLS-record
+на десятки байт; это ограничение принято для Chimera TLS. Совместимость с
+TLS 1.2, Route12/route12d и Go Xray/Hray подтверждена тестами.
+
+Chimera также содержит локальные zero-copy/буферные оптимизации без изменения
+wire-формата: разбор готовых H2-кадров без промежуточного `written`, явное
+освобождение прочитанного `deliver` и сохранение первого частичного DATA-блока
+до coalescing/таймера. В парном локальном бенчмарке bulk-скорость увеличилась
+на 6,1% (медиана), CPU снизился на 7,0%; выигрыш TTFB не подтверждён.
+Параметры и команды запуска приведены в
+[`crates/xrustcore-bench/README.md`](crates/xrustcore-bench/README.md).
 
 ## Сборка и упаковка
 

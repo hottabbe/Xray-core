@@ -27,6 +27,9 @@
 - **Транспорты:** RAW/TCP, mKCP, WebSocket, HTTPUpgrade, gRPC, XHTTP
   (HTTP/1.1, H2, H3, split upload/download, browser dialer), Chimera/Route12,
   TLS 1.3, REALITY, ECH, браузерные TLS-профили uTLS, FinalMask.
+- **Расширения XRustCore v1:** версионируемый capability-маркер в VLESS Addons
+  (OFFER/ACCEPT, `MUX_LIMIT`), безопасный fallback для Go/Hray и локальные
+  zero-copy оптимизации Chimera без изменения wire-формата.
 - **DNS:** UDP/TCP/DoT/DoH/DoQ, ECH DoH, XDNS, FakeDNS, hosts, DNS outbound,
   geosite/geoip-маршрутизация, Lua-хуки.
 - **Маршрутизация и сеть:** GeoIP/GeoSite и атрибуты, балансировщики,
@@ -162,6 +165,7 @@ Go↔Rust. Точный перечень поддерживаемых возмо
 |---|---|
 | [`rust/README.md`](rust/README.md) | Установка, миграция, сборка, упаковка и проверки |
 | [`rust/ARCHITECTURE.md`](rust/ARCHITECTURE.md) | Архитектура, карта крейтов и принципы совместимости |
+| [`rust/XRUSTCORE_V1.md`](rust/XRUSTCORE_V1.md) | Публичная спецификация расширений XRustCore v1, wire-формат и transport guards |
 | [`rust/COMPATIBILITY.md`](rust/COMPATIBILITY.md) | Матрица совместимости с Xray+Hray и пограничные случаи |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Правила внесения изменений и обязательные проверки |
 | [`SECURITY.md`](SECURITY.md) | Сообщение об уязвимостях |

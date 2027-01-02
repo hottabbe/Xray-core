@@ -1,7 +1,7 @@
-# XRustCore ↔ Xray+Hray: функциональная совместимость M13
+# XRustCore ↔ Xray+Hray: функциональная совместимость
 
-Эталон: Xray+Hray 26.12.22 (`548352a`, Go 1.27.3). Срез Rust:
-интегрированные изменения M13 и итоговый аудит после `630577dd`.
+Эталон: Xray+Hray 26.12.22 (`548352a`, Go 1.27.3). Срез Rust: XRustCore
+0.2.0 (включая XRustCore v1 и Chimera zero-copy).
 
 Конфигурационный [Go-оракул](../tools/oracle/README.md) покрывает 137
 сценариев (`run -test` и `run -dump`, 74 успешных Build и 63 ожидаемых
@@ -25,27 +25,37 @@ workspace-тестами и межъязыковыми сценариями; э�
 | XDrive | Local на Unix/Windows, S3/Drive/template, браузерные headers, redirect/retry и H2 reuse, SigV4, Range, quota handling. См. `xrustcore-transport/src/xdrive/` и `xrustcore-runtime/tests/vless/xdrive.rs`. | Реальные облачные квоты и продолжительные разрывы под нагрузкой не проверены; различаются reserved media scheduling и время определения зависшего upload. |
 | Metrics и libXray | `/debug/vars` и форматы pprof/trace, routing/observatory counters; API v3 C/JNI, hook защиты сокетов и TUN fd, DNS zones, HTTPS `pingBatch` с ALPN. См. `xrustcore-runtime/tests/metrics.rs`, `xrustcore-libxray` и `scripts/test-libxray-jni.sh`. | pprof отражает данные процесса/потоков, без Go allocator/GC/goroutine call stacks; symbol resolution полнее на Linux/Android. Native Windows/macOS/FreeBSD и реальные Android/VpnService/Realme требуют проверки на каждом целевом окружении. OpenBSD/NetBSD TUN отсутствует и в Go. |
 
-### XRustCore v1 и Chimera zero-copy (M14)
+### XRustCore v1 и Chimera zero-copy
 
-- **XRustCore v1** передаёт capability-маркер как неизвестное protobuf-поле
-  `50001` в VLESS `Addons` (конверт `XRC!`, major 1, OFFER/ACCEPT, `offer_id`,
-  TLV). Go Xray/Hray безопасно игнорирует поле в request и response; Rust
-  принимает только валидный ACCEPT, совпадающий с OFFER, и по-прежнему
-  отклоняет явные `Flow`/`Seed` в response. Legacy-заголовки не изменились.
-- Маркер отправляется только на защищённом `raw` TCP (TLS/REALITY/VLESS
-  Encryption) с настроенным forward Mux pool, без Vision/reverse/fallback,
-  с FinalMask только `filter` или `fragment` строго `tlshello` (`0..=1`).
-  XHTTP, Chimera, Vision и преобразующие маски остаются на legacy wire.
+Wire-контракт и transport guards: [`XRUSTCORE_V1.md`](XRUSTCORE_V1.md).
+
+- **XRustCore v1** кодирует capability-маркер в неизвестном protobuf-поле
+  `50001` VLESS `Addons` (конверт `XRC!`, major 1, OFFER/ACCEPT, `offer_id`,
+  TLV). Go Xray/Hray игнорирует поле в request и response; Rust принимает
+  только валидный ACCEPT, совпадающий с OFFER, и отклоняет явные
+  `Flow`/`Seed` в response. Legacy-заголовки не изменены.
+- Маркер передаётся только на защищённом `raw` TCP (TLS/REALITY/VLESS
+  Encryption) или `chimera` с outer TLS (stream-one/Route12, TLS 1.2/1.3),
+  с настроенным forward Mux pool, без Vision/reverse/fallback, с FinalMask
+  только `filter` или `fragment` строго `tlshello` (`0..=1`). В Chimera
+  маркер размещается в VLESS-заголовке внутри существующего H2 POST body и не
+  меняет HTTP-заголовки/HPACK/SETTINGS/ClientHello; совместимость проверена с
+  `route12d` и Go Xray/Hray. XHTTP, Vision и преобразующие маски остаются
+  на legacy wire.
 - Для Chimera добавлены локальные zero-copy оптимизации без изменения
   wire-формата: staging H2-кадров без промежуточного `written`, явное
   освобождение прочитанного `deliver`, owned первый частичный DATA-блок до
   coalescing/таймера. В локальном paired bulk-бенче +6,1% медиана скорости и
-  −7,0% CPU; TTFB-выигрыш не подтверждён. Детали, ограничения и отвергнутые
-  варианты — в `AGENTS/reports/m14-xrustcore-v1-chimera.md`.
-- Chimera-маркер v1 не отправляется: добавление байт в первый VLESS
-  request/response внутри POST меняет длину первого DATA/TLS-записи; при
-  требовании сохранять размеры/границы/маскировку нейтрального слота сейчас
-  нет. Это отдельное будущее решение.
+  −7,0% CPU; выигрыш TTFB не подтверждён. Методика, ограничения и отклонённые
+  варианты описаны в `crates/xrustcore-bench/README.md`.
+- В Chimera TLS маркер добавляет несколько десятков байт к первому
+  VLESS request/response, поэтому длина первого DATA/TLS-record меняется;
+  это принято как ограничение Chimera TLS; совместимость проверена с
+  Route12/route12d, TLS 1.2 и Go Xray/Hray. Fragment/Vision/HTTP-заголовки и границы
+  ClientHello не затрагиваются. Проверены Rust↔Rust (`https12`, `https13`,
+  `full-or-resume`, `no-1.3-offer` с breaker и Mux) и Rust-клиент с Mux →
+  Go Xray/Hray через route12d; сервер принимал OFFER/ACCEPT с `MUX_LIMIT`,
+  Go игнорировал неизвестное поле.
 
 ### Воспроизведение
 

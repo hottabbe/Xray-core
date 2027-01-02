@@ -65,7 +65,7 @@ Cargo workspace из 26 крейтов; корневое Go-дерево исп�
 |---|---|
 | `xrustcore-tls` | TLS 1.3 с аутентификацией REALITY; отдельный PKIX-клиент для готовых ClientHello. |
 | `xrustcore-utls` | Wire-level пресеты uTLS и REALITY-аутентификация для TLS-бэкенда. |
-| `xrustcore-transport` | Потоковые транспорты, Chimera/relay, XHTTP, Hysteria/H3, FinalMask, MASQUE. |
+| `xrustcore-transport` | Потоковые транспорты, Chimera/relay (включая zero-copy H2 staging и буферы), XHTTP, Hysteria/H3, FinalMask, MASQUE. |
 | `xrustcore-route12d` | Диспетчер Hray Route12: SNI + SID-MAC, replay-journal и TLS first-flight gate. |
 | `xrustcore-wireguard` | WireGuard v1 без сокетов, фоновых задач и TCP/IP-стека. |
 | `xrustcore-tun` | Пользовательский TCP/IP-стек и интеграция с TUN. |
@@ -75,8 +75,8 @@ Cargo workspace из 26 крейтов; корневое Go-дерево исп�
 
 | Крейт | Назначение |
 |---|---|
-| `xrustcore-proxy` | Wire-кодеки и асинхронные обработчики прокси-протоколов Xray. |
-| `xrustcore-runtime` | Управляемый конфигурацией TCP/UDP runtime, inbound/outbound, reload. |
+| `xrustcore-proxy` | Wire-кодеки и асинхронные обработчики прокси-протоколов Xray; XRustCore v1 codec и VLESS negotiation. |
+| `xrustcore-runtime` | Управляемый конфигурацией TCP/UDP runtime, inbound/outbound, reload; XRC v1 transport guards и mux pool. |
 | `xrustcore-apps` | Логирование, observatory, политики соединений и счётчики трафика. |
 | `xrustcore-api` | Management gRPC API, независимый от runtime и транспорта. |
 | `xrustcore-cli` | Исполняемый файл `xrustcore` и команды `run`, `api`, `tls`, `convert`. |
@@ -99,6 +99,60 @@ Cargo workspace из 26 крейтов; корневое Go-дерево исп�
 - **Границы:** осознанные отличия и платформенные ограничения перечислены в
   [`COMPATIBILITY.md`](COMPATIBILITY.md). Они не должны расширяться без
   явного решения и тестов.
+
+## Расширения XRustCore v1 и Chimera zero-copy
+
+Публичный wire-контракт, допустимые транспорты и правила совместимости
+описаны в [`XRUSTCORE_V1.md`](XRUSTCORE_V1.md).
+
+Версионируемый capability-маркер XRustCore v1 кодируется в неизвестном
+protobuf-поле `50001` VLESS `Addons` (тег `8a b5 18`, length-delimited):
+
+- `crates/xrustcore-proxy/src/vless/capabilities.rs` — канонический конверт
+  `XRC!`, major `1`, OFFER/ACCEPT, `offer_id`, `caps:u32be` и строгие TLV,
+  а также ограниченный сканер верхнеуровневых protobuf-полей (без поиска
+  magic по буферу и без выделения памяти по длинам).
+- `encoding.rs` — `encode_*_with_extension`/`decode_*_with_extension`;
+  старые функции и legacy-байты сохранены без изменений.
+- `client.rs`, `mux.rs` — OFFER только для Mux-носителя при включённом
+  `VlessClientConfig::xrc_v1`; ACCEPT проверяется по `offer_id` и подмножеству
+  параметров; `MUX_LIMIT` уменьшает `StreamLimit` носителя до первого кадра.
+- `server.rs` — сервер принимает OFFER только после штатной аутентификации,
+  проверки Flow/команды и только для Mux; отвечает ACCEPT или `00 00`.
+- `crates/xrustcore-mux` — `StreamLimit`/`MuxClient::new_with_limit` и
+  уведомление о освобождении потока для пула.
+- `crates/xrustcore-runtime/src/xrc.rs` — единый transport guard. Разрешены:
+  `raw` + TLS/REALITY/VLESS Encryption без custom RAW header/proxy-protocol и
+  `chimera` + outer TLS (stream-one/Route12/route12d, включая TLS 1.2/1.3);
+  FinalMask только `filter` или `fragment` строго `tlshello` (`0..=1`).
+  XHTTP, plaintext Chimera, Vision, reverse/fallback и преобразующие маски
+  остаются legacy. `config.rs` включает `xrc_v1` только при реально
+  настроенном Mux pool; `inbound.rs` вычисляет guard на каждое соединение;
+  `mux_pool.rs` учитывает `client.max_streams()` при допуске.
+- В Chimera TLS маркер размещается в VLESS-заголовке внутри существующего H2
+  POST body и не изменяет HTTP-заголовки, HPACK, SETTINGS, ClientHello и
+  маршрутизацию Route12/route12d. Маркер изменяет длину первого DATA/TLS-record;
+  это ограничение принято для Chimera TLS. Совместимость подтверждена с TLS 1.2,
+  Route12/route12d и Go Xray/Hray.
+- Go-совместимость проверяется отдельным `tools/xrcprobe` и векторами
+  `tests/testdata/xrc_v1_vectors.json`: Go-декодеры принимают поле `50001`,
+  не меняя Flow/Seed/команду/адрес и сохраняя тело. `Flow`/`Seed` в response
+  Rust по-прежнему отклоняет.
+
+Chimera zero-copy/буферные оптимизации не меняют протокол:
+
+- `chimera/h2/wire.rs` — `stage_frames`: целые H2-кадры разбираются прямо из
+  входного среза; раздельные header/payload DATA собираются в прежний `send`
+  без промежуточного `written`; полностью прочитанный `deliver` заменяется на
+  `Bytes::new()` до следующего reserve; порядок кадров, границы write/flush и
+  обработка служебных кадров сохранены (проверяется golden-тестами).
+- `chimera/connection.rs` — `Pending::{First,Combined}`: первый частичный
+  DATA-блок остаётся owned до coalescing/таймера/EOF; размеры `16375`/`4096`,
+  задержка `1 ms`, ACK при dequeue и backpressure не изменены.
+- Dev-only бенчмарки: `chimera/tests/relay/bench.rs` (TLS paired
+  burst/bulk/lane) и `runtime/tests/vless/chimera_bench.rs` (SOCKS→VLESS→
+  Chimera→echo, TTFB/throughput/RSS/CPU). Методика и ограничения описаны в
+  `COMPATIBILITY.md` и `crates/xrustcore-bench/README.md`.
 
 ## Безопасность и платформы
 

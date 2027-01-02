@@ -117,3 +117,16 @@ cargo test --locked -p xrustcore-net -p xrustcore-util -p xrustcore-mux \
 использует часы), а этот модуль не подменяет RNG или часы ядра. Не входят
 в данный прогон сетевой интероп, TLS/Chimera handshake, `convert`, сравнение
 runtime protobuf и фактический запуск приложений.
+
+## XRustCore v1 marker probe
+
+`go test ./tools/xrcprobe` — отдельный Go-harness (не входит в счёт
+137 конфигов / 39 wire-векторов), который вызывает настоящие
+`proxy/vless/encoding` декодеры Xray/Hray на заголовках с неизвестным
+protobuf-полем `50001`. Фикстуры `tests/testdata/xrc_v1_vectors.json`
+содержат legacy request/response, OFFER/ACCEPT (`MUX_LIMIT`, все четыре
+бита, частичный ACCEPT 0x09), unknown-only response, Flow/Seed+ACCEPT и
+ожидаемые тела; Rust-тесты сверяют те же байты. Harness проверяет, что Go
+игнорирует неизвестное поле без изменения команды/адреса/Flow/Seed, а
+невалидный protobuf отклоняет. Строгая проверка отсутствия
+`Flow`/`Seed` в response — обязанность Rust-клиента.
